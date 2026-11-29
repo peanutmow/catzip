@@ -1,0 +1,68 @@
+# CAT — one archive format merged from the earlier format, CAT and the original engine
+
+CAT is a block-based archive with a footer index, per-block checksums, and a
+per-block codec chooser. It is the merge of three formats the same author built:
+the earlier format (records, dedupe, update economics), CAT (container economics, decode speed,
+random access) and the original engine (ratio through LZ + context mixing). The analysis that
+justifies every choice is in the notes, the design in
+the notes, the byte layout in the notes, and the measured
+outcome — including where CAT loses — in the notes.
+
+```text
+cat compress backup.cat ~/projects -T 8          # balanced (default)
+cat compress max.cat ~/projects --profile max    # LZ vs CM per block
+cat extract backup.cat -C /restore -T 8
+cat extract backup.cat -C /restore projects/src/main.rs   # one member, only its blocks
+cat list backup.cat --long
+cat test backup.cat
+cat info backup.cat
+```
+
+## What it is
+
+| | |
+|---|---|
+| Container | 24-byte header, metadata before data, 32-byte block headers, footer index (72 bytes), the notes |
+| Integrity | XXH64 of every block's **stored** bytes, checked before decode; XXH64 per entry; CRC32C on every header/footer; XXH64 over metadata and index |
+| Codecs | 0 store, 1 fast token stream, 2 LZ77 + optimal parse + range coder, 3 context mixing (max profile only) |
+| Filters | x86 BCJ (self-verified, sample-gated); CSV columnar transform implemented but not selected — it did not pay (see the report) |
+| Dedupe | whole-file, by size + XXH64 |
+| Threads | block pool for compression and decompression; archives byte-identical at any thread count |
+| Extraction disk | output only: no temp copy of the archive, no second copy of the output |
+| Random access | footer → index → entry's block run; `list` reads metadata only |
+| Dependencies | none: `std` only, `#![forbid(unsafe_code)]` |
+| Platform | Windows and POSIX; symlinks need Developer Mode on Windows |
+
+## Build and test
+
+```sh
+cargo build --release       # target/release/cat
+cargo test --release        # unit + round-trip + corruption + fuzz smoke
+CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
+```
+
+The fuzz target is a deterministic in-tree mutation fuzzer (xorshift-driven byte
+flips, splices, truncations and appends) rather than a libFuzzer harness, because
+the project has no external dependencies. It checks the only contract that matters
+for a decoder: a mutated archive opens and verifies, or fails with an error — never
+a panic, a hang, or wrong bytes that pass the digest.
+
+## Status, honestly
+
+This is a research-grade format, not a product. The format is frozen at 1.0 for
+this work; there is no encryption, no in-place update and no content-defined cut.
+The codec engines are adapted from the original engine (see the notes). The default
+profile is a speed-oriented point; `--profile max` is where the ratio wins live and
+it is slow by design (context mixing). Do not put data you cannot lose into it.
+
+## Repository layout
+
+```text
+src/archive/     container: format, entry, index, writer, reader, pathsafe
+src/codec/       the per-block chooser and profile table
+src/lz, src/cm, src/fast, src/filters, src/rc, src/varint   the original engine's engines, adapted
+src/records.rs   CSV columnar transform (measured, not yet selected)
+benchmarks           measurement harness and the raw results it produced
+tests           round-trip, determinism, corruption, random access, fuzzing
+the format specification          the normative format
+```

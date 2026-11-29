@@ -1,0 +1,1283 @@
+//! Reversible pre-filters (Milestone B): x86 BCJ and delta.
+//!
+//! A filter is a **bijection** on a block, applied before compression and
+//! undone after decompression. It is signalled explicitly in the payload — never
+//! sniffed at decode time — and every filter here is its own exact inverse by
+//! construction, which is what the round-trip tests check.
+//!
+//! * **x86 BCJ** converts the relative 32-bit displacement of `CALL`/`JMP`
+//!   (`E8`/`E9`) into an absolute address, so repeated targets share bytes. This
+//!   is a port of the public-domain algorithm by Igor Pavlov and Lasse Collin as
+//!   shipped in xz (`src/liblzma/simple/x86.c`, 0BSD); the tricky part is that
+//!   the *decision* to convert must be identical in both directions, which is
+//!   what the `prev_mask` chain handles.
+//! * **delta** subtracts the value `stride` bytes back. Useful for 16-bit media
+//!   (images, PCM audio) where the high/low byte planes are correlated.
+//!
+//! Filters are only ever applied to a whole block, with `now_pos = 0`, so blocks
+//! stay independent (the contract §1.1.5).
+
+pub const FILTER_NONE: u8 = 0;
+pub const FILTER_X86: u8 = 1;
+pub const FILTER_DELTA2: u8 = 2;
+pub const FILTER_DELTA4: u8 = 3;
+
+/// Word/token substitution for text and structured data (Milestone B). Unlike
+/// the other filters this one is **expanding**: its output is smaller than its
+/// input, and `decode` needs the length, so it is handled by `words_encode` /
+/// `words_decode` rather than by [`encode`] / [`decode`] in place.
+pub const FILTER_WORDS: u8 = 4;
+
+/// Vertical ("up") predictor with a stride carried in the payload:
+/// `d[i] -= d[i - stride]`. This is the PNG `Up` row filter (T. Boutell,
+/// G. Randers-Pehrson *et al.*, "PNG (Portable Network Graphics) Specification
+/// 1.2", 1999, ch. 9) and the vertical predictor of the lossless-JPEG family of
+/// context models (M. Weinberger, G. Seroussi, G. Sapiro, "LOCO-I: A Low
+/// Complexity, Context-Based, Lossless Image Compression Algorithm", 1996) -
+/// with the stride *inferred from the data* because a raw block has no header
+/// to read it from: Silesia `x-ray` is a headerless bitmap, and at 1 MiB block
+/// granularity the container hands us a slice of it with no dimensions.
+///
+/// Unlike [`FILTER_DELTA2`] / [`FILTER_DELTA4`] the stride is not a constant, so
+/// the id alone is not enough to undo the filter; the block header stores it.
+pub const FILTER_UP: u8 = 5;
+
+pub fn is_known(id: u8) -> bool {
+    matches!(
+        id,
+        FILTER_NONE | FILTER_X86 | FILTER_DELTA2 | FILTER_DELTA4 | FILTER_WORDS | FILTER_UP
+    )
+}
+
+/// Whether a filter changes the length of the data (so in-place decode is wrong).
+pub fn is_expanding(id: u8) -> bool {
+    id == FILTER_WORDS
+}
+
+/// Fraction of `sample` (permille) made up of ASCII letters inside runs of three
+/// or more: the cheap test for "the word transform will pay here".
+///
+/// Measured on 64 KiB block prefixes of the Silesia and enwik8 corpora (see
+/// `the measurement log`): text, XML, prose, source and database dumps score 354-697,
+/// while 16-bit imaging, DNA and executables score 0-28. Encoding both ways on a
+/// sample would be exact but doubles encode time, so the encoder takes this
+/// decision instead and the threshold is set far from both clusters.
+pub fn wordiness(sample: &[u8]) -> u32 {
+    let n = sample.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut inside = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let b = sample[i];
+        if b.is_ascii_alphabetic() {
+            let start = i;
+            while i < n && sample[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if i - start >= 3 {
+                inside += i - start;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    (inside * 1000 / n) as u32
+}
+
+/// Length of the prefix [`wordiness`] looks at. 64 KiB is enough to classify a
+/// 1 MiB block and costs one linear pass.
+pub const WORDINESS_SAMPLE: usize = 64 * 1024;
+
+/// Minimum wordiness for which the fast lane's word transform pays. Text-like
+/// corpora measure 354+; non-text measures 28 or less.
+pub const WORDINESS_MIN: u32 = 200;
+
+#[inline]
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Maximum token length worth a table slot: longer "words" are usually one-off
+/// identifiers, and they would blow the table budget.
+const WORD_MAX: usize = 48;
+/// Never let the table eat more than this many bytes: it has to pay for itself
+/// out of one block.
+const WORD_TABLE_MAX: usize = 4096;
+/// Below this many bytes a token is not worth two bytes of code.
+///
+/// Was 5, which excluded exactly the identifiers source code is made of. Measured
+/// through the trait at 1 MiB blocks (balanced lane): 3 beats 5 on `samba` -0.44%,
+/// `dickens` -0.74%, `xml` -0.60%, `wiki4m` -0.30%, and 2 is worse than 3 on all
+/// four (`samba` +0.01%, `dickens` +0.11%, `xml` +0.19%, `wiki4m` +0.06%): a
+/// two-byte word costs as much to code as it saves, and it takes a table slot.
+const WORD_MIN: usize = 3;
+
+/// Replace frequent words with two-byte codes and store the table in the output.
+///
+/// Format: `u8 n`, then `n` entries of `u8 len, len bytes`, then the body, where
+/// `0x00 0x00` is a literal zero byte and `0x00 c` (`c >= 1`) is entry `c - 1`.
+/// Every other byte is literal.
+///
+/// Determinism: entries are chosen by `(count desc, word bytes asc)` and codes are
+/// assigned in that order, so the same input always yields the same output. The
+/// transformation is a bijection on its own output: `words_decode` restores the
+/// input exactly or returns an error.
+pub fn words_encode(data: &[u8]) -> Vec<u8> {
+    let mut table = WordTable::new();
+    table.count(data);
+
+    // Rank: frequency first, then bytes, so the order is machine-independent.
+    let mut ranked = table.candidates();
+    ranked.sort_unstable_by(|a, b| {
+        b.3.cmp(&a.3)
+            .then(data[a.1..a.1 + a.2].cmp(&data[b.1..b.1 + b.2]))
+    });
+
+    let mut budget = WORD_TABLE_MAX;
+    let mut chosen: Vec<(usize, usize, u8)> = Vec::new();
+    for &(_, off, len, _) in &ranked {
+        if chosen.len() >= 255 {
+            break;
+        }
+        // Entry cost in the header, and the body saving it must justify: every
+        // occurrence costs 2 bytes instead of `len`.
+        if len + 1 > budget {
+            continue;
+        }
+        budget -= len + 1;
+        chosen.push((off, len, (chosen.len() + 1) as u8));
+    }
+
+    let header: usize = chosen.iter().map(|c| c.1 + 1).sum();
+    let mut out = Vec::with_capacity(data.len() - header / 2);
+    out.push(chosen.len() as u8);
+    for &(off, len, _) in &chosen {
+        out.push(len as u8);
+        out.extend_from_slice(&data[off..off + len]);
+    }
+
+    // Second pass: rewrite words with their codes. The counting table is reused
+    // as the code lookup table, so this pass costs one hash and one probe per
+    // word instead of building a second map.
+    table.recode(data, &chosen);
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let b = data[pos];
+        if b == 0 {
+            out.push(0);
+            out.push(0);
+            pos += 1;
+            continue;
+        }
+        if is_word_byte(b) {
+            let start = pos;
+            while pos < data.len() && is_word_byte(data[pos]) {
+                pos += 1;
+            }
+            let word = &data[start..pos];
+            // Words too short to be in the table can only be literals: skip the
+            // hash (they are the majority of words in prose).
+            if word.len() < WORD_MIN {
+                out.extend_from_slice(word);
+                continue;
+            }
+            match table.code(data, word) {
+                Some(code) => {
+                    out.push(0);
+                    out.push(code);
+                }
+                None => out.extend_from_slice(word),
+            }
+            continue;
+        }
+        out.push(b);
+        pos += 1;
+    }
+    out
+}
+
+/// Open-addressing string table for [`words_encode`].
+///
+/// `std::collections::HashMap` with `&[u8]` keys was the first implementation,
+/// and on 25 MiB of enwik8 it cost as much as the whole LZ stage of the fast
+/// lane (total encode time doubled). This table hashes a word with FNV-1a over at
+/// most `WORD_MAX` bytes, stores it as an `(offset, len)` pair into the input and
+/// resolves collisions by comparing bytes: one hash and (almost always) one
+/// comparison per lookup, the same shape as the LZ match finder.
+const WT_HASH_BITS: u32 = 16;
+const WT_SLOTS: usize = 1 << WT_HASH_BITS;
+const WT_EMPTY: u32 = u32::MAX;
+/// Never fill more than half the table: linear probing at 0.5 load averages under
+/// two probes per lookup.
+const WT_INSERT_MAX: usize = WT_SLOTS / 2;
+/// Longest prefix the counting pass looks at (see [`WordTable::count`]): one
+/// default block. Measured on 25 MiB of enwik8 at 1 MiB blocks, counting on
+/// 256 KiB instead saved 13% of encode time and cost 0.5% of ratio, so the full
+/// block is what the fast lane uses; larger blocks are bounded here.
+const WORD_COUNT_MAX: usize = 1024 * 1024;
+
+struct WordTable {
+    /// Byte offset of the word in the input, or `WT_EMPTY`.
+    off: Vec<u32>,
+    /// Word length in bytes.
+    len: Vec<u8>,
+    /// Occurrence count while counting, then the two-byte code of the word.
+    val: Vec<u32>,
+    /// Slots actually filled, so selection never scans all `WT_SLOTS`.
+    used: Vec<u32>,
+}
+
+#[inline]
+fn word_hash(w: &[u8]) -> u32 {
+    let mut h = 0x811c_9dc5u32;
+    for &b in w {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+impl WordTable {
+    fn new() -> Self {
+        Self {
+            off: vec![WT_EMPTY; WT_SLOTS],
+            len: vec![0u8; WT_SLOTS],
+            val: vec![0u32; WT_SLOTS],
+            used: Vec::new(),
+        }
+    }
+
+    /// The slot holding `word`, the first free slot when it is absent, or `None`
+    /// when the table is full (a block with more distinct words than slots).
+    ///
+    /// The probe count is bounded by the table size: linear probing must never
+    /// spin on a full table, whatever the input.
+    fn find(&self, data: &[u8], word: &[u8], hash: u32) -> Option<(usize, bool)> {
+        let mask = WT_SLOTS - 1;
+        let mut slot = (hash as usize) & mask;
+        for _ in 0..WT_SLOTS {
+            let off = self.off[slot];
+            if off == WT_EMPTY {
+                return Some((slot, false));
+            }
+            if self.len[slot] as usize == word.len()
+                && &data[off as usize..off as usize + word.len()] == word
+            {
+                return Some((slot, true));
+            }
+            slot = (slot + 1) & mask;
+        }
+        None
+    }
+
+    /// Count words in the first [`WORD_COUNT_MAX`] bytes.
+    ///
+    /// Two full-block passes doubled the fast lane's encode time; one pass over a
+    /// 256 KiB prefix is enough to find the vocabulary of a 1 MiB block, and the
+    /// rewrite pass then touches the block once.
+    fn count(&mut self, data: &[u8]) {
+        let limit = data.len().min(WORD_COUNT_MAX);
+        let mut pos = 0usize;
+        while pos < limit {
+            if !is_word_byte(data[pos]) {
+                pos += 1;
+                continue;
+            }
+            let start = pos;
+            while pos < limit && is_word_byte(data[pos]) {
+                pos += 1;
+            }
+            let len = pos - start;
+            if !(WORD_MIN..=WORD_MAX).contains(&len) {
+                continue;
+            }
+            let word = &data[start..pos];
+            let (slot, found) = match self.find(data, word, word_hash(word)) {
+                Some(v) => v,
+                // Table full: the word simply never becomes a candidate.
+                None => continue,
+            };
+            if found {
+                self.val[slot] += 1;
+            } else if self.used.len() < WT_INSERT_MAX {
+                // Cap the load factor: beyond it the probe chains grow and a
+                // lookup costs more than the byte scan. New words are simply not
+                // tracked (they stay literals), which costs a little ratio and
+                // keeps the pass linear.
+                self.off[slot] = start as u32;
+                self.len[slot] = len as u8;
+                self.val[slot] = 1;
+                self.used.push(slot as u32);
+            }
+        }
+    }
+
+    /// Every distinct word seen at least twice, as `(slot, offset, len, count)`.
+    fn candidates(&self) -> Vec<(usize, usize, usize, u32)> {
+        let mut out = Vec::with_capacity(self.used.len());
+        for &slot in &self.used {
+            let slot = slot as usize;
+            if self.val[slot] >= 2 {
+                out.push((
+                    slot,
+                    self.off[slot] as usize,
+                    self.len[slot] as usize,
+                    self.val[slot],
+                ));
+            }
+        }
+        out
+    }
+
+    /// Switch from counting to code lookup: only the chosen words stay reachable,
+    /// and their `val` becomes the code emitted for them.
+    fn recode(&mut self, data: &[u8], chosen: &[(usize, usize, u8)]) {
+        for &slot in &self.used {
+            self.off[slot as usize] = WT_EMPTY;
+        }
+        self.used.clear();
+        let mask = WT_SLOTS - 1;
+        for &(off, len, code) in chosen {
+            let h = word_hash(&data[off..off + len]);
+            let mut slot = (h as usize) & mask;
+            let mut probes = 0usize;
+            while self.off[slot] != WT_EMPTY && probes < WT_SLOTS {
+                slot = (slot + 1) & mask;
+                probes += 1;
+            }
+            if self.off[slot] != WT_EMPTY {
+                continue; // cannot happen: `chosen` is at most 255 entries
+            }
+            self.off[slot] = off as u32;
+            self.len[slot] = len as u8;
+            self.val[slot] = code as u32;
+            self.used.push(slot as u32);
+        }
+    }
+
+    fn code(&self, data: &[u8], word: &[u8]) -> Option<u8> {
+        if word.len() > WORD_MAX {
+            return None;
+        }
+        match self.find(data, word, word_hash(word)) {
+            Some((slot, true)) => Some(self.val[slot] as u8),
+            _ => None,
+        }
+    }
+}
+
+/// Undo [`words_encode`]. Returns the original bytes or `None` if the stream is
+/// malformed (bad table, code out of range, truncated entry). Never panics and
+/// never allocates more than the stream can justify.
+pub fn words_decode(data: &[u8]) -> Option<Vec<u8>> {
+    let mut ip = 0usize;
+    let n = *data.first()? as usize;
+    ip += 1;
+    let mut table: Vec<&[u8]> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let len = *data.get(ip)? as usize;
+        ip += 1;
+        if len == 0 {
+            return None;
+        }
+        let end = ip.checked_add(len)?;
+        if end > data.len() {
+            return None;
+        }
+        table.push(&data[ip..end]);
+        ip = end;
+    }
+    let mut out = Vec::with_capacity(data.len() * 2);
+    while ip < data.len() {
+        let b = data[ip];
+        ip += 1;
+        if b != 0 {
+            out.push(b);
+            continue;
+        }
+        let code = *data.get(ip)? as usize;
+        ip += 1;
+        if code == 0 {
+            out.push(0);
+            continue;
+        }
+        let word = table.get(code - 1)?;
+        out.extend_from_slice(word);
+        if out.len() > (1 << 32) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn delta_stride(id: u8) -> Option<usize> {
+    match id {
+        FILTER_DELTA2 => Some(2),
+        FILTER_DELTA4 => Some(4),
+        _ => None,
+    }
+}
+
+fn delta_encode(data: &mut [u8], stride: usize) {
+    let n = data.len();
+    if stride == 0 || n <= stride {
+        return;
+    }
+    for i in (stride..n).rev() {
+        data[i] = data[i].wrapping_sub(data[i - stride]);
+    }
+}
+
+/// Apply the vertical predictor: `d[i] -= d[i - stride]` (in place).
+pub fn up_encode(data: &mut [u8], stride: usize) {
+    delta_encode(data, stride);
+}
+
+/// Undo the vertical predictor: `d[i] += d[i - stride]` (in place).
+pub fn up_decode(data: &mut [u8], stride: usize) {
+    delta_decode(data, stride);
+}
+
+/// Sum of the magnitudes of the vertical residuals at stride `w`: the coding
+/// cost proxy for the predictor (a residual `r` costs `min(r, 256 - r)`, the
+/// distance on the byte circle, not `r`).
+fn up_cost(sample: &[u8], w: usize) -> u64 {
+    let n = sample.len();
+    if w == 0 || w >= n {
+        return u64::MAX / 2;
+    }
+    let mut acc = 0u64;
+    for i in w..n {
+        let d = sample[i].wrapping_sub(sample[i - w]);
+        acc += if d < 128 { d as u64 } else { 256 - d as u64 };
+    }
+    acc
+}
+
+/// [up_cost] per residual, so candidates with different strides (and therefore
+/// different residual counts) are comparable. Without the normalisation a larger
+/// stride wins automatically on random data simply because it leaves fewer
+/// residuals to sum, which is how a first attempt "discovered" a 4028-byte row
+/// length in white noise.
+fn up_cost_norm(sample: &[u8], w: usize) -> u64 {
+    let n = sample.len();
+    if w == 0 || w >= n {
+        return u64::MAX / 2;
+    }
+    up_cost(sample, w) * n as u64 / (n - w) as u64
+}
+
+/// Infer the row stride of raster data: the `w` that minimises the cost of the
+/// vertical predictor, or `None` when the vertical predictor is not clearly
+/// better than the horizontal one.
+///
+/// Three passes, all on bounded samples:
+///  1. coarse, step 8 over the whole 8..4096 range, on up to 24 KiB;
+///  2. fine, step 1 over the same range, on 4 KiB - this is what finds a row
+///     length that is not a multiple of 8 (96 and 37 both occur);
+///  3. refine step 1 in a +/-8 window around both winners, on the full sample.
+///
+/// A multiple of the true stride scores the same as the stride itself (the rows
+/// are then reproduced every 2, 3, ... rows), so the candidates are tried
+/// smallest-first and compared with a strict `<`: the smallest explanation wins,
+/// which is also the one that keeps the residual image interpretable.
+///
+/// The final gate compares against `w = 1` (the horizontal delta), because that
+/// is the only predictor a caller has without a header: if the inferred stride
+/// does not beat it by 4%, the block is not raster data.
+pub fn best_up_stride(sample: &[u8]) -> Option<usize> {
+    /// Smallest stride considered.
+    ///
+    /// Deliberately 8 and not 2: strides 2 and 3 look right for 16-bit PCM and 8-bit
+    /// RGB, and on a probe they even measure better, but on the corpus they lose where
+    /// it counts. Measured (`--items`, full block): a floor of 2 took 604 KB *more* on
+    /// the 20 MiB audio item (the vertical predictor displaced the horizontal delta
+    /// that PCM wants) while saving 230 KB across four image items. A row stride that
+    /// matters is a multiple of 3 for RGB and 4 for stereo PCM anyway, and the fine
+    /// search finds those.
+    const MIN_W: usize = 8;
+    const MAX_W: usize = 4096;
+    const STEP: usize = 8;
+    const COARSE_SAMPLE: usize = 24 << 10;
+    const FINE_SAMPLE: usize = 4 << 10;
+    let n = sample.len();
+    if n < 4 * MIN_W {
+        return None;
+    }
+    let hi = MAX_W.min(n / 4);
+    if hi <= MIN_W {
+        return None;
+    }
+    let coarse = &sample[..n.min(COARSE_SAMPLE)];
+    let mut coarse_w = MIN_W;
+    let mut coarse_cost = u64::MAX;
+    let mut w = MIN_W;
+    while w <= hi {
+        let c = up_cost_norm(coarse, w);
+        if c < coarse_cost {
+            coarse_cost = c;
+            coarse_w = w;
+        }
+        w += STEP;
+    }
+    let fine = &sample[..n.min(FINE_SAMPLE)];
+    let mut fine_w = MIN_W;
+    let mut fine_cost = u64::MAX;
+    let mut w = MIN_W;
+    while w <= hi {
+        let c = up_cost_norm(fine, w);
+        if c < fine_cost {
+            fine_cost = c;
+            fine_w = w;
+        }
+        w += 1;
+    }
+    // Refine both candidates on the same sample, smallest first so that a tie
+    // keeps the smallest stride.
+    let mut best_w = MIN_W;
+    let mut best_cost = u64::MAX;
+    for base in [fine_w, coarse_w] {
+        let lo = base.saturating_sub(STEP).max(MIN_W);
+        let rhi = (base + STEP).min(hi);
+        for w in lo..=rhi {
+            let c = up_cost_norm(sample, w);
+            if c < best_cost {
+                best_cost = c;
+                best_w = w;
+            }
+        }
+    }
+    if best_cost * 100 < up_cost_norm(sample, 1) * 96 {
+        Some(best_w)
+    } else {
+        None
+    }
+}
+
+/// Compressed size of `data` under filter `id`/`stride`, measured with the fast
+/// lane on three bounded windows (start, middle, end).
+///
+/// Measuring beats a proxy: order-0 entropy says "no" to the delta filter on
+/// 16-bit images where delta is 12% better (see [`choose_delta_by_probe`]). The
+/// same argument applies to the inferred raster stride, and here the candidate
+/// set is open-ended, so the decision has to be empirical.
+pub fn probe_fast_size(data: &[u8], id: u8, stride: u16) -> usize {
+    const WIN: usize = 32 << 10;
+    let params = crate::fast::FastParams::fast();
+    let mut starts = [0usize; 3];
+    let k = if data.len() <= WIN {
+        starts[0] = 0;
+        1
+    } else {
+        starts[0] = 0;
+        starts[1] = (data.len() - WIN) / 2;
+        starts[2] = data.len() - WIN;
+        3
+    };
+    let mut total = 0usize;
+    for &s in &starts[..k] {
+        let seg = &data[s..(s + WIN).min(data.len())];
+        if id == FILTER_NONE || id == FILTER_WORDS {
+            total += crate::fast::encode_block(seg, &params).len();
+            continue;
+        }
+        let mut buf = seg.to_vec();
+        apply_with_stride(id, &mut buf, false, stride as usize);
+        total += crate::fast::encode_block(&buf, &params).len();
+    }
+    total
+}
+
+fn delta_decode(data: &mut [u8], stride: usize) {
+    let n = data.len();
+    if stride == 0 || n <= stride {
+        return;
+    }
+    for i in stride..n {
+        data[i] = data[i].wrapping_add(data[i - stride]);
+    }
+}
+
+#[inline]
+fn test_ms_byte(b: u8) -> bool {
+    b == 0 || b == 0xFF
+}
+
+/// Apply or undo the x86 BCJ transform in place. `decode = true` undoes it.
+pub fn x86_bcj(data: &mut [u8], decode: bool) {
+    const MASK_TO_BIT_NUMBER: [u32; 5] = [0, 1, 2, 2, 3];
+    let size = data.len();
+    if size < 5 {
+        return;
+    }
+    let now_pos: u32 = 0;
+    let mut prev_mask: u32 = 0;
+    let mut prev_pos: u32 = now_pos.wrapping_sub(5);
+    let limit = size - 5;
+    let mut buffer_pos = 0usize;
+
+    while buffer_pos <= limit {
+        let b0 = data[buffer_pos];
+        if b0 != 0xE8 && b0 != 0xE9 {
+            buffer_pos += 1;
+            continue;
+        }
+        let here = now_pos.wrapping_add(buffer_pos as u32);
+        let offset = here.wrapping_sub(prev_pos);
+        prev_pos = here;
+        if offset > 5 {
+            prev_mask = 0;
+        } else {
+            for _ in 0..offset {
+                prev_mask &= 0x77;
+                prev_mask <<= 1;
+            }
+        }
+
+        let b = data[buffer_pos + 4];
+        if test_ms_byte(b) && (prev_mask >> 1) <= 4 && (prev_mask >> 1) != 3 {
+            let mut src = ((b as u32) << 24)
+                | ((data[buffer_pos + 3] as u32) << 16)
+                | ((data[buffer_pos + 2] as u32) << 8)
+                | (data[buffer_pos + 1] as u32);
+
+            let mut dest;
+            loop {
+                let pos_plus = now_pos.wrapping_add(buffer_pos as u32).wrapping_add(5);
+                dest = if decode {
+                    src.wrapping_sub(pos_plus)
+                } else {
+                    src.wrapping_add(pos_plus)
+                };
+                if prev_mask == 0 {
+                    break;
+                }
+                let i = MASK_TO_BIT_NUMBER[(prev_mask >> 1) as usize];
+                let bb = (dest >> (24 - i * 8)) as u8;
+                if !test_ms_byte(bb) {
+                    break;
+                }
+                // The reference relies on a 32-bit shift here; make the edge
+                // case (i == 0) explicitly defined: it masks nothing.
+                let bits = 32 - i * 8;
+                let mask = if bits >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << bits) - 1
+                };
+                src = dest ^ mask;
+            }
+            let hi = ((dest >> 24) & 1).wrapping_sub(1);
+            data[buffer_pos + 4] = !hi as u8;
+            data[buffer_pos + 3] = (dest >> 16) as u8;
+            data[buffer_pos + 2] = (dest >> 8) as u8;
+            data[buffer_pos + 1] = dest as u8;
+            buffer_pos += 5;
+            prev_mask = 0;
+        } else {
+            buffer_pos += 1;
+            prev_mask |= 1;
+            if test_ms_byte(b) {
+                prev_mask |= 0x10;
+            }
+        }
+    }
+}
+
+/// Apply a filter before compression. `FILTER_WORDS` goes through
+/// [`words_encode`]; the in-place filters keep their `to_vec` path.
+pub fn encode(id: u8, data: &[u8]) -> Vec<u8> {
+    if id == FILTER_WORDS {
+        return words_encode(data);
+    }
+    let mut v = data.to_vec();
+    apply_in_place(id, &mut v, false);
+    v
+}
+
+/// Undo a filter after decompression.
+pub fn decode(id: u8, data: &mut [u8]) {
+    apply_in_place(id, data, true);
+}
+
+fn apply_in_place(id: u8, data: &mut [u8], decode: bool) {
+    match id {
+        FILTER_NONE => {}
+        // Expanding filter: callers must use `words_encode`/`words_decode`. Doing
+        // nothing here keeps a mistaken in-place call from corrupting data.
+        FILTER_WORDS => {}
+        // Stride comes from the payload, so `encode`/`decode` cannot apply it;
+        // `apply_with_stride` handles it and the block coders call that.
+        FILTER_UP => {}
+        FILTER_X86 => x86_bcj(data, decode),
+        other => {
+            if let Some(stride) = delta_stride(other) {
+                if decode {
+                    delta_decode(data, stride);
+                } else {
+                    delta_encode(data, stride);
+                }
+            }
+        }
+    }
+}
+
+/// Apply a filter whose parameters are not implied by its id.
+pub fn apply_with_stride(id: u8, data: &mut [u8], decode: bool, stride: usize) {
+    if id == FILTER_UP {
+        if decode {
+            up_decode(data, stride);
+        } else {
+            up_encode(data, stride);
+        }
+        return;
+    }
+    apply_in_place(id, data, decode);
+}
+
+/// `log2(x)` in Q16 for `x >= 1`, integer-only (repeated squaring).
+fn log2_q16(x: u64) -> u64 {
+    if x <= 1 {
+        return 0;
+    }
+    let e = 63 - x.leading_zeros() as u64;
+    let mut m = (x << 16) >> e; // in [65536, 131072)
+    let mut frac = 0u64;
+    for _ in 0..16 {
+        m = (m * m) >> 16;
+        frac <<= 1;
+        if m >= (2 << 16) {
+            m >>= 1;
+            frac |= 1;
+        }
+    }
+    (e << 16) + frac
+}
+
+/// Order-0 entropy of `data` in Q16 bits. Integer-only so that the filter
+/// choice is identical on every platform (the contract §1.1.4).
+///
+/// This is used only to decide *delta* filters, where flat byte entropy is the
+/// right question. It is deliberately **not** used for BCJ: BCJ's gain comes
+/// from repeated absolute call targets (an order-4+ effect), and the transform
+/// barely moves order-0 entropy — on random data it can even lower it. BCJ is
+/// therefore selected from an explicit `ContentType::Executable` hint, never
+/// sniffed from byte statistics.
+pub fn entropy_q16(data: &[u8]) -> u64 {
+    if data.is_empty() {
+        return 0;
+    }
+    let mut hist = [0u64; 256];
+    for &b in data {
+        hist[b as usize] += 1;
+    }
+    let total = data.len() as u64;
+    let log_total = log2_q16(total);
+    let mut bits = 0u64;
+    for &c in hist.iter() {
+        if c > 0 {
+            bits += c * (log_total - log2_q16(c));
+        }
+    }
+    bits
+}
+
+/// Rough executable-likeness probe: `E8`/`E9` bytes per thousand.
+pub fn call_density_per_mille(data: &[u8]) -> u32 {
+    if data.is_empty() {
+        return 0;
+    }
+    let calls = data.iter().filter(|&&b| b == 0xE8 || b == 0xE9).count() as u64;
+    ((calls * 1000) / data.len() as u64) as u32
+}
+
+fn starts_with(data: &[u8], magic: &[u8]) -> bool {
+    data.len() >= magic.len() && &data[..magic.len()] == magic
+}
+
+/// Container-free magic-byte check for executables / object code. Kept here (not
+/// in `detect`) so the non-container build and the harness apply the same rule
+/// the container-facing policy does.
+pub fn sniff_executable(data: &[u8]) -> bool {
+    if starts_with(data, b"MZ") && data.len() > 0x40 {
+        let off = u32::from_le_bytes([data[0x3C], data[0x3D], data[0x3E], data[0x3F]]) as usize;
+        if off + 4 <= data.len() && &data[off..off + 4] == b"PE\0\0" {
+            return true;
+        }
+    }
+    starts_with(data, b"\x7fELF")
+        || starts_with(data, b"\xca\xfe\xba\xbe")
+        || starts_with(data, b"\x00asm")
+        || starts_with(data, b"\xfe\xed\xfa\xce")
+        || starts_with(data, b"\xfe\xed\xfa\xcf")
+        || starts_with(data, b"\xcf\xfa\xed\xfe")
+        || starts_with(data, b"!<arch>\n")
+}
+
+/// Whether a block is a SQLite database (its 16-byte magic).
+///
+/// Worth knowing because SQLite prefers a *small* literal context: measured on
+/// the six databases in the held-out set, `lc=3` is 0.91% smaller than the
+/// profile's `lc=6` and 1.7% smaller than `lc=8`, consistently in every file
+/// (266,312 vs 268,002 vs 269,598 bytes on the largest). Page-structured bytes
+/// with a lot of redundancy inside a page do not want the extra contexts.
+pub fn is_sqlite(data: &[u8]) -> bool {
+    data.starts_with(b"SQLite format 3\0")
+}
+
+/// Whether a PE file is a managed (.NET) assembly rather than native code.
+///
+/// The x86 filter rewrites `E8`/`E9` (call/jmp) operands into absolute targets.
+/// In a managed assembly those bytes are mostly *IL metadata and string tables*,
+/// not machine-code calls, so the transform moves entropy around for nothing:
+/// measured on two real assemblies, `filter=none` is **1.19% smaller** than BCJ
+/// (GodotSharp.dll 1,040,438 vs 1,052,815 bytes; Steamworks.NET.dll 107,524 vs
+/// 108,795). Native binaries go the other way by 2.19 points, so the container
+/// has to tell the two apart.
+///
+/// This is a bounded read of the PE headers only: DOS header, `e_lfanew`, the PE
+/// signature, the optional-header magic (PE32 vs PE32+), and data-directory
+/// entry 14 (the COM descriptor table). A non-zero size there means the loader
+/// will build a CLR header, i.e. the file carries IL. Anything unparsable is
+/// reported as *native*: the filter is then applied, which is the conservative
+/// choice for a file we cannot classify (BCJ is reversible and costs nothing
+/// beyond ratio).
+pub fn is_managed_assembly(data: &[u8]) -> bool {
+    if !starts_with(data, b"MZ") || data.len() < 0x40 {
+        return false;
+    }
+    let pe = u32::from_le_bytes([data[0x3C], data[0x3D], data[0x3E], data[0x3F]]) as usize;
+    let Some(pe_end) = pe.checked_add(24) else {
+        return false;
+    };
+    if pe_end > data.len() {
+        return false;
+    }
+    let sig = [data[pe], data[pe + 1], data[pe + 2], data[pe + 3]];
+    if sig != [b'P', b'E', 0, 0] {
+        return false;
+    }
+    let opt = pe + 24;
+    let magic = u16::from_le_bytes([data[opt], data[opt + 1]]);
+    // 0x10b = PE32, 0x20b = PE32+. The data directories start after the fixed
+    // part of the optional header: 96 bytes for PE32, 112 for PE32+.
+    let dirs = match magic {
+        0x10b => opt + 96,
+        0x20b => opt + 112,
+        _ => return false,
+    };
+    let com = dirs + 14 * 8; // IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR
+    if com + 8 > data.len() {
+        return false;
+    }
+    let size = u32::from_le_bytes([data[com + 4], data[com + 5], data[com + 6], data[com + 7]]);
+    size != 0
+}
+
+/// Container-free magic-byte check for media containers.
+pub fn sniff_media(data: &[u8]) -> bool {
+    const MAGICS: [&[u8]; 10] = [
+        b"\x89PNG\r\n\x1a\n",
+        b"\xff\xd8\xff",
+        b"GIF87a",
+        b"GIF89a",
+        b"RIFF",
+        b"OggS",
+        b"fLaC",
+        b"ID3",
+        b"\xff\xfb",
+        b"BM",
+    ];
+    MAGICS.iter().any(|m| starts_with(data, m)) || (data.len() > 12 && &data[4..8] == b"ftyp")
+}
+
+/// Does a 2-byte delta reduce order-0 entropy by at least 1%?
+pub fn delta2_helps(data: &[u8]) -> bool {
+    if data.len() < 64 {
+        return false;
+    }
+    let mut filtered = data.to_vec();
+    delta_encode(&mut filtered, 2);
+    let raw = entropy_q16(data);
+    let del = entropy_q16(&filtered);
+    del + (raw / 100) < raw
+}
+
+/// Choose between "no filter" and the 2-byte delta for a block by **measuring**:
+/// compress a bounded prefix with the fast lane both ways and keep the smaller.
+///
+/// Order-0 entropy is not a valid proxy here — delta coding can *raise* byte
+/// entropy while removing the sample-to-sample correlation that the match finder
+/// exploits, which is exactly what happens on 16-bit image data (Silesia
+/// `x-ray`: forced delta is 12% better while the entropy test says "no").
+pub fn choose_delta_by_probe(data: &[u8]) -> u8 {
+    const WIN: usize = 32 << 10;
+    const MIN: usize = 4096;
+    if data.len() < MIN {
+        return FILTER_NONE;
+    }
+    // Three windows - start, middle, end - because one prefix is not
+    // representative: a block can start with a binary header and continue as
+    // text, and deciding on the prefix was measured to cost 30% on one `xml`
+    // block (38,753 -> 50,496 bytes). A window where delta loses rejects the
+    // filter outright; the aggregate still needs a 1% margin so noise cannot
+    // flip the decision.
+    let params = crate::fast::FastParams::fast();
+    let mut starts = Vec::with_capacity(3);
+    if data.len() <= WIN {
+        starts.push(0usize);
+    } else {
+        starts.push(0);
+        starts.push((data.len() - WIN) / 2);
+        starts.push(data.len() - WIN);
+    }
+    let mut raw_total = 0usize;
+    let mut del_total = 0usize;
+    for s in starts {
+        let seg = &data[s..(s + WIN).min(data.len())];
+        let raw = crate::fast::encode_block(seg, &params).len();
+        let mut filtered = seg.to_vec();
+        delta_encode(&mut filtered, 2);
+        let del = crate::fast::encode_block(&filtered, &params).len();
+        if del > raw {
+            return FILTER_NONE;
+        }
+        raw_total += raw;
+        del_total += del;
+    }
+    if del_total + (del_total / 100) < raw_total {
+        FILTER_DELTA2
+    } else {
+        FILTER_NONE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pseudo_executable(n: usize) -> Vec<u8> {
+        // Byte soup with realistic CALL/JMP density and MSByte-valid targets.
+        let mut v = Vec::with_capacity(n);
+        let mut x: u32 = 0x1234_5678;
+        while v.len() < n {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let r = (x >> 16) as u8;
+            match r % 17 {
+                0 => {
+                    v.push(if r & 1 == 0 { 0xE8 } else { 0xE9 });
+                    // displacement whose top byte is 0x00 or 0xFF
+                    let d: u32 = (x % 4096).wrapping_add(if r & 2 == 0 { 0 } else { 0xFFFF_F000 });
+                    v.extend_from_slice(&d.to_le_bytes());
+                }
+                1 => v.extend_from_slice(&[0x90, 0x90, 0xCC]),
+                _ => v.push(r),
+            }
+        }
+        v.truncate(n);
+        v
+    }
+
+    /// A minimal PE image with an optional header of the requested magic and a
+    /// COM descriptor entry of `com_size` bytes: enough for the classifier.
+    fn pe_image(magic: u16, com_size: u32) -> Vec<u8> {
+        let mut v = vec![0u8; 0x200];
+        v[0] = b'M';
+        v[1] = b'Z';
+        v[0x3C..0x40].copy_from_slice(&(0x80u32).to_le_bytes());
+        v[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let opt = 0x80 + 24;
+        v[opt..opt + 2].copy_from_slice(&magic.to_le_bytes());
+        let dirs = if magic == 0x10b { opt + 96 } else { opt + 112 };
+        let com = dirs + 14 * 8;
+        v[com + 4..com + 8].copy_from_slice(&com_size.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn managed_assembly_detection() {
+        assert!(
+            is_managed_assembly(&pe_image(0x10b, 0x48)),
+            "PE32 with a CLR header"
+        );
+        assert!(
+            is_managed_assembly(&pe_image(0x20b, 0x48)),
+            "PE32+ with a CLR header"
+        );
+        assert!(
+            !is_managed_assembly(&pe_image(0x20b, 0)),
+            "native PE has no CLR header"
+        );
+        assert!(!is_managed_assembly(b"not a pe at all"));
+        assert!(!is_managed_assembly(b"MZ"));
+        // A truncated image must be rejected, never panic.
+        let mut t = pe_image(0x20b, 0x48);
+        t.truncate(0x90);
+        assert!(!is_managed_assembly(&t));
+    }
+
+    #[test]
+    fn x86_roundtrip_on_pseudo_code() {
+        for n in [0usize, 1, 4, 5, 6, 13, 100, 4096, 100_000] {
+            let orig = pseudo_executable(n);
+            let mut filtered = orig.clone();
+            x86_bcj(&mut filtered, false);
+            let mut back = filtered.clone();
+            x86_bcj(&mut back, true);
+            assert_eq!(back, orig, "x86 BCJ must be exactly invertible (n={n})");
+        }
+    }
+
+    #[test]
+    fn x86_is_not_identity_on_calls() {
+        // A repeated call pattern must actually change, or the filter is a no-op.
+        let mut v = Vec::new();
+        for i in 0..200u32 {
+            v.push(0xE8);
+            v.extend_from_slice(&(0x1000u32 + i).to_le_bytes());
+            v.push(0x90);
+        }
+        let mut f = v.clone();
+        x86_bcj(&mut f, false);
+        assert_ne!(f, v, "filter did nothing on call instructions");
+        x86_bcj(&mut f, true);
+        assert_eq!(f, v);
+    }
+
+    #[test]
+    fn delta_roundtrip() {
+        for stride_id in [FILTER_DELTA2, FILTER_DELTA4] {
+            for n in [0usize, 1, 2, 3, 5, 1000] {
+                let orig: Vec<u8> = (0..n).map(|i| (i * 31 % 251) as u8).collect();
+                let mut f = orig.clone();
+                apply_in_place(stride_id, &mut f, false);
+                apply_in_place(stride_id, &mut f, true);
+                assert_eq!(
+                    f, orig,
+                    "delta filter {stride_id} must be invertible (n={n})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn delta_helps_on_16bit_ramps() {
+        // 16-bit samples ramping slowly: delta must shrink the byte spread.
+        let mut samples = Vec::new();
+        for i in 0..2000u16 {
+            samples.extend_from_slice(&(i.wrapping_mul(3)).to_le_bytes());
+        }
+        let mut f = samples.clone();
+        apply_in_place(FILTER_DELTA2, &mut f, false);
+        let spread = |d: &[u8]| {
+            let mut h = [0usize; 256];
+            for &b in d {
+                h[b as usize] += 1;
+            }
+            h.iter().filter(|&&c| c > 0).count()
+        };
+        assert!(spread(&f) <= spread(&samples));
+        apply_in_place(FILTER_DELTA2, &mut f, true);
+        assert_eq!(f, samples);
+    }
+
+    #[test]
+    fn entropy_estimate_is_sane() {
+        // A constant block has ~zero order-0 entropy; a uniform block has ~8 bits.
+        let zeros = vec![0u8; 4096];
+        assert!(entropy_q16(&zeros) < (4096 * 1024) as u64);
+        let mut uniform = Vec::new();
+        let mut x = 1u32;
+        for _ in 0..4096 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            uniform.push((x >> 16) as u8);
+        }
+        let e = entropy_q16(&uniform) / 4096; // Q16 bits per byte
+        assert!(
+            e > 6 << 16 && e < 9 << 16,
+            "uniform entropy {e} q16 bits/byte"
+        );
+    }
+
+    #[test]
+    fn call_density_detects_code() {
+        let code = vec![0xE8u8; 1000];
+        assert_eq!(call_density_per_mille(&code), 1000);
+        let text = vec![b'a'; 1000];
+        assert_eq!(call_density_per_mille(&text), 0);
+    }
+
+    #[test]
+    fn sniffers_recognise_magic_bytes() {
+        assert!(sniff_executable(b"\x7fELF\x02\x01\x01\x00"));
+        assert!(sniff_executable(b"\x00asm\x01\x00\x00\x00"));
+        assert!(!sniff_executable(b"hello world this is prose"));
+        assert!(sniff_media(b"\x89PNG\r\n\x1a\n"));
+        assert!(!sniff_media(b"hello"));
+    }
+
+    #[test]
+    fn delta_probe_picks_delta_for_16bit_ramps_only() {
+        let mut samples = Vec::new();
+        for i in 0..20_000u16 {
+            samples.extend_from_slice(&(i.wrapping_mul(5)).to_le_bytes());
+        }
+        assert_eq!(choose_delta_by_probe(&samples), FILTER_DELTA2);
+        let text = b"the quick brown fox jumps over the lazy dog. ".repeat(1000);
+        assert_eq!(choose_delta_by_probe(&text), FILTER_NONE);
+    }
+
+    #[test]
+    fn unknown_ids_are_not_silently_applied() {
+        assert!(!is_known(99));
+        assert!(is_known(FILTER_NONE));
+        assert!(is_known(FILTER_X86));
+    }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::*;
+
+    fn text() -> Vec<u8> {
+        let mut v = Vec::new();
+        for i in 0..800 {
+            v.extend_from_slice(
+                format!(
+                    "the configuration manager reads the configuration file and the configuration                      value {i}; the manager validates every configuration entry
+"
+                )
+                .as_bytes(),
+            );
+        }
+        v
+    }
+
+    #[test]
+    fn roundtrips_text_binary_and_empty() {
+        for data in [
+            Vec::new(),
+            b"a".to_vec(),
+            vec![0u8; 64],
+            (0..=255u8).cycle().take(5000).collect::<Vec<u8>>(),
+            text(),
+        ] {
+            let enc = words_encode(&data);
+            let dec = words_decode(&enc).expect("decode");
+            assert_eq!(dec, data, "words roundtrip failed for {} bytes", data.len());
+        }
+    }
+
+    #[test]
+    fn many_distinct_words_do_not_hang_the_table() {
+        // More distinct words than the table has slots: the linear probe must give
+        // up instead of spinning, and the transform must still round-trip.
+        let mut data = Vec::new();
+        let mut seed = 1u32;
+        for _ in 0..WT_SLOTS + 4096 {
+            let mut w = Vec::new();
+            for _ in 0..8 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                w.push(b'a' + (seed >> 24) as u8 % 26);
+            }
+            data.extend_from_slice(&w);
+            data.push(b' ');
+        }
+        let enc = words_encode(&data);
+        assert_eq!(
+            words_decode(&enc).expect("decode"),
+            data,
+            "roundtrip of {} bytes",
+            data.len()
+        );
+    }
+
+    #[test]
+    fn compresses_repetitive_text_and_keeps_zero_bytes() {
+        let data = text();
+        let enc = words_encode(&data);
+        assert!(
+            enc.len() < data.len() * 9 / 10,
+            "expected the tokenizer to cut text: {} -> {}",
+            data.len(),
+            enc.len()
+        );
+        // Embedded NULs must survive (they are the escape byte).
+        let mut with_nul = data.clone();
+        with_nul.insert(10, 0);
+        with_nul.insert(100, 0);
+        let enc = words_encode(&with_nul);
+        assert_eq!(words_decode(&enc).unwrap(), with_nul);
+    }
+
+    /// Vertical ramp: every column is a constant and every row is identical, so
+    /// only the vertical predictor at the true stride sees zero residuals.
+    fn raster(width: usize, rows: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(width * rows);
+        for _ in 0..rows {
+            for x in 0..width {
+                v.push(((x * 37 + 11) % 256) as u8);
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn up_filter_roundtrips_any_stride() {
+        let src = raster(64, 40);
+        for stride in [1usize, 7, 64, 1000] {
+            let mut v = src.clone();
+            up_encode(&mut v, stride);
+            up_decode(&mut v, stride);
+            assert_eq!(v, src, "stride {stride}");
+        }
+    }
+
+    #[test]
+    fn best_up_stride_finds_the_row_length() {
+        assert_eq!(best_up_stride(&raster(96, 64)), Some(96));
+        assert_eq!(best_up_stride(&raster(37, 200)), Some(37));
+    }
+
+    #[test]
+    fn best_up_stride_rejects_non_raster_data() {
+        // Bytes with no spatial structure: no stride can beat the horizontal
+        // delta, so the search must decline to claim one.
+        let mut v = Vec::with_capacity(24 << 10);
+        let mut x: u32 = 0x1234_5678;
+        for _ in 0..(24 << 10) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            v.push((x >> 24) as u8);
+        }
+        assert_eq!(best_up_stride(&v), None);
+    }
+
+    #[test]
+    fn is_deterministic() {
+        let data = text();
+        assert_eq!(words_encode(&data), words_encode(&data));
+    }
+
+    #[test]
+    fn malformed_streams_are_rejected_not_guessed() {
+        let data = text();
+        let enc = words_encode(&data);
+        // Every truncation must be an error or a shorter but valid expansion; it
+        // must never panic.
+        for cut in [0usize, 1, 2, 5, enc.len() / 2, enc.len() - 1] {
+            let _ = words_decode(&enc[..cut.min(enc.len())]);
+        }
+        // Code with no table entry.
+        assert!(words_decode(&[0u8, 0, 7]).is_none());
+        // Table entry that claims more bytes than the stream has.
+        assert!(words_decode(&[1u8, 40, b'a']).is_none());
+        // Zero-length entry is invalid.
+        assert!(words_decode(&[1u8, 0, b'a']).is_none());
+        // A code that points past the table.
+        assert!(words_decode(&[1u8, 1, b'a', 0, 5]).is_none());
+    }
+}

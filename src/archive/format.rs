@@ -1,0 +1,307 @@
+//! CAT format 1.0: header, footer, records, block headers.
+//!
+//! The layout is in `the format specification`; this module is the single place where its byte
+//! offsets live. Nothing here trusts a length or an offset it read: every field
+//! that reaches an allocation is bounded first, and every region has its own
+//! checksum.
+
+use crate::crc32::crc32c;
+use crate::error::{Error, Result};
+use crate::varint::{read_varint, write_varint};
+
+pub const MAGIC: [u8; 8] = *b"CATARC\x1a\x00";
+pub const TAIL: [u8; 8] = *b"CATEND\x1a\x00";
+pub const VERSION_MAJOR: u16 = 1;
+pub const VERSION_MINOR: u16 = 0;
+pub const HEADER_BYTES: usize = 24;
+pub const FOOTER_BYTES: usize = 72;
+pub const BLOCK_HEADER_BYTES: usize = 32;
+
+/// Feature bits a reader must implement to read the archive. A minor version may
+/// add optional records (skipped), but anything a reader cannot *safely ignore*
+/// sets a bit here, and an unknown bit is a refusal, not a guess.
+pub mod features {
+    pub const NONE: u32 = 0;
+    /// Reserved for the v1.1 content-defined-cut index. Not written by v1.0.
+    pub const CDC: u32 = 1 << 0;
+    /// Reserved for a v1.1 cross-block history dictionary.
+    pub const HISTORY: u32 = 1 << 1;
+    pub const KNOWN: u32 = CDC | HISTORY;
+}
+
+/// Record kinds. 0x00..0x7f are required: a reader that does not know one must
+/// stop. 0x80..=0xff are skippable.
+pub mod kinds {
+    pub const ENTRY: u8 = 1;
+    pub const META_END: u8 = 2;
+    pub const BLOCK: u8 = 3;
+    pub const INDEX: u8 = 4;
+    /// A skippable record: length is known, contents are ignored.
+    pub const SKIP: u8 = 0x80;
+}
+
+pub const ENTRY_FILE: u8 = 0;
+pub const ENTRY_DIR: u8 = 1;
+pub const ENTRY_SYMLINK: u8 = 2;
+
+pub const ENTRY_FLAG_DEDUP: u8 = 1 << 0;
+
+/// Maximum sizes a v1.0 reader will accept, so a corrupted header cannot make it
+/// allocate the address space.
+pub const MAX_BLOCK_RAW: u32 = 64 << 20;
+pub const MAX_BLOCK_STORED: u32 = 64 << 20;
+pub const MAX_ENTRIES: u64 = 8_000_000;
+pub const MAX_BLOCKS: u64 = 8_000_000;
+pub const MAX_META_BYTES: u64 = 1 << 30;
+pub const MAX_INDEX_BYTES: u64 = 1 << 30;
+pub const MAX_PATH_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Header {
+    pub major: u16,
+    pub minor: u16,
+    pub required_features: u32,
+    pub header_bytes: u32,
+}
+
+impl Header {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(HEADER_BYTES);
+        b.extend_from_slice(&MAGIC);
+        b.extend_from_slice(&self.major.to_le_bytes());
+        b.extend_from_slice(&self.minor.to_le_bytes());
+        b.extend_from_slice(&self.required_features.to_le_bytes());
+        b.extend_from_slice(&self.header_bytes.to_le_bytes());
+        let crc = crc32c(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        debug_assert_eq!(b.len(), HEADER_BYTES);
+        b
+    }
+
+    pub fn parse(b: &[u8]) -> Result<Self> {
+        if b.len() < HEADER_BYTES {
+            return Err(Error::Truncated);
+        }
+        if b[0..8] != MAGIC {
+            return Err(Error::Corrupt("not a CAT archive"));
+        }
+        let major = u16::from_le_bytes([b[8], b[9]]);
+        let minor = u16::from_le_bytes([b[10], b[11]]);
+        let required_features = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+        let header_bytes = u32::from_le_bytes([b[16], b[17], b[18], b[19]]);
+        let crc = u32::from_le_bytes([b[20], b[21], b[22], b[23]]);
+        if crc != crc32c(&b[..20]) {
+            return Err(Error::Corrupt("header checksum mismatch"));
+        }
+        if major != VERSION_MAJOR {
+            return Err(Error::Unsupported("archive major version"));
+        }
+        if required_features & !features::KNOWN != 0 {
+            return Err(Error::Unsupported("archive requires an unknown feature"));
+        }
+        if header_bytes != HEADER_BYTES as u32 {
+            return Err(Error::Corrupt("unexpected header size"));
+        }
+        Ok(Header {
+            major,
+            minor,
+            required_features,
+            header_bytes,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Footer {
+    pub flags: u32,
+    pub index_off: u64,
+    pub index_len: u64,
+    pub meta_off: u64,
+    pub meta_len: u64,
+    pub entry_count: u64,
+    pub block_count: u64,
+    pub total_len: u64,
+}
+
+impl Footer {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(FOOTER_BYTES);
+        b.extend_from_slice(&TAIL);
+        b.extend_from_slice(&self.flags.to_le_bytes());
+        b.extend_from_slice(&self.index_off.to_le_bytes());
+        b.extend_from_slice(&self.index_len.to_le_bytes());
+        b.extend_from_slice(&self.meta_off.to_le_bytes());
+        b.extend_from_slice(&self.meta_len.to_le_bytes());
+        b.extend_from_slice(&self.entry_count.to_le_bytes());
+        b.extend_from_slice(&self.block_count.to_le_bytes());
+        b.extend_from_slice(&self.total_len.to_le_bytes());
+        let crc = crc32c(&b[..8 + 4 + 8 * 7]);
+        b.extend_from_slice(&crc.to_le_bytes());
+        debug_assert_eq!(b.len(), FOOTER_BYTES);
+        b
+    }
+
+    pub fn parse(b: &[u8]) -> Result<Self> {
+        if b.len() < FOOTER_BYTES {
+            return Err(Error::Truncated);
+        }
+        if b[0..8] != TAIL {
+            return Err(Error::Corrupt("not a CAT footer"));
+        }
+        let crc_at = 8 + 4 + 8 * 7;
+        let crc = u32::from_le_bytes([b[crc_at], b[crc_at + 1], b[crc_at + 2], b[crc_at + 3]]);
+        if crc != crc32c(&b[..crc_at]) {
+            return Err(Error::Corrupt("footer checksum mismatch"));
+        }
+        let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        Ok(Footer {
+            flags: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            index_off: u64_at(12),
+            index_len: u64_at(20),
+            meta_off: u64_at(28),
+            meta_len: u64_at(36),
+            entry_count: u64_at(44),
+            block_count: u64_at(52),
+            total_len: u64_at(60),
+        })
+    }
+}
+
+/// A block header. `stored_digest` is over the payload that follows it, checked
+/// before the decoder runs.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockHeader {
+    pub block_index: u32,
+    pub raw_len: u32,
+    pub stored_len: u32,
+    pub codec: u8,
+    pub filter: u8,
+    pub flags: u16,
+    pub stored_digest: u64,
+}
+
+impl BlockHeader {
+    pub fn encode(&self) -> [u8; BLOCK_HEADER_BYTES] {
+        let mut b = [0u8; BLOCK_HEADER_BYTES];
+        b[0..4].copy_from_slice(&self.block_index.to_le_bytes());
+        b[4..8].copy_from_slice(&self.raw_len.to_le_bytes());
+        b[8..12].copy_from_slice(&self.stored_len.to_le_bytes());
+        b[12] = self.codec;
+        b[13] = self.filter;
+        b[14..16].copy_from_slice(&self.flags.to_le_bytes());
+        b[16..24].copy_from_slice(&self.stored_digest.to_le_bytes());
+        let crc = crc32c(&b[..24]);
+        b[24..28].copy_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    pub fn parse(b: &[u8]) -> Result<Self> {
+        if b.len() < BLOCK_HEADER_BYTES {
+            return Err(Error::Truncated);
+        }
+        let crc = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
+        if crc != crc32c(&b[..24]) {
+            return Err(Error::Corrupt("block header checksum mismatch"));
+        }
+        let h = BlockHeader {
+            block_index: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            raw_len: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            stored_len: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            codec: b[12],
+            filter: b[13],
+            flags: u16::from_le_bytes([b[14], b[15]]),
+            stored_digest: u64::from_le_bytes(b[16..24].try_into().unwrap()),
+        };
+        if h.raw_len > MAX_BLOCK_RAW || h.stored_len > MAX_BLOCK_STORED {
+            return Err(Error::Corrupt("block length out of range"));
+        }
+        Ok(h)
+    }
+}
+
+/// Write a length-prefixed record header.
+pub fn record_header(kind: u8, len: usize, out: &mut Vec<u8>) {
+    out.push(kind);
+    write_varint(out, len as u64);
+}
+
+/// Read a record header at `pos`, returning (kind, len, payload_start).
+pub fn record_at(buf: &[u8], pos: &mut usize) -> Result<(u8, usize, usize)> {
+    let kind = *buf.get(*pos).ok_or(Error::Truncated)?;
+    *pos += 1;
+    let len = read_varint(buf, pos)? as usize;
+    let start = *pos;
+    if start.checked_add(len).map(|e| e > buf.len()).unwrap_or(true) {
+        return Err(Error::Truncated);
+    }
+    *pos = start + len;
+    Ok((kind, len, start))
+}
+
+/// Compute (offset, length) of a file's bytes in the concatenated block stream.
+/// Used by both the planner and the reader as an invariant check.
+pub fn span_end(first_block: u64, first_offset: u64, size: u64) -> Option<(u64, u64)> {
+    let off = first_block.checked_add(first_offset)?;
+    let end = off.checked_add(size)?;
+    Some((off, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_roundtrip_and_crc() {
+        let h = Header {
+            major: 1,
+            minor: 0,
+            required_features: 0,
+            header_bytes: HEADER_BYTES as u32,
+        };
+        let b = h.encode();
+        assert_eq!(Header::parse(&b).unwrap().major, 1);
+        let mut bad = b.clone();
+        bad[16] ^= 1;
+        assert!(Header::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn footer_roundtrip_and_crc() {
+        let f = Footer {
+            flags: 3,
+            index_off: 1234,
+            index_len: 99,
+            meta_off: 24,
+            meta_len: 1000,
+            entry_count: 7,
+            block_count: 2,
+            total_len: 5000,
+        };
+        let b = f.encode();
+        let g = Footer::parse(&b).unwrap();
+        assert_eq!(g.index_off, 1234);
+        assert_eq!(g.block_count, 2);
+        let mut bad = b.clone();
+        bad[20] ^= 1;
+        assert!(Footer::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn block_header_roundtrip_and_limits() {
+        let h = BlockHeader {
+            block_index: 9,
+            raw_len: 1 << 20,
+            stored_len: 1000,
+            codec: 2,
+            filter: 1,
+            flags: 0,
+            stored_digest: 0xDEAD_BEEF,
+        };
+        let b = h.encode();
+        let g = BlockHeader::parse(&b).unwrap();
+        assert_eq!(g.raw_len, 1 << 20);
+        let mut bad = b;
+        bad[12] ^= 1;
+        assert!(BlockHeader::parse(&bad).is_err());
+    }
+}

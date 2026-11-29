@@ -1,0 +1,21 @@
+[package]
+name = "catformat"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "CAT: one archive format merged from the earlier format, CAT and the original engine"
+license = "MIT OR Apache-2.0"
+repository = "https://example.invalid/cat"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = 1
+
+[[bin]]
+name = "cat"
+path = "src/bin/cat.rs"

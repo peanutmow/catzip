@@ -1,0 +1,543 @@
+//! Archive reader: list from metadata, verify from the index, extract block by
+//! block without ever materializing a second copy of the archive.
+//!
+//! Every block is checked (header CRC, block index, stored XXH64) *before* the
+//! decoder is allowed to run, and every entry is checked against its content
+//! digest at the end. A damaged archive never yields silently wrong bytes.
+
+use crate::archive::entry::{Entry, EntryKind};
+use crate::archive::format::{self, kinds};
+use crate::archive::index::Index;
+use crate::archive::pathsafe;
+use crate::codec;
+use crate::error::{Error, Result};
+use crate::xxh64::Xxh64;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+pub struct Archive {
+    path: PathBuf,
+    header: format::Header,
+    footer: format::Footer,
+    index: Index,
+    entries: Vec<Entry>,
+    /// Prefix sums of raw block lengths.
+    starts: Vec<u64>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ExtractReport {
+    pub entries: usize,
+    pub files: usize,
+    pub dirs: usize,
+    pub symlinks: usize,
+    pub bytes: u64,
+    pub blocks_decoded: usize,
+    pub blocks_read: usize,
+    pub seconds: f64,
+    pub verified: bool,
+    /// Blocks that were stored because they were incompressible.
+    pub stored_blocks: usize,
+}
+
+impl Archive {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut f = File::open(path)
+            .map_err(|e| Error::Io(format!("open {}: {e}", path.display())))?;
+        let len = f
+            .metadata()
+            .map_err(|e| Error::Io(format!("stat {}: {e}", path.display())))?
+            .len();
+        if len < (format::HEADER_BYTES + format::FOOTER_BYTES) as u64 {
+            return Err(Error::Truncated);
+        }
+        let mut hb = [0u8; format::HEADER_BYTES];
+        f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
+        let header = format::Header::parse(&hb)?;
+
+        f.seek(SeekFrom::End(-(format::FOOTER_BYTES as i64)))
+            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+        let mut fb = [0u8; format::FOOTER_BYTES];
+        f.read_exact(&mut fb).map_err(|_| Error::Truncated)?;
+        let footer = format::Footer::parse(&fb)?;
+        if footer.total_len != len {
+            return Err(Error::Corrupt("archive length does not match footer"));
+        }
+        if footer.meta_len > format::MAX_META_BYTES || footer.index_len > format::MAX_INDEX_BYTES {
+            return Err(Error::Corrupt("metadata or index too large"));
+        }
+        let end_meta = footer
+            .meta_off
+            .checked_add(footer.meta_len)
+            .ok_or(Error::Corrupt("metadata span overflow"))?;
+        let end_index = footer
+            .index_off
+            .checked_add(footer.index_len)
+            .ok_or(Error::Corrupt("index span overflow"))?;
+        if end_meta > len || end_index > len || footer.meta_off < format::HEADER_BYTES as u64 {
+            return Err(Error::Corrupt("metadata or index outside the file"));
+        }
+        if header.minor > format::VERSION_MINOR {
+            // A newer minor version may add skippable records; only an unknown
+            // required feature (checked in Header::parse) is fatal.
+        }
+
+        // index record
+        f.seek(SeekFrom::Start(footer.index_off))
+            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+        let mut ib = vec![0u8; footer.index_len as usize];
+        f.read_exact(&mut ib).map_err(|_| Error::Truncated)?;
+        let mut q = 0usize;
+        let (kind, rlen, rstart) = format::record_at(&ib, &mut q)?;
+        if kind != kinds::INDEX {
+            return Err(Error::Corrupt("index record has the wrong kind"));
+        }
+        let index = Index::decode(&ib[rstart..rstart + rlen])?;
+        if index.digests.len() as u64 != footer.entry_count {
+            return Err(Error::Corrupt("index digest count does not match footer"));
+        }
+        if index.blocks.len() as u64 != footer.block_count {
+            return Err(Error::Corrupt("index block count does not match footer"));
+        }
+
+        // metadata
+        f.seek(SeekFrom::Start(footer.meta_off))
+            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+        let mut mb = vec![0u8; footer.meta_len as usize];
+        f.read_exact(&mut mb).map_err(|_| Error::Truncated)?;
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut pos = 0usize;
+        let mut saw_end = false;
+        while pos < mb.len() {
+            let meta_record_start = pos;
+            let (kind, len, start) = format::record_at(&mb, &mut pos)?;
+            match kind {
+                kinds::ENTRY => {
+                    entries.push(Entry::decode(&mb[start..start + len])?);
+                }
+                kinds::META_END => {
+                    let mut q = start;
+                    let count = crate::varint::read_varint(&mb, &mut q)?;
+                    if count != footer.entry_count {
+                        return Err(Error::Corrupt("metadata end count mismatch"));
+                    }
+                    let want = u64::from_le_bytes(
+                        mb.get(q..q + 8).ok_or(Error::Truncated)?.try_into().unwrap(),
+                    );
+                    if crate::xxh64::xxh64(&mb[..meta_record_start]) != want {
+                        return Err(Error::Corrupt("metadata checksum mismatch"));
+                    }
+                    saw_end = true;
+                    break;
+                }
+                k if k >= 0x80 => { /* skippable */ }
+                _ => return Err(Error::Unsupported("unknown required metadata record")),
+            }
+        }
+        if !saw_end {
+            return Err(Error::Corrupt("metadata has no end record"));
+        }
+        if entries.len() as u64 != footer.entry_count {
+            return Err(Error::Corrupt("metadata entry count does not match footer"));
+        }
+        if entries.len() as u64 > format::MAX_ENTRIES {
+            return Err(Error::Corrupt("too many entries"));
+        }
+        let starts = index.block_starts();
+        for (i, e) in entries.iter_mut().enumerate() {
+            pathsafe::validate_for_extract(&e.path)?;
+            e.digest = index.digests[i];
+            if e.kind == EntryKind::File && e.size > 0 {
+                if e.first_block >= index.blocks.len() as u64 {
+                    return Err(Error::Corrupt("entry points past the last block"));
+                }
+                let start = starts
+                    .get(e.first_block as usize)
+                    .copied()
+                    .ok_or(Error::Corrupt("entry block out of range"))?;
+                start
+                    .checked_add(e.first_offset)
+                    .and_then(|s| s.checked_add(e.size))
+                    .ok_or(Error::Corrupt("entry span overflow"))?;
+            }
+        }
+        let total_raw = *starts.last().unwrap_or(&0);
+        for e in &entries {
+            if e.kind == EntryKind::File && e.size > 0 {
+                let s = starts[e.first_block as usize] + e.first_offset;
+                if s + e.size > total_raw {
+                    return Err(Error::Corrupt("entry extends past the data area"));
+                }
+            }
+        }
+
+        Ok(Archive {
+            path: path.to_path_buf(),
+            header,
+            footer,
+            index,
+            entries,
+            starts,
+        })
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    pub fn version(&self) -> (u16, u16) {
+        (self.header.major, self.header.minor)
+    }
+
+    pub fn footer(&self) -> &format::Footer {
+        &self.footer
+    }
+
+    /// Entries matching a user selection: exact path, or a directory prefix when
+    /// the selector ends with `/` (or names a directory in the archive).
+    pub fn select(&self, selectors: &[String]) -> Vec<usize> {
+        if selectors.is_empty() {
+            return (0..self.entries.len()).collect();
+        }
+        let mut out = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            for s in selectors {
+                let s = s.trim_start_matches("./");
+                let as_dir = s.ends_with('/');
+                let s = s.trim_end_matches('/');
+                if e.path == s || e.path.starts_with(&format!("{s}/")) {
+                    if as_dir || e.path == s || !e.path.starts_with(&format!("{s}/")) {
+                        out.push(i);
+                        break;
+                    }
+                    // selector names a directory: prefix match is intended
+                    out.push(i);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Read and verify one block, returning its raw bytes.
+    fn read_block(&self, f: &mut File, block: usize) -> Result<Vec<u8>> {
+        let d = self
+            .index
+            .blocks
+            .get(block)
+            .ok_or(Error::Corrupt("block index out of range"))?;
+        f.seek(SeekFrom::Start(d.record_offset))
+            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+        let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
+        f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
+        let h = format::BlockHeader::parse(&hb)?;
+        if h.block_index as usize != block {
+            return Err(Error::Corrupt("block index does not match its position"));
+        }
+        if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
+            return Err(Error::Corrupt("block header disagrees with the index"));
+        }
+        let mut payload = vec![0u8; d.stored_len as usize];
+        f.read_exact(&mut payload).map_err(|_| Error::Truncated)?;
+        if codec::stored_digest(&payload) != h.stored_digest {
+            return Err(Error::Corrupt("block payload checksum mismatch"));
+        }
+        let mut out = Vec::with_capacity(d.raw_len as usize);
+        codec::decode(h.codec, h.filter, &payload, &mut out, d.raw_len as usize)?;
+        Ok(out)
+    }
+
+    fn read_blocks_parallel(&self, wanted: &[usize], threads: usize) -> Result<Vec<Vec<u8>>> {
+        let n = wanted.len();
+        let mut out: Vec<Option<Vec<u8>>> = (0..n).map(|_| None).collect();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let threads = threads.max(1).min(n);
+        if threads == 1 {
+            let mut f = File::open(&self.path)
+                .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
+            for (i, &b) in wanted.iter().enumerate() {
+                out[i] = Some(self.read_block(&mut f, b)?);
+            }
+        } else {
+            let next = AtomicUsize::new(0);
+            let slots: Mutex<Vec<Option<Vec<u8>>>> = Mutex::new(out);
+            let err: Mutex<Option<Error>> = Mutex::new(None);
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let mut f = match File::open(&self.path) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                *err.lock().unwrap() = Some(Error::Io(format!("open: {e}")));
+                                return;
+                            }
+                        };
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= n {
+                                break;
+                            }
+                            match self.read_block(&mut f, wanted[i]) {
+                                Ok(v) => slots.lock().unwrap()[i] = Some(v),
+                                Err(e) => {
+                                    *err.lock().unwrap() = Some(e);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = err.into_inner().unwrap() {
+                return Err(e);
+            }
+            out = slots.into_inner().unwrap();
+        }
+        Ok(out.into_iter().map(|o| o.unwrap()).collect())
+    }
+
+    /// Extract (or, with `verify_only`, only verify) the selected entries.
+    pub fn extract(
+        &self,
+        outdir: &Path,
+        selectors: &[String],
+        threads: usize,
+        verify_only: bool,
+    ) -> Result<ExtractReport> {
+        let t0 = Instant::now();
+        let selected = self.select(selectors);
+        let mut report = ExtractReport {
+            entries: selected.len(),
+            ..Default::default()
+        };
+        if !verify_only {
+            fs::create_dir_all(outdir)
+                .map_err(|e| Error::Io(format!("create {}: {e}", outdir.display())))?;
+        }
+
+        // Directories first (sorted so parents exist before children).
+        let mut dirs: Vec<usize> = selected
+            .iter()
+            .copied()
+            .filter(|&i| self.entries[i].kind == EntryKind::Dir)
+            .collect();
+        dirs.sort_by_key(|&i| self.entries[i].path.len());
+        for i in dirs {
+            if verify_only {
+                continue;
+            }
+            let e = &self.entries[i];
+            let dest = pathsafe::destination(outdir, &e.path)?;
+            fs::create_dir_all(&dest).map_err(|err| Error::Io(format!("mkdir: {err}")))?;
+            report.dirs += 1;
+        }
+
+        // Symlinks.
+        for &i in &selected {
+            let e = &self.entries[i];
+            if e.kind != EntryKind::Symlink || verify_only {
+                continue;
+            }
+            let dest = pathsafe::destination(outdir, &e.path)?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|err| Error::Io(format!("mkdir: {err}")))?;
+            }
+            if dest.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&dest);
+            }
+            make_symlink(&e.link, &dest)?;
+            report.symlinks += 1;
+        }
+
+        // Files: compute their slices into blocks.
+        struct Slice {
+            entry: usize,
+            file_off: u64,
+            block_off: u64,
+            len: u64,
+        }
+        let mut per_block: BTreeMap<usize, Vec<Slice>> = BTreeMap::new();
+        let mut files: Vec<usize> = Vec::new();
+        let mut hashers: HashMap<usize, Xxh64> = HashMap::new();
+        let mut size_by_entry: HashMap<usize, u64> = HashMap::new();
+
+        for &i in &selected {
+            let e = &self.entries[i];
+            if e.kind != EntryKind::File {
+                continue;
+            }
+            files.push(i);
+            hashers.insert(i, Xxh64::new());
+            size_by_entry.insert(i, e.size);
+            report.files += 1;
+            report.bytes += e.size;
+            if !verify_only {
+                let dest = pathsafe::destination(outdir, &e.path)?;
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|err| Error::Io(format!("mkdir: {err}")))?;
+                }
+                let fh = File::create(&dest).map_err(|err| Error::Io(format!("create: {err}")))?;
+                fh.set_len(e.size)
+                    .map_err(|err| Error::Io(format!("set_len: {err}")))?;
+            }
+            if e.size == 0 {
+                continue;
+            }
+            let start = self.starts[e.first_block as usize] + e.first_offset;
+            let end = start + e.size;
+            let mut b = e.first_block as usize;
+            while b < self.starts.len() - 1 && self.starts[b] < end {
+                let bstart = self.starts[b];
+                let bend = self.starts[b + 1];
+                let a = start.max(bstart);
+                let z = end.min(bend);
+                if a < z {
+                    per_block.entry(b).or_default().push(Slice {
+                        entry: i,
+                        file_off: a - start,
+                        block_off: a - bstart,
+                        len: z - a,
+                    });
+                }
+                b += 1;
+            }
+        }
+
+        // Decode in windows so memory is bounded and the write order is the
+        // archive order.
+        let wanted: Vec<usize> = per_block.keys().copied().collect();
+        let window = threads.max(1) * 2;
+        let mut handles: HashMap<usize, Option<File>> = HashMap::new();
+        let mut idx = 0usize;
+        while idx < wanted.len() {
+            let chunk: Vec<usize> = wanted[idx..(idx + window).min(wanted.len())].to_vec();
+            let raw = self.read_blocks_parallel(&chunk, threads)?;
+            for (k, block) in chunk.iter().copied().zip(raw.into_iter()) {
+                report.blocks_decoded += 1;
+                let desc = &self.index.blocks[k];
+                if desc.codec == codec::CODEC_STORE {
+                    report.stored_blocks += 1;
+                }
+                if let Some(slices) = per_block.get(&k) {
+                    for s in slices {
+                        let a = s.block_off as usize;
+                        let z = a + s.len as usize;
+                        if z > block.len() {
+                            return Err(Error::Corrupt("slice outside decoded block"));
+                        }
+                        let h = hashers.get_mut(&s.entry).unwrap();
+                        h.update(&block[a..z]);
+                        if !verify_only {
+                            if handles.len() > 256 {
+                                handles.clear();
+                            }
+                            let e = &self.entries[s.entry];
+                            let fh = match handles.entry(s.entry) {
+                                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(v) => {
+                                    let dest = pathsafe::destination(outdir, &e.path)?;
+                                    let f = OpenOptions::new()
+                                        .write(true)
+                                        .open(&dest)
+                                        .map_err(|err| {
+                                            Error::Io(format!("open {}: {err}", dest.display()))
+                                        })?;
+                                    v.insert(Some(f))
+                                }
+                            };
+                            let f = fh.as_mut().unwrap();
+                            f.seek(SeekFrom::Start(s.file_off))
+                                .map_err(|err| Error::Io(format!("seek: {err}")))?;
+                            f.write_all(&block[a..z])
+                                .map_err(|err| Error::Io(format!("write: {err}")))?;
+                        }
+                    }
+                }
+            }
+            idx += window;
+        }
+        drop(handles);
+
+        // Verify every file's content digest.
+        for &i in &files {
+            let h = hashers.remove(&i).unwrap();
+            if h.digest() != self.entries[i].digest {
+                return Err(Error::Corrupt("entry content digest mismatch"));
+            }
+        }
+        report.verified = true;
+        report.seconds = t0.elapsed().as_secs_f64();
+        Ok(report)
+    }
+
+    /// Write one member's bytes to `sink` (stdout), decoding only its blocks.
+    pub fn extract_to<W: Write>(&self, selector: &str, sink: &mut W) -> Result<u64> {
+        let sel = vec![selector.to_string()];
+        let idx = self
+            .select(&sel)
+            .into_iter()
+            .find(|&i| self.entries[i].kind == EntryKind::File)
+            .ok_or_else(|| Error::InvalidInput("no such member"))?;
+        let e = &self.entries[idx];
+        if e.size == 0 {
+            return Ok(0);
+        }
+        let start = self.starts[e.first_block as usize] + e.first_offset;
+        let end = start + e.size;
+        let mut b = e.first_block as usize;
+        let mut need = Vec::new();
+        while b < self.starts.len() - 1 && self.starts[b] < end {
+            need.push(b);
+            b += 1;
+        }
+        let mut written = 0u64;
+        let mut h = Xxh64::new();
+        for (k, raw) in need
+            .iter()
+            .copied()
+            .zip(self.read_blocks_parallel(&need, 1)?.into_iter())
+        {
+            let bstart = self.starts[k];
+            let bend = self.starts[k + 1];
+            let a = start.max(bstart);
+            let z = end.min(bend);
+            if a < z {
+                let s = (a - bstart) as usize;
+                let l = (z - a) as usize;
+                sink.write_all(&raw[s..s + l])
+                    .map_err(|err| Error::Io(format!("write: {err}")))?;
+                h.update(&raw[s..s + l]);
+                written += l as u64;
+            }
+        }
+        if h.digest() != e.digest {
+            return Err(Error::Corrupt("member digest mismatch"));
+        }
+        Ok(written)
+    }
+}
+
+#[cfg(unix)]
+fn make_symlink(target: &str, dest: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(target, dest)
+        .map_err(|e| Error::Io(format!("symlink {}: {e}", dest.display())))
+}
+
+#[cfg(windows)]
+fn make_symlink(target: &str, dest: &Path) -> Result<()> {
+    // Windows needs Developer Mode or a privilege; report it instead of silently
+    // writing a regular file with the link text.
+    std::os::windows::fs::symlink_file(target, dest)
+        .map_err(|e| Error::Io(format!("symlink {}: {e} (needs Developer Mode)", dest.display())))
+}

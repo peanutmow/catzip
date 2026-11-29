@@ -1,0 +1,2051 @@
+//! `the CM codec` method 2 — context mixing with SSE, the maximum-ratio lane.
+//!
+//! A bitwise predictor mixes several byte-context models plus a match model,
+//! combines them with a logistic mixer, refines the result through two APM/SSE
+//! stages, and hands the probability to the binary range coder. This is the
+//! PAQ/lpaq family:
+//!
+//!  * M. Mahoney, "PAQ" series, 2002-2007, <https://mattmahoney.net/dc/paq.html>;
+//!  * M. Mahoney, "lpaq1", 2007 (<https://mattmahoney.net/dc/#lpaq>) — the
+//!    architecture followed here: order-N hashed contexts, a match model,
+//!    logistic mixing, APM/SSE;
+//!  * C. Mattern, "Mixing Strategies in Data Compression", DCC 2013, for the
+//!    logistic mixing formulation.
+//!
+//! Deliberate differences from lpaq1 (each measured in `the measurement log`):
+//!  * 16-bit probability counters with a fixed adaptation shift instead of
+//!    nibble-indexed bit-history states: at 1 MiB blocks the state table would
+//!    cost more decoder memory than it returns;
+//!  * `stretch`/`squash` are integer tables built from an integer logarithm, so
+//!    the encoded bytes are identical on every platform (no libm on any path);
+//!  * two APM stages (previous byte, partial byte).
+//!
+//! No floats, no `unsafe`, no allocation during decode beyond the model tables,
+//! and every loop is bounded by `expected_len`.
+
+use crate::error::{Error, Result};
+use crate::rc::{RangeDecoder, RangeEncoder};
+
+pub const METHOD_CM: u8 = 2;
+/// CM with an explicit pre-filter: `[4][filter_id][uvar mem][stream]`.
+pub const METHOD_CM_FILTERED: u8 = 4;
+/// CM primed with an external dictionary (Milestone D):
+/// `[7][uvar dict_id][uvar dict_len][uvar mem][stream]`.
+///
+/// Unlike the LZ lane this cannot turn dictionary material into a single match;
+/// instead the models, the word state and the match model are fed the dictionary
+/// bytes before coding starts, so the first block byte is predicted from
+/// dictionary context. That costs nothing in the payload and is exactly
+/// reproducible: the decoder feeds the same bytes through the same integer
+/// updates without touching the range decoder.
+pub const METHOD_CM_DICT: u8 = 7;
+/// Context mixing with the counters tuned for text-like data:
+/// `[8][uvar mem][stream]`, same body as method 2 but `rate = 3`, `mixer_lr = 12`
+/// instead of `4`/`14`.
+///
+/// The counter rate and the mixer learning rate are part of the *decoder's*
+/// behaviour (it must adapt identically), so a parameter change needs its own
+/// method byte: methods 2/4/7 keep the old constants forever, so every payload
+/// written by an earlier build still decodes.
+///
+/// Measured at 1 MiB blocks (CM lane alone): `xml` -3.31%, `samba` -2.65%,
+/// `nci8m` -2.42%, `wiki4m` -2.07%, `dickens` -0.47%, but `x-ray` **+0.89%** and
+/// `osdb` **+0.26%** - which is why `api::the CM codec` selects this method only for
+/// text-like content (see `cm_tuned_pays`).
+pub const METHOD_CM_TUNED: u8 = 8;
+/// Model V2 (sparse context + third SSE) with the default counters:
+/// `[9][uvar mem][stream]`.
+pub const METHOD_CM_V2: u8 = 9;
+/// Model V2 with a pre-filter: `[10][filter_id][uvar mem][stream]`.
+///
+/// Model V2 is measured as strictly better than V1 on every corpus tried
+/// (`osdb` -1.33%, `samba` -0.84%, `wiki4m` -0.50%, `dickens` -0.43% at 1 MiB
+/// blocks), so the encoder always emits 9/10 (or the tuned-tuning pair below);
+/// methods 2/4/7/8 stay frozen on V1 so archives written by older builds decode
+/// byte-identically.
+pub const METHOD_CM_V2_FILTERED: u8 = 10;
+/// Model V2 with the text-tuned counters: `[11][uvar mem][stream]`.
+pub const METHOD_CM_TUNED_V2: u8 = 11;
+/// Model V2 with a slower mixer (`rate = 4`, `mixer_lr = 10`):
+/// `[12][uvar mem][stream]`.
+///
+/// The mixer learning rate is decoder behaviour exactly like the counter rate, so
+/// a different one needs its own method byte (methods 2/4/7/8/9/10/11 keep theirs
+/// forever). Measured on the CM lane at 1 MiB blocks against the default
+/// `mixer_lr = 14` of methods 9/10: `osdb` **-2.97%** (2,843,206 vs 2,930,258),
+/// `x-ray` **-1.26%** (4,092,460 vs 4,144,827). Text goes the other way, which is
+/// why `api::the CM codec` runs both on non-text blocks and keeps the smaller payload
+/// instead of deciding by content class.
+pub const METHOD_CM_SLOW_V2: u8 = 12;
+/// Model V3 (V2 plus order 5) with the default counters: `[14][uvar mem][stream]`.
+///
+/// Unlike methods 9/10, which take the adaptation rates from the caller, 14/15
+/// carry the *whole* parameter set in the method byte (rates 4/14, the default
+/// pair), so the payload is self-describing: any decoder reads it correctly no
+/// matter which `CmParams` the caller passed. Older method bytes keep their old
+/// behaviour because they are frozen.
+pub const METHOD_CM_V3: u8 = 14;
+/// Model V3 with a pre-filter: `[15][filter_id][uvar mem][stream]`.
+pub const METHOD_CM_V3_FILTERED: u8 = 15;
+/// Model V3 with the text-tuned counters: `[16][uvar mem][stream]`.
+pub const METHOD_CM_TUNED_V3: u8 = 16;
+/// Model V3 with the wide counters: `[17][uvar mem][stream]`.
+pub const METHOD_CM_WIDE_V3: u8 = 17;
+/// Model V4 with the text-tuned rates **and** the blended SSE tail:
+/// `[22][uvar mem][stream]`.
+///
+/// The far end of the model averages four probability sources - the mixer output
+/// and three SSE stages - and until now it averaged them equally. Sweeping the
+/// weights found that the `prev_byte`-keyed stage should carry most of the weight:
+///
+/// | weights (mixer, prev, c0, match) | `wiki4m` | `x-ray` | `dickens` |
+/// |---|---|---|---|
+/// | 1,1,1,1 (equal, methods 18-21) | 1,138,467 | 3,902,512 | 2,767,962 |
+/// | 1,2,1,2 | 1,136,204 | 3,900,772 | - |
+/// | 1,3,1,2 | 1,134,942 | 3,898,996 | - |
+/// | **1,5,1,2** | **1,134,384** | **3,898,459** | **2,754,254** |
+/// | 1,5,1,3 | 1,134,202 | 3,898,677 | 2,754,564 |
+/// | 1,8,1,2 | 1,134,981 | 3,899,647 | - |
+///
+/// `1,5,1,2` wins on two of the three and is within 0.02% on the third, so it is
+/// the shipped blend for the text path (this method) and for the binary path
+/// ([`METHOD_CM_WIDE_V2_BLEND`]). Methods 18-21 keep the equal average: they were
+/// emitted by an earlier build of this branch and stay decodable.
+pub const METHOD_CM_TUNED_V4_BLEND: u8 = 22;
+/// Model V4 with count-based adaptive counters, `mixer_lr = 12` and the blended
+/// SSE tail: `[24][uvar mem][stream]` - the text path of `the CM codec`.
+///
+/// Counters carry a 12-bit probability and a 4-bit count and move `1/(count+2)`
+/// toward the target, so a fresh counter learns in two steps where the fixed
+/// `1/16` rate needed sixteen. Since every block resets the models, that matters
+/// every 1 MiB, and it is worth far more than any constant swept so far:
+///
+/// | corpus | fixed rate (methods 22/23) | adaptive (24/25) | delta |
+/// |---|---|---|---|
+/// | `xml` (CM lane) | 499,167 | **427,119** | **-14.4%** |
+/// | `dickens` | 2,754,254 | **2,490,284** | **-9.6%** |
+/// | `wiki4m` | 1,134,384 | **1,047,729** | **-7.6%** |
+/// | `osdb` | 2,801,xxx | **2,634,412** | -6.0% |
+/// | `x-ray` | 3,898,459 | **3,809,464** | -2.3% |
+///
+/// With the count driving the rate, `rate` is unused, and re-sweeping the one
+/// remaining knob (`mixer_lr`) picks 12 for both content classes, so the text and
+/// binary paths differ only in their model generation.
+pub const METHOD_CM_TUNED_V4_ADAPT: u8 = 24;
+/// Model V2 with adaptive counters, `mixer_lr = 12` and the blended SSE tail:
+/// `[25][uvar mem][stream]` - the binary candidate of `the CM codec` (measured better
+/// than V4 there: `x-ray` 3,809,464 vs 3,813,523, `osdb` 2,634,412 vs 2,639,711).
+pub const METHOD_CM_WIDE_V2_ADAPT: u8 = 25;
+/// Model V2 with the wide rates and the blended SSE tail: `[23][uvar mem][stream]`.
+///
+/// This is the binary counterpart of [`METHOD_CM_TUNED_V4_BLEND`]: `x-ray`
+/// 3,898,459 versus 3,902,512 for method 13 (-0.10%).
+pub const METHOD_CM_WIDE_V2_BLEND: u8 = 23;
+/// Model V4 (V3 plus a second, long match model): `[18][uvar mem][stream]`.
+pub const METHOD_CM_V4: u8 = 18;
+/// Model V4 with a pre-filter: `[19][filter_id][uvar mem][stream]`.
+pub const METHOD_CM_V4_FILTERED: u8 = 19;
+/// Model V4 with the text-tuned counters: `[20][uvar mem][stream]`.
+pub const METHOD_CM_TUNED_V4: u8 = 20;
+/// Model V4 with the wide counters: `[21][uvar mem][stream]`.
+pub const METHOD_CM_WIDE_V4: u8 = 21;
+/// Model V2 with the counters tuned for structured binary (`rate = 5`,
+/// `mixer_lr = 10`), superseding method 12: `[13][uvar mem][stream]`.
+///
+/// A sweep of both adaptation constants on the two corpora where the default is
+/// wrong (`x-ray`, `osdb`) found the joint optimum at `rate = 5`, `mixer_lr = 10`:
+///
+/// | | `lr` 8 | `lr` 10 | `lr` 12 | `lr` 14 (default) |
+/// |---|---|---|---|---|
+/// | `x-ray`, rate 3 | 4,269,491 | 4,192,317 | - | - |
+/// | `x-ray`, rate 4 | - | 4,092,460 | - | 4,144,827 |
+/// | `x-ray`, rate 5 | 3,955,522 | **3,902,512** | 3,907,972 | - |
+/// | `x-ray`, rate 6 | - | 3,954,434 | 3,978,385 | - |
+/// | `x-ray`, rate 7 | - | 4,019,867 | 4,064,276 | - |
+/// | `osdb`, rate 5 | 2,864,899 | **2,808,788** | 2,838,966 | - |
+/// | `osdb`, rate 6 | - | 2,898,144 | 2,955,823 | - |
+///
+/// Method 12 keeps its own (rate 4, lr 10) constants forever so payloads written
+/// by the build that emitted it still decode, but the encoder no longer emits it:
+/// 13 dominates it on every corpus measured.
+pub const METHOD_CM_WIDE_V2: u8 = 13;
+
+/// Largest dictionary the CM lane will prime with. Priming costs one model
+/// update per dictionary bit, per block: a 4 MiB dictionary on 4 KiB blocks is
+/// pure loss, so the encoder gives up beyond this size and codes the block
+/// without a dictionary (a payload any decoder reads).
+pub const MAX_DICT: usize = 4 << 20;
+
+/// Byte-context orders mixed by models V1 and V2. Order 5 is deliberately
+/// absent: it is the gap model V3 fills.
+const ORDERS: [usize; 5] = [1, 2, 3, 4, 6];
+/// V3 mixes order 5 as well: six byte orders instead of five.
+const ORDERS_V3: [usize; 6] = [1, 2, 3, 4, 5, 6];
+/// Order of the second (stricter) match model: a 12-byte hash finds a longer,
+/// more reliable match than the 6-byte one, and the two disagree often enough to
+/// be worth separate mixer inputs (the PAQ line pairs a short and a long match
+/// model for exactly this reason - Mahoney, "Adaptive Weighting of Context Models
+/// for Lossless Data Compression", 2005).
+const MATCH2_ORDER: usize = 12;
+/// Largest context set any model uses. The arrays are sized for it and the model
+/// decides how many entries are live, so adding a model never changes the
+/// arithmetic of the frozen ones.
+const MAXORDERS: usize = 6;
+/// Word contexts (Milestone B): current word, and current word together with
+/// the previous one. Text and source code are structured in words, and a byte
+/// context of order 6 cannot see "ation" across a 7-letter word boundary.
+/// (Word models in the PAQ line: Mahoney's lpaq/paq8 "word model", 2007.)
+const NWORD: usize = 2;
+/// inputs = orders + words + order-0 + match + bias + sparse. Live input count
+/// per model is `Model::n_inputs`; the mixer and the input array are sized for
+/// the largest model and the extra slots stay zero, which is what lets one
+/// implementation serve every generation without changing their arithmetic.
+const MAXINPUTS: usize = MAXORDERS + NWORD + 5;
+
+const PROB_BITS: u32 = 12;
+const P_MAX: u32 = 1 << PROB_BITS; // 4096
+
+/// Which model set a payload was written with.
+///
+/// Model changes are decoder behaviour (the tables must evolve identically), so a
+/// model change needs its own payload type, exactly like the counter tuning. `V1`
+/// is what methods 2/4/7/8 have always meant and stays frozen; `V2` adds the
+/// sparse context and the third SSE stage, and travels as methods 9/10.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Model {
+    /// Orders 1,2,3,4,6 + 2 word contexts + order-0 + match, two APM stages.
+    V1,
+    /// Adds a sparse (pos-2, pos-3) context input and a third APM stage keyed on
+    /// match confidence. Measured at 1 MiB blocks versus V1: `osdb` -1.33%,
+    /// `samba` -0.84%, `wiki4m` -0.50%, `dickens` -0.43%.
+    V2,
+    /// V2 plus order 5, i.e. six byte contexts instead of five (11 mixer inputs
+    /// instead of 10). The hashed table is shared, so the extra context costs no
+    /// memory, only one more lookup per bit.
+    ///
+    /// V3 plus a second match model keyed on a 12-byte hash: a long, verified
+    /// match predicts the next byte far better than a 6-byte one when it is right,
+    /// and the mixer can weigh the two against each other.
+    V4,
+    /// Same family as the context sets in the PAQ line (Mahoney, "Adaptive
+    /// Weighting of Context Models for Lossless Data Compression", 2005, and
+    /// lpaq/paq8), where each generation adds one order.
+    V3,
+}
+
+impl Model {
+    /// Byte-context orders this model mixes.
+    fn orders(self) -> &'static [usize] {
+        match self {
+            Model::V1 | Model::V2 => &ORDERS,
+            Model::V3 | Model::V4 => &ORDERS_V3,
+        }
+    }
+
+    /// Live mixer inputs: orders + two word contexts + order-0 + match + bias +
+    /// sparse. The input array is `MAXINPUTS` long; entries past this are zero
+    /// and carry zero weight, so a smaller model behaves exactly as before.
+    fn n_inputs(self) -> usize {
+        self.orders().len() + NWORD + 4 + self.extra_inputs()
+    }
+
+    /// Inputs a model adds beyond orders + words + order-0 + match + bias + sparse.
+    fn extra_inputs(self) -> usize {
+        match self {
+            Model::V4 => 1,
+            _ => 0,
+        }
+    }
+
+    /// V4 adds the second (12-byte) match model.
+    fn has_match2(self) -> bool {
+        matches!(self, Model::V4)
+    }
+
+    /// How many match-model hash tables the model allocates: the declared decoder
+    /// memory has to account for them, so the count is model-dependent.
+    fn match_tables(self) -> u64 {
+        if self.has_match2() {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// V2 and later add the sparse (pos-2, pos-3) context.
+    fn has_sparse(self) -> bool {
+        matches!(self, Model::V2 | Model::V3 | Model::V4)
+    }
+
+    /// V2 and later add the match-confidence SSE stage.
+    fn has_match_sse(self) -> bool {
+        matches!(self, Model::V2 | Model::V3 | Model::V4)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CmParams {
+    /// Count-based adaptive counter rate instead of the fixed `rate` shift.
+    ///
+    /// Each counter then carries a 12-bit probability and a 4-bit hit count in the
+    /// same `u16`, and moves `1/(count+2)` of the way to the target instead of
+    /// `1/2^rate` every time - the `StateMap` of the PAQ line (Mahoney, "Adaptive
+    /// Weighting of Context Models for Lossless Data Compression", 2005; lpaq1's
+    /// `StateMap::update` uses the same `1/(n+1.5)` form). Counts are capped at 15,
+    /// so a settled counter ends up at `1/17`, slightly slower than the fixed
+    /// `1/16` it replaces, while a fresh one adapts in two steps rather than
+    /// sixteen. Per-block model resets are exactly where that matters.
+    pub adaptive: bool,
+    /// Blend weights of the four probability sources the far end of the model
+    /// averages: the mixer output and the three SSE stages. `[1,1,1,1]` is the
+    /// shipped equal average (and reduces to the previous `>> 2` exactly), so this
+    /// is a sweep knob, not a payload field - changing it needs a method byte.
+    pub sse_weights: [u32; 4],
+    /// Confidence scale of the match model input, in stretch units per matched
+    /// byte (capped at 32 bytes): 56 is the shipped value, swept in the measurement log.
+    pub match_conf: i32,
+    /// APM/SSE adaptation rate (shift). Frozen at 6: a sweep of 5..8 was flat
+    /// (text best at 6, `x-ray` 0.03% better at 7, everything else worse - see
+    /// the measurement log), and no method byte carries this value, so a caller that
+    /// changed it would produce a payload the decoder reads with 6. Changing it
+    /// therefore needs a new method byte, like the counter and mixer rates.
+    pub apm_rate: u32,
+    /// log2 of the counter-table size.
+    pub mem_bits: u32,
+    /// Counter adaptation shift (smaller adapts faster).
+    pub rate: u32,
+    /// Mixer learning-rate shift.
+    pub mixer_lr: u32,
+    /// Model set to code with; the encoder picks the method byte to match.
+    pub model: Model,
+}
+
+impl CmParams {
+    pub fn max() -> Self {
+        // 2^24 counters. Measured at 1 MiB blocks against 2^22: `wiki4m` -0.73%,
+        // `dickens` -0.53%, `samba` -0.42%, for +7% encode time (the table is
+        // 32 MiB and has to be initialised per block) and a declared decoder
+        // memory of ~37 MiB per concurrently decoding block. 2^23 is the middle
+        // point (-0.4% ish, ~21 MiB) if a caller ever needs to bound extraction
+        // memory harder; the payload declares whichever figure was used.
+        Self {
+            adaptive: false,
+            sse_weights: [1, 1, 1, 1],
+            match_conf: 56,
+            apm_rate: 6,
+            mem_bits: 24,
+            rate: 4,
+            mixer_lr: 14,
+            model: Model::V2,
+        }
+    }
+    pub fn balanced() -> Self {
+        Self {
+            adaptive: false,
+            sse_weights: [1, 1, 1, 1],
+            match_conf: 56,
+            apm_rate: 6,
+            mem_bits: 20,
+            rate: 4,
+            mixer_lr: 14,
+            model: Model::V2,
+        }
+    }
+    pub fn small() -> Self {
+        Self {
+            adaptive: false,
+            sse_weights: [1, 1, 1, 1],
+            match_conf: 56,
+            apm_rate: 6,
+            mem_bits: 16,
+            rate: 4,
+            mixer_lr: 14,
+            model: Model::V2,
+        }
+    }
+
+    /// Counters and mixer tuned for text-like data (method 8), see
+    /// [`METHOD_CM_TUNED`]. Memory is unchanged: only the adaptation rates differ.
+    /// The blend the SSE sweep settled on: the `prev_byte` APM gets 5/9 of the
+    /// weight, the mixer 1/9, the partial-byte APM 1/9 and the match APM 2/9.
+    /// Measured against the equal average on every corpus class (see
+    /// [`METHOD_CM_TUNED_V4_BLEND`]).
+    pub const BLEND: [u32; 4] = [1, 5, 1, 2];
+
+    /// Model V2 with both adaptation constants set for structured binary:
+    /// counter rate 5, mixer rate 10. Measured best of a 3x3 sweep on `x-ray` and
+    /// `osdb` (see [`METHOD_CM_WIDE_V2`]); on prose it is worse than both the
+    /// default and the text-tuned pair, so it is a candidate to measure, not a
+    /// default.
+    pub fn wide() -> Self {
+        Self {
+            adaptive: false,
+            sse_weights: [1, 1, 1, 1],
+            match_conf: 56,
+            apm_rate: 6,
+            mem_bits: 24,
+            rate: 5,
+            mixer_lr: 10,
+            model: Model::V2,
+        }
+    }
+
+    /// Model V2 with a slower mixer: the same counters as [`CmParams::max`], but
+    /// the mixer takes `1/1024` of the error per step instead of `1/16384`. Best
+    /// on structured binary (database dumps, 16-bit imaging), worst on prose - so
+    /// it is a candidate `the CM codec` measures rather than a default.
+    pub fn slow() -> Self {
+        Self {
+            adaptive: false,
+            sse_weights: [1, 1, 1, 1],
+            match_conf: 56,
+            apm_rate: 6,
+            mem_bits: 24,
+            rate: 4,
+            mixer_lr: 10,
+            model: Model::V2,
+        }
+    }
+
+    pub fn tuned() -> Self {
+        Self {
+            adaptive: false,
+            sse_weights: [1, 1, 1, 1],
+            match_conf: 56,
+            apm_rate: 6,
+            mem_bits: 24,
+            rate: 3,
+            mixer_lr: 12,
+            model: Model::V2,
+        }
+    }
+}
+
+/// Declared decoder memory for this method (counters + hash table + tables).
+pub fn decoder_mem_bytes(p: &CmParams) -> u64 {
+    (1u64 << p.mem_bits) * 2 + (1 << 20) * 4 * p.model.match_tables() + 64 * 1024
+}
+
+/// Recover the counter-table size from the declared decoder memory.
+///
+/// `decoder_mem_bytes` is `2 * 2^mem_bits + 4 MiB + 64 KiB`, so the table size is
+/// the declared figure minus those constants, halved. The result is clamped to
+/// `16..=26` bits: a hostile header cannot make the decoder allocate more than
+/// 128 MiB of counters, and a truncated one cannot make it allocate nothing.
+fn mem_bits_from_declared(declared: u64, model: Model) -> u32 {
+    let fixed: u64 = (1 << 20) * 4 * model.match_tables() + 64 * 1024;
+    let per = declared.saturating_sub(fixed) / 2;
+    let bits = 63 - per.max(1).leading_zeros();
+    bits.clamp(16, 26)
+}
+
+// --------------------------------------------------------------- log/stretch
+
+/// `log2(x) * 4096` for `x >= 1`, integer-only (repeated squaring).
+fn log2_fp12(x: u32) -> i64 {
+    if x == 0 {
+        return -16 << 12;
+    }
+    let e = 31 - x.leading_zeros() as i64;
+    let mut m = ((x as u64) << 12) >> e; // in [4096, 8192)
+    let mut frac = 0i64;
+    for _ in 0..12 {
+        m = (m * m) >> 12;
+        frac <<= 1;
+        if m >= (2 << 12) {
+            m >>= 1;
+            frac |= 1;
+        }
+    }
+    (e << 12) + frac
+}
+
+struct Tables {
+    stretch: [i16; P_MAX as usize],
+    squash: [u16; 4096],
+}
+
+fn build_tables() -> Tables {
+    let mut stretch = [0i16; P_MAX as usize];
+    // stretch(p) = 256 * ln(p / (4096 - p)); 256*ln2 = 177.4457
+    for (p, slot) in stretch.iter_mut().enumerate().skip(1) {
+        let lg = log2_fp12(p as u32) - log2_fp12((P_MAX as usize - p) as u32);
+        *slot = (((lg * 177) >> 12).clamp(-2047, 2047)) as i16;
+    }
+    // squash is the inverse of stretch over the same integer scale
+    let mut squash = [0u16; 4096];
+    let mut p = 1usize;
+    for x in -2047..=2047i32 {
+        while p < P_MAX as usize - 1 && (stretch[p] as i32) < x {
+            p += 1;
+        }
+        squash[(x + 2048) as usize] = p as u16;
+    }
+    Tables { stretch, squash }
+}
+
+impl Tables {
+    #[inline]
+    fn stretch(&self, p: u32) -> i32 {
+        self.stretch[(p.min(P_MAX - 1)) as usize] as i32
+    }
+    #[inline]
+    fn squash(&self, x: i32) -> u32 {
+        self.squash[(x.clamp(-2047, 2047) + 2048) as usize] as u32
+    }
+}
+
+static TABLES: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
+
+fn tables() -> &'static Tables {
+    TABLES.get_or_init(build_tables)
+}
+
+// -------------------------------------------------------------------- APM/SSE
+
+struct Apm {
+    t: Vec<u16>,
+    base: usize,
+    idx: usize,
+    /// Adaptation rate: each bucket moves `1/2^rate` of the way per update.
+    /// Decoder behaviour, so it travels with the parameters (and therefore in
+    /// the method byte, like the counter and mixer rates).
+    rate: u32,
+}
+
+impl Apm {
+    /// 33 buckets indexed along the *stretch* axis, so each must be initialised
+    /// to the probability that stretch value corresponds to. Initialising them
+    /// linearly in probability (the obvious mistake) maps stretch 290 (p=0.75)
+    /// to 0.56 and flattens every confident prediction back toward 0.5.
+    fn new(tb: &Tables, contexts: usize, rate: u32) -> Self {
+        let mut t = vec![0u16; contexts * 33];
+        for chunk in t.chunks_mut(33) {
+            for (i, v) in chunk.iter_mut().enumerate() {
+                let x = (i as i32 - 16) * 128;
+                *v = (tb.squash(x) * 16).min(65535) as u16;
+            }
+        }
+        Self {
+            t,
+            base: 0,
+            idx: 0,
+            rate,
+        }
+    }
+
+    #[inline]
+    fn pp(&mut self, tb: &Tables, pr: u32, ctx: usize) -> u32 {
+        let s = (tb.stretch(pr) + 2048).clamp(0, 4095) as usize;
+        self.base = ctx.min(self.t.len() / 33 - 1) * 33;
+        self.idx = (s >> 7).min(31);
+        let w = (s & 127) as u32;
+        let a = self.t[self.base + self.idx] as u32;
+        let b = self.t[self.base + self.idx + 1] as u32;
+        (((a * (128 - w)) + (b * w)) >> 11).clamp(1, P_MAX - 1)
+    }
+
+    #[inline]
+    fn update(&mut self, bit: u32) {
+        // Buckets hold P(bit == 1) in 16-bit units: `pp` indexes them along the
+        // stretch axis and returns 12-bit P(1), and `new` initialises them in
+        // the same space. Storing P(0) here adapts the map in the wrong
+        // direction and makes long inputs *worse*.
+        let g: i32 = if bit == 1 { 65535 } else { 0 };
+        for slot in [self.base + self.idx, self.base + self.idx + 1] {
+            let v = self.t[slot] as i32;
+            self.t[slot] = (v + ((g - v) >> self.rate)) as u16;
+        }
+    }
+}
+
+// --------------------------------------------------------------------- mixer
+
+struct Mixer {
+    w: Vec<i32>,
+    n: usize,
+    base: usize,
+    inputs: [i32; MAXINPUTS],
+    pr: u32,
+}
+
+impl Mixer {
+    /// `n` is the number of live inputs, so the weight vector stride follows the
+    /// model: V1/V2 use 10, V3 uses 11.
+    fn new(contexts: usize, n: usize) -> Self {
+        // Initial weights split unit gain across the inputs (lpaq1 does the
+        // same); a larger start saturates squash and destabilises learning.
+        let w0 = (1 << 16) / n as i32;
+        Self {
+            w: vec![w0; contexts * n],
+            n,
+            base: 0,
+            inputs: [0; MAXINPUTS],
+            pr: P_MAX / 2,
+        }
+    }
+
+    #[inline]
+    fn mix(&mut self, tb: &Tables, ctx: usize) -> u32 {
+        self.base = ctx.min(self.w.len() / self.n - 1) * self.n;
+        let mut dot: i64 = 0;
+        for i in 0..self.n {
+            dot += (self.w[self.base + i] as i64) * (self.inputs[i] as i64);
+        }
+        let p = tb.squash((dot >> 16) as i32);
+        self.pr = p;
+        p
+    }
+
+    #[inline]
+    fn update(&mut self, bit: u32, lr_shift: u32) {
+        let err = ((bit as i32) << PROB_BITS) - self.pr as i32;
+        for i in 0..self.n {
+            // err is in 1/4096, inputs in stretch units, weights in Q16:
+            // a shift of 14 gives roughly lpaq1's effective learning rate.
+            let delta = (self.inputs[i] * err) >> lr_shift;
+            self.w[self.base + i] = (self.w[self.base + i] + delta).clamp(-(1 << 21), 1 << 21);
+        }
+    }
+}
+
+// --------------------------------------------------------------------- model
+
+pub struct CmModel {
+    tb: &'static Tables,
+    model: Model,
+    rate: u32,
+    mixer_lr: u32,
+    match_conf: i32,
+    sse_weights: [u32; 4],
+    adaptive: bool,
+    t: Vec<u16>,
+    mask: usize,
+    h: [u32; MAXORDERS],
+    h_sparse: u32,
+    /// Rolling hash of the current alphanumeric run, case-folded.
+    word_hash: u32,
+    /// Hash of the previous completed word plus the current partial one.
+    word_pair: u32,
+    prev_word: u32,
+    match_h: Vec<u32>,
+    match_mask: usize,
+    match_pos: usize,
+    match_len: usize,
+    match_byte: u8,
+    match_ok: bool,
+    // Second match model (V4): a 12-byte hash, so its matches are longer and
+    // more reliable but rarer.
+    match2_h: Vec<u32>,
+    match2_mask: usize,
+    match2_len: usize,
+    match2_byte: u8,
+    match2_ok: bool,
+    bitpos: u32,
+    prev_byte: u8,
+    c0: u32,
+    mixer: Mixer,
+    apm1: Apm,
+    apm2: Apm,
+    apm3: Apm,
+}
+
+#[inline]
+fn hash_history(data: &[u8], pos: usize, order: usize, salt: u32) -> u32 {
+    let mut h: u32 = 0x811C_9DC5 ^ salt;
+    let start = pos.saturating_sub(order);
+    for &b in &data[start..pos] {
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+impl CmModel {
+    pub fn new(p: &CmParams) -> Self {
+        let size = 1usize << p.mem_bits;
+        let match_bits = (p.mem_bits.saturating_sub(2)).clamp(12, 20);
+        Self {
+            tb: tables(),
+            model: p.model,
+            rate: p.rate,
+            mixer_lr: p.mixer_lr,
+            match_conf: p.match_conf,
+            sse_weights: p.sse_weights,
+            adaptive: p.adaptive,
+            t: vec![32768; size],
+            mask: size - 1,
+            h: [0; MAXORDERS],
+            h_sparse: 0,
+            word_hash: 0,
+            word_pair: 0,
+            prev_word: 0,
+            match_h: vec![u32::MAX; 1 << match_bits],
+            match_mask: (1 << match_bits) - 1,
+            match_pos: 0,
+            match_len: 0,
+            match_byte: 0,
+            match_ok: false,
+            match2_h: vec![u32::MAX; 1 << match_bits],
+            match2_mask: (1 << match_bits) - 1,
+            match2_len: 0,
+            match2_byte: 0,
+            match2_ok: false,
+            bitpos: 0,
+            prev_byte: 0,
+            c0: 1,
+            mixer: Mixer::new(512, p.model.n_inputs()),
+            apm1: Apm::new(tables(), 256, p.apm_rate),
+            apm2: Apm::new(tables(), 256, p.apm_rate),
+            apm3: Apm::new(tables(), 768, p.apm_rate),
+        }
+    }
+
+    /// Byte-boundary update: new context hashes and match-model lookup.
+    fn new_byte(&mut self, data: &[u8], pos: usize) {
+        // Sparse context: bytes at pos-2 and pos-3, skipping the immediate
+        // predecessor.
+        let mut hs = 0x811C_9DC5u32 ^ 0x5BD1_E995;
+        if pos >= 2 {
+            hs = (hs ^ data[pos - 2] as u32).wrapping_mul(0x0100_0193);
+        }
+        if pos >= 3 {
+            hs = (hs ^ data[pos - 3] as u32).wrapping_mul(0x0100_0193);
+        }
+        self.h_sparse = hs;
+        for (i, &order) in self.model.orders().iter().enumerate() {
+            self.h[i] = hash_history(data, pos, order, 0x9E37_79B1u32.wrapping_mul(i as u32 + 1));
+        }
+        // Advance the word state with the byte that just ended (if any).
+        if pos > 0 {
+            let b = data[pos - 1];
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.word_hash = self
+                    .word_hash
+                    .wrapping_mul(0x0100_0193)
+                    .wrapping_add(b.to_ascii_lowercase() as u32 + 1);
+            } else if self.word_hash != 0 {
+                self.prev_word = self.word_hash;
+                self.word_hash = 0;
+            }
+            // Outside a word, keep the context distinct from the order-0 model
+            // (which also keys on c0 alone).
+            if self.word_hash == 0 {
+                self.word_hash = 0x9E37_0001;
+            }
+        }
+        self.word_pair = self
+            .word_hash
+            .wrapping_mul(0x9E37_79B1)
+            .wrapping_add(self.prev_word.rotate_left(11));
+        self.c0 = 1;
+        self.bitpos = 0;
+        self.prev_byte = if pos > 0 { data[pos - 1] } else { 0 };
+        self.match_ok = false;
+        self.match2_ok = false;
+        if self.model.has_match2() && pos >= MATCH2_ORDER {
+            let mut mh: u32 = 0x811C_9DC5 ^ 0x1234_5677;
+            for &b in &data[pos - MATCH2_ORDER..pos] {
+                mh = (mh ^ b as u32).wrapping_mul(0x0100_0193);
+            }
+            let slot = (mh as usize) & self.match2_mask;
+            let cand = self.match2_h[slot] as usize;
+            self.match2_h[slot] = pos as u32;
+            if cand != u32::MAX as usize && cand < pos {
+                let mut l = 0usize;
+                while l < 255 && l < cand && l < pos && data[cand - l - 1] == data[pos - l - 1] {
+                    l += 1;
+                }
+                if l >= MATCH2_ORDER {
+                    self.match2_len = l;
+                    self.match2_byte = data[cand];
+                    self.match2_ok = true;
+                }
+            }
+        }
+        if pos >= 6 {
+            let mut mh: u32 = 0x811C_9DC5;
+            for &b in &data[pos - 6..pos] {
+                mh = (mh ^ b as u32).wrapping_mul(0x0100_0193);
+            }
+            let slot = (mh as usize) & self.match_mask;
+            let cand = self.match_h[slot] as usize;
+            self.match_h[slot] = pos as u32;
+            if cand != u32::MAX as usize && cand < pos {
+                let mut l = 0usize;
+                while l < 255 && l < cand && l < pos && data[cand - l - 1] == data[pos - l - 1] {
+                    l += 1;
+                }
+                if l >= 6 {
+                    self.match_pos = cand;
+                    self.match_len = l;
+                    self.match_byte = data[cand];
+                    self.match_ok = true;
+                }
+            }
+        }
+    }
+
+    /// Bit predicted by the match model for the current bit position, if the
+    /// partial byte still agrees with the matched history.
+    #[inline]
+    fn match_prediction(&self) -> Option<u32> {
+        Self::pred_bit(self.match_ok, self.match_byte, self.bitpos, self.c0)
+    }
+
+    fn match2_prediction(&self) -> Option<u32> {
+        Self::pred_bit(self.match2_ok, self.match2_byte, self.bitpos, self.c0)
+    }
+
+    /// The bit the model's expected byte predicts, or `None` once the bits seen so
+    /// far in this byte disagree with it.
+    fn pred_bit(ok: bool, byte: u8, bitpos: u32, c0: u32) -> Option<u32> {
+        if !ok {
+            return None;
+        }
+        let k = bitpos;
+        let expected_prefix = (byte as u32) >> (8 - k);
+        let actual_prefix = if k == 0 { 0 } else { c0 & ((1 << k) - 1) };
+        if expected_prefix != actual_prefix {
+            return None;
+        }
+        Some(((byte as u32) >> (7 - k)) & 1)
+    }
+
+    /// `P(bit == 1)` in 1/4096 units for the current bit.
+    fn predict(&mut self) -> u32 {
+        let c0 = self.c0;
+        let nord = self.model.orders().len();
+        let idx_order0 = nord + NWORD;
+        let idx_match = nord + NWORD + 1;
+        let idx_bias = nord + NWORD + 2;
+        let idx_sparse = nord + NWORD + 3;
+        let idx_match2 = nord + NWORD + 4;
+        let mut inputs = [0i32; MAXINPUTS];
+        for (i, slot) in inputs.iter_mut().enumerate().take(nord) {
+            let idx = ((self.h[i] ^ c0.wrapping_mul(0x9E37_79B1)) as usize) & self.mask;
+            *slot = self.tb.stretch(self.p0(idx));
+        }
+        for (k, h) in [self.word_hash, self.word_pair].iter().enumerate() {
+            let idx = ((*h ^ c0.wrapping_mul(0x85EB_CA6B)) as usize) & self.mask;
+            inputs[nord + k] = self.tb.stretch(self.p0(idx));
+        }
+        let idx0 = (c0.wrapping_mul(0x2545_F491) as usize) & self.mask;
+        inputs[idx_order0] = self.tb.stretch(self.p0(idx0));
+        if self.model.has_sparse() {
+            let idxs = ((self.h_sparse ^ c0.wrapping_mul(0xC2B2_AE35)) as usize) & self.mask;
+            inputs[idx_sparse] = self.tb.stretch(self.p0(idxs));
+        } else {
+            inputs[idx_sparse] = 0;
+        }
+        let mp = self.match_prediction();
+        inputs[idx_match] = match mp {
+            Some(b) => {
+                let conf = (self.match_len as i32).min(32) * self.match_conf + 128;
+                if b == 0 {
+                    conf
+                } else {
+                    -conf
+                }
+            }
+            None => 0,
+        };
+        if self.model.has_match2() {
+            let mp2 = self.match2_prediction();
+            inputs[idx_match2] = match mp2 {
+                Some(b) => {
+                    let conf = (self.match2_len as i32).min(64) * 48 + 256;
+                    if b == 0 {
+                        conf
+                    } else {
+                        -conf
+                    }
+                }
+                None => 0,
+            };
+        }
+        inputs[idx_bias] = 256; // bias
+        self.mixer.inputs = inputs;
+
+        let ctx = ((c0 & 0xFF) as usize) | ((mp.is_some() as usize) << 8);
+        let p = self.mixer.mix(self.tb, ctx);
+        let a1 = self.apm1.pp(self.tb, p, self.prev_byte as usize);
+        let a2 = self.apm2.pp(self.tb, p, (c0 & 0xFF) as usize);
+        // Third SSE stage keyed on (match confidence, partial byte): an APM is a
+        // small adaptive map, so unlike the mixer it gains from a sharper context
+        // instead of diluting.
+        if self.model.has_match_sse() {
+            let mstate = match mp {
+                None => 0usize,
+                Some(_) if self.match_len < 16 => 1,
+                Some(_) => 2,
+            };
+            let a3 = self
+                .apm3
+                .pp(self.tb, p, mstate * 256 + (c0 & 0xFF) as usize);
+            let w = self.sse_weights;
+            let tot = w[0] + w[1] + w[2] + w[3];
+            let sum = p * w[0] + a1 * w[1] + a2 * w[2] + a3 * w[3];
+            (sum / tot).clamp(1, P_MAX - 1)
+        } else {
+            self.apm3.pp(self.tb, p, 0);
+            ((p + a1 + 2 * a2) >> 2).clamp(1, P_MAX - 1)
+        }
+    }
+
+    /// Feed known bytes through the model without coding them. Used to prime the
+    /// model with a dictionary: every table, the word state and the match model
+    /// see the bytes exactly as if they had been coded, so the next byte is
+    /// predicted from dictionary context.
+    ///
+    /// `predict` must run before `update`: the mixer stores the last input vector
+    /// and `update` trains on it. Neither call touches the range coder, so the
+    /// dictionary costs bits only in encode/decode *time*, never in the payload,
+    /// and both sides stay bit-identical.
+    fn prime(&mut self, data: &[u8]) {
+        for pos in 0..data.len() {
+            self.new_byte(data, pos);
+            let byte = data[pos];
+            for j in (0..8).rev() {
+                let _ = self.predict();
+                self.update(((byte >> j) & 1) as u32);
+            }
+        }
+    }
+
+    fn update(&mut self, bit: u32) {
+        let predicted = self.match_prediction();
+        let predicted2 = if self.model.has_match2() {
+            self.match2_prediction()
+        } else {
+            None
+        };
+        self.mixer.update(bit, self.mixer_lr);
+        self.apm1.update(bit);
+        self.apm2.update(bit);
+        self.apm3.update(bit);
+        let c0 = self.c0;
+        for i in 0..self.model.orders().len() {
+            let idx = ((self.h[i] ^ c0.wrapping_mul(0x9E37_79B1)) as usize) & self.mask;
+            self.bump(idx, bit);
+        }
+        for h in [self.word_hash, self.word_pair] {
+            let idx = ((h ^ c0.wrapping_mul(0x85EB_CA6B)) as usize) & self.mask;
+            self.bump(idx, bit);
+        }
+        let idx0 = (c0.wrapping_mul(0x2545_F491) as usize) & self.mask;
+        self.bump(idx0, bit);
+        if self.model.has_sparse() {
+            let idxs = ((self.h_sparse ^ c0.wrapping_mul(0xC2B2_AE35)) as usize) & self.mask;
+            self.bump(idxs, bit);
+        }
+        if let Some(pb) = predicted {
+            if pb != bit {
+                self.match_ok = false;
+            }
+        }
+        if self.model.has_match2() {
+            if let Some(pb) = predicted2 {
+                if pb != bit {
+                    self.match2_ok = false;
+                }
+            }
+        }
+        self.c0 = (self.c0 << 1) | bit;
+        self.bitpos += 1;
+    }
+}
+
+/// Reciprocals for the adaptive counter rate: `1/(count+2)` in Q16.
+const ADAPT_RECIP: [i32; 16] = [
+    32768, 21845, 16384, 13107, 10922, 9362, 8192, 7281, 6553, 5957, 5461, 5041, 4681, 4369, 4096,
+    3855,
+];
+
+impl CmModel {
+    /// 12-bit P(0) held by counter `idx`.
+    #[inline]
+    fn p0(&self, idx: usize) -> u32 {
+        let v = self.t[idx] as u32;
+        if self.adaptive {
+            4096 - (v >> 4)
+        } else {
+            (65535 - v) >> 4
+        }
+    }
+
+    /// Move counter `idx` towards the observed bit.
+    #[inline]
+    fn bump(&mut self, idx: usize, bit: u32) {
+        if self.adaptive {
+            let v = self.t[idx];
+            let p = (v >> 4) as i32;
+            let c = (v & 15) as usize;
+            let target = if bit == 0 { 4096 } else { 0 };
+            let np = (p + (((target - p) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
+            let nc = if c < 15 { c + 1 } else { 15 } as u16;
+            self.t[idx] = ((np as u16) << 4) | nc;
+            return;
+        }
+        let v = self.t[idx] as i32;
+        let g: i32 = if bit == 0 { 65535 } else { 0 };
+        self.t[idx] = (v + ((g - v) >> self.rate)) as u16;
+    }
+}
+
+// ------------------------------------------------------------- block codec
+
+/// Map a parameter set onto the method byte that describes it.
+fn method_for(p: &CmParams, filter: Option<u8>) -> u8 {
+    match (p.model, filter.is_some()) {
+        (Model::V1, false) => METHOD_CM,
+        (Model::V1, true) => METHOD_CM_FILTERED,
+        (Model::V2, false) => METHOD_CM_V2,
+        (Model::V2, true) => METHOD_CM_V2_FILTERED,
+        (Model::V3, false) => METHOD_CM_V3,
+        (Model::V3, true) => METHOD_CM_V3_FILTERED,
+        (Model::V4, false) => METHOD_CM_V4,
+        (Model::V4, true) => METHOD_CM_V4_FILTERED,
+    }
+}
+
+pub fn encode_block(data: &[u8], p: &CmParams) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    if data.len() < 32 {
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    out.push(method_for(p, None));
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
+    let body_start = out.len();
+    {
+        let mut m = CmModel::new(p);
+        let mut rc = RangeEncoder::new(&mut out);
+        for pos in 0..data.len() {
+            m.new_byte(data, pos);
+            let byte = data[pos];
+            for j in (0..8).rev() {
+                let bit = ((byte >> j) & 1) as u32;
+                let p1 = m.predict();
+                rc.encode_bit_prob(P_MAX - p1, bit);
+                m.update(bit);
+            }
+        }
+        rc.finish();
+    }
+    if out.len() - body_start >= data.len() {
+        let mut stored = Vec::with_capacity(data.len() + 1);
+        stored.push(crate::lz::METHOD_STORED);
+        stored.extend_from_slice(data);
+        return stored;
+    }
+    out
+}
+
+/// Encode with the tuned counters (method 8), no pre-filter.
+///
+/// `p` carries the memory size (the decoder needs the same table); the adaptation
+/// rates come from `CmParams::tuned` and are implied by the method byte.
+pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = CmParams::tuned();
+    p.mem_bits = mem.mem_bits;
+    // "Tuned" only means the adaptation rates; the model generation comes from
+    // the caller, and picks the method byte.
+    p.model = mem.model;
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    if data.len() < 32 {
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    out.push(match p.model {
+        Model::V1 => METHOD_CM_TUNED,
+        Model::V2 => METHOD_CM_TUNED_V2,
+        Model::V3 => METHOD_CM_TUNED_V3,
+        Model::V4 => METHOD_CM_TUNED_V4,
+    });
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+    let body_start = out.len();
+    {
+        let mut m = CmModel::new(&p);
+        let mut rc = RangeEncoder::new(&mut out);
+        for pos in 0..data.len() {
+            m.new_byte(data, pos);
+            let byte = data[pos];
+            for j in (0..8).rev() {
+                let bit = ((byte >> j) & 1) as u32;
+                let p1 = m.predict();
+                rc.encode_bit_prob(P_MAX - p1, bit);
+                m.update(bit);
+            }
+        }
+        rc.finish();
+    }
+    if out.len() - body_start >= data.len() {
+        let mut stored = Vec::with_capacity(data.len() + 1);
+        stored.push(crate::lz::METHOD_STORED);
+        stored.extend_from_slice(data);
+        return stored;
+    }
+    out
+}
+
+/// Encode with the slow-mixer rates (method 12).
+///
+/// Same body as [`encode_tuned_block`]; the difference is entirely in the fixed
+/// adaptation rates, and the method byte is what tells the decoder which pair to
+/// use, so the two variants cost one payload byte each and stay independent.
+pub fn encode_slow_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = CmParams::slow();
+    p.mem_bits = mem.mem_bits;
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    if data.len() < 32 {
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    out.push(METHOD_CM_SLOW_V2);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+    let body_start = out.len();
+    {
+        let mut m = CmModel::new(&p);
+        let mut rc = RangeEncoder::new(&mut out);
+        for pos in 0..data.len() {
+            m.new_byte(data, pos);
+            let byte = data[pos];
+            for j in (0..8).rev() {
+                let bit = ((byte >> j) & 1) as u32;
+                let p1 = m.predict();
+                rc.encode_bit_prob(P_MAX - p1, bit);
+                m.update(bit);
+            }
+        }
+        rc.finish();
+    }
+    if out.len() - body_start >= data.len() {
+        let mut stored = Vec::with_capacity(data.len() + 1);
+        stored.push(crate::lz::METHOD_STORED);
+        stored.extend_from_slice(data);
+        return stored;
+    }
+    out
+}
+
+/// Encode with the wide counters (method 13): the current default candidate for
+/// non-text blocks. Same body as [`encode_slow_block`]; the method byte carries
+/// the constants.
+pub fn encode_wide_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = CmParams::wide();
+    p.mem_bits = mem.mem_bits;
+    // "Wide" means the adaptation rates; the model generation comes from the
+    // caller and decides the method byte, exactly as in `encode_tuned_block`.
+    p.model = mem.model;
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    if data.len() < 32 {
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    out.push(match p.model {
+        Model::V3 => METHOD_CM_WIDE_V3,
+        Model::V4 => METHOD_CM_WIDE_V4,
+        _ => METHOD_CM_WIDE_V2,
+    });
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+    let body_start = out.len();
+    {
+        let mut m = CmModel::new(&p);
+        let mut rc = RangeEncoder::new(&mut out);
+        for pos in 0..data.len() {
+            m.new_byte(data, pos);
+            let byte = data[pos];
+            for j in (0..8).rev() {
+                let bit = ((byte >> j) & 1) as u32;
+                let p1 = m.predict();
+                rc.encode_bit_prob(P_MAX - p1, bit);
+                m.update(bit);
+            }
+        }
+        rc.finish();
+    }
+    if out.len() - body_start >= data.len() {
+        let mut stored = Vec::with_capacity(data.len() + 1);
+        stored.push(crate::lz::METHOD_STORED);
+        stored.extend_from_slice(data);
+        return stored;
+    }
+    out
+}
+
+/// Adaptive-counter parameters shared by methods 24/25: counts drive the rate, so
+/// `rate` is irrelevant and only the mixer rate, the blend and the model matter.
+fn adaptive_params(model: Model, mem: &CmParams) -> CmParams {
+    let mut p = CmParams::max();
+    p.model = model;
+    p.adaptive = true;
+    p.mixer_lr = 12;
+    p.sse_weights = CmParams::BLEND;
+    p.mem_bits = mem.mem_bits;
+    p
+}
+
+/// Encode with adaptive counters: model V4 (method 24), the text path of
+/// `the CM codec`.
+pub fn encode_tuned_adapt_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    encode_body(
+        data,
+        &adaptive_params(Model::V4, mem),
+        METHOD_CM_TUNED_V4_ADAPT,
+    )
+}
+
+/// Encode with adaptive counters: model V2 (method 25), the binary candidate of
+/// `the CM codec`.
+pub fn encode_wide_adapt_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    encode_body(
+        data,
+        &adaptive_params(Model::V2, mem),
+        METHOD_CM_WIDE_V2_ADAPT,
+    )
+}
+
+/// Encode with the text-tuned rates, model V4 and the blended SSE tail
+/// (method 22): the text path of `the CM codec` before adaptive counters.
+pub fn encode_tuned_blend_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = CmParams::tuned();
+    p.mem_bits = mem.mem_bits;
+    p.model = Model::V4;
+    p.sse_weights = CmParams::BLEND;
+    encode_body(data, &p, METHOD_CM_TUNED_V4_BLEND)
+}
+
+/// Encode with the wide rates, model V2 and the blended SSE tail (method 23): the
+/// binary candidate of `the CM codec`.
+pub fn encode_wide_blend_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = CmParams::wide();
+    p.mem_bits = mem.mem_bits;
+    p.sse_weights = CmParams::BLEND;
+    encode_body(data, &p, METHOD_CM_WIDE_V2_BLEND)
+}
+
+/// Shared body of the fixed-parameter encoders: a stored block for tiny inputs,
+/// otherwise the method byte, the declared memory and the range-coded stream.
+fn encode_body(data: &[u8], p: &CmParams, method: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    if data.len() < 32 {
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    out.push(method);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
+    let body_start = out.len();
+    {
+        let mut m = CmModel::new(p);
+        let mut rc = RangeEncoder::new(&mut out);
+        for pos in 0..data.len() {
+            m.new_byte(data, pos);
+            let byte = data[pos];
+            for j in (0..8).rev() {
+                let bit = ((byte >> j) & 1) as u32;
+                let p1 = m.predict();
+                rc.encode_bit_prob(P_MAX - p1, bit);
+                m.update(bit);
+            }
+        }
+        rc.finish();
+    }
+    if out.len() - body_start >= data.len() {
+        let mut stored = Vec::with_capacity(data.len() + 1);
+        stored.push(crate::lz::METHOD_STORED);
+        stored.extend_from_slice(data);
+        return stored;
+    }
+    out
+}
+
+/// Encode with a pre-filter applied (the filter is undone by the decoder).
+pub fn encode_filtered_block(data: &[u8], p: &CmParams, filter: u8) -> Vec<u8> {
+    if filter == crate::filters::FILTER_NONE {
+        return encode_block(data, p);
+    }
+    let filtered = crate::filters::encode(filter, data);
+    let mut out = Vec::with_capacity(filtered.len() / 3 + 32);
+    out.push(method_for(p, Some(filter)));
+    out.push(filter);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
+    let body_start = out.len();
+    {
+        let mut m = CmModel::new(p);
+        let mut rc = RangeEncoder::new(&mut out);
+        for pos in 0..filtered.len() {
+            m.new_byte(&filtered, pos);
+            let byte = filtered[pos];
+            for j in (0..8).rev() {
+                let bit = ((byte >> j) & 1) as u32;
+                let p1 = m.predict();
+                rc.encode_bit_prob(P_MAX - p1, bit);
+                m.update(bit);
+            }
+        }
+        rc.finish();
+    }
+    if out.len() - body_start >= data.len() {
+        let mut stored = Vec::with_capacity(data.len() + 1);
+        stored.push(crate::lz::METHOD_STORED);
+        stored.extend_from_slice(data);
+        return stored;
+    }
+    out
+}
+
+pub fn decode_block(
+    payload: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: usize,
+    p: &CmParams,
+) -> Result<()> {
+    let start = out.len();
+    let res = decode_inner(payload, out, expected_len, p);
+    if res.is_err() {
+        out.truncate(start);
+    }
+    res
+}
+
+fn decode_inner(
+    payload: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: usize,
+    p: &CmParams,
+) -> Result<()> {
+    let mut hpos = 0usize;
+    let method = *payload.first().ok_or(Error::Truncated)?;
+    hpos += 1;
+    if method == crate::lz::METHOD_STORED {
+        let body = &payload[hpos..];
+        if body.len() != expected_len {
+            return Err(Error::LengthMismatch {
+                expected: expected_len,
+                actual: body.len(),
+            });
+        }
+        out.extend_from_slice(body);
+        return Ok(());
+    }
+    let decoded_model = match method {
+        METHOD_CM | METHOD_CM_FILTERED | METHOD_CM_DICT | METHOD_CM_TUNED => Model::V1,
+        METHOD_CM_V2
+        | METHOD_CM_V2_FILTERED
+        | METHOD_CM_TUNED_V2
+        | METHOD_CM_SLOW_V2
+        | METHOD_CM_WIDE_V2 => Model::V2,
+        METHOD_CM_V3 | METHOD_CM_V3_FILTERED | METHOD_CM_TUNED_V3 | METHOD_CM_WIDE_V3 => Model::V3,
+        METHOD_CM_V4 | METHOD_CM_V4_FILTERED | METHOD_CM_TUNED_V4 | METHOD_CM_WIDE_V4 => Model::V4,
+        METHOD_CM_TUNED_V4_BLEND => Model::V4,
+        METHOD_CM_WIDE_V2_BLEND => Model::V2,
+        METHOD_CM_TUNED_V4_ADAPT => Model::V4,
+        METHOD_CM_WIDE_V2_ADAPT => Model::V2,
+        _ => return Err(Error::Corrupt("unknown cm method byte")),
+    };
+    // Which counters the payload used is implied by the method byte; only the
+    // table size travels in the header.
+    let tuned_method = matches!(
+        method,
+        METHOD_CM_TUNED | METHOD_CM_TUNED_V2 | METHOD_CM_TUNED_V3 | METHOD_CM_TUNED_V4
+    );
+    // The blended methods fix both their rates and their SSE weights.
+    let blend_method = matches!(method, METHOD_CM_TUNED_V4_BLEND | METHOD_CM_WIDE_V2_BLEND);
+    // The adaptive methods fix the counter scheme, the mixer rate and the blend.
+    let adapt_method = matches!(method, METHOD_CM_TUNED_V4_ADAPT | METHOD_CM_WIDE_V2_ADAPT);
+    let slow_method = method == METHOD_CM_SLOW_V2;
+    let wide_method = matches!(
+        method,
+        METHOD_CM_WIDE_V2 | METHOD_CM_WIDE_V3 | METHOD_CM_WIDE_V4
+    );
+    let filtered = matches!(
+        method,
+        METHOD_CM_FILTERED | METHOD_CM_V2_FILTERED | METHOD_CM_V3_FILTERED | METHOD_CM_V4_FILTERED
+    );
+    // The tuned methods (8/11) fix their own adaptation rates: the counters have
+    // to evolve identically on both sides, so those parameters travel in the
+    // method byte rather than in the caller.
+    let tuned = if adapt_method {
+        let mut t = CmParams::max();
+        t.adaptive = true;
+        t.mixer_lr = 12;
+        t.sse_weights = CmParams::BLEND;
+        t.mem_bits = p.mem_bits;
+        Some(t)
+    } else if blend_method {
+        let mut t = if method == METHOD_CM_TUNED_V4_BLEND {
+            CmParams::tuned()
+        } else {
+            CmParams::wide()
+        };
+        t.mem_bits = p.mem_bits;
+        t.sse_weights = CmParams::BLEND;
+        Some(t)
+    } else if tuned_method {
+        let mut t = CmParams::tuned();
+        t.mem_bits = p.mem_bits;
+        Some(t)
+    } else if slow_method {
+        let mut t = CmParams::slow();
+        t.mem_bits = p.mem_bits;
+        Some(t)
+    } else if wide_method {
+        let mut t = CmParams::wide();
+        t.mem_bits = p.mem_bits;
+        Some(t)
+    } else if matches!(
+        method,
+        METHOD_CM_V3 | METHOD_CM_V3_FILTERED | METHOD_CM_V4 | METHOD_CM_V4_FILTERED
+    ) {
+        // Fixed default pair, like the other fixed-rate methods: the method byte
+        // is the whole parameter set.
+        let mut t = CmParams::max();
+        t.mem_bits = p.mem_bits;
+        Some(t)
+    } else {
+        None
+    };
+    let mut params = match tuned {
+        Some(t) => t,
+        None => *p,
+    };
+    params.model = decoded_model;
+    let p = &params;
+    let filter = if filtered {
+        let f = *payload.get(hpos).ok_or(Error::Truncated)?;
+        hpos += 1;
+        if !crate::filters::is_known(f) {
+            return Err(Error::Corrupt("unknown filter id"));
+        }
+        f
+    } else {
+        crate::filters::FILTER_NONE
+    };
+    let declared_mem = crate::varint::read_varint(payload, &mut hpos)?;
+    // The declared decoder memory *is* the counter-table size, so the payload is
+    // self-describing: the decoder derives `mem_bits` from it instead of trusting
+    // whatever the caller passed. Payloads written by our encoder declare exactly
+    // what they used, so this changes no existing archive; a hand-built payload
+    // with a bogus figure is clamped rather than believed (the contract §1 wants
+    // the figure in the stream, and a decoder that ignores it cannot honour it).
+    let mem_bits = mem_bits_from_declared(declared_mem, decoded_model);
+    let mut params = CmParams {
+        adaptive: p.adaptive,
+        sse_weights: p.sse_weights,
+        match_conf: p.match_conf,
+        apm_rate: p.apm_rate,
+        mem_bits,
+        rate: p.rate,
+        mixer_lr: p.mixer_lr,
+        model: p.model,
+    };
+    params.mem_bits = mem_bits;
+    let p = &params;
+    let body = &payload[hpos..];
+    let mut m = CmModel::new(p);
+    let mut rc = RangeDecoder::new(body)?;
+    let mut decoded: Vec<u8> = Vec::with_capacity(expected_len.min(1 << 20));
+    while decoded.len() < expected_len {
+        m.new_byte(&decoded, decoded.len());
+        let mut byte = 0u8;
+        for _ in 0..8 {
+            let p1 = m.predict();
+            let bit = rc.decode_bit_prob(P_MAX - p1);
+            m.update(bit);
+            byte = (byte << 1) | bit as u8;
+        }
+        decoded.push(byte);
+    }
+    if rc.exhausted() {
+        return Err(Error::Truncated);
+    }
+    if filter != crate::filters::FILTER_NONE {
+        crate::filters::decode(filter, &mut decoded);
+    }
+    out.extend_from_slice(&decoded);
+    Ok(())
+}
+
+/// Encode a block after priming the model with `dict` (method 7).
+pub fn encode_dict_block(data: &[u8], p: &CmParams, dict: &[u8], dict_id: u32) -> Vec<u8> {
+    if dict.is_empty() || dict.len() > MAX_DICT {
+        return encode_block(data, p);
+    }
+    let mut combined = Vec::with_capacity(dict.len() + data.len());
+    combined.extend_from_slice(dict);
+    combined.extend_from_slice(data);
+    let base = dict.len();
+
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    out.push(METHOD_CM_DICT);
+    crate::varint::write_varint(&mut out, dict_id as u64);
+    crate::varint::write_varint(&mut out, dict.len() as u64);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
+    let body_start = out.len();
+    {
+        let mut m = CmModel::new(p);
+        m.prime(&combined[..base]);
+        let mut rc = RangeEncoder::new(&mut out);
+        for pos in base..combined.len() {
+            m.new_byte(&combined, pos);
+            let byte = combined[pos];
+            for j in (0..8).rev() {
+                let bit = ((byte >> j) & 1) as u32;
+                let p1 = m.predict();
+                rc.encode_bit_prob(P_MAX - p1, bit);
+                m.update(bit);
+            }
+        }
+        rc.finish();
+    }
+    if out.len() - body_start + 16 >= data.len() {
+        let mut stored = Vec::with_capacity(data.len() + 1);
+        stored.push(crate::lz::METHOD_STORED);
+        stored.extend_from_slice(data);
+        return stored;
+    }
+    out
+}
+
+/// Decode any CM payload, resolving dictionary ids through `lookup`.
+pub fn decode_block_with_dicts<'a>(
+    payload: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: usize,
+    p: &CmParams,
+    lookup: &dyn Fn(u32) -> Option<&'a [u8]>,
+) -> Result<()> {
+    if payload.first() != Some(&METHOD_CM_DICT) {
+        return decode_block(payload, out, expected_len, p);
+    }
+    let mut hpos = 1usize;
+    let raw_id = crate::varint::read_varint(payload, &mut hpos)?;
+    let dict_len = crate::varint::read_varint(payload, &mut hpos)?;
+    let _mem = crate::varint::read_varint(payload, &mut hpos)?;
+    if raw_id > u32::MAX as u64 {
+        return Err(Error::Corrupt("dictionary id out of range"));
+    }
+    let dict =
+        lookup(raw_id as u32).ok_or(Error::Unsupported("dictionary not installed for this id"))?;
+    if dict.len() as u64 != dict_len {
+        return Err(Error::Corrupt(
+            "dictionary length does not match the block header",
+        ));
+    }
+    let body = &payload[hpos..];
+    let mut m = CmModel::new(p);
+    let mut rc = RangeDecoder::new(body)?;
+    let mut decoded: Vec<u8> = Vec::with_capacity(dict.len() + expected_len.min(1 << 20));
+    decoded.extend_from_slice(dict);
+    let base = decoded.len();
+    m.prime(&decoded[..base]);
+    while decoded.len() < base + expected_len {
+        m.new_byte(&decoded, decoded.len());
+        let mut byte = 0u8;
+        for _ in 0..8 {
+            let p1 = m.predict();
+            let bit = rc.decode_bit_prob(P_MAX - p1);
+            m.update(bit);
+            byte = (byte << 1) | bit as u8;
+        }
+        decoded.push(byte);
+    }
+    if rc.exhausted() {
+        return Err(Error::Truncated);
+    }
+    out.extend_from_slice(&decoded[base..]);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_are_sane() {
+        let t = tables();
+        let mut last = 0;
+        for x in -2047..=2047 {
+            let v = t.squash(x);
+            assert!(v >= last, "squash must be monotone at {x}");
+            last = v;
+        }
+        assert!(t.squash(-2047) < 60, "squash(-2047)={}", t.squash(-2047));
+        assert!(t.squash(2047) > P_MAX - 60);
+        assert!(
+            (t.squash(0) as i32 - 2048).abs() <= 60,
+            "squash(0)={}",
+            t.squash(0)
+        );
+        assert!(
+            t.stretch(2048).abs() <= 8,
+            "stretch(0.5)={}",
+            t.stretch(2048)
+        );
+        assert!(t.stretch(3000) > t.stretch(2048));
+    }
+
+    #[test]
+    fn slow_mixer_block_roundtrips_and_announces_itself() {
+        // Method 12 fixes its own learning rate: the decoder must take it from
+        // the method byte, whatever params the caller passes.
+        let mut data = Vec::new();
+        for i in 0..1200u32 {
+            data.extend_from_slice(&(i.wrapping_mul(2_654_435_761)).to_le_bytes());
+            data.extend_from_slice(b"|field|");
+        }
+        let enc = encode_slow_block(&data, &CmParams::max());
+        assert_eq!(
+            enc[0], METHOD_CM_SLOW_V2,
+            "slow mixer must announce its method"
+        );
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, data.len(), &CmParams::max()).expect("decode");
+        assert_eq!(out, data);
+        // A caller that asks for the tuned params still decodes it: the payload
+        // wins over the caller's guess.
+        let mut out2 = Vec::new();
+        decode_block(&enc, &mut out2, data.len(), &CmParams::tuned()).expect("decode tuned");
+        assert_eq!(out2, data);
+    }
+
+    #[test]
+    fn v3_models_roundtrip_and_announce_their_methods() {
+        // Model V3 adds order 5, which changes the mixer input count and the
+        // counter updates: the method byte has to select it, not the caller.
+        let mut data = Vec::new();
+        for i in 0..700 {
+            data.extend_from_slice(
+                format!(
+                    "row {i}: the quick brown fox jumps over the lazy dog, again and again
+"
+                )
+                .as_bytes(),
+            );
+        }
+        let mut v3 = CmParams::max();
+        v3.model = Model::V3;
+        let enc = encode_block(&data, &v3);
+        assert_eq!(enc[0], METHOD_CM_V3, "V3 must announce its own method");
+        for p in [CmParams::max(), CmParams::tuned(), v3] {
+            let mut out = Vec::new();
+            decode_block(&enc, &mut out, data.len(), &p).expect("decode");
+            assert_eq!(out, data, "V3 payload must decode with any caller params");
+        }
+        let enc_tuned = encode_tuned_block(&data, &v3);
+        assert_eq!(enc_tuned[0], METHOD_CM_TUNED_V3);
+        let mut out = Vec::new();
+        decode_block(&enc_tuned, &mut out, data.len(), &CmParams::max()).expect("decode tuned v3");
+        assert_eq!(out, data);
+        let enc_filtered = encode_filtered_block(&data, &v3, crate::filters::FILTER_DELTA2);
+        assert_eq!(enc_filtered[0], METHOD_CM_V3_FILTERED);
+        let mut out = Vec::new();
+        decode_block(&enc_filtered, &mut out, data.len(), &CmParams::max())
+            .expect("decode filtered");
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn v4_models_roundtrip_and_announce_their_methods() {
+        // V4 adds a second match model and therefore a second hash table, which
+        // changes the declared decoder memory: the decoder has to derive the same
+        // counter-table size back from it.
+        let mut data = Vec::new();
+        for i in 0..600 {
+            data.extend_from_slice(
+                format!(
+                    "record {i}: alpha=one beta=two gamma=three delta=four
+"
+                )
+                .as_bytes(),
+            );
+        }
+        let mut v4 = CmParams::max();
+        v4.model = Model::V4;
+        let enc = encode_block(&data, &v4);
+        assert_eq!(enc[0], METHOD_CM_V4);
+        for p in [CmParams::max(), CmParams::tuned(), CmParams::wide(), v4] {
+            let mut out = Vec::new();
+            decode_block(&enc, &mut out, data.len(), &p).expect("decode");
+            assert_eq!(out, data, "V4 payload must decode with any caller params");
+        }
+        let enc_tuned = encode_tuned_block(&data, &v4);
+        assert_eq!(enc_tuned[0], METHOD_CM_TUNED_V4);
+        let mut out = Vec::new();
+        decode_block(&enc_tuned, &mut out, data.len(), &CmParams::max()).expect("decode tuned");
+        assert_eq!(out, data);
+        let enc_wide = encode_wide_block(&data, &v4);
+        assert_eq!(enc_wide[0], METHOD_CM_WIDE_V4);
+        let mut out = Vec::new();
+        decode_block(&enc_wide, &mut out, data.len(), &CmParams::max()).expect("decode wide");
+        assert_eq!(out, data);
+        // The declared figure must account for the second match table.
+        assert!(
+            decoder_mem_bytes(&v4) > decoder_mem_bytes(&CmParams::max()) + (3 << 20) as u64,
+            "V4 must declare the extra match table"
+        );
+    }
+
+    #[test]
+    fn v4_dictionary_blocks_roundtrip_and_help() {
+        // The dictionary path primes the models with arbitrary bytes, so it has to
+        // work with every model generation, not only the one the max lane uses.
+        let dict: Vec<u8> = b"alpha=one beta=two gamma=three delta=four epsilon=five
+"
+        .iter()
+        .cycle()
+        .take(4096)
+        .copied()
+        .collect();
+        let mut data = Vec::new();
+        for i in 0..200 {
+            data.extend_from_slice(
+                format!(
+                    "alpha=one beta=two gamma=three delta=four epsilon={i}
+"
+                )
+                .as_bytes(),
+            );
+        }
+        let mut v4 = CmParams::max();
+        v4.model = Model::V4;
+        let enc = encode_dict_block(&data, &v4, &dict, 7);
+        assert_eq!(enc[0], METHOD_CM_DICT);
+        let mut out = Vec::new();
+        decode_block_with_dicts(&enc, &mut out, data.len(), &v4, &|id| {
+            if id == 7 {
+                Some(dict.as_slice())
+            } else {
+                None
+            }
+        })
+        .expect("decode with dictionary");
+        assert_eq!(out, data);
+        // A missing dictionary is an error, never a wrong decode.
+        let mut out2 = Vec::new();
+        assert!(decode_block_with_dicts(&enc, &mut out2, data.len(), &v4, &|_| None).is_err());
+        // And the dictionary must actually pay on data that echoes it.
+        let plain = encode_block(&data, &v4);
+        assert!(
+            enc.len() < plain.len(),
+            "dictionary block must beat no dictionary"
+        );
+    }
+
+    #[test]
+    fn blended_sse_methods_roundtrip_and_announce_itself() {
+        // The blend the sweep found fixes rates *and* SSE weights, so it must be
+        // implied by the method byte alone.
+        let mut data = Vec::new();
+        for i in 0..800 {
+            data.extend_from_slice(
+                format!(
+                    "para {i}: the mixer averages four sources, three of them SSE.
+"
+                )
+                .as_bytes(),
+            );
+        }
+        let p = CmParams::max();
+        for (enc, method) in [
+            (
+                encode_tuned_blend_block(&data, &p),
+                METHOD_CM_TUNED_V4_BLEND,
+            ),
+            (encode_wide_blend_block(&data, &p), METHOD_CM_WIDE_V2_BLEND),
+        ] {
+            assert_eq!(enc[0], method, "method {method} must announce itself");
+            for caller in [CmParams::max(), CmParams::tuned(), CmParams::wide(), p] {
+                let mut out = Vec::new();
+                decode_block(&enc, &mut out, data.len(), &caller).expect("decode");
+                assert_eq!(
+                    out, data,
+                    "method {method} must decode with any caller params"
+                );
+            }
+        }
+        // The equal average and the blended tail disagree on real data, which is
+        // the whole point: same model, different tail, different size.
+        let mut v4 = CmParams::max();
+        v4.model = Model::V4;
+        let plain = encode_tuned_block(&data, &v4);
+        let blended = encode_tuned_blend_block(&data, &p);
+        assert_ne!(plain.len(), blended.len());
+    }
+
+    #[test]
+    fn adaptive_counter_methods_roundtrip_and_beat_the_fixed_rate() {
+        // Counters carrying a hit count change every prediction, so the method byte
+        // has to imply the scheme; and the scheme has to actually be better, which
+        // is the whole reason it exists.
+        let mut data = Vec::new();
+        for i in 0..1200 {
+            data.extend_from_slice(
+                format!(
+                    "def f{i}(x):
+    return x * {i} + 1  # adaptive counters
+"
+                )
+                .as_bytes(),
+            );
+        }
+        let p = CmParams::max();
+        for (enc, method) in [
+            (
+                encode_tuned_adapt_block(&data, &p),
+                METHOD_CM_TUNED_V4_ADAPT,
+            ),
+            (encode_wide_adapt_block(&data, &p), METHOD_CM_WIDE_V2_ADAPT),
+        ] {
+            assert_eq!(enc[0], method, "method {method} must announce itself");
+            for caller in [CmParams::max(), CmParams::tuned(), CmParams::wide(), p] {
+                let mut out = Vec::new();
+                decode_block(&enc, &mut out, data.len(), &caller).expect("decode");
+                assert_eq!(
+                    out, data,
+                    "method {method} must decode with any caller params"
+                );
+            }
+        }
+        let fixed = encode_tuned_blend_block(&data, &p);
+        let adaptive = encode_tuned_adapt_block(&data, &p);
+        assert!(
+            adaptive.len() < fixed.len(),
+            "adaptive counters must beat the fixed rate: {} vs {}",
+            adaptive.len(),
+            fixed.len()
+        );
+        // The counter word is still two bytes: 12-bit probability, 4-bit count.
+        let mut m = CmModel::new(&adaptive_params(Model::V4, &p));
+        m.new_byte(&data, 64);
+        assert_eq!(m.t.len(), 1usize << p.mem_bits);
+    }
+
+    #[test]
+    fn wide_block_roundtrips_and_announces_itself() {
+        // Method 13 fixes both adaptation constants; the decoder must take them
+        // from the method byte and ignore the caller's params.
+        let mut data = Vec::new();
+        for i in 0..1500u32 {
+            data.extend_from_slice(&i.wrapping_mul(40_503).to_le_bytes());
+            data.extend_from_slice(&[0, 0, 1]);
+        }
+        let enc = encode_wide_block(&data, &CmParams::max());
+        assert_eq!(
+            enc[0], METHOD_CM_WIDE_V2,
+            "wide counters must announce their method"
+        );
+        for p in [CmParams::max(), CmParams::tuned(), CmParams::slow()] {
+            let mut out = Vec::new();
+            decode_block(&enc, &mut out, data.len(), &p).expect("decode");
+            assert_eq!(out, data, "method 13 must decode with any caller params");
+        }
+    }
+
+    #[test]
+    fn tuned_block_roundtrips_and_announces_itself() {
+        // Method 8 must decode with the caller's default params: the rates come
+        // from the method byte, not from the caller.
+        let mut data = Vec::new();
+        for i in 0..900 {
+            data.extend_from_slice(
+                format!(
+                    "<item id=\"{i}\" kind=\"measurement\" unit=\"kelvin\"/>
+"
+                )
+                .as_bytes(),
+            );
+        }
+        // V2 sends METHOD_CM_TUNED_V2; a V1 params set keeps sending 8, so both
+        // model generations stay decodable and neither is ambiguous.
+        let enc = encode_tuned_block(&data, &CmParams::max());
+        assert_eq!(
+            enc[0], METHOD_CM_TUNED_V2,
+            "tuned V2 must announce its method"
+        );
+        let mut v1 = CmParams::tuned();
+        v1.model = Model::V1;
+        let enc_v1 = encode_tuned_block(&data, &v1);
+        assert_eq!(enc_v1[0], METHOD_CM_TUNED, "tuned V1 keeps its own method");
+        let mut out_v1 = Vec::new();
+        decode_block(&enc_v1, &mut out_v1, data.len(), &CmParams::max()).expect("decode v1");
+        assert_eq!(out_v1, data, "V1 payload still decodes");
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, data.len(), &CmParams::max()).expect("decode");
+        assert_eq!(out, data);
+        // Same payload, decoded with a *different* memory setting: only mem_bits
+        // travels in the header, so the rates must still be the tuned ones.
+        let mut other = Vec::new();
+        decode_block(&enc, &mut other, data.len(), &CmParams::small()).expect("decode");
+        assert_eq!(other, data);
+        // Tiny inputs fall back to stored blocks and still decode.
+        let tiny = b"hi".to_vec();
+        let enc = encode_tuned_block(&tiny, &CmParams::max());
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, tiny.len(), &CmParams::max()).expect("decode");
+        assert_eq!(out, tiny);
+        // Hostile headers: a truncated tuned payload must error, not panic.
+        for cut in 1..enc.len().min(8) {
+            let mut out = Vec::new();
+            let _ = decode_block(&enc[..cut], &mut out, tiny.len(), &CmParams::max());
+            assert!(out.len() <= tiny.len());
+        }
+    }
+
+    #[test]
+    fn roundtrip_text() {
+        let data = b"the quick brown fox jumps over the lazy dog. ".repeat(200);
+        let p = CmParams::small();
+        let enc = encode_block(&data, &p);
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, data.len(), &p).unwrap();
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn roundtrip_tiny_and_binary() {
+        let p = CmParams::small();
+        for n in [0usize, 1, 31, 32, 33, 100] {
+            let data: Vec<u8> = (0..n).map(|i| (i * 77 % 251) as u8).collect();
+            let enc = encode_block(&data, &p);
+            let mut out = Vec::new();
+            decode_block(&enc, &mut out, data.len(), &p).unwrap();
+            assert_eq!(out, data);
+        }
+        let mut rnd = Vec::new();
+        let mut x = 7u32;
+        for _ in 0..5000 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            rnd.push((x >> 16) as u8);
+        }
+        let enc = encode_block(&rnd, &p);
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, rnd.len(), &p).unwrap();
+        assert_eq!(out, rnd);
+    }
+
+    #[test]
+    fn deterministic_output() {
+        let data = b"abcabcabcabcabcabcabcabcabcabc".repeat(50);
+        let p = CmParams::small();
+        assert_eq!(encode_block(&data, &p), encode_block(&data, &p));
+    }
+
+    #[test]
+    fn beats_lz_on_natural_like_text() {
+        // Pseudo-natural text: varied word order from a fixed vocabulary. Unlike
+        // one repeated sentence (where a single LZ match is optimal and CM has
+        // nothing to predict), this is the regime CM exists for.
+        let words = [
+            "the", "of", "and", "to", "in", "that", "is", "was", "for", "with", "as", "his", "on",
+            "be", "at", "by", "had", "not", "are", "but", "from", "or", "have", "an", "they",
+            "which", "one", "you", "were", "her", "all", "she", "there", "would", "their", "we",
+            "him", "been", "has", "when", "who", "will", "more", "no", "if", "out", "so", "said",
+            "what", "up", "its", "about", "into", "than", "them",
+        ];
+        let mut text = Vec::new();
+        let mut x: u64 = 0x243F_6A88_85A3_08D3;
+        for i in 0..6000usize {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let w = words[(x as usize) % words.len()];
+            text.extend_from_slice(w.as_bytes());
+            text.push(if i % 11 == 10 { 10u8 } else { b' ' });
+        }
+        let p = CmParams::small();
+        let cm = encode_block(&text, &p).len();
+        let lz = crate::lz::encode_block(&text, &crate::lz::LzParams::balanced()).len();
+        assert!(cm < lz, "cm {cm} should beat lz {lz} on natural-like text");
+    }
+
+    #[test]
+    fn hostile_input_does_not_panic() {
+        let data = b"lorem ipsum dolor sit amet ".repeat(40);
+        let p = CmParams {
+            adaptive: false,
+            sse_weights: [1, 1, 1, 1],
+            match_conf: 56,
+            apm_rate: 6,
+            mem_bits: 14,
+            rate: 4,
+            mixer_lr: 14,
+            model: Model::V2,
+        };
+        let enc = encode_block(&data, &p);
+        for cut in [0usize, 1, 2, enc.len() / 2, enc.len() - 1] {
+            let mut out = Vec::new();
+            let res = decode_block(&enc[..cut], &mut out, data.len(), &p);
+            assert!(res.is_err() || out.len() == data.len());
+        }
+        for seed in 0..8u32 {
+            let mut c = enc.clone();
+            let idx = (seed as usize * 13) % c.len();
+            c[idx] ^= 0x33;
+            let mut out = Vec::new();
+            let _ = decode_block(&c, &mut out, data.len(), &p);
+            assert!(out.len() <= data.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod dict_tests {
+    use super::*;
+
+    fn corpus() -> Vec<u8> {
+        let mut v = Vec::new();
+        for i in 0..1200 {
+            v.extend_from_slice(
+                format!("<item id=\"{i}\" kind=\"measurement\" unit=\"kelvin\"/>\n").as_bytes(),
+            );
+        }
+        v
+    }
+
+    #[test]
+    fn primed_block_roundtrips_and_beats_unprimed() {
+        let dict = corpus();
+        let block = &dict[5000..5000 + 2048];
+        let p = CmParams::max();
+        let with = encode_dict_block(block, &p, &dict, 2);
+        let without = encode_block(block, &p);
+        assert_eq!(with[0], METHOD_CM_DICT);
+        assert!(
+            with.len() < without.len(),
+            "primed payload {} should beat unprimed {}",
+            with.len(),
+            without.len()
+        );
+        let mut out = Vec::new();
+        decode_block_with_dicts(&with, &mut out, block.len(), &p, &|id| {
+            if id == 2 {
+                Some(&dict[..])
+            } else {
+                None
+            }
+        })
+        .expect("decode");
+        assert_eq!(out, block);
+    }
+
+    #[test]
+    fn primed_decode_is_deterministic_and_rejects_a_missing_dictionary() {
+        let dict = corpus();
+        let block = &dict[100..100 + 1024];
+        let p = CmParams::max();
+        let enc = encode_dict_block(block, &p, &dict, 7);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        decode_block_with_dicts(&enc, &mut a, block.len(), &p, &|_| Some(&dict[..])).unwrap();
+        decode_block_with_dicts(&enc, &mut b, block.len(), &p, &|_| Some(&dict[..])).unwrap();
+        assert_eq!(a, b, "primed decode must be bit-identical across runs");
+        let mut c = Vec::new();
+        assert!(decode_block_with_dicts(&enc, &mut c, block.len(), &p, &|_| None).is_err());
+    }
+}

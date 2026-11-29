@@ -1,0 +1,33 @@
+//! CAT — one archive format merged from the earlier format, CAT and the original engine.
+//!
+//! The codec engines under `lz`, `cm`, `fast`, `filters`, `rc`, `varint` and
+//! `stats` are adapted from the original engine (`the earlier experiments/codec`, MIT OR Apache-2.0, commit
+//! `2940d9f`). They are the measured ratio and speed engines; the container in
+//! [`archive`] is new, and the per-block chooser in [`codec`] is new. See
+//! `NOTICE.md` for provenance and `the design notes` for why each engine is here.
+//!
+//! Library rules: `std` only, no `unsafe`, decode is total over hostile input.
+
+#![forbid(unsafe_code)]
+
+pub mod archive;
+pub mod codec;
+pub mod error;
+pub mod varint;
+
+// Engines adapted from the original engine. Kept at the crate root so their internal
+// `crate::rc` / `crate::filters` paths stay intact.
+pub mod cm;
+pub mod fast;
+pub mod filters;
+pub mod lz;
+pub mod rc;
+pub mod records;
+pub mod stats;
+
+pub mod crc32;
+pub mod xxh64;
+
+pub use archive::{create, Archive, Entry, EntryKind, Options, Summary};
+pub use codec::Profile;
+pub use error::{Error, Result};

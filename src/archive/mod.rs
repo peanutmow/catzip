@@ -1,0 +1,26 @@
+//! The CAT container: metadata, blocks, index, footer.
+//!
+//! Public surface:
+//! - [`Writer`]/[`create`] to build an archive,
+//! - [`Archive`] to list, test, extract one member or everything.
+//!
+//! The format itself is specified in `the format specification`.
+
+pub mod entry;
+pub mod format;
+pub mod index;
+pub mod pathsafe;
+pub mod reader;
+pub mod writer;
+
+pub use entry::{Entry, EntryKind};
+pub use index::{BlockDesc, Index};
+pub use reader::{Archive, ExtractReport};
+pub use writer::{create, Options, Summary};
+
+/// Library-level convenience: compress `inputs` into `archive`.
+pub fn compress(archive: &std::path::Path, inputs: &[std::path::PathBuf], opts: &Options) -> crate::Result<Summary> {
+    writer::create(archive, inputs, opts)
+}
+
+pub use crate::codec::Profile;
