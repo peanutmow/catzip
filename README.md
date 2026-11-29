@@ -6,7 +6,8 @@ the earlier format (records, dedupe, update economics), CAT (container economics
 random access) and the original engine (ratio through LZ + context mixing). The analysis that
 justifies every choice is in the notes, the design in
 the notes, the byte layout in the notes, and the measured
-outcome — including where CAT loses — in the notes.
+outcome — including where CAT loses — in the notes, and
+the dedicated mainstream comparison in the notes.
 
 ```text
 cat compress backup.cat ~/projects -T 8          # balanced (default)
@@ -51,9 +52,10 @@ a panic, a hang, or wrong bytes that pass the digest.
 
 This is a research-grade format, not a product. The format is frozen at 1.0 for
 this work; there is no encryption, no in-place update and no content-defined cut.
-The codec engines are adapted from the original engine (see the notes). The default
-profile is a speed-oriented point; `--profile max` is where the ratio wins live and
-it is slow by design (context mixing). Do not put data you cannot lose into it.
+The codec engines are adapted from the original engine (see the notes). The fast
+profile is the competitive lane; `--profile max` is the ratio lane, but the
+mainstream round shows zpaq -m5 and bzip3 are smaller and, for large text, faster.
+Do not put data you cannot lose into it.
 
 ## Repository layout
 
