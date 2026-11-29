@@ -1,0 +1,17 @@
+# Input format repositories (read-only references for the merge)
+/the earlier format/
+/the earlier experiments/
+/inputs/
+
+# build output
+/target/
+**/target/
+/an earlier benchmark
+/an earlier benchmark
+
+# local scratch
+/.tmp/
+*.tmp
+# unrelated projects present in this folder
+/cold dawn/
+/cat/
