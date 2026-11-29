@@ -418,7 +418,10 @@ impl Archive {
         // archive order.
         let wanted: Vec<usize> = per_block.keys().copied().collect();
         let window = threads.max(1) * 2;
-        let mut handles: HashMap<usize, Option<File>> = HashMap::new();
+        // Open file handles with their current write position. Files are written in
+        // archive order, so within a file the position advances and `seek` is not
+        // needed; the cache is bounded so a 100k-file tree cannot exhaust handles.
+        let mut cached: HashMap<usize, (File, u64)> = HashMap::new();
         let mut idx = 0usize;
         while idx < wanted.len() {
             let chunk: Vec<usize> = wanted[idx..(idx + window).min(wanted.len())].to_vec();
@@ -439,35 +442,40 @@ impl Archive {
                         let h = hashers.get_mut(&s.entry).unwrap();
                         h.update(&block[a..z]);
                         if !verify_only {
-                            if handles.len() > 256 {
-                                handles.clear();
-                            }
-                            let e = &self.entries[s.entry];
-                            let fh = match handles.entry(s.entry) {
-                                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                                std::collections::hash_map::Entry::Vacant(v) => {
-                                    let dest = pathsafe::destination(outdir, &e.path)?;
-                                    let f = OpenOptions::new()
-                                        .write(true)
-                                        .open(&dest)
-                                        .map_err(|err| {
-                                            Error::Io(format!("open {}: {err}", dest.display()))
-                                        })?;
-                                    v.insert(Some(f))
+                            if let Some((f, pos)) = cached.get_mut(&s.entry) {
+                                if *pos != s.file_off {
+                                    f.seek(SeekFrom::Start(s.file_off))
+                                        .map_err(|err| Error::Io(format!("seek: {err}")))?;
                                 }
-                            };
-                            let f = fh.as_mut().unwrap();
-                            f.seek(SeekFrom::Start(s.file_off))
-                                .map_err(|err| Error::Io(format!("seek: {err}")))?;
-                            f.write_all(&block[a..z])
-                                .map_err(|err| Error::Io(format!("write: {err}")))?;
+                                f.write_all(&block[a..z])
+                                    .map_err(|err| Error::Io(format!("write: {err}")))?;
+                                *pos = s.file_off + s.len;
+                            } else {
+                                let e = &self.entries[s.entry];
+                                let dest = pathsafe::destination(outdir, &e.path)?;
+                                let mut f = OpenOptions::new()
+                                    .write(true)
+                                    .open(&dest)
+                                    .map_err(|err| {
+                                        Error::Io(format!("open {}: {err}", dest.display()))
+                                    })?;
+                                if s.file_off != 0 {
+                                    f.seek(SeekFrom::Start(s.file_off))
+                                        .map_err(|err| Error::Io(format!("seek: {err}")))?;
+                                }
+                                f.write_all(&block[a..z])
+                                    .map_err(|err| Error::Io(format!("write: {err}")))?;
+                                if cached.len() < 512 {
+                                    cached.insert(s.entry, (f, s.file_off + s.len));
+                                }
+                            }
                         }
                     }
                 }
             }
             idx += window;
         }
-        drop(handles);
+        drop(cached);
 
         // Verify every file's content digest.
         for &i in &files {

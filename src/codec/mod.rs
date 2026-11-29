@@ -57,7 +57,7 @@ impl Profile {
             // as dedupe-hostile, so the three profiles bracket that range.
             Profile::Fast => 1 << 20,
             Profile::Balanced => 4 << 20,
-            Profile::Max => 8 << 20,
+            Profile::Max => 16 << 20,
         }
     }
 }
@@ -250,10 +250,13 @@ pub fn encode(data: &[u8], profile: Profile) -> Encoded {
         return Encoded::stored(data, Reason::StoredIncompressible);
     }
 
-    let filter = choose_filter(data);
-    let filtered = match apply_filter(filter, data) {
-        Some(v) => v,
-        None => data.to_vec(),
+    // The header may only name a filter that the payload actually carries. A
+    // rejected filter (gain gate or self-verify) must fall back to `none`, or
+    // extraction would invert a transform that was never applied.
+    let requested = choose_filter(data);
+    let (filter, filtered) = match apply_filter(requested, data) {
+        Some(v) => (requested, v),
+        None => (FILTER_NONE, data.to_vec()),
     };
 
     let fast_payload = fast::encode_block(&filtered, &fast::FastParams::fast());
@@ -293,7 +296,7 @@ pub fn encode(data: &[u8], profile: Profile) -> Encoded {
             }
         }
         Profile::Max => {
-            let lz_payload = lz::encode_block(&filtered, &lz::LzParams::max());
+            let lz_payload = lz::encode_block(&filtered, &lz_max());
             let mut best = if lz_payload.len() < fast_payload.len() {
                 Encoded {
                     codec: CODEC_LZ,
@@ -309,11 +312,29 @@ pub fn encode(data: &[u8], profile: Profile) -> Encoded {
                     reason: Reason::FastWon,
                 }
             };
-            // CM is the ratio lane. It is only tried where it measured a win and
-            // where its cost is bounded: text/record/code blocks, at most 8 MiB,
-            // never in front of a transform.
-            if data.len() <= 8 << 20 && filter == FILTER_NONE && cm_candidate(data) {
-                let cm_payload = cm::encode_block(data, &cm::CmParams::max());
+            // CM is the ratio lane. It is tried where it measured a win: text and
+            // record blocks, and any block small enough that the trial costs
+            // little. The second case is what catches a mixed block such as
+            // Canterbury (2.8 MiB of text plus two binary files): the printable
+            // gate rejects it, yet CM measured 6.137:1 against LZ's 5.619:1, at
+            // 0.5 MB/s instead of 1.4 MB/s. Larger mixed blocks (Silesia's 16 MiB
+            // blocks) are left to LZ, where the trial would cost minutes for no
+            // measured gain.
+            if data.len() <= 16 << 20
+                && filter == FILTER_NONE
+                && (cm_candidate(data) || data.len() <= 4 << 20)
+            {
+                // Text blocks take the original engine's text path: model V4 (six byte orders,
+                // a second 12-byte match model) with adaptive counters and the
+                // text-tuned rates, which is what `the CM codec` runs on text. Mixed
+                // small blocks keep the wide V2 model, which measured better on
+                // Canterbury than V4's tuning. Both payloads announce their own
+                // method byte, so the decoder needs no extra header.
+                let cm_payload = if cm_candidate(data) {
+                    cm::encode_tuned_adapt_block(data, &cm::CmParams::max())
+                } else {
+                    cm::encode_block(data, &cm::CmParams::wide())
+                };
                 if cm_payload.len() < best.payload.len() {
                     best = Encoded {
                         codec: CODEC_CM,
@@ -352,7 +373,7 @@ pub fn cm_candidate(data: &[u8]) -> bool {
     }
     let printable_pct = printable * 100 / s.len().max(1);
     let nul_pct = nul * 100 / s.len().max(1);
-    printable_pct >= 88 && nul_pct == 0 && !filters::sniff_executable(data)
+    printable_pct >= 88 && nul_pct <= 2 && !filters::sniff_executable(data)
 }
 
 /// Decode one payload into `out`, which must end up exactly `expected_len` bytes
@@ -373,7 +394,7 @@ pub fn decode(codec: u8, filter: u8, payload: &[u8], out: &mut Vec<u8>, expected
         }
         CODEC_FAST => fast::decode_block(payload, out, expected_len),
         CODEC_LZ => lz::decode_block(payload, out, expected_len),
-        CODEC_CM => cm::decode_block(payload, out, expected_len, &cm::CmParams::max()),
+        CODEC_CM => cm::decode_block(payload, out, expected_len, &cm::CmParams::wide()),
         other => Err(Error::Unsupported(match other {
             _ => "unknown block codec",
         })),
@@ -424,6 +445,31 @@ pub fn lz_balanced() -> lz::LzParams {
     p.lit_mix = false;
     p.lit_mix_inputs = 2;
     p.dp_slots = 1;
+    p
+}
+
+/// The max LZ operating point: the strong parse, but not the original engine's 1024-deep walk.
+///
+/// the original engine's `max()` measured 109 s on an 8 MiB text block against 15 s for this
+/// configuration at 1.8 % larger, and the max profile also runs the CM lane on
+/// text/records, where CM is what actually wins. Spending three quarters of the
+/// profile's time on a parse whose output CM beats is not a trade; this is.
+pub fn lz_max() -> lz::LzParams {
+    let mut p = lz::LzParams::max();
+    p.dict_size = 256 << 20;
+    p.depth = 64;
+    p.long_depth = Some(128);
+    p.nice_len = 273;
+    p.skip_len = 16;
+    p.optimal = true;
+    p.price_refresh = 1 << 13;
+    p.parse_alts = [None, None];
+    p.use_bt = false;
+    p.fast_lengths = false;
+    p.lit_ctx_bits = 6;
+    p.lit_mix = true;
+    p.lit_mix_inputs = 3;
+    p.dp_slots = 3;
     p
 }
 
@@ -480,8 +526,34 @@ mod tests {
     }
 
     #[test]
-    fn cm_candidate_is_conservative() {
-        let text: Vec<u8> = b"SELECT alpha, beta FROM t WHERE gamma = 12;\n".repeat(300);
+    fn rejected_filter_is_never_recorded() {
+        // Executable-looking noise: the chooser picks BCJ (dense 0xE8 calls) but
+        // the gain gate rejects it, because the transform cannot shrink noise.
+        // Before this was fixed the header still said `bcj`, so extraction applied
+        // the inverse to raw bytes — silent corruption with a matching checksum.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut data = Vec::with_capacity(64 << 10);
+        while data.len() < 64 << 10 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            data.push(0xE8);
+            data.extend_from_slice(&x.to_le_bytes());
+        }
+        data.truncate(64 << 10);
+        assert_eq!(choose_filter(&data), FILTER_BCJ);
+        assert!(apply_filter(FILTER_BCJ, &data).is_none());
+        for profile in [Profile::Fast, Profile::Balanced, Profile::Max] {
+            let enc = encode(&data, profile);
+            assert_ne!(enc.filter, FILTER_BCJ, "profile {:?}", profile);
+            let mut out = Vec::new();
+            decode(enc.codec, enc.filter, &enc.payload, &mut out, data.len()).unwrap();
+            assert_eq!(out, data, "profile {:?} codec {}", profile, enc.codec);
+        }
+    }
+
+    #[test]
+    fn cm_candidate_is_conservative() {        let text: Vec<u8> = b"SELECT alpha, beta FROM t WHERE gamma = 12;\n".repeat(300);
         assert!(cm_candidate(&text));
         let mut bin = vec![0u8; 6000];
         bin[..2].copy_from_slice(b"MZ");

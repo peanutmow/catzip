@@ -41,7 +41,7 @@ impl Default for Options {
                 .map(|n| n.get())
                 .unwrap_or(1)
                 .min(16),
-            memory: 1 << 30,
+            memory: 4 << 30,
             dedupe: true,
             level: None,
         }
@@ -178,13 +178,16 @@ fn hash_file(path: &Path) -> Result<u64> {
     Ok(h.digest())
 }
 
-fn encode_window(blocks: &[Vec<u8>], profile: Profile, threads: usize) -> Vec<codec::Encoded> {
+fn encode_window(blocks: &[(u32, Vec<u8>)], profile: Profile, threads: usize) -> Vec<codec::Encoded> {
     let n = blocks.len();
     if n == 0 {
         return Vec::new();
     }
     if threads <= 1 || n == 1 {
-        return blocks.iter().map(|b| codec::encode(b, profile)).collect();
+        return blocks
+            .iter()
+            .map(|(_, b)| codec::encode(b, profile))
+            .collect();
     }
     let next = AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<codec::Encoded>>> = Mutex::new((0..n).map(|_| None).collect());
@@ -195,7 +198,7 @@ fn encode_window(blocks: &[Vec<u8>], profile: Profile, threads: usize) -> Vec<co
                 if i >= n {
                     break;
                 }
-                let enc = codec::encode(&blocks[i], profile);
+                let enc = codec::encode(&blocks[i].1, profile);
                 slots.lock().unwrap()[i] = Some(enc);
             });
         }
@@ -237,8 +240,7 @@ impl<'a> DataWriter<'a> {
             return Ok(());
         }
         let items = std::mem::take(pending);
-        let raws: Vec<Vec<u8>> = items.iter().map(|(_, b)| b.clone()).collect();
-        let encoded = encode_window(&raws, opts.profile, threads);
+        let encoded = encode_window(&items, opts.profile, threads);
         for ((raw_len, _raw), enc) in items.into_iter().zip(encoded.into_iter()) {
             let stored_len = enc.payload.len() as u32;
             let index = self.blocks.len() as u32;
@@ -396,12 +398,16 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
 
     // ---- data -------------------------------------------------------------
     let threads = opts.threads.max(1);
+    // Bytes of encoder state per input byte, measured by the engines: the LZ
+    // finder's tables dominate (the original engine: 34 B/input byte at level >= 8), and CM adds
+    // its counter table (~40 MiB) per block in flight.
     let footprint = match opts.profile {
         Profile::Fast => 4,
         Profile::Balanced => 36,
-        Profile::Max => 48,
+        Profile::Max => 36,
     };
-    let by_memory = (opts.memory as usize / (block_size * footprint).max(1)).max(1);
+    let fixed_per_block: usize = if opts.profile == Profile::Max { 48 << 20 } else { 0 };
+    let by_memory = (opts.memory as usize / (block_size * footprint + fixed_per_block).max(1)).max(1);
     let window = threads.saturating_mul(2).min(by_memory).max(1);
 
     let mut dw = DataWriter {

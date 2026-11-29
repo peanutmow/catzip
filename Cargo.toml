@@ -9,6 +9,11 @@ repository = "https://example.invalid/cat"
 
 [dependencies]
 
+[features]
+# Diagnostics defined by the vendored the original engine sources; off in every shipped build.
+probe-stats = []
+stats = []
+
 [profile.release]
 opt-level = 3
 lto = "fat"

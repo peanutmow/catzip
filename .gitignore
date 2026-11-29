@@ -15,3 +15,11 @@
 # unrelated projects present in this folder
 /cold dawn/
 /cat/
+
+# reference binaries built from the three input formats (see an earlier benchmark)
+/an earlier benchmark
+__pycache__/
+/an earlier benchmark
+
+# input reports and spreadsheets from the source formats
+/Archive-Format-Benchmark-*
