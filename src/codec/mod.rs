@@ -360,8 +360,45 @@ pub fn encode_with_history(
                 }
                 _ => None,
             };
+            // Trial order. The DP parse is the most expensive step here, and on text
+            // CM beats it anyway, so a candidate block starts with a cheap greedy LZ
+            // pass: if CM comes in 10 % under it, the DP parse is skipped, because
+            // the price-weighted parse cannot recover 10 %. Measured: tree, enwik8,
+            // Silesia, CSV, JSON and logs keep the same ratio while packing 1.5-2x
+            // faster (the measurement log §11). A block with a history prefix - a
+            // snapshot duplicate - is cheap to parse and keeps the DP path.
+            let cm_possible =
+                data.len() <= 64 << 20 && (cm_candidate(data) || data.len() <= 4 << 20);
+            // The greedy pre-pass only pays where CM can win by a wide margin, and
+            // that is text: on mixed or binary blocks it would be one more pass over
+            // 32 MiB for nothing (media and the executables measured slower).
+            let text_candidate = cm_candidate(data);
+            let mut cm_payload: Option<Vec<u8>> = None;
             let (lz_payload, lz_history) = match use_history {
                 Some((id, hist)) => (lz::encode_dict_block(&filtered, &lz_max(), hist, id), true),
+                None if text_candidate && cm_possible => {
+                    let greedy = lz::encode_block(&filtered, &lz::LzParams::greedy());
+                    if greedy.len().saturating_mul(20) > data.len() {
+                        let mut cmp = cm::CmParams::max();
+                        cmp.mem_bits = 26;
+                        let cm_try = if cm_candidate(data) {
+                            cm::encode_tuned_adapt_block(&filtered, &cmp)
+                        } else {
+                            let mut wide = cm::CmParams::wide();
+                            wide.mem_bits = 26;
+                            cm::encode_block(&filtered, &wide)
+                        };
+                        let decided = cm_try.len() < greedy.len();
+                        cm_payload = Some(cm_try);
+                        if decided {
+                            (greedy, false)
+                        } else {
+                            (lz::encode_block(&filtered, &lz_max()), false)
+                        }
+                    } else {
+                        (lz::encode_block(&filtered, &lz_max()), false)
+                    }
+                }
                 None => (lz::encode_block(&filtered, &lz_max()), false),
             };
             let mut best = if lz_payload.len() < fast_payload.len() {
@@ -397,28 +434,27 @@ pub fn encode_with_history(
             // there: versioned packed 6 of its 7 blocks through a CM trial that
             // lost by two orders of magnitude.
             let lz_is_decisive = best.payload.len().saturating_mul(20) < data.len();
-            if data.len() <= 64 << 20
-                && !lz_is_decisive
-                && (cm_candidate(data) || data.len() <= 4 << 20)
-            {
+            if cm_payload.is_none() && cm_possible && !lz_is_decisive {
                 // Text blocks take the original engine's text path: model V4, adaptive counters,
                 // text-tuned rates, and a 2^26 counter table. The table raises
                 // enwik8 4.315 -> 4.469 and Silesia 4.193 -> 4.471; 2^27 adds only
                 // 0.04 % for twice the memory, so 2^26 is the point.
                 let mut cmp = cm::CmParams::max();
                 cmp.mem_bits = 26;
-                let cm_payload = if cm_candidate(data) {
+                cm_payload = Some(if cm_candidate(data) {
                     cm::encode_tuned_adapt_block(&filtered, &cmp)
                 } else {
                     let mut wide = cm::CmParams::wide();
                     wide.mem_bits = 26;
                     cm::encode_block(&filtered, &wide)
-                };
-                if cm_payload.len() < best.payload.len() {
+                });
+            }
+            if let Some(cm_try) = cm_payload {
+                if cm_try.len() < best.payload.len() {
                     best = Encoded {
                         codec: CODEC_CM,
                         filter,
-                        payload: cm_payload,
+                        payload: cm_try,
                         reason: Reason::CmWon,
                         history: false,
                     };
