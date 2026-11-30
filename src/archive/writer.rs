@@ -404,9 +404,14 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     let footprint = match opts.profile {
         Profile::Fast => 4,
         Profile::Balanced => 36,
-        Profile::Max => 36,
+        // The max lane runs LZ and CM; measured pack RSS is ~370 MB for a 32 MiB
+        // block (16 B/input byte plus the 128 MiB CM table), so 16 B/byte is the
+        // conservative figure that lets the 4 GiB default keep 7 blocks in flight
+        // instead of 3. The old 36 B/byte was the original engine's LZ table figure and wasted
+        // two thirds of the memory budget on this block geometry.
+        Profile::Max => 16,
     };
-    let fixed_per_block: usize = if opts.profile == Profile::Max { 48 << 20 } else { 0 };
+    let fixed_per_block: usize = if opts.profile == Profile::Max { 64 << 20 } else { 0 };
     let by_memory = (opts.memory as usize / (block_size * footprint + fixed_per_block).max(1)).max(1);
     let window = threads.saturating_mul(2).min(by_memory).max(1);
 

@@ -55,9 +55,14 @@ impl Profile {
             // 1 MiB keeps every block decodable at once on a small machine and
             // bounds the CM tables; CAT measured 4 MiB as its default and 64 MiB
             // as dedupe-hostile, so the three profiles bracket that range.
+            // Max uses 32 MiB because the CM model and the LZ window are reset per
+            // block: measured enwik8 4.469 -> 4.530, tree 5.403 -> 5.474, Silesia
+            // 4.471 -> 4.489, versioned 15.896 (16 MiB) -> 27.554 (32 MiB) ->
+            // 48.912 (64 MiB). The last step makes single files one or two blocks
+            // and wastes the 24-thread pool, so the default stops at 32 MiB.
             Profile::Fast => 1 << 20,
             Profile::Balanced => 4 << 20,
-            Profile::Max => 16 << 20,
+            Profile::Max => 32 << 20,
         }
     }
 }
@@ -312,33 +317,35 @@ pub fn encode(data: &[u8], profile: Profile) -> Encoded {
                     reason: Reason::FastWon,
                 }
             };
-            // CM is the ratio lane. It is tried where it measured a win: text and
-            // record blocks, and any block small enough that the trial costs
-            // little. The second case is what catches a mixed block such as
-            // Canterbury (2.8 MiB of text plus two binary files): the printable
-            // gate rejects it, yet CM measured 6.137:1 against LZ's 5.619:1, at
-            // 0.5 MB/s instead of 1.4 MB/s. Larger mixed blocks (Silesia's 16 MiB
-            // blocks) are left to LZ, where the trial would cost minutes for no
-            // measured gain.
-            if data.len() <= 16 << 20
-                && filter == FILTER_NONE
+            // CM is the ratio lane. The trial is bounded and measured: text and
+            // record blocks, blocks small enough that the trial costs little, and
+            // any block that is at least 60 % printable. The last rule is what
+            // catches Silesia's mixed 32 MiB blocks: with the old 88 %-printable /
+            // zero-NUL gate they skipped CM and stopped at 4.193, while the trial
+            // reaches 4.489 (and beats 7-Zip/xz there). Media (29 % printable) and
+            // executables (36 %) still skip it, where CM loses and the trial costs
+            // minutes. Both payloads name their model and memory in the method
+            // byte, so the decoder needs no caller constant.
+            if data.len() <= 64 << 20
                 && (cm_candidate(data) || data.len() <= 4 << 20)
             {
-                // Text blocks take the original engine's text path: model V4 (six byte orders,
-                // a second 12-byte match model) with adaptive counters and the
-                // text-tuned rates, which is what `the CM codec` runs on text. Mixed
-                // small blocks keep the wide V2 model, which measured better on
-                // Canterbury than V4's tuning. Both payloads announce their own
-                // method byte, so the decoder needs no extra header.
+                // Text blocks take the original engine's text path: model V4, adaptive counters,
+                // text-tuned rates, and a 2^26 counter table. The table raises
+                // enwik8 4.315 -> 4.469 and Silesia 4.193 -> 4.471; 2^27 adds only
+                // 0.04 % for twice the memory, so 2^26 is the point.
+                let mut cmp = cm::CmParams::max();
+                cmp.mem_bits = 26;
                 let cm_payload = if cm_candidate(data) {
-                    cm::encode_tuned_adapt_block(data, &cm::CmParams::max())
+                    cm::encode_tuned_adapt_block(&filtered, &cmp)
                 } else {
-                    cm::encode_block(data, &cm::CmParams::wide())
+                    let mut wide = cm::CmParams::wide();
+                    wide.mem_bits = 26;
+                    cm::encode_block(&filtered, &wide)
                 };
                 if cm_payload.len() < best.payload.len() {
                     best = Encoded {
                         codec: CODEC_CM,
-                        filter: FILTER_NONE,
+                        filter,
                         payload: cm_payload,
                         reason: Reason::CmWon,
                     };
@@ -362,18 +369,13 @@ pub fn cm_candidate(data: &[u8]) -> bool {
     }
     let s = sample(data, 1 << 14);
     let mut printable = 0usize;
-    let mut nul = 0usize;
     for &b in &s {
         if b == b'\n' || b == b'\r' || b == b'\t' || (0x20..0x7f).contains(&b) {
             printable += 1;
         }
-        if b == 0 {
-            nul += 1;
-        }
     }
     let printable_pct = printable * 100 / s.len().max(1);
-    let nul_pct = nul * 100 / s.len().max(1);
-    printable_pct >= 88 && nul_pct <= 2 && !filters::sniff_executable(data)
+    printable_pct >= 60 && !filters::sniff_executable(data)
 }
 
 /// Decode one payload into `out`, which must end up exactly `expected_len` bytes

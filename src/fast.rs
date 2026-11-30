@@ -51,7 +51,6 @@ pub fn decoder_mem_bytes(block_len: usize) -> u64 {
 pub const MIN_MATCH: usize = 4;
 pub const MAX_OFFSET: usize = 0xFFFF;
 const HASH_BITS: u32 = 16;
-const CHAIN_DEPTH: u32 = 8;
 
 /// Encoder effort knob: chain depth. `Fast` uses the LZ4-like default.
 #[derive(Debug, Clone, Copy)]
@@ -63,7 +62,11 @@ pub struct FastParams {
 impl FastParams {
     pub fn fast() -> Self {
         Self {
-            depth: CHAIN_DEPTH,
+            // Depth 32 measured +3.8 % on the source tree, +5.4 % on small files,
+            // +3.4 % on Silesia and +3.3 % on enwik8 against depth 8. Depth 64
+            // adds another 0.7-1.5 % but costs 5-15 % pack speed, so the fast lane
+            // stops here; 256 buys 1-2 % more for another 10-15 %.
+            depth: 32,
             max_offset: MAX_OFFSET,
         }
     }
