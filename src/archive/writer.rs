@@ -216,6 +216,11 @@ pub struct DupProbe {
     /// file from at least 4 MiB back.
     file_samples: u64,
     file_cross: u64,
+    /// Printable bytes in the current file. This is how the block plan learns
+    /// whether a corpus mixes text-like and binary files, which is what makes
+    /// per-file blocks pay (canterbury +9.4 %) or lose (smallfiles -37 %).
+    file_bytes: u64,
+    file_printable: u64,
 }
 
 impl Default for DupProbe {
@@ -236,6 +241,8 @@ impl DupProbe {
             cross_hits: 0,
             file_samples: 0,
             file_cross: 0,
+            file_bytes: 0,
+            file_printable: 0,
         }
     }
 
@@ -243,6 +250,11 @@ impl DupProbe {
         const STEP: u64 = 1024;
         const K: usize = 24;
         const FAR: u64 = 4 << 20;
+        self.file_bytes += bytes.len() as u64;
+        self.file_printable += bytes
+            .iter()
+            .filter(|&&b| (0x20..0x7f).contains(&b) || b == 10 || b == 9 || b == 13)
+            .count() as u64;
         while self.next_sample < self.pos + bytes.len() as u64 {
             let at = (self.next_sample - self.pos) as usize;
             if at + K > bytes.len() {
@@ -285,6 +297,17 @@ impl DupProbe {
         self.file += 1;
         self.file_samples = 0;
         self.file_cross = 0;
+        self.file_bytes = 0;
+        self.file_printable = 0;
+    }
+
+    /// Per mille of the current file's bytes that are printable ASCII.
+    pub fn file_printable_pm(&self) -> u32 {
+        if self.file_bytes == 0 {
+            0
+        } else {
+            (self.file_printable * 1000 / self.file_bytes) as u32
+        }
     }
 
     /// Per mille of this file's samples that copy an earlier file from at least
@@ -546,6 +569,8 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
         let mut probe = DupProbe::new();
         let mut budget: u64 = 32 << 20;
         let mut most_copied_pm = 0u32;
+        let mut seen_text = false;
+        let mut seen_binary = false;
         for (i, s) in scanned.iter().enumerate() {
             if s.kind != EntryKind::File {
                 continue;
@@ -563,12 +588,22 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
                 if s.size >= 4 << 20 {
                     most_copied_pm = most_copied_pm.max(probe.file_coverage_pm());
                 }
+                // Files big enough to say something about their own content.
+                if s.size >= 64 << 10 {
+                    let pm = probe.file_printable_pm();
+                    if pm >= 850 {
+                        seen_text = true;
+                    } else if pm <= 400 {
+                        seen_binary = true;
+                    }
+                }
             } else {
                 file_digests[i] = hash_file(&s.disk)?;
             }
         }
-        most_copied_pm
+        (most_copied_pm, seen_text && seen_binary)
     };
+    let (most_copied_pm, mixed_content) = most_copied_pm;
 
     // A version series is several large files of exactly the same size, and at
     // least one of them mostly copying an earlier file. Same size says "fixed-size
@@ -603,7 +638,17 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
 
     // Snapshot series are packed one version per block instead of by block size;
     // an explicit `-b` or `-l` keeps the plain geometry.
-    let align = version_series && opts.block_size.is_none() && opts.level.is_none();
+    // Per-file blocks pay when a corpus mixes text and binary files (canterbury
+    // 6.159 -> 6.741, measured) and cost a lot when it does not (smallfiles
+    // 6.877 -> 4.358, json -4.8 %, logs -3.8 %), because homogeneous files share
+    // their model. So they are only enabled for a detected mix, a small file count
+    // and a small corpus; an explicit `-b` or `-l` always wins.
+    let per_file = mixed_content
+        && scanned.len() <= 64
+        && opts.block_size.is_none()
+        && opts.level.is_none()
+        && opts.profile == Profile::Max;
+    let large_align = version_series && opts.block_size.is_none() && opts.level.is_none();
 
     for s in &scanned {
         let mut e = Entry {
@@ -619,7 +664,7 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
             digest: 0,
         };
         let mut digest = 0u64;
-        let align = align && s.size >= 4 << 20;
+        let align = per_file || (large_align && s.size >= 4 << 20);
         if s.kind == EntryKind::File {
             digest = file_digests[entries.len()];
             if s.size > 0 {
