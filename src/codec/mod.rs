@@ -30,6 +30,20 @@ pub const FILTER_NONE: u8 = 0;
 pub const FILTER_BCJ: u8 = 1;
 pub const FILTER_RECORDS: u8 = 2;
 
+/// Per mille of sampled 24-byte runs a block must share with the previous block
+/// before the (expensive) sample encode is even tried. Measured long-match
+/// coverage: versioned snapshots 371, JSON chunks 251, media 0-225, Silesia
+/// 45-163, a source tree 47, enwik8 18. Matches inside the block's own window are
+/// already free, so only a tenth of the sampled runs crossing the boundary is
+/// worth a second opinion; below that the block stays independent.
+pub const HISTORY_MIN_COVERAGE_PM: u32 = 100;
+
+/// Per mille at which a block that looks incompressible on its own is still
+/// coded against its history. A copied chunk is random to the entropy probe and
+/// free to the LZ lane; without this, the probe would store it and throw the
+/// match away.
+pub const HISTORY_STRONG_PM: u32 = 300;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
     /// Store, or the token lane. For backups of already-compressed data and for
@@ -98,6 +112,9 @@ pub struct Encoded {
     pub filter: u8,
     pub payload: Vec<u8>,
     pub reason: Reason,
+    /// The payload references the previous block as a dictionary (LZ method 5).
+    /// The block header carries the same fact; this is how the writer learns it.
+    pub history: bool,
 }
 
 impl Encoded {
@@ -107,6 +124,7 @@ impl Encoded {
             filter: FILTER_NONE,
             payload: data.to_vec(),
             reason,
+            history: false,
         }
     }
 }
@@ -241,17 +259,38 @@ pub fn undo_filter(filter: u8, data: &mut [u8]) {
     }
 }
 
-/// Encode one block at `profile`.
-///
-/// The order is the design's: reject incompressible data, apply the filter, then
-/// trial the engines the profile allows and keep the smallest payload. Ties go to
-/// the cheaper decoder (fast before LZ before CM), so the chooser never spends
-/// decode time for nothing.
+/// Encode one block at `profile`, with no history prefix.
 pub fn encode(data: &[u8], profile: Profile) -> Encoded {
+    encode_with_history(data, profile, None)
+}
+
+/// Encode one block, optionally letting the LZ lane reference the block that
+/// came before it as a dictionary.
+///
+/// `history` is the raw content of the previous block and its block index. The
+/// payload then decodes as if that block came first, which is what makes an
+/// archive of near-identical files or one huge file split across blocks behave
+/// like a solid stream without giving up the block framing. The flag is only
+/// spent when the cheap long-match probe says the prefix is really shared, so
+/// blocks of unrelated files stay independent (and randomly accessible).
+pub fn encode_with_history(
+    data: &[u8],
+    profile: Profile,
+    history: Option<(u32, &[u8])>,
+) -> Encoded {
     if data.len() < 64 {
         return Encoded::stored(data, Reason::StoredTiny);
     }
-    if looks_incompressible(data) {
+    // History is only usable below the dictionary method's block limit, and only
+    // where the block shares long runs with its predecessor. The coverage is
+    // measured once here because two decisions read it: whether the store probe
+    // may reject the block, and whether the LZ lane gets the prefix.
+    let history = history.filter(|(_, h)| !h.is_empty() && data.len() <= lz::MAX_DICT_BLOCK);
+    let coverage = match history {
+        Some((_, h)) => long_match_coverage(data, h),
+        None => 0,
+    };
+    if looks_incompressible(data) && coverage < HISTORY_STRONG_PM {
         return Encoded::stored(data, Reason::StoredIncompressible);
     }
 
@@ -275,6 +314,7 @@ pub fn encode(data: &[u8], profile: Profile) -> Encoded {
                     filter,
                     payload: fast_payload,
                     reason: Reason::FastWon,
+                    history: false,
                 }
             } else {
                 Encoded::stored(data, Reason::StoredIncompressible)
@@ -288,6 +328,7 @@ pub fn encode(data: &[u8], profile: Profile) -> Encoded {
                     filter,
                     payload: lz_payload,
                     reason: Reason::LzWon,
+                    history: false,
                 }
             } else if fast_wins {
                 Encoded {
@@ -295,19 +336,41 @@ pub fn encode(data: &[u8], profile: Profile) -> Encoded {
                     filter,
                     payload: fast_payload,
                     reason: Reason::FastWon,
+                    history: false,
                 }
             } else {
                 Encoded::stored(data, Reason::StoredIncompressible)
             }
         }
         Profile::Max => {
-            let lz_payload = lz::encode_block(&filtered, &lz_max());
+            // A history prefix is only usable where the dictionary method allows
+            // it: no filter in front (the transform rewrites positions), a block
+            // no larger than the method's limit, and a predecessor that shares
+            // long runs with this block. The last test is cheap and content-based
+            // (24-byte matches in the previous block), because spending the flag
+            // on unrelated blocks would cost random access for no ratio.
+            let use_history = match history {
+                Some((id, hist))
+                    if filter == FILTER_NONE
+                        && !filtered.is_empty()
+                        && coverage >= HISTORY_MIN_COVERAGE_PM
+                        && history_sample_gain(&filtered, hist) =>
+                {
+                    Some((id, hist))
+                }
+                _ => None,
+            };
+            let (lz_payload, lz_history) = match use_history {
+                Some((id, hist)) => (lz::encode_dict_block(&filtered, &lz_max(), hist, id), true),
+                None => (lz::encode_block(&filtered, &lz_max()), false),
+            };
             let mut best = if lz_payload.len() < fast_payload.len() {
                 Encoded {
                     codec: CODEC_LZ,
                     filter,
                     payload: lz_payload,
                     reason: Reason::LzWon,
+                    history: lz_history,
                 }
             } else {
                 Encoded {
@@ -315,6 +378,7 @@ pub fn encode(data: &[u8], profile: Profile) -> Encoded {
                     filter,
                     payload: fast_payload,
                     reason: Reason::FastWon,
+                    history: false,
                 }
             };
             // CM is the ratio lane. The trial is bounded and measured: text and
@@ -348,6 +412,7 @@ pub fn encode(data: &[u8], profile: Profile) -> Encoded {
                         filter,
                         payload: cm_payload,
                         reason: Reason::CmWon,
+                        history: false,
                     };
                 }
             }
@@ -358,6 +423,71 @@ pub fn encode(data: &[u8], profile: Profile) -> Encoded {
             }
         }
     }
+}
+
+/// How much of a block looks like a copy of the previous one: per mille of the
+/// sampled 24-byte runs that also occur in `history`.
+///
+/// Eight-byte matches are useless here (English proverbs hit 40 % on unrelated
+/// text); 24 bytes is about where an LZ match becomes worth a reference. The
+/// stride is 512 bytes, so a 32 MiB block costs ~65k probes and a 32 MiB
+/// history ~65k inserts: sub-millisecond, and only paid on the ratio lane.
+/// Does the dictionary actually pay? The coverage probe is a cheap pre-filter, but
+/// a match inside the block's own window is already free, so the probe alone
+/// cannot tell whether the *previous* block adds anything. This encodes a 512 KiB
+/// slice of the block with the cheap greedy lane twice, once with the predecessor
+/// as dictionary, and keeps the prefix only when it is at least 2 % smaller.
+fn history_sample_gain(data: &[u8], history: &[u8]) -> bool {
+    const N: usize = 512 << 10;
+    if data.len() < 64 << 10 || history.len() < 4096 {
+        return false;
+    }
+    let n = data.len().min(N);
+    let start = (data.len() - n) / 2;
+    let sample = &data[start..start + n];
+    let p = lz::LzParams::greedy();
+    let plain = lz::encode_block(sample, &p);
+    let with = lz::encode_dict_block(sample, &p, history, 0);
+    (with.len() as f64) < 0.98 * (plain.len() as f64)
+}
+
+pub fn long_match_coverage(data: &[u8], history: &[u8]) -> u32 {
+    const K: usize = 24;
+    const STEP: usize = 512;
+    if data.len() < K || history.len() < K {
+        return 0;
+    }
+    let tail = &history[history.len().saturating_sub(lz::MAX_DICT_BLOCK)..];
+    let mut set: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut i = 0;
+    while i + K <= tail.len() {
+        set.insert(hash24(&tail[i..i + K]));
+        i += STEP;
+    }
+    let mut hits = 0usize;
+    let mut total = 0usize;
+    let mut j = 0;
+    while j + K <= data.len() {
+        total += 1;
+        if set.contains(&hash24(&data[j..j + K])) {
+            hits += 1;
+        }
+        j += STEP;
+    }
+    if total == 0 {
+        0
+    } else {
+        (hits * 1000 / total) as u32
+    }
+}
+
+fn hash24(b: &[u8]) -> u64 {
+    let mut x = 0xcbf29ce484222325u64;
+    for &v in b {
+        x ^= v as u64;
+        x = x.wrapping_mul(0x100000001b3);
+    }
+    x
 }
 
 /// Cheap pre-check for the CM lane: the original engine's mixer loses on executables and on
@@ -382,6 +512,18 @@ pub fn cm_candidate(data: &[u8]) -> bool {
 /// longer. Any inconsistency is an error; `out` is rolled back on failure so a
 /// caller never sees a half block.
 pub fn decode(codec: u8, filter: u8, payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Result<()> {
+    decode_with_dict(codec, filter, payload, out, expected_len, None)
+}
+
+/// Decode one payload that may reference `dict` as history (LZ method 5).
+pub fn decode_with_dict(
+    codec: u8,
+    filter: u8,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: usize,
+    dict: Option<&[u8]>,
+) -> Result<()> {
     let start = out.len();
     let res = match codec {
         CODEC_STORE => {
@@ -395,7 +537,10 @@ pub fn decode(codec: u8, filter: u8, payload: &[u8], out: &mut Vec<u8>, expected
             Ok(())
         }
         CODEC_FAST => fast::decode_block(payload, out, expected_len),
-        CODEC_LZ => lz::decode_block(payload, out, expected_len),
+        CODEC_LZ => match dict {
+            Some(d) => lz::decode_block_with_dicts(payload, out, expected_len, &|_id| Some(d)),
+            None => lz::decode_block(payload, out, expected_len),
+        },
         CODEC_CM => cm::decode_block(payload, out, expected_len, &cm::CmParams::wide()),
         other => Err(Error::Unsupported(match other {
             _ => "unknown block codec",

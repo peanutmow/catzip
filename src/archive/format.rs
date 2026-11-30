@@ -13,6 +13,10 @@ pub const MAGIC: [u8; 8] = *b"CATARC\x1a\x00";
 pub const TAIL: [u8; 8] = *b"CATEND\x1a\x00";
 pub const VERSION_MAJOR: u16 = 1;
 pub const VERSION_MINOR: u16 = 0;
+/// Minor version written when a block references its predecessor as history. The
+/// reader accepts any minor; the `HISTORY` feature bit is what a reader must
+/// implement, and an older one refuses instead of decoding garbage.
+pub const VERSION_MINOR_HISTORY: u16 = 1;
 pub const HEADER_BYTES: usize = 24;
 pub const FOOTER_BYTES: usize = 72;
 pub const BLOCK_HEADER_BYTES: usize = 32;
@@ -45,6 +49,11 @@ pub const ENTRY_DIR: u8 = 1;
 pub const ENTRY_SYMLINK: u8 = 2;
 
 pub const ENTRY_FLAG_DEDUP: u8 = 1 << 0;
+
+/// Block header flag: the payload was encoded against the previous block as a
+/// history dictionary, so decoding it needs that block's raw bytes first. The
+/// archive then declares [`features::HISTORY`].
+pub const BLOCK_FLAG_HISTORY: u16 = 1 << 0;
 
 /// Maximum sizes a v1.0 reader will accept, so a corrupted header cannot make it
 /// allocate the address space.

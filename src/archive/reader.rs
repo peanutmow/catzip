@@ -16,6 +16,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+/// How many blocks a single history chain may span. A chain is always walked one
+/// block at a time, so this only bounds the work a forged archive can ask for.
+const MAX_HISTORY_CHAIN: usize = 1 << 16;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -198,6 +202,19 @@ impl Archive {
         (self.header.major, self.header.minor)
     }
 
+    pub fn features(&self) -> u32 {
+        self.header.required_features
+    }
+
+    /// Does this block decode against its predecessor as history? Reads the block
+    /// header, so it costs one seek per call and is meant for `info` and tests.
+    pub fn block_uses_history(&self, block: usize) -> Result<bool> {
+        let mut f = File::open(&self.path)
+            .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
+        let h = self.block_header_at(&mut f, block)?;
+        Ok(h.flags & format::BLOCK_FLAG_HISTORY != 0)
+    }
+
     pub fn footer(&self) -> &format::Footer {
         &self.footer
     }
@@ -228,8 +245,9 @@ impl Archive {
         out
     }
 
-    /// Read and verify one block, returning its raw bytes.
-    fn read_block(&self, f: &mut File, block: usize) -> Result<Vec<u8>> {
+    /// Parse one block header and verify it against the index. Leaves the file at
+    /// the payload.
+    fn block_header_at(&self, f: &mut File, block: usize) -> Result<format::BlockHeader> {
         let d = self
             .index
             .blocks
@@ -246,26 +264,139 @@ impl Archive {
         if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
             return Err(Error::Corrupt("block header disagrees with the index"));
         }
-        let mut payload = vec![0u8; d.stored_len as usize];
+        Ok(h)
+    }
+
+    /// Read and decode the payload of `h`, which must follow `h` in the file.
+    fn decode_payload(
+        &self,
+        f: &mut File,
+        h: &format::BlockHeader,
+        dict: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        let mut payload = vec![0u8; h.stored_len as usize];
         f.read_exact(&mut payload).map_err(|_| Error::Truncated)?;
         if codec::stored_digest(&payload) != h.stored_digest {
             return Err(Error::Corrupt("block payload checksum mismatch"));
         }
-        let mut out = Vec::with_capacity(d.raw_len as usize);
-        codec::decode(h.codec, h.filter, &payload, &mut out, d.raw_len as usize)?;
+        let mut out = Vec::with_capacity(h.raw_len as usize);
+        codec::decode_with_dict(h.codec, h.filter, &payload, &mut out, h.raw_len as usize, dict)?;
         Ok(out)
+    }
+
+    /// Read and decode one independent block. A block that carries a history
+    /// prefix is an error here; only [`Self::read_blocks_parallel`] knows how to
+    /// resolve the predecessor.
+    fn read_block(&self, f: &mut File, block: usize) -> Result<Vec<u8>> {
+        let h = self.block_header_at(f, block)?;
+        self.decode_payload(f, &h, None)
+    }
+
+    /// Decode `block`, first walking back through its history chain.
+    ///
+    /// The chain is always "the immediately previous block", so one cached raw
+    /// block is enough and extraction memory stays bounded by two blocks. A chain
+    /// longer than [`MAX_HISTORY_CHAIN`] is refused instead of decoded, so a
+    /// forged archive cannot make one member cost the whole file.
+    fn read_block_chained(
+        &self,
+        f: &mut File,
+        block: usize,
+        cache: &mut HashMap<usize, Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        if let Some(v) = cache.get(&block) {
+            return Ok(v.clone());
+        }
+        let mut first = block;
+        let mut steps = 0usize;
+        while first > 0 && !cache.contains_key(&first) {
+            let h = self.block_header_at(f, first)?;
+            if h.flags & format::BLOCK_FLAG_HISTORY == 0 {
+                break;
+            }
+            first -= 1;
+            steps += 1;
+            if steps > MAX_HISTORY_CHAIN {
+                return Err(Error::Unsupported("history chain too long"));
+            }
+        }
+        let mut prev: Option<Vec<u8>> = if first > 0 {
+            cache.get(&(first - 1)).cloned()
+        } else {
+            None
+        };
+        let mut cur = first;
+        loop {
+            if let Some(v) = cache.remove(&cur) {
+                if cur == block {
+                    return Ok(v);
+                }
+                prev = Some(v);
+                cur += 1;
+                continue;
+            }
+            let h = self.block_header_at(f, cur)?;
+            let dict = if h.flags & format::BLOCK_FLAG_HISTORY != 0 {
+                if cur == 0 {
+                    return Err(Error::Corrupt("first block cannot use history"));
+                }
+                match prev.as_deref() {
+                    Some(d) => Some(d),
+                    None => return Err(Error::Corrupt("missing history block")),
+                }
+            } else {
+                None
+            };
+            let raw = self.decode_payload(f, &h, dict)?;
+            if cur == block {
+                return Ok(raw);
+            }
+            prev = Some(raw);
+            cur += 1;
+        }
     }
 
     fn read_blocks_parallel(&self, wanted: &[usize], threads: usize) -> Result<Vec<Vec<u8>>> {
         let n = wanted.len();
-        let mut out: Vec<Option<Vec<u8>>> = (0..n).map(|_| None).collect();
         if n == 0 {
             return Ok(Vec::new());
         }
+        // Any block with a history prefix puts its neighbours in the same decode
+        // chain, so that case walks the run in order instead of in parallel.
+        let mut f = File::open(&self.path)
+            .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
+        let mut chained = false;
+        for &b in wanted {
+            let h = self.block_header_at(&mut f, b)?;
+            if h.flags & format::BLOCK_FLAG_HISTORY != 0 {
+                chained = true;
+                break;
+            }
+        }
+        if chained {
+            let mut cache: HashMap<usize, Vec<u8>> = HashMap::new();
+            let mut order: Vec<usize> = wanted.to_vec();
+            order.sort_unstable();
+            order.dedup();
+            let mut decoded: HashMap<usize, Vec<u8>> = HashMap::new();
+            for &b in &order {
+                let v = self.read_block_chained(&mut f, b, &mut cache)?;
+                decoded.insert(b, v);
+            }
+            let mut out = Vec::with_capacity(n);
+            for &b in wanted {
+                out.push(
+                    decoded
+                        .get(&b)
+                        .cloned()
+                        .ok_or(Error::Corrupt("block not decoded"))?,
+                );
+            }
+            return Ok(out);
+        }
+        let mut out: Vec<Option<Vec<u8>>> = (0..n).map(|_| None).collect();
         let threads = threads.max(1).min(n);
         if threads == 1 {
-            let mut f = File::open(&self.path)
-                .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
             for (i, &b) in wanted.iter().enumerate() {
                 out[i] = Some(self.read_block(&mut f, b)?);
             }

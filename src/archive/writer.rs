@@ -15,7 +15,7 @@ use crate::varint::write_varint;
 use crate::xxh64::Xxh64;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -178,15 +178,36 @@ fn hash_file(path: &Path) -> Result<u64> {
     Ok(h.digest())
 }
 
-fn encode_window(blocks: &[(u32, Vec<u8>)], profile: Profile, threads: usize) -> Vec<codec::Encoded> {
+fn encode_window(
+    blocks: &[(u32, Vec<u8>)],
+    first_index: u32,
+    profile: Profile,
+    threads: usize,
+    tail: Option<&[u8]>,
+) -> Vec<codec::Encoded> {
     let n = blocks.len();
     if n == 0 {
         return Vec::new();
     }
+    // The history of block i is the raw content of block i-1: inside the window
+    // that is the previous item, and for the first item it is the last block of
+    // the previous window. Only the max lane is allowed to spend it.
+    let history_for = |i: usize| -> Option<(u32, &[u8])> {
+        if profile != Profile::Max {
+            return None;
+        }
+        if i == 0 {
+            return tail
+                .filter(|t| !t.is_empty())
+                .and_then(|t| first_index.checked_sub(1).map(|id| (id, t)));
+        }
+        Some((first_index + i as u32 - 1, blocks[i - 1].1.as_slice()))
+    };
     if threads <= 1 || n == 1 {
         return blocks
             .iter()
-            .map(|(_, b)| codec::encode(b, profile))
+            .enumerate()
+            .map(|(i, (_, b))| codec::encode_with_history(b, profile, history_for(i)))
             .collect();
     }
     let next = AtomicUsize::new(0);
@@ -198,7 +219,7 @@ fn encode_window(blocks: &[(u32, Vec<u8>)], profile: Profile, threads: usize) ->
                 if i >= n {
                     break;
                 }
-                let enc = codec::encode(&blocks[i].1, profile);
+                let enc = codec::encode_with_history(&blocks[i].1, profile, history_for(i));
                 slots.lock().unwrap()[i] = Some(enc);
             });
         }
@@ -232,16 +253,53 @@ struct DataWriter<'a> {
     pos: u64,
     blocks: Vec<BlockDesc>,
     per_codec: [usize; 4],
+    /// Raw bytes of the last block written, the history candidate for the first
+    /// block of the next window.
+    history_tail: Vec<u8>,
+    /// True once any block referenced its predecessor, so the header has to
+    /// declare the feature.
+    used_history: bool,
 }
 
 impl<'a> DataWriter<'a> {
+    /// Rewrite the header so it declares the history feature, once any block has
+    /// actually used one. The header is written before the blocks (metadata comes
+    /// first), so the bit can only be set afterwards; the write is at offset 0 and
+    /// the file is seekable, and the header checksum is recomputed.
+    fn patch_header_features(&mut self) -> Result<()> {
+        if !self.used_history {
+            return Ok(());
+        }
+        self.w.flush().map_err(io)?;
+        let f = self.w.get_mut();
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+        let header = format::Header {
+            major: format::VERSION_MAJOR,
+            minor: format::VERSION_MINOR_HISTORY,
+            required_features: features::HISTORY,
+            header_bytes: format::HEADER_BYTES as u32,
+        };
+        f.write_all(&header.encode()).map_err(io)?;
+        f.seek(SeekFrom::Start(self.pos))
+            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+        Ok(())
+    }
+
     fn flush_window(&mut self, pending: &mut Vec<(u32, Vec<u8>)>, opts: &Options, threads: usize) -> Result<()> {
         if pending.is_empty() {
             return Ok(());
         }
         let items = std::mem::take(pending);
-        let encoded = encode_window(&items, opts.profile, threads);
-        for ((raw_len, _raw), enc) in items.into_iter().zip(encoded.into_iter()) {
+        let first_index = self.blocks.len() as u32;
+        let tail = if self.history_tail.is_empty() {
+            None
+        } else {
+            Some(self.history_tail.as_slice())
+        };
+        let encoded = encode_window(&items, first_index, opts.profile, threads, tail);
+        for ((raw_len, raw), enc) in items.into_iter().zip(encoded.into_iter()) {
+            self.history_tail = if opts.profile == Profile::Max { raw } else { Vec::new() };
             let stored_len = enc.payload.len() as u32;
             let index = self.blocks.len() as u32;
             let h = format::BlockHeader {
@@ -250,7 +308,11 @@ impl<'a> DataWriter<'a> {
                 stored_len,
                 codec: enc.codec,
                 filter: enc.filter,
-                flags: 0,
+                flags: if enc.history {
+                    format::BLOCK_FLAG_HISTORY
+                } else {
+                    0
+                },
                 stored_digest: codec::stored_digest(&enc.payload),
             };
             let hb = h.encode();
@@ -269,6 +331,9 @@ impl<'a> DataWriter<'a> {
             });
             self.pos += rec.len() as u64;
             self.per_codec[enc.codec as usize] += 1;
+            if enc.history {
+                self.used_history = true;
+            }
         }
         Ok(())
     }
@@ -418,6 +483,8 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     let mut dw = DataWriter {
         w,
         pos,
+        history_tail: Vec::new(),
+        used_history: false,
         blocks: Vec::with_capacity(block_raw.len()),
         per_codec: [0; 4],
     };
@@ -467,6 +534,7 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
         }
     }
     dw.flush_window(&mut pending, opts, threads)?;
+    dw.patch_header_features()?;
     if !buf.is_empty() || block_id != block_raw.len() {
         return Err(Error::Io(
             "internal: block plan and data pass disagree".into(),

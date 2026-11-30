@@ -29,6 +29,7 @@ cat info backup.cat
 | Codecs | 0 store, 1 fast token stream, 2 LZ77 + optimal parse + range coder, 3 context mixing (max profile only) |
 | Filters | x86 BCJ (self-verified, sample-gated); CSV columnar transform implemented but not selected — it did not pay (see the report) |
 | Dedupe | whole-file, by size + XXH64 |
+| History | `max` lane: a block may decode against its predecessor as a dictionary (format 1.1, `HISTORY` feature); blocks that do not pay stay independent |
 | Threads | block pool for compression and decompression; archives byte-identical at any thread count |
 | Extraction disk | output only: no temp copy of the archive, no second copy of the output |
 | Random access | footer → index → entry's block run; `list` reads metadata only |
@@ -51,8 +52,10 @@ a panic, a hang, or wrong bytes that pass the digest.
 
 ## Status, honestly
 
-This is a research-grade format, not a product. The format is frozen at 1.0 for
-this work; there is no encryption, no in-place update and no content-defined cut.
+This is a research-grade format, not a product. The container is at 1.1: 1.0 plus
+an optional cross-block history on the `max` lane, which took the snapshot corpus
+from 27.554 to 48.814 and is refused by a 1.0 reader rather than misread. There is
+no encryption, no in-place update and no content-defined cut.
 The codec engines are adapted from the original engine (see the notes). The fast
 profile is the competitive lane: it is the fastest compressing tool on 9 of 12
 benchmark corpora and the fastest extractor on 10. `--profile max` is the ratio
