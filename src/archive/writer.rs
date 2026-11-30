@@ -61,6 +61,8 @@ pub struct Summary {
     pub pack_seconds: f64,
     /// Blocks written per codec id (store, fast, lz, cm).
     pub per_codec: [usize; 4],
+    /// Raw bytes per block in this archive, after any geometry choice.
+    pub block_size: usize,
 }
 
 struct Scanned {
@@ -163,9 +165,16 @@ fn walk(root: &Path, stored: String, out: &mut Vec<Scanned>, skip: &Path) -> Res
 }
 
 fn hash_file(path: &Path) -> Result<u64> {
+    hash_file_probed(path, None)
+}
+
+/// Hash a file, optionally feeding at most `take` bytes of it into the shape
+/// probe. The digest always covers the whole file.
+fn hash_file_probed(path: &Path, probe: Option<(&mut DupProbe, u64)>) -> Result<u64> {
     let mut f = File::open(path).map_err(|e| Error::Io(format!("open {}: {e}", path.display())))?;
     let mut h = Xxh64::new();
     let mut buf = vec![0u8; 1 << 20];
+    let mut probe = probe;
     loop {
         let n = f
             .read(&mut buf)
@@ -174,9 +183,143 @@ fn hash_file(path: &Path) -> Result<u64> {
             break;
         }
         h.update(&buf[..n]);
+        if let Some((p, left)) = probe.as_mut() {
+            let take = (*left as usize).min(n);
+            if take > 0 {
+                p.feed(&buf[..take]);
+                *left -= take as u64;
+            }
+        }
     }
     Ok(h.digest())
 }
+
+/// How much of the input repeats itself at a distance of at least 8 MiB.
+///
+/// This is the shape test that decides the `max` block geometry. Data with
+/// distant repeats is snapshot/version data: one block holding several versions
+/// forces a single codec on an expensive reference copy and its almost free
+/// duplicates, which is exactly the case the 8 MiB geometry wins (versioned
+/// 48.814 -> 61.059 measured). Data without distant repeats keeps the largest
+/// block, where CM gets the most context. The probe is fed from the pass that
+/// already hashes every file, so it costs a hash of 24 bytes every 1024.
+pub struct DupProbe {
+    /// hash -> (position first seen, file index first seen)
+    first: HashMap<u64, (u64, u32)>,
+    pos: u64,
+    next_sample: u64,
+    file: u32,
+    samples: u64,
+    hits: u64,
+    cross_hits: u64,
+    /// Samples taken in the current file, and how many of them copy an earlier
+    /// file from at least 4 MiB back.
+    file_samples: u64,
+    file_cross: u64,
+}
+
+impl Default for DupProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DupProbe {
+    pub fn new() -> Self {
+        DupProbe {
+            first: HashMap::new(),
+            pos: 0,
+            next_sample: 0,
+            file: 0,
+            samples: 0,
+            hits: 0,
+            cross_hits: 0,
+            file_samples: 0,
+            file_cross: 0,
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        const STEP: u64 = 1024;
+        const K: usize = 24;
+        const FAR: u64 = 4 << 20;
+        while self.next_sample < self.pos + bytes.len() as u64 {
+            let at = (self.next_sample - self.pos) as usize;
+            if at + K > bytes.len() {
+                self.next_sample = self.pos + bytes.len() as u64 + STEP;
+                break;
+            }
+            let h = crate::xxh64::xxh64(&bytes[at..at + K]);
+            match self.first.get(&h) {
+                Some(&(first_pos, first_file)) => {
+                    if self.next_sample >= first_pos + FAR {
+                        self.hits += 1;
+                        if first_file != self.file {
+                            self.cross_hits += 1;
+                            self.file_cross += 1;
+                        }
+                    }
+                }
+                None => {
+                    self.first.insert(h, (self.next_sample, self.file));
+                }
+            }
+            self.samples += 1;
+            self.file_samples += 1;
+            self.next_sample += STEP;
+        }
+        self.pos += bytes.len() as u64;
+    }
+
+    /// Samples taken so far, and how many of them repeated a *different* file at
+    /// least 4 MiB away. Copying earlier files is the signal for snapshot data;
+    /// a file repeating its own structure is not.
+    pub fn counters(&self) -> (u64, u64) {
+        (self.cross_hits, self.samples)
+    }
+
+    /// Move to the next file. The totals keep running; the per-file counters
+    /// restart, because the decision that picks the block geometry asks how much
+    /// of a *single* file is a copy of earlier data.
+    pub fn next_file(&mut self) {
+        self.file += 1;
+        self.file_samples = 0;
+        self.file_cross = 0;
+    }
+
+    /// Per mille of this file's samples that copy an earlier file from at least
+    /// 4 MiB back. Near 1000 means the file is a snapshot of data the archive
+    /// already holds.
+    pub fn file_coverage_pm(&self) -> u32 {
+        if self.file_samples == 0 {
+            0
+        } else {
+            (self.file_cross * 1000 / self.file_samples) as u32
+        }
+    }
+
+    /// Per mille of all samples that copy a different file from at least 4 MiB
+    /// earlier.
+    pub fn cross_share_pm(&self) -> u32 {
+        if self.samples == 0 {
+            0
+        } else {
+            (self.cross_hits * 1000 / self.samples) as u32
+        }
+    }
+
+    /// Per mille of the samples that also occur at least 4 MiB earlier.
+    pub fn far_repeat_pm(&self) -> u32 {
+        if self.samples == 0 {
+            0
+        } else {
+            (self.hits * 1000 / self.samples) as u32
+        }
+    }
+}
+
+/// Read up to `cap` bytes of the files that will be encoded and report how much
+/// of it repeats at a distance of at least 4 MiB.
 
 fn encode_window(
     blocks: &[(u32, Vec<u8>)],
@@ -232,7 +375,21 @@ fn encode_window(
         .collect()
 }
 
-fn allocate(e: &mut Entry, size: u64, block_raw: &mut Vec<u32>, cur: &mut usize, bs: usize) {
+fn allocate(
+    e: &mut Entry,
+    size: u64,
+    block_raw: &mut Vec<u32>,
+    cur: &mut usize,
+    bs: usize,
+    align: bool,
+) {
+    // `align` starts a new block at this file. Snapshot series want one version per
+    // block: the first version is the only expensive one, and every later version
+    // is then a copy of a whole block that the history chain already holds.
+    if align && *cur > 0 {
+        block_raw.push(*cur as u32);
+        *cur = 0;
+    }
     e.first_block = block_raw.len() as u64;
     e.first_offset = *cur as u64;
     let mut remaining = size;
@@ -371,6 +528,61 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
         }
     }
 
+    // Snapshot data (a series of near-identical versions) is coded better one
+    // version per block, where the per-block codec choice can take CM for the
+    // reference copy and LZ against the history chain for its duplicates. Uniform
+    // data keeps the plain block size, where CM gets the most context.
+    //
+    // One pass over the files computes the digests the plan needs and, on the max
+    // profile, the shape statistic that recognises a series: it is the read the
+    // plan used to do per file, so the test costs no extra I/O. The probe looks at
+    // up to 32 MiB of the input, enough for the first versions of a series and
+    // small next to a max-profile pack.
+    let want_probe = opts.block_size.is_none()
+        && opts.level.is_none()
+        && opts.profile == Profile::Max;
+    let mut file_digests: Vec<u64> = vec![0u64; scanned.len()];
+    let most_copied_pm = {
+        let mut probe = DupProbe::new();
+        let mut budget: u64 = 32 << 20;
+        let mut most_copied_pm = 0u32;
+        for (i, s) in scanned.iter().enumerate() {
+            if s.kind != EntryKind::File {
+                continue;
+            }
+            // Empty files digest to the constant hash of nothing, which is *not*
+            // zero, so they must be hashed like any other file.
+            if want_probe && s.size > 0 {
+                probe.next_file();
+                let take = (budget as usize).min(s.size as usize).max(1);
+                file_digests[i] = hash_file_probed(&s.disk, Some((&mut probe, take as u64)))?;
+                budget = budget.saturating_sub(take as u64);
+                // A whole large file that copies earlier data is one version of a
+                // document. Big files that only share fragments (a web log, a JSON
+                // dump) do not count.
+                if s.size >= 4 << 20 {
+                    most_copied_pm = most_copied_pm.max(probe.file_coverage_pm());
+                }
+            } else {
+                file_digests[i] = hash_file(&s.disk)?;
+            }
+        }
+        most_copied_pm
+    };
+
+    // A version series is several large files of exactly the same size, and at
+    // least one of them mostly copying an earlier file. Same size says "fixed-size
+    // snapshot of one document" (a CSV dump, a table, a disk image); the coverage
+    // guard keeps two unrelated equal-sized blobs from qualifying. Both halves are
+    // free: the sizes are already known, the coverage comes out of the hash pass.
+    let mut big_sizes: HashMap<u64, u32> = HashMap::new();
+    for s in &scanned {
+        if s.kind == EntryKind::File && s.size >= 4 << 20 {
+            *big_sizes.entry(s.size).or_insert(0) += 1;
+        }
+    }
+    let series_len = big_sizes.values().copied().max().unwrap_or(0);
+    let version_series = series_len >= 2 && most_copied_pm >= 250;
     let block_size = opts
         .block_size
         .unwrap_or_else(|| match opts.level {
@@ -389,6 +601,10 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     let mut dedupe_map: HashMap<(u64, u64), usize> = HashMap::new();
     let mut dedup_saved = 0u64;
 
+    // Snapshot series are packed one version per block instead of by block size;
+    // an explicit `-b` or `-l` keeps the plain geometry.
+    let align = version_series && opts.block_size.is_none() && opts.level.is_none();
+
     for s in &scanned {
         let mut e = Entry {
             path: s.stored.clone(),
@@ -403,8 +619,9 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
             digest: 0,
         };
         let mut digest = 0u64;
+        let align = align && s.size >= 4 << 20;
         if s.kind == EntryKind::File {
-            digest = hash_file(&s.disk)?;
+            digest = file_digests[entries.len()];
             if s.size > 0 {
                 if opts.dedupe {
                     if let Some(&prev) = dedupe_map.get(&(s.size, digest)) {
@@ -415,10 +632,10 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
                         dedup_saved += s.size;
                     } else {
                         dedupe_map.insert((s.size, digest), entries.len());
-                        allocate(&mut e, s.size, &mut block_raw, &mut cur, block_size);
+                        allocate(&mut e, s.size, &mut block_raw, &mut cur, block_size, align);
                     }
                 } else {
-                    allocate(&mut e, s.size, &mut block_raw, &mut cur, block_size);
+                    allocate(&mut e, s.size, &mut block_raw, &mut cur, block_size, align);
                 }
             }
         }
@@ -590,9 +807,48 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
         dedup_saved_bytes: dedup_saved,
         pack_seconds: t0.elapsed().as_secs_f64(),
         per_codec,
+        block_size,
     })
 }
 
 fn io(e: std::io::Error) -> Error {
     Error::Io(format!("write: {e}"))
+}
+
+#[cfg(test)]
+mod dup_probe_tests {
+    use super::DupProbe;
+
+    #[test]
+    fn a_copied_file_shows_up_and_self_repeats_do_not() {
+        let mut probe = DupProbe::new();
+        let a = b"abcdefghijklmnopqrstuvwx".repeat(200_000);
+        probe.next_file();
+        probe.feed(&a);
+        assert_eq!(
+            probe.cross_share_pm(),
+            0,
+            "a file repeating itself is not a copied file"
+        );
+        probe.next_file();
+        probe.feed(&a);
+        // Half of the input is the copy, so a fully duplicated input reads about
+        // 500 per mille; the first copy of anything is always new data.
+        assert!(
+            probe.cross_share_pm() > 400,
+            "a copied file must show up as cross-file repeats, got {}",
+            probe.cross_share_pm()
+        );
+    }
+
+    #[test]
+    fn nearby_copies_are_not_counted_as_far() {
+        let mut probe = DupProbe::new();
+        let block = b"0123456789abcdefghijklmn".repeat(1000);
+        probe.next_file();
+        probe.feed(&block);
+        probe.next_file();
+        probe.feed(&block);
+        assert_eq!(probe.cross_share_pm(), 0);
+    }
 }

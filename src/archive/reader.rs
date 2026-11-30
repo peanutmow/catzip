@@ -292,24 +292,24 @@ impl Archive {
         self.decode_payload(f, &h, None)
     }
 
-    /// Decode `block`, first walking back through its history chain.
+    /// Decode a sorted run of blocks in one forward pass.
     ///
-    /// The chain is always "the immediately previous block", so one cached raw
-    /// block is enough and extraction memory stays bounded by two blocks. A chain
-    /// longer than [`MAX_HISTORY_CHAIN`] is refused instead of decoded, so a
-    /// forged archive cannot make one member cost the whole file.
-    fn read_block_chained(
+    /// Each block's history is its predecessor, so a run is a chain and the pass is
+    /// serial by construction: block `k` costs one decode, not `k + 1`. `wanted`
+    /// must be sorted and deduplicated; the walk starts at the nearest ancestor
+    /// without a history prefix so the chain is anchored.
+    fn decode_chain(
         &self,
         f: &mut File,
-        block: usize,
-        cache: &mut HashMap<usize, Vec<u8>>,
-    ) -> Result<Vec<u8>> {
-        if let Some(v) = cache.get(&block) {
-            return Ok(v.clone());
+        wanted: &[usize],
+    ) -> Result<std::collections::HashMap<usize, Vec<u8>>> {
+        let mut decoded = std::collections::HashMap::with_capacity(wanted.len());
+        if wanted.is_empty() {
+            return Ok(decoded);
         }
-        let mut first = block;
+        let mut first = wanted[0];
         let mut steps = 0usize;
-        while first > 0 && !cache.contains_key(&first) {
+        while first > 0 {
             let h = self.block_header_at(f, first)?;
             if h.flags & format::BLOCK_FLAG_HISTORY == 0 {
                 break;
@@ -320,21 +320,9 @@ impl Archive {
                 return Err(Error::Unsupported("history chain too long"));
             }
         }
-        let mut prev: Option<Vec<u8>> = if first > 0 {
-            cache.get(&(first - 1)).cloned()
-        } else {
-            None
-        };
-        let mut cur = first;
-        loop {
-            if let Some(v) = cache.remove(&cur) {
-                if cur == block {
-                    return Ok(v);
-                }
-                prev = Some(v);
-                cur += 1;
-                continue;
-            }
+        let last = wanted[wanted.len() - 1];
+        let mut prev: Option<Vec<u8>> = None;
+        for cur in first..=last {
             let h = self.block_header_at(f, cur)?;
             let dict = if h.flags & format::BLOCK_FLAG_HISTORY != 0 {
                 if cur == 0 {
@@ -348,12 +336,12 @@ impl Archive {
                 None
             };
             let raw = self.decode_payload(f, &h, dict)?;
-            if cur == block {
-                return Ok(raw);
+            if wanted.binary_search(&cur).is_ok() {
+                decoded.insert(cur, raw.clone());
             }
             prev = Some(raw);
-            cur += 1;
         }
+        Ok(decoded)
     }
 
     fn read_blocks_parallel(&self, wanted: &[usize], threads: usize) -> Result<Vec<Vec<u8>>> {
@@ -374,15 +362,10 @@ impl Archive {
             }
         }
         if chained {
-            let mut cache: HashMap<usize, Vec<u8>> = HashMap::new();
             let mut order: Vec<usize> = wanted.to_vec();
             order.sort_unstable();
             order.dedup();
-            let mut decoded: HashMap<usize, Vec<u8>> = HashMap::new();
-            for &b in &order {
-                let v = self.read_block_chained(&mut f, b, &mut cache)?;
-                decoded.insert(b, v);
-            }
+            let decoded = self.decode_chain(&mut f, &order)?;
             let mut out = Vec::with_capacity(n);
             for &b in wanted {
                 out.push(

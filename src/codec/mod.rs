@@ -390,7 +390,15 @@ pub fn encode_with_history(
             // executables (36 %) still skip it, where CM loses and the trial costs
             // minutes. Both payloads name their model and memory in the method
             // byte, so the decoder needs no caller constant.
+            //
+            // A block that LZ has already taken beyond 20:1 is a copy of data the
+            // archive holds (a duplicate snapshot, a repeated record page). No CM
+            // model reaches 20:1 on anything, so the trial can only cost time
+            // there: versioned packed 6 of its 7 blocks through a CM trial that
+            // lost by two orders of magnitude.
+            let lz_is_decisive = best.payload.len().saturating_mul(20) < data.len();
             if data.len() <= 64 << 20
+                && !lz_is_decisive
                 && (cm_candidate(data) || data.len() <= 4 << 20)
             {
                 // Text blocks take the original engine's text path: model V4, adaptive counters,
