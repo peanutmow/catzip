@@ -136,6 +136,18 @@ pub const METHOD_CM_TUNED_V4_ADAPT: u8 = 24;
 /// `[25][uvar mem][stream]` - the binary candidate of `the CM codec` (measured better
 /// than V4 there: `x-ray` 3,809,464 vs 3,813,523, `osdb` 2,634,412 vs 2,639,711).
 pub const METHOD_CM_WIDE_V2_ADAPT: u8 = 25;
+/// Model V5 (V4 plus stride and skip contexts) with adaptive counters,
+/// `mixer_lr = 12` and the blended SSE tail: `[28][uvar mem][stream]`.
+///
+/// The text path of `the CM codec` after the canterbury analysis
+/// (the notes §6): the corpus loses 91 % of its gap to
+/// zpaq on two record-structured binaries, which is a context-set problem.
+pub const METHOD_CM_TUNED_V5_ADAPT: u8 = 28;
+/// Model V6 (V5 plus the four wider sparse pairs) for the binary path:
+/// `[29][uvar mem][stream]`.
+pub const METHOD_CM_WIDE_V5_ADAPT: u8 = 29;
+/// Model V7 (V6 plus orders 8, 12 and 16): `[30][uvar mem][stream]`.
+pub const METHOD_CM_WIDE_V7_ADAPT: u8 = 30;
 /// Model V2 with the wide rates and the blended SSE tail: `[23][uvar mem][stream]`.
 ///
 /// This is the binary counterpart of [`METHOD_CM_TUNED_V4_BLEND`]: `x-ray`
@@ -181,6 +193,10 @@ pub const MAX_DICT: usize = 4 << 20;
 const ORDERS: [usize; 5] = [1, 2, 3, 4, 6];
 /// V3 mixes order 5 as well: six byte orders instead of five.
 const ORDERS_V3: [usize; 6] = [1, 2, 3, 4, 5, 6];
+/// Orders for V7: the V3 set plus 8, 12 and 16, the depth the zpaq `-m5` model
+/// reaches with its sparse set. Zero-count contexts simply return p = 1/2.
+const ORDERS_V7: [usize; 9] = [1, 2, 3, 4, 5, 6, 8, 12, 16];
+
 /// Order of the second (stricter) match model: a 12-byte hash finds a longer,
 /// more reliable match than the 6-byte one, and the two disagree often enough to
 /// be worth separate mixer inputs (the PAQ line pairs a short and a long match
@@ -190,7 +206,7 @@ const MATCH2_ORDER: usize = 12;
 /// Largest context set any model uses. The arrays are sized for it and the model
 /// decides how many entries are live, so adding a model never changes the
 /// arithmetic of the frozen ones.
-const MAXORDERS: usize = 6;
+const MAXORDERS: usize = 9;
 /// Word contexts (Milestone B): current word, and current word together with
 /// the previous one. Text and source code are structured in words, and a byte
 /// context of order 6 cannot see "ation" across a 7-letter word boundary.
@@ -200,7 +216,7 @@ const NWORD: usize = 2;
 /// per model is `Model::n_inputs`; the mixer and the input array are sized for
 /// the largest model and the extra slots stay zero, which is what lets one
 /// implementation serve every generation without changing their arithmetic.
-const MAXINPUTS: usize = MAXORDERS + NWORD + 5;
+const MAXINPUTS: usize = MAXORDERS + NWORD + 11;
 
 const PROB_BITS: u32 = 12;
 const P_MAX: u32 = 1 << PROB_BITS; // 4096
@@ -231,6 +247,24 @@ pub enum Model {
     /// Weighting of Context Models for Lossless Data Compression", 2005, and
     /// lpaq/paq8), where each generation adds one order.
     V3,
+    /// V4 plus two sparse contexts aimed at record-structured data: the bytes at
+    /// `-8` and `-16` (a fixed record stride) and the bytes at `-1` and `-4`.
+    ///
+    /// This is the one lever the canterbury analysis points at: `kennedy.xls` is
+    /// 44 % zero bytes, has no repeat longer than ~12 bytes and is packed 3.2x
+    /// worse than zpaq -m5, so the redundancy is in short contexts the model does
+    /// not currently look at. Measuring a record-stride *transpose* showed it
+    /// cannot be done with a filter (every stride was 17-53 % worse); the context
+    /// has to sit inside the mixer, next to all the others.
+    V5,
+    /// V5 plus four wider sparse pairs - `(1,3)`, `(1,4)`, `(4,8)` and `(2,4)` -
+    /// for the binary path. On `silesia` the extra pairs gain `ooffice` 1.7 %,
+    /// `mr` 0.3 % and `x-ray` 0.1 %, and on `kennedy.xls` a further 3.5 %, while
+    /// text loses 0.2 % (`alice29.txt` 38,418 -> 38,491) - so they are a separate
+    /// model the chooser can pick, not a global change.
+    V6,
+    /// V6 plus orders 8, 12 and 16 - the context depth of the zpaq `-m5` model.
+    V7,
 }
 
 impl Model {
@@ -238,7 +272,9 @@ impl Model {
     fn orders(self) -> &'static [usize] {
         match self {
             Model::V1 | Model::V2 => &ORDERS,
-            Model::V3 | Model::V4 => &ORDERS_V3,
+            Model::V3 | Model::V4 | Model::V5 | Model::V6 => &ORDERS_V3,
+            Model::V7 => &ORDERS_V7,
+
         }
     }
 
@@ -253,13 +289,28 @@ impl Model {
     fn extra_inputs(self) -> usize {
         match self {
             Model::V4 => 1,
+            Model::V5 => 3,
+            Model::V6 | Model::V7 => 3 + Model::V6.sparse_pairs(),
             _ => 0,
         }
     }
 
     /// V4 adds the second (12-byte) match model.
     fn has_match2(self) -> bool {
-        matches!(self, Model::V4)
+        matches!(self, Model::V4 | Model::V5 | Model::V6 | Model::V7)
+    }
+
+    /// V5 adds the stride (`-8`, `-16`) and skip (`-1`, `-4`) contexts.
+    fn has_stride(self) -> bool {
+        matches!(self, Model::V5 | Model::V6 | Model::V7)
+    }
+
+    /// Wider sparse pairs carried by V6.
+    fn sparse_pairs(self) -> usize {
+        match self {
+            Model::V6 | Model::V7 => 4,
+            _ => 0,
+        }
     }
 
     /// How many match-model hash tables the model allocates: the declared decoder
@@ -274,12 +325,12 @@ impl Model {
 
     /// V2 and later add the sparse (pos-2, pos-3) context.
     fn has_sparse(self) -> bool {
-        matches!(self, Model::V2 | Model::V3 | Model::V4)
+        matches!(self, Model::V2 | Model::V3 | Model::V4 | Model::V5 | Model::V6 | Model::V7)
     }
 
     /// V2 and later add the match-confidence SSE stage.
     fn has_match_sse(self) -> bool {
-        matches!(self, Model::V2 | Model::V3 | Model::V4)
+        matches!(self, Model::V2 | Model::V3 | Model::V4 | Model::V5 | Model::V6 | Model::V7)
     }
 }
 
@@ -623,6 +674,12 @@ pub struct CmModel {
     mask: usize,
     h: [u32; MAXORDERS],
     h_sparse: u32,
+    /// V5 contexts: bytes at (-8, -16) and at (-1, -4).
+    h_stride: u32,
+    h_skip: u32,
+    /// Experimental wider sparse family (measurement only).
+    h_extra: [u32; 4],
+    n_extra: usize,
     /// Rolling hash of the current alphanumeric run, case-folded.
     word_hash: u32,
     /// Hash of the previous completed word plus the current partial one.
@@ -676,6 +733,10 @@ impl CmModel {
             mask: size - 1,
             h: [0; MAXORDERS],
             h_sparse: 0,
+            h_stride: 0,
+            h_skip: 0,
+            h_extra: [0; 4],
+            n_extra: p.model.sparse_pairs(),
             word_hash: 0,
             word_pair: 0,
             prev_word: 0,
@@ -712,6 +773,35 @@ impl CmModel {
             hs = (hs ^ data[pos - 3] as u32).wrapping_mul(0x0100_0193);
         }
         self.h_sparse = hs;
+        // Fixed-stride and skip contexts for record-structured data.
+        let mut h8: u32 = 0x811C_9DC5 ^ 0x2F31_5A17;
+        if pos >= 8 {
+            h8 = (h8 ^ data[pos - 8] as u32).wrapping_mul(0x0100_0193);
+        }
+        if pos >= 16 {
+            h8 = (h8 ^ data[pos - 16] as u32).wrapping_mul(0x0100_0193);
+        }
+        self.h_stride = h8;
+        let mut hk: u32 = 0x811C_9DC5 ^ 0x6B43_9E2D;
+        if pos >= 1 {
+            hk = (hk ^ data[pos - 1] as u32).wrapping_mul(0x0100_0193);
+        }
+        if pos >= 4 {
+            hk = (hk ^ data[pos - 4] as u32).wrapping_mul(0x0100_0193);
+        }
+        self.h_skip = hk;
+        // Experimental sparse pairs: (1,3), (1,4), (4,8), (2,4).
+        const PAIRS: [(usize, usize); 4] = [(1, 3), (1, 4), (4, 8), (2, 4)];
+        for (i, &(a, b)) in PAIRS.iter().enumerate() {
+            let mut h: u32 = 0x9E37_79B1 ^ ((a as u32) << 8) ^ (b as u32);
+            if pos >= a {
+                h = (h ^ data[pos - a] as u32).wrapping_mul(0x0100_0193);
+            }
+            if pos >= b {
+                h = (h ^ data[pos - b] as u32).wrapping_mul(0x0100_0193);
+            }
+            self.h_extra[i] = h;
+        }
         for (i, &order) in self.model.orders().iter().enumerate() {
             self.h[i] = hash_history(data, pos, order, 0x9E37_79B1u32.wrapping_mul(i as u32 + 1));
         }
@@ -820,6 +910,8 @@ impl CmModel {
         let idx_bias = nord + NWORD + 2;
         let idx_sparse = nord + NWORD + 3;
         let idx_match2 = nord + NWORD + 4;
+        let idx_stride = nord + NWORD + 5;
+        let idx_skip = nord + NWORD + 6;
         let mut inputs = [0i32; MAXINPUTS];
         for (i, slot) in inputs.iter_mut().enumerate().take(nord) {
             let idx = ((self.h[i] ^ c0.wrapping_mul(0x9E37_79B1)) as usize) & self.mask;
@@ -836,6 +928,18 @@ impl CmModel {
             inputs[idx_sparse] = self.tb.stretch(self.p0(idxs));
         } else {
             inputs[idx_sparse] = 0;
+        }
+        if self.model.has_stride() {
+            let i1 = (self.h_stride ^ c0.wrapping_mul(0x9E37_79B1)) as usize & self.mask;
+            inputs[idx_stride] = self.tb.stretch(self.p0(i1));
+            let i2 = (self.h_skip ^ c0.wrapping_mul(0x85EB_CA6B)) as usize & self.mask;
+            inputs[idx_skip] = self.tb.stretch(self.p0(i2));
+            for k in 0..self.n_extra {
+                let idx = idx_skip + 1 + k;
+                let h = self.h_extra[k];
+                let i = (h ^ c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
+                inputs[idx] = self.tb.stretch(self.p0(i));
+            }
         }
         let mp = self.match_prediction();
         inputs[idx_match] = match mp {
@@ -938,6 +1042,17 @@ impl CmModel {
             let idxs = ((self.h_sparse ^ c0.wrapping_mul(0xC2B2_AE35)) as usize) & self.mask;
             self.bump(idxs, bit);
         }
+        if self.model.has_stride() {
+            let i1 = (self.h_stride ^ c0.wrapping_mul(0x9E37_79B1)) as usize & self.mask;
+            self.bump(i1, bit);
+            let i2 = (self.h_skip ^ c0.wrapping_mul(0x85EB_CA6B)) as usize & self.mask;
+            self.bump(i2, bit);
+            for k in 0..self.n_extra {
+                let h = self.h_extra[k];
+                let i = (h ^ c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
+                self.bump(i, bit);
+            }
+        }
         if let Some(pb) = predicted {
             if pb != bit {
                 self.match_ok = false;
@@ -1005,6 +1120,10 @@ fn method_for(p: &CmParams, filter: Option<u8>) -> u8 {
         (Model::V3, true) => METHOD_CM_V3_FILTERED,
         (Model::V4, false) => METHOD_CM_V4,
         (Model::V4, true) => METHOD_CM_V4_FILTERED,
+        // V5/V6 have no delta-filtered method byte: the filter paths stay on V1-V4.
+        (Model::V5, false) | (Model::V5, true) => METHOD_CM_TUNED_V5_ADAPT,
+        (Model::V6, false) | (Model::V6, true) => METHOD_CM_WIDE_V5_ADAPT,
+        (Model::V7, false) | (Model::V7, true) => METHOD_CM_WIDE_V7_ADAPT,
     }
 }
 
@@ -1063,6 +1182,9 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V2 => METHOD_CM_TUNED_V2,
         Model::V3 => METHOD_CM_TUNED_V3,
         Model::V4 => METHOD_CM_TUNED_V4,
+        Model::V5 => METHOD_CM_TUNED_V5_ADAPT,
+        Model::V6 => METHOD_CM_WIDE_V5_ADAPT,
+        Model::V7 => METHOD_CM_WIDE_V7_ADAPT,
     });
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
     let body_start = out.len();
@@ -1149,6 +1271,8 @@ pub fn encode_wide_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     out.push(match p.model {
         Model::V3 => METHOD_CM_WIDE_V3,
         Model::V4 => METHOD_CM_WIDE_V4,
+        Model::V5 | Model::V6 => METHOD_CM_WIDE_V5_ADAPT,
+        Model::V7 => METHOD_CM_WIDE_V7_ADAPT,
         _ => METHOD_CM_WIDE_V2,
     });
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
@@ -1196,6 +1320,60 @@ pub fn encode_tuned_adapt_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         data,
         &adaptive_params(Model::V4, mem),
         METHOD_CM_TUNED_V4_ADAPT,
+    )
+}
+
+/// Encode with adaptive counters: model V5 (method 28), the text path once the
+/// stride contexts are in.
+pub fn encode_tuned_v5_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    encode_body(
+        data,
+        &adaptive_params(Model::V5, mem),
+        METHOD_CM_TUNED_V5_ADAPT,
+    )
+}
+
+/// Encode with adaptive counters: model V7 (method 30), the deep candidate.
+pub fn encode_wide_v7_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    encode_body(
+        data,
+        &adaptive_params(Model::V7, mem),
+        METHOD_CM_WIDE_V7_ADAPT,
+    )
+}
+
+/// Encode a binary block with the better of models V6 and V7.
+///
+/// Neither dominates: V7's deeper orders win on `kennedy.xls` (40 779 vs 44 913)
+/// but lose on every other structured binary measured - `ooffice`
+/// 2 208 343 vs 2 192 951, `mr` 2 263 457 vs 2 252 114, `osdb` 2 365 435 vs
+/// 2 350 251, `x-ray` 3 721 729 vs 3 711 904 - because the extra 8-16 orders
+/// dilute a shared 2^26 counter table. So the block picks one: a 64 KiB middle
+/// window is encoded with both and the smaller full pass wins. The sample costs
+/// 2 x 64 KiB of CM work instead of a second full pass.
+pub fn encode_wide_best(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    const SAMPLE: usize = 64 << 10;
+    let pick_v7 = if data.len() <= SAMPLE {
+        false
+    } else {
+        let mid = data.len() / 2;
+        let start = (mid - SAMPLE / 4).min(data.len() - SAMPLE);
+        let sample = &data[start..start + SAMPLE];
+        encode_wide_v7_block(sample, mem).len() < encode_wide_v5_block(sample, mem).len()
+    };
+    if pick_v7 {
+        encode_wide_v7_block(data, mem)
+    } else {
+        encode_wide_v5_block(data, mem)
+    }
+}
+
+/// Encode with adaptive counters: model V6 (method 29), the binary candidate.
+pub fn encode_wide_v5_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    encode_body(
+        data,
+        &adaptive_params(Model::V6, mem),
+        METHOD_CM_WIDE_V5_ADAPT,
     )
 }
 
@@ -1266,6 +1444,11 @@ fn encode_body(data: &[u8], p: &CmParams, method: u8) -> Vec<u8> {
 
 /// Encode with a pre-filter applied (the filter is undone by the decoder).
 pub fn encode_filtered_block(data: &[u8], p: &CmParams, filter: u8) -> Vec<u8> {
+    assert!(
+        !matches!(p.model, Model::V5 | Model::V6 | Model::V7)
+            || filter == crate::filters::FILTER_NONE,
+        "models V5/V6 have no filtered method byte"
+    );
     if filter == crate::filters::FILTER_NONE {
         return encode_block(data, p);
     }
@@ -1346,6 +1529,9 @@ fn decode_inner(
         METHOD_CM_WIDE_V2_BLEND => Model::V2,
         METHOD_CM_TUNED_V4_ADAPT => Model::V4,
         METHOD_CM_WIDE_V2_ADAPT => Model::V2,
+        METHOD_CM_TUNED_V5_ADAPT => Model::V5,
+        METHOD_CM_WIDE_V5_ADAPT => Model::V6,
+        METHOD_CM_WIDE_V7_ADAPT => Model::V7,
         _ => return Err(Error::Corrupt("unknown cm method byte")),
     };
     // Which counters the payload used is implied by the method byte; only the
@@ -1357,7 +1543,14 @@ fn decode_inner(
     // The blended methods fix both their rates and their SSE weights.
     let blend_method = matches!(method, METHOD_CM_TUNED_V4_BLEND | METHOD_CM_WIDE_V2_BLEND);
     // The adaptive methods fix the counter scheme, the mixer rate and the blend.
-    let adapt_method = matches!(method, METHOD_CM_TUNED_V4_ADAPT | METHOD_CM_WIDE_V2_ADAPT);
+    let adapt_method = matches!(
+        method,
+        METHOD_CM_TUNED_V4_ADAPT
+            | METHOD_CM_WIDE_V2_ADAPT
+            | METHOD_CM_TUNED_V5_ADAPT
+            | METHOD_CM_WIDE_V5_ADAPT
+            | METHOD_CM_WIDE_V7_ADAPT
+    );
     let slow_method = method == METHOD_CM_SLOW_V2;
     let wide_method = matches!(
         method,

@@ -382,11 +382,11 @@ pub fn encode_with_history(
                         let mut cmp = cm::CmParams::max();
                         cmp.mem_bits = 26;
                         let cm_try = if cm_candidate(data) {
-                            cm::encode_tuned_adapt_block(&filtered, &cmp)
+                            cm::encode_tuned_v5_block(&filtered, &cmp)
                         } else {
                             let mut wide = cm::CmParams::wide();
                             wide.mem_bits = 26;
-                            cm::encode_block(&filtered, &wide)
+                            cm::encode_wide_best(&filtered, &wide)
                         };
                         let decided = cm_try.len() < greedy.len();
                         cm_payload = Some(cm_try);
@@ -434,7 +434,13 @@ pub fn encode_with_history(
             // there: versioned packed 6 of its 7 blocks through a CM trial that
             // lost by two orders of magnitude.
             let lz_is_decisive = best.payload.len().saturating_mul(20) < data.len();
-            if cm_payload.is_none() && cm_possible && !lz_is_decisive {
+            // A block the LZ pass could not shrink to 98 % is incompressible
+            // (media containers, random data, encrypted payloads). CM reaches
+            // ~1.00 on those too, never 0.9, so the trial is pure cost: the media
+            // corpus held 2.758 at 104 s before this guard and 151 s with the
+            // wider V5 model, for byte-identical output.
+            let lz_is_hopeless = best.payload.len().saturating_mul(100) >= data.len() * 98;
+            if cm_payload.is_none() && cm_possible && !lz_is_decisive && !lz_is_hopeless {
                 // Text blocks take the original engine's text path: model V4, adaptive counters,
                 // text-tuned rates, and a 2^26 counter table. The table raises
                 // enwik8 4.315 -> 4.469 and Silesia 4.193 -> 4.471; 2^27 adds only
@@ -442,11 +448,11 @@ pub fn encode_with_history(
                 let mut cmp = cm::CmParams::max();
                 cmp.mem_bits = 26;
                 cm_payload = Some(if cm_candidate(data) {
-                    cm::encode_tuned_adapt_block(&filtered, &cmp)
+                    cm::encode_tuned_v5_block(&filtered, &cmp)
                 } else {
                     let mut wide = cm::CmParams::wide();
                     wide.mem_bits = 26;
-                    cm::encode_block(&filtered, &wide)
+                    cm::encode_wide_best(&filtered, &wide)
                 });
             }
             if let Some(cm_try) = cm_payload {
