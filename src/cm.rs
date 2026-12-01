@@ -170,6 +170,8 @@ pub const METHOD_CM_RECORD_V14_APM: u8 = 43;
 pub const METHOD_CM_RECORD_V16_APM: u8 = 45;
 /// Model V17 (V11 on count-pair counters): `[46][uvar mem][stream]`.
 pub const METHOD_CM_TUNED_V17_STATE: u8 = 46;
+/// Model V20 (V17's contexts on merged pair slots): `[49][uvar mem][stream]`.
+pub const METHOD_CM_TUNED_V20_PAIR: u8 = 49;
 /// Model V18 (V6 on count-pair counters): `[47][uvar mem][stream]`.
 pub const METHOD_CM_WIDE_V18_STATE: u8 = 47;
 /// Model V19 (V10 on count-pair counters): `[48][uvar mem][uvar record][stream]`.
@@ -284,6 +286,13 @@ pub fn encode_record_v16_apm_with(data: &[u8], mem: &CmParams, record: usize) ->
     crate::varint::write_varint(&mut out, record as u64);
     encode_stream(data, &p, &mut out);
     out
+}
+
+/// Encode with model V20 (method 49): V17's contexts, both counters in one slot.
+pub fn encode_tuned_v20_pair_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V20, mem);
+    p.sharp_apm = true;
+    encode_body(data, &p, METHOD_CM_TUNED_V20_PAIR)
 }
 
 /// Encode with model V17 (method 46): the text lane on count-pair counters.
@@ -572,6 +581,11 @@ pub enum Model {
     V18,
     /// V10 with count-pair counters (method 48): the record model, same idea.
     V19,
+    /// V17's contexts, but both counters share one 32-bit slot and a learned
+    /// per-group weight blends the StateMap estimate with the plain probability
+    /// counter. One random cache line per input, and better on both prose and
+    /// records than either counter alone.
+    V20,
     /// V7 plus three contexts at the *detected* record length: the byte one record
     /// back, the pair two records back, and the pair (record back, previous byte).
     ///
@@ -598,7 +612,8 @@ impl Model {
             | Model::V16
             | Model::V17
             | Model::V18
-            | Model::V19 => &ORDERS_V3,
+            | Model::V19
+            | Model::V20 => &ORDERS_V3,
             Model::V7 => &ORDERS_V7,
 
         }
@@ -615,7 +630,7 @@ impl Model {
     fn extra_inputs(self) -> usize {
         match self {
             Model::V4 => 1,
-            Model::V5 | Model::V11 | Model::V17 => 3,
+            Model::V5 | Model::V11 | Model::V17 | Model::V20 => 3,
             Model::V6 | Model::V7 | Model::V18 => 3 + Model::V6.sparse_pairs(),
             Model::V10 | Model::V14 | Model::V16 | Model::V19 => {
                 3 + Model::V6.sparse_pairs() + 3
@@ -639,6 +654,7 @@ impl Model {
                 | Model::V17
                 | Model::V18
                 | Model::V19
+                | Model::V20
         )
     }
 
@@ -656,6 +672,7 @@ impl Model {
                 | Model::V17
                 | Model::V18
                 | Model::V19
+                | Model::V20
         )
     }
 
@@ -699,6 +716,7 @@ impl Model {
                 | Model::V17
                 | Model::V18
                 | Model::V19
+                | Model::V20
         )
     }
 
@@ -719,6 +737,7 @@ impl Model {
                 | Model::V17
                 | Model::V18
                 | Model::V19
+                | Model::V20
         )
     }
 
@@ -732,9 +751,16 @@ impl Model {
         matches!(self, Model::V17 | Model::V18 | Model::V19)
     }
 
+    /// V20 keeps both counters in one 32-bit slot.
+    fn pair_counters(self) -> bool {
+        matches!(self, Model::V20)
+    }
+
     /// Bytes per slot in the counter table.
     fn slot_bytes(self) -> u64 {
-        if self.state_counters() {
+        if self.pair_counters() {
+            4
+        } else if self.state_counters() {
             1
         } else {
             2
@@ -1137,6 +1163,16 @@ pub struct CmModel {
     /// often and lost 7.6 % on the record model - so each context gets its own.
     sm: Vec<u16>,
     state_mode: bool,
+    /// ISSE (`exp` bit 5): both tables live and a learned two-input mix per
+    /// context group, `w_isse[g*2..g*2+2]`, weighs the probability table against
+    /// the state map. Q16 weights, one unit of gain split across the two inputs.
+    isse: bool,
+    pair_mode: bool,
+    w_isse: Vec<i32>,
+    /// `exp` bits 5+6: one 32-bit slot per context holding both counters, so an
+    /// input touches one random cache line instead of two. Layout
+    /// `(state << 16) | (p12 << 4) | count`.
+    t_pair: Vec<u32>,
     mask: usize,
     h: [u32; MAXORDERS],
     h_sparse: u32,
@@ -1203,6 +1239,11 @@ impl CmModel {
         let mixer_ctxs = if p.exp & 2 != 0 { 2048 } else { 512 };
         // Count-pair counters: V17-V19, or the probe switch.
         let state_mode = p.model.state_counters() || p.exp & 16 != 0;
+        // Merged pair slots: V20, or the probe switches (counts + bit 6).
+        let pair_mode = p.model.pair_counters() || (state_mode && p.exp & 64 != 0);
+        // ISSE switch: keep the probability table as well and let a learned
+        // two-input mix per context group choose between the two estimates.
+        let isse = !pair_mode && state_mode && p.exp & 32 != 0;
         let sse_buckets = if p.exp & 4 != 0 {
             10
         } else {
@@ -1217,18 +1258,28 @@ impl CmModel {
             sse_weights: p.sse_weights,
             adaptive: p.adaptive,
             sharp_apm: p.sharp_apm,
-            t: if state_mode {
+            t: if (state_mode && !isse) || pair_mode {
                 Vec::new()
             } else {
                 vec![32768; size]
             },
-            t_state: if state_mode {
+            t_state: if state_mode && !pair_mode {
                 vec![0u8; size]
             } else {
                 Vec::new()
             },
             sm: vec![32768u16; SM_GROUPS * 256],
             state_mode,
+            isse,
+            pair_mode,
+            w_isse: vec![1 << 15; SM_GROUPS * 2],
+            // p12 = 2048 (even odds), count 0, empty state: the low half holds the
+            // probability counter, the high half the counts pair.
+            t_pair: if pair_mode {
+                vec![1 << 15; size]
+            } else {
+                Vec::new()
+            },
             mask: size - 1,
             h: [0; MAXORDERS],
             h_sparse: 0,
@@ -1698,6 +1749,12 @@ impl CmModel {
     /// 12-bit P(1) held by counter `idx` of context group `g`.
     #[inline]
     fn p0(&self, idx: usize, g: usize) -> u32 {
+        if self.pair_mode {
+            return self.pair_mix(idx, g);
+        }
+        if self.isse {
+            return self.isse_mix(idx, g).0;
+        }
         if self.state_mode {
             return (self.sm[g * 256 + self.t_state[idx] as usize] >> 4) as u32;
         }
@@ -1709,9 +1766,102 @@ impl CmModel {
         }
     }
 
+    /// The two ISSE inputs in stretch units, or zero when the mode is off.
+    #[inline]
+    fn isse_stretch(&self, idx: usize, g: usize) -> (i32, i32) {
+        let p_tab = if self.adaptive {
+            4096 - ((self.t[idx] as u32) >> 4)
+        } else {
+            (65535 - self.t[idx] as u32) >> 4
+        };
+        let p_st = (self.sm[g * 256 + self.t_state[idx] as usize] >> 4) as u32;
+        (
+            self.tb.stretch(p_tab.clamp(1, P_MAX - 1)),
+            self.tb.stretch(p_st.clamp(1, P_MAX - 1)),
+        )
+    }
+
+    /// Mixed estimate and the two stretched inputs it was built from.
+    #[inline]
+    fn isse_mix(&self, idx: usize, g: usize) -> (u32, i32, i32) {
+        let (sp, ss) = self.isse_stretch(idx, g);
+        let dot = ((self.w_isse[g * 2] as i64) * (sp as i64)
+            + (self.w_isse[g * 2 + 1] as i64) * (ss as i64))
+            >> 16;
+        (self.tb.squash(dot as i32).clamp(1, P_MAX - 1), sp, ss)
+    }
+
+    /// The merged-slot blend (`exp` bit 6): both counters live in one 32-bit
+    /// slot, so an input costs one random read, one hot StateMap read and one
+    /// multiply. The learned per-group weight moves the StateMap's estimate
+    /// towards the plain probability counter's in probability space, which costs
+    /// no stretch/squash pair and measured no worse than the stretch-domain mix.
+    #[inline]
+    fn pair_mix(&self, idx: usize, g: usize) -> u32 {
+        let slot = self.t_pair[idx];
+        let p_tab = 4096 - (((slot & 0xFFFF) >> 4) as i32);
+        let p_st = (self.sm[g * 256 + (slot >> 16) as usize] >> 4) as i32;
+        let w = self.w_isse[g * 2];
+        (p_st + (((p_tab - p_st) * w) >> 16)).clamp(1, P_MAX as i32 - 1) as u32
+    }
+
     /// Move counter `idx` of context group `g` towards the observed bit.
     #[inline]
     fn bump(&mut self, idx: usize, bit: u32, g: usize) {
+        {
+            // Train the mix on the estimate the mixer actually saw, then move both
+            // counters towards the bit.
+            if self.pair_mode {
+                let slot = self.t_pair[idx];
+                let low = (slot & 0xFFFF) as u32;
+                let st = (slot >> 16) as usize;
+                let p_tab = 4096 - ((low >> 4) as i32);
+                let sm_slot = g * 256 + st;
+                let p_st = (self.sm[sm_slot] >> 4) as i32;
+                let w = self.w_isse[g * 2];
+                let pr = (p_st + (((p_tab - p_st) * w) >> 16)).clamp(1, P_MAX as i32 - 1);
+                let err = ((bit as i32) << PROB_BITS) - pr;
+                *self.w_isse.get_mut(g * 2).unwrap() = (w + (((p_tab - p_st) * err) >> 8))
+                    .clamp(-(1 << 16), 1 << 16);
+                // StateMap towards the bit.
+                let v = self.sm[sm_slot];
+                let c = (v & 15) as usize;
+                let target = if bit == 1 { 4096 } else { 0 };
+                let np = (p_st + (((target - p_st) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
+                let nc = if c < 15 { c + 1 } else { 15 } as u16;
+                self.sm[sm_slot] = ((np as u16) << 4) | nc;
+                // Probability counter towards the bit.
+                let pc = (low >> 4) as i32;
+                let cc = (low & 15) as usize;
+                let target0 = if bit == 0 { 4096 } else { 0 };
+                let npc = (pc + (((target0 - pc) * ADAPT_RECIP[cc]) >> 16)).clamp(1, 4095);
+                let ncc = if cc < 15 { cc + 1 } else { 15 } as u32;
+                // Counts pair: increment the observed side, halve a stale opposite.
+                let mut n0 = (st >> 4) as u32;
+                let mut n1 = (st & 15) as u32;
+                if bit == 1 {
+                    n1 = (n1 + 1).min(15);
+                    if n0 >= 8 {
+                        n0 /= 2;
+                    }
+                } else {
+                    n0 = (n0 + 1).min(15);
+                    if n1 >= 8 {
+                        n1 /= 2;
+                    }
+                }
+                self.t_pair[idx] =
+                    (((n0 << 4) | n1) << 16) | (((npc as u32) << 4) | ncc);
+                return;
+            } else if self.isse {
+                let (pr, sp, ss) = self.isse_mix(idx, g);
+                let err = ((bit as i32) << PROB_BITS) - pr as i32;
+                for (i, s) in [sp, ss].into_iter().enumerate() {
+                    let w = &mut self.w_isse[g * 2 + i];
+                    *w = (*w + ((s * err) >> 14)).clamp(-(1 << 20), 1 << 20);
+                }
+            }
+        }
         if self.state_mode {
             let st = self.t_state[idx] as usize;
             let slot = g * 256 + st;
@@ -1738,6 +1888,16 @@ impl CmModel {
                 }
             }
             self.t_state[idx] = ((n0 << 4) | n1) as u8;
+            if self.isse {
+                // Keep the probability table alive as the mix's other input.
+                let v = self.t[idx];
+                let p = (v >> 4) as i32;
+                let c = (v & 15) as usize;
+                let target = if bit == 0 { 4096 } else { 0 };
+                let np = (p + (((target - p) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
+                let nc = if c < 15 { c + 1 } else { 15 } as u16;
+                self.t[idx] = ((np as u16) << 4) | nc;
+            }
             return;
         }
         if self.adaptive {
@@ -1779,6 +1939,7 @@ fn method_for(p: &CmParams, filter: Option<u8>) -> u8 {
         (Model::V14, false) | (Model::V14, true) => METHOD_CM_RECORD_V14_APM,
         (Model::V16, false) | (Model::V16, true) => METHOD_CM_RECORD_V16_APM,
         (Model::V17, false) | (Model::V17, true) => METHOD_CM_TUNED_V17_STATE,
+        (Model::V20, false) | (Model::V20, true) => METHOD_CM_TUNED_V20_PAIR,
         (Model::V18, false) | (Model::V18, true) => METHOD_CM_WIDE_V18_STATE,
         (Model::V19, false) | (Model::V19, true) => METHOD_CM_RECORD_V19_STATE,
     }
@@ -1847,6 +2008,7 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V14 => METHOD_CM_RECORD_V14_APM,
         Model::V16 => METHOD_CM_RECORD_V16_APM,
         Model::V17 => METHOD_CM_TUNED_V17_STATE,
+        Model::V20 => METHOD_CM_TUNED_V20_PAIR,
         Model::V18 => METHOD_CM_WIDE_V18_STATE,
         Model::V19 => METHOD_CM_RECORD_V19_STATE,
     });
@@ -2230,6 +2392,7 @@ fn decode_inner(
         METHOD_CM_RECORD_V14_APM => Model::V14,
         METHOD_CM_RECORD_V16_APM => Model::V16,
         METHOD_CM_TUNED_V17_STATE => Model::V17,
+        METHOD_CM_TUNED_V20_PAIR => Model::V20,
         METHOD_CM_WIDE_V18_STATE => Model::V18,
         METHOD_CM_RECORD_V19_STATE => Model::V19,
         METHOD_CM_EXPERIMENT => Model::V11,
@@ -2260,6 +2423,7 @@ fn decode_inner(
             | METHOD_CM_RECORD_V14_APM
             | METHOD_CM_RECORD_V16_APM
             | METHOD_CM_TUNED_V17_STATE
+            | METHOD_CM_TUNED_V20_PAIR
             | METHOD_CM_WIDE_V18_STATE
             | METHOD_CM_RECORD_V19_STATE
             | METHOD_CM_EXPERIMENT
@@ -2289,6 +2453,7 @@ fn decode_inner(
                 | METHOD_CM_RECORD_V14_APM
                 | METHOD_CM_RECORD_V16_APM
                 | METHOD_CM_TUNED_V17_STATE
+                | METHOD_CM_TUNED_V20_PAIR
                 | METHOD_CM_WIDE_V18_STATE
                 | METHOD_CM_RECORD_V19_STATE
                 | METHOD_CM_EXPERIMENT
@@ -2554,9 +2719,10 @@ mod tests {
         assert!(t.stretch(3000) > t.stretch(2048));
     }
 
-    /// The count-pair models declare one byte per slot instead of two, so the
-    /// decoder has to derive the same table size from the payload it is given; a
-    /// mismatch would either mis-size the table or trip the hostile-input clamp.
+    /// The count-pair models declare one byte per slot instead of two (V20: four,
+    /// the merged pair slot), so the decoder has to derive the same table size from
+    /// the payload it is given; a mismatch would either mis-size the table or trip
+    /// the hostile-input clamp.
     #[test]
     fn state_counter_models_roundtrip_and_declare_their_table() {
         let data: Vec<u8> = (0..40_000u32)
@@ -2571,6 +2737,7 @@ mod tests {
             ),
             ("v18", encode_wide_v18_state_block(&data, &mem)),
             ("v19", encode_record_v19_state_with(&data, &mem, 13)),
+            ("v20", encode_tuned_v20_pair_block(&data, &mem)),
         ] {
             let mut out = Vec::new();
             decode_block(&enc, &mut out, data.len(), &mem)
@@ -2581,7 +2748,8 @@ mod tests {
             params.model = match name {
                 "v17" => Model::V17,
                 "v18" => Model::V18,
-                _ => Model::V19,
+                "v19" => Model::V19,
+                _ => Model::V20,
             };
             let declared = decoder_mem_bytes(&params);
             assert_eq!(
