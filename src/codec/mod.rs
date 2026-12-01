@@ -382,7 +382,7 @@ pub fn encode_with_history(
                         let mut cmp = cm::CmParams::max();
                         cmp.mem_bits = 26;
                         let cm_try = if cm_candidate(data) {
-                            cm::encode_tuned_v5_block(&filtered, &cmp)
+                            cm::encode_tuned_v5_apm_block(&filtered, &cmp)
                         } else {
                             let mut wide = cm::CmParams::wide();
                             wide.mem_bits = 26;
@@ -448,7 +448,7 @@ pub fn encode_with_history(
                 let mut cmp = cm::CmParams::max();
                 cmp.mem_bits = 26;
                 cm_payload = Some(if cm_candidate(data) {
-                    cm::encode_tuned_v5_block(&filtered, &cmp)
+                    cm::encode_tuned_v5_apm_block(&filtered, &cmp)
                 } else {
                     let mut wide = cm::CmParams::wide();
                     wide.mem_bits = 26;

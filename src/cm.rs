@@ -154,6 +154,14 @@ pub const METHOD_CM_WIDE_V7_ADAPT: u8 = 30;
 /// detect it from. A zero length means the encoder found no record structure and
 /// the model then behaves like V7.
 pub const METHOD_CM_RECORD_V10: u8 = 33;
+/// Model V5 with the sharpened first SSE stage: `[34][uvar mem][stream]`.
+pub const METHOD_CM_TUNED_V5_APM: u8 = 34;
+/// Model V10 with the sharpened first SSE stage: `[35][uvar mem][uvar record][stream]`.
+pub const METHOD_CM_RECORD_V10_APM: u8 = 35;
+/// Model V6 with the sharpened first SSE stage: `[36][uvar mem][stream]`.
+pub const METHOD_CM_WIDE_V6_APM: u8 = 36;
+/// Model V7 with the sharpened first SSE stage: `[37][uvar mem][stream]`.
+pub const METHOD_CM_WIDE_V7_APM: u8 = 37;
 
 /// Longest record length the detector considers: `kennedy.xls` repeats at 13, CSV
 /// rows are tens of bytes, so 4..=255 covers the cases worth the scan.
@@ -201,6 +209,54 @@ pub fn detect_record(data: &[u8], sample: usize) -> usize {
         }
     }
     0
+}
+
+/// Encode with model V6 and the sharpened first SSE stage (method 36).
+pub fn encode_wide_v6_apm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V6, mem);
+    p.sharp_apm = true;
+    encode_body(data, &p, METHOD_CM_WIDE_V6_APM)
+}
+
+/// Encode with model V7 and the sharpened first SSE stage (method 37).
+pub fn encode_wide_v7_apm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V7, mem);
+    p.sharp_apm = true;
+    encode_body(data, &p, METHOD_CM_WIDE_V7_APM)
+}
+
+/// Encode with model V5 and the sharpened first SSE stage (method 34).
+pub fn encode_tuned_v5_apm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V5, mem);
+    p.sharp_apm = true;
+    encode_body(data, &p, METHOD_CM_TUNED_V5_APM)
+}
+
+/// Encode with model V10, a known record length and the sharpened first SSE stage
+/// (method 35).
+pub fn encode_record_apm_with(data: &[u8], mem: &CmParams, record: usize) -> Vec<u8> {
+    if data.len() < 32 {
+        let mut out = Vec::with_capacity(data.len() + 1);
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    let mut p = adaptive_params(Model::V10, mem);
+    p.record = record;
+    p.sharp_apm = true;
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    out.push(METHOD_CM_RECORD_V10_APM);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+    crate::varint::write_varint(&mut out, record as u64);
+    let body_start = out.len();
+    encode_stream(data, &p, &mut out);
+    if out.len() - body_start >= data.len() {
+        let mut stored = Vec::with_capacity(data.len() + 1);
+        stored.push(crate::lz::METHOD_STORED);
+        stored.extend_from_slice(data);
+        return stored;
+    }
+    out
 }
 
 /// Encode with model V10: detect the record length, then code with it.
@@ -483,6 +539,9 @@ pub struct CmParams {
     /// structure found". The value travels in the payload (method 33) because the
     /// decoder cannot detect it - it does not have the bytes yet.
     pub record: usize,
+    /// The first SSE stage is keyed on (previous byte, partial byte) instead of the
+    /// previous byte alone: methods 34/35.
+    pub sharp_apm: bool,
 }
 
 impl CmParams {
@@ -503,6 +562,7 @@ impl CmParams {
             mixer_lr: 14,
             model: Model::V2,
             record: 0,
+            sharp_apm: false,
         }
     }
     pub fn balanced() -> Self {
@@ -516,6 +576,7 @@ impl CmParams {
             mixer_lr: 14,
             model: Model::V2,
             record: 0,
+            sharp_apm: false,
         }
     }
     pub fn small() -> Self {
@@ -529,6 +590,7 @@ impl CmParams {
             mixer_lr: 14,
             model: Model::V2,
             record: 0,
+            sharp_apm: false,
         }
     }
 
@@ -556,6 +618,7 @@ impl CmParams {
             mixer_lr: 10,
             model: Model::V2,
             record: 0,
+            sharp_apm: false,
         }
     }
 
@@ -574,6 +637,7 @@ impl CmParams {
             mixer_lr: 10,
             model: Model::V2,
             record: 0,
+            sharp_apm: false,
         }
     }
 
@@ -588,6 +652,7 @@ impl CmParams {
             mixer_lr: 12,
             model: Model::V2,
             record: 0,
+            sharp_apm: false,
         }
     }
 }
@@ -790,6 +855,8 @@ pub struct CmModel {
     match_conf: i32,
     sse_weights: [u32; 4],
     adaptive: bool,
+    /// First SSE stage keyed on (b1, c0): methods 34/35.
+    sharp_apm: bool,
     t: Vec<u16>,
     mask: usize,
     h: [u32; MAXORDERS],
@@ -854,6 +921,7 @@ impl CmModel {
             match_conf: p.match_conf,
             sse_weights: p.sse_weights,
             adaptive: p.adaptive,
+            sharp_apm: p.sharp_apm,
             t: vec![32768; size],
             mask: size - 1,
             h: [0; MAXORDERS],
@@ -884,7 +952,11 @@ impl CmModel {
             prev_byte: 0,
             c0: 1,
             mixer: Mixer::new(512, p.model.n_inputs()),
-            apm1: Apm::new(tables(), 256, p.apm_rate),
+            apm1: Apm::new(
+                tables(),
+                if p.sharp_apm { 1 << 16 } else { 256 },
+                p.apm_rate,
+            ),
             apm2: Apm::new(tables(), 256, p.apm_rate),
             apm3: Apm::new(tables(), 768, p.apm_rate),
         }
@@ -1138,7 +1210,12 @@ impl CmModel {
 
         let ctx = ((c0 & 0xFF) as usize) | ((mp.is_some() as usize) << 8);
         let p = self.mixer.mix(self.tb, ctx);
-        let a1 = self.apm1.pp(self.tb, p, self.prev_byte as usize);
+        let apm1_ctx = if self.sharp_apm {
+            ((self.prev_byte as usize) << 8) | (c0 & 0xFF) as usize
+        } else {
+            self.prev_byte as usize
+        };
+        let a1 = self.apm1.pp(self.tb, p, apm1_ctx);
         let a2 = self.apm2.pp(self.tb, p, (c0 & 0xFF) as usize);
         // Third SSE stage keyed on (match confidence, partial byte): an APM is a
         // small adaptive map, so unlike the mixer it gains from a sharper context
@@ -1537,23 +1614,23 @@ pub fn encode_wide_best(data: &[u8], mem: &CmParams) -> Vec<u8> {
         let mid = data.len() / 2;
         let start = (mid - SAMPLE / 4).min(data.len() - SAMPLE);
         let sample = &data[start..start + SAMPLE];
-        let mut best = encode_wide_v5_block(sample, mem).len();
-        let v7 = encode_wide_v7_block(sample, mem).len();
+        let mut best = encode_wide_v6_apm_block(sample, mem).len();
+        let v7 = encode_wide_v7_apm_block(sample, mem).len();
         if v7 < best {
             best = v7;
             choice = 7;
         }
         if record > 0 {
-            let v10 = encode_record_with(sample, mem, record).len();
+            let v10 = encode_record_apm_with(sample, mem, record).len();
             if v10 < best {
                 choice = 10;
             }
         }
     }
     match choice {
-        7 => encode_wide_v7_block(data, mem),
-        10 => encode_record_with(data, mem, record),
-        _ => encode_wide_v5_block(data, mem),
+        7 => encode_wide_v7_apm_block(data, mem),
+        10 => encode_record_apm_with(data, mem, record),
+        _ => encode_wide_v6_apm_block(data, mem),
     }
 }
 
@@ -1727,6 +1804,10 @@ fn decode_inner(
         METHOD_CM_WIDE_V5_ADAPT => Model::V6,
         METHOD_CM_WIDE_V7_ADAPT => Model::V7,
         METHOD_CM_RECORD_V10 => Model::V10,
+        METHOD_CM_TUNED_V5_APM => Model::V5,
+        METHOD_CM_RECORD_V10_APM => Model::V10,
+        METHOD_CM_WIDE_V6_APM => Model::V6,
+        METHOD_CM_WIDE_V7_APM => Model::V7,
         _ => return Err(Error::Corrupt("unknown cm method byte")),
     };
     // Which counters the payload used is implied by the method byte; only the
@@ -1746,6 +1827,10 @@ fn decode_inner(
             | METHOD_CM_WIDE_V5_ADAPT
             | METHOD_CM_WIDE_V7_ADAPT
             | METHOD_CM_RECORD_V10
+            | METHOD_CM_TUNED_V5_APM
+            | METHOD_CM_RECORD_V10_APM
+            | METHOD_CM_WIDE_V6_APM
+            | METHOD_CM_WIDE_V7_APM
     );
     let slow_method = method == METHOD_CM_SLOW_V2;
     let wide_method = matches!(
@@ -1762,6 +1847,13 @@ fn decode_inner(
     let tuned = if adapt_method {
         let mut t = CmParams::max();
         t.adaptive = true;
+        t.sharp_apm = matches!(
+            method,
+            METHOD_CM_TUNED_V5_APM
+                | METHOD_CM_RECORD_V10_APM
+                | METHOD_CM_WIDE_V6_APM
+                | METHOD_CM_WIDE_V7_APM
+        );
         t.mixer_lr = 12;
         t.sse_weights = CmParams::BLEND;
         t.mem_bits = p.mem_bits;
@@ -1825,7 +1917,7 @@ fn decode_inner(
     let mem_bits = mem_bits_from_declared(declared_mem, decoded_model);
     // The record length is part of the model, so it sits in the payload ahead of
     // the stream: the decoder cannot detect what it has not decoded yet.
-    let record = if method == METHOD_CM_RECORD_V10 {
+    let record = if matches!(method, METHOD_CM_RECORD_V10 | METHOD_CM_RECORD_V10_APM) {
         crate::varint::read_varint(payload, &mut hpos)? as usize
     } else {
         0
@@ -1843,6 +1935,7 @@ fn decode_inner(
         mixer_lr: p.mixer_lr,
         model: p.model,
         record,
+        sharp_apm: p.sharp_apm,
     };
     params.mem_bits = mem_bits;
     let p = &params;
@@ -2377,6 +2470,7 @@ mod tests {
             mixer_lr: 14,
             model: Model::V2,
             record: 0,
+            sharp_apm: false,
         };
         let enc = encode_block(&data, &p);
         for cut in [0usize, 1, 2, enc.len() / 2, enc.len() - 1] {
