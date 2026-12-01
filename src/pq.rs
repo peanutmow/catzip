@@ -39,19 +39,26 @@ pub const METHOD_PQ: u8 = 50;
 
 /// Byte orders the model keeps, `zpaq -m4`'s text set.
 const ORDERS: [usize; 5] = [1, 2, 3, 4, 6];
-/// Contexts: the orders, the word context, and order-0 (the byte in progress).
-const NCTX: usize = ORDERS.len() + 2;
-/// Mixer inputs: one per context, the match input and a bias.
-const NINPUTS: usize = NCTX + 2;
-/// States a slot can hold: `(n0 << 5) | (n1 << 1) | last_bit`.
+/// Contexts: the orders, two word contexts and order-0.
 ///
-/// The last bit is not decoration. A `(n0, n1)` pair collapses "010" and "110" into
-/// one state, and the count alone then reads as order-1 evidence; keeping the most
-/// recent bit is the cheapest part of the bit history that separates them
-/// (`zpaq`'s states keep more, at the cost of a shorter count range).
-const NSTATES: usize = 512;
-/// Count limit inside a slot.
-const COUNT_CAP: u8 = 15;
+/// A sparse context (bytes at distance 2, 3, 4) was measured here and dropped: 4.126
+/// against 4.128 on the text slice, for 0.5 % more time. Adding *orders* was worse
+/// still (8 and 12 gave 3.937 against 3.981), so what earns a context in this lane is
+/// information the orders cannot see, not more of the same.
+const NCTX: usize = ORDERS.len() + 3;
+/// Mixer inputs: one per context, both match inputs and a bias.
+const NINPUTS: usize = NCTX + 3;
+/// Counts above this sum are halved on the next update: the nonstationary rule that
+/// lets a context forget evidence that has stopped predicting (`zpaq` calls the same
+/// idea a discount, `lpaq` bakes it into its state table).
+const LIMIT: u32 = 24;
+/// States a slot can hold, as `((n0 * (LIMIT+1) + n1) << 1) | last_bit`.
+///
+/// The pair alone collapses "010" and "110" into one state and then reads as order-1
+/// evidence; the last bit is the cheapest part of the bit history that separates them,
+/// and the sum cap is what keeps the state set finite (882 values) instead of growing
+/// without bound as a context is visited.
+const NSTATES: usize = (((LIMIT + 1) * (LIMIT + 1)) * 2) as usize;
 /// Adapting probability, 22 bits, shared by `StateMap` and `ISSE`.
 type Prob22 = i32;
 
@@ -71,7 +78,7 @@ struct StateMap {
 }
 
 /// Visits after which a state map stops slowing down.
-const SM_LIMIT: u32 = 1023;
+const SM_LIMIT: u32 = 4095;
 
 /// Learning-rate shifts, swept on an 8 MiB text slice (see `the measurement log`
 /// section 27). The mixer step is `err*x >> MIX_SHIFT`, the refinement's
@@ -146,29 +153,31 @@ impl Isse {
 struct Mixer {
     w: Vec<i32>,
     inputs: Vec<i32>,
+    n: usize,
     base: usize,
 }
 
 impl Mixer {
-    fn new(sets: usize) -> Self {
+    fn new(n: usize, sets: usize) -> Self {
         Mixer {
-            w: vec![1 << 14; NINPUTS * sets],
-            inputs: Vec::with_capacity(NINPUTS),
+            w: vec![1 << 14; n * sets],
+            inputs: Vec::with_capacity(n),
+            n,
             base: 0,
         }
     }
 
     #[inline]
     fn add(&mut self, x: i32) {
-        if self.inputs.len() < NINPUTS {
+        if self.inputs.len() < self.n {
             self.inputs.push(x);
         }
     }
 
     #[inline]
     fn p(&mut self, sel: usize) -> u32 {
-        let sets = self.w.len() / NINPUTS;
-        self.base = (sel % sets) * NINPUTS;
+        let sets = self.w.len() / self.n;
+        self.base = (sel % sets) * self.n;
         let mut dot: i64 = 0;
         for (i, &x) in self.inputs.iter().enumerate() {
             dot += (self.w[self.base + i] as i64) * (x as i64);
@@ -238,6 +247,9 @@ impl Apm {
 struct MatchModel {
     ht: Vec<u32>,
     mask: usize,
+    /// Bytes hashed to look up a candidate: 6 finds short repeats, 12 only long ones,
+    /// and the second is worth its own mixer input because it is wrong far less often.
+    order: usize,
     ptr: usize,
     len: u32,
     expected: u8,
@@ -245,11 +257,12 @@ struct MatchModel {
 }
 
 impl MatchModel {
-    fn new(bits: u32) -> Self {
+    fn new(bits: u32, order: usize) -> Self {
         let n = 1usize << bits;
         MatchModel {
             ht: vec![0; n],
             mask: n - 1,
+            order,
             ptr: 0,
             len: 0,
             expected: 0,
@@ -257,9 +270,9 @@ impl MatchModel {
         }
     }
 
-    fn hash(data: &[u8], pos: usize) -> usize {
-        let mut h: u64 = 0;
-        for i in 0..6 {
+    fn hash(&self, data: &[u8], pos: usize) -> usize {
+        let mut h: u64 = (self.order as u64).wrapping_mul(0x2545_F491_4F6C_DD1D);
+        for i in 0..self.order {
             h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (data[pos - i - 1] as u64 + 1);
         }
         (h >> 20) as usize
@@ -277,8 +290,8 @@ impl MatchModel {
                 self.len = 0;
             }
         }
-        if self.len == 0 && pos >= 6 {
-            let h = Self::hash(data, pos) & self.mask;
+        if self.len == 0 && pos >= self.order {
+            let h = self.hash(data, pos) & self.mask;
             let cand = self.ht[h] as usize;
             self.ht[h] = pos as u32;
             if cand > 0 && cand < pos {
@@ -345,6 +358,7 @@ struct Pq {
     slots: Vec<Vec<u16>>,
     mask: usize,
     mm: MatchModel,
+    mm2: MatchModel,
     /// Per-byte context hashes, refreshed at every byte boundary.
     base: [usize; NCTX],
     /// The byte being coded, with a leading 1 (1..=255).
@@ -372,12 +386,13 @@ impl Pq {
         Pq {
             sm: (0..NCTX).map(|_| StateMap::new(NSTATES)).collect(),
             isse: Isse::new(256),
-            mix: Mixer::new(2048),
+            mix: Mixer::new(NINPUTS, 2048),
             apm1: Apm::new(1024),
             apm2: Apm::new(16384),
             slots: (0..NCTX).map(|_| vec![0u16; n]).collect(),
             mask: n - 1,
-            mm: MatchModel::new(mem_bits.min(20)),
+            mm: MatchModel::new(mem_bits.min(20), 6),
+            mm2: MatchModel::new(mem_bits.min(20), 12),
             base: [0; NCTX],
             c0: 1,
             idx: [0; NCTX],
@@ -397,6 +412,7 @@ impl Pq {
     fn new_byte(&mut self, data: &[u8], pos: usize) {
         self.c0 = 1;
         self.mm.new_byte(data, pos);
+        self.mm2.new_byte(data, pos);
         for (i, &k) in ORDERS.iter().enumerate() {
             let mut h: u64 = (k as u64).wrapping_mul(0x2545_F491_4F6C_DD1D);
             for j in 0..k {
@@ -417,6 +433,22 @@ impl Pq {
             j += 1;
         }
         self.base[ORDERS.len()] = (h >> 20) as usize;
+        // The word before this one, joined to the current word: "of the" and "in the"
+        // are the same bytes to a 12-byte context only when the preceding words match.
+        let mut h2: u64 = h.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        let mut k = j;
+        while k < 48 && pos > k {
+            let b = data[pos - k - 1];
+            if !b.is_ascii_alphanumeric() {
+                if h2 != 0 {
+                    break;
+                }
+            } else {
+                h2 = h2.wrapping_mul(0x100_0000_01B3) ^ (b as u64);
+            }
+            k += 1;
+        }
+        self.base[ORDERS.len() + 1] = (h2 >> 20) as usize;
         // Order-0: the bits of the byte in progress and nothing else, so its slot
         // index is derived from `c0` alone and `base` must stay zero.
         self.base[NCTX - 1] = 0;
@@ -425,20 +457,30 @@ impl Pq {
 
 
 #[inline]
+fn counts_of(state: u16) -> (u32, u32) {
+    let pair = (state >> 1) as u32;
+    (pair / (LIMIT + 1), pair % (LIMIT + 1))
+}
+
+#[inline]
+fn state_id(n0: u32, n1: u32, last: u32) -> u16 {
+    (((n0 * (LIMIT + 1) + n1) << 1) | last) as u16
+}
+
+#[inline]
 fn next_state(state: u16, bit: u32) -> u16 {
-    let (mut n0, mut n1) = (((state >> 5) & 15) as u8, ((state >> 1) & 15) as u8);
+    let (mut n0, mut n1) = counts_of(state);
     if bit == 1 {
-        if n1 < COUNT_CAP {
-            n1 += 1;
-        } else {
-            n0 >>= 1;
-        }
-    } else if n0 < COUNT_CAP {
-        n0 += 1;
+        n1 += 1;
     } else {
-        n1 >>= 1;
+        n0 += 1;
     }
-    ((n0 as u16) << 5) | ((n1 as u16) << 1) | (bit as u16)
+    if n0 + n1 > LIMIT {
+        // Discount both counts, never below one for the bit just seen.
+        n0 = (n0 + 1) / 2;
+        n1 = (n1 + 1) / 2;
+    }
+    state_id(n0, n1, bit)
 }
 
 // ---------------------------------------------------------------- shared loop
@@ -601,8 +643,13 @@ fn predict(m: &mut Pq) -> u32 {
     }
     let mi = m.mm.predict();
     m.mix.add(mi);
+    m.mix.add(m.mm2.predict());
     m.mix.add(256);
-    m.sel = (m.c0 as usize ^ (m.base[0] << 3)) & 2047;
+    // The mixer chooses its weights by bit position, order-1 context and match
+    // confidence: a mixer that cannot tell a fresh match from a 30-byte one has to
+    // hedge, and the match is the strongest single input when it is right.
+    let conf = (m.mm.len.min(15) as usize) << 7;
+    m.sel = (m.c0 as usize ^ (m.base[0] << 3) ^ conf) & 2047;
     let pm = m.mix.p(m.sel);
     let s1 = m.apm1.slot(m.c0 as usize & 1023, pm);
     let p1 = m.apm1.p(s1);
@@ -610,7 +657,8 @@ fn predict(m: &mut Pq) -> u32 {
     let p2 = m.apm2.p(s2);
     m.apm1_slot = s1;
     m.apm2_slot = s2;
-    // Two SSE stages, averaged with the mixer (measured best of the three blends).
+    // Two SSE stages, averaged with the mixer: measured better than a learned final
+    // layer (3.981 against 3.950 on the 2 MiB slice), so the average stays.
     let p = ((pm + p1 + p2) / 3).clamp(1, P_MAX - 1);
     m.p_mix = pm;
     m.p_final = p;
@@ -630,6 +678,7 @@ fn update(m: &mut Pq, bit: u32) {
     m.apm1.update(m.apm1_slot, bit);
     m.apm2.update(m.apm2_slot, bit);
     m.mm.update(bit);
+    m.mm2.update(bit);
 }
 
 #[cfg(test)]
