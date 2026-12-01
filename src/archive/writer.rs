@@ -732,19 +732,21 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     // Bytes of encoder state per input byte, measured by the engines: the LZ
     // finder's tables dominate (the original engine: 34 B/input byte at level >= 8), and CM adds
     // its counter table (~40 MiB) per block in flight.
-    let footprint = match opts.profile {
-        Profile::Fast => 4,
-        Profile::Balanced => 36,
-        // The max lane runs LZ and CM; measured pack RSS is ~370 MB for a 32 MiB
-        // block (16 B/input byte plus the 128 MiB CM table), so 16 B/byte is the
-        // conservative figure that lets the 4 GiB default keep 7 blocks in flight
-        // instead of 3. The old 36 B/byte was the original engine's LZ table figure and wasted
-        // two thirds of the memory budget on this block geometry.
-        Profile::Max | Profile::Mid => 16,
+    // Per block in flight, in bytes. The ratio lanes are dominated by a *fixed* cost -
+    // the 2^26 counter table (128 MiB) plus two 4 MiB match tables - which does not
+    // shrink with the block, so an estimate expressed per input byte over-charges
+    // small blocks and leaves workers idle: at 8 MiB blocks the old 16 B/byte plus a
+    // 64 MiB constant came to 192 MiB/block, which capped a 24-thread pool at 21
+    // workers. Measured peak with the default budget puts 26 such blocks in 4 GiB, so
+    // the fixed figure is 136 MiB plus the block's raw and filtered copies. That is
+    // what makes `--profile mid -T 24` reach its full pool (silesia 64.9 s -> 47.6 s,
+    // identical archive).
+    let per_block: usize = match opts.profile {
+        Profile::Fast => block_size * 4 + (1 << 20),
+        Profile::Balanced => block_size * 36 + (1 << 20),
+        Profile::Max | Profile::Mid => (136 << 20) + block_size * 2,
     };
-    let fixed_per_block: usize =
-        if matches!(opts.profile, Profile::Max | Profile::Mid) { 64 << 20 } else { 0 };
-    let by_memory = (opts.memory as usize / (block_size * footprint + fixed_per_block).max(1)).max(1);
+    let by_memory = (opts.memory as usize / per_block.max(1)).max(1);
     let window = threads.saturating_mul(2).min(by_memory).max(1);
 
     let mut dw = DataWriter {
