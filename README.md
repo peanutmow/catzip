@@ -9,6 +9,8 @@ the notes, the byte layout in the notes, and the measured
 outcome — including where CAT loses — in the notes, the
 dedicated mainstream comparison in the notes,
 and the measured improvement round in the notes.
+The measured answer to "can CAT beat zpaq, and where does the gap really live?"
+is the notes, generated from the benchmark JSONL.
 
 ```text
 cat compress backup.cat ~/projects -T 8          # balanced (default)
