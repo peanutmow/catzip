@@ -359,7 +359,7 @@ fn encode_window(
     // that is the previous item, and for the first item it is the last block of
     // the previous window. Only the max lane is allowed to spend it.
     let history_for = |i: usize| -> Option<(u32, &[u8])> {
-        if profile != Profile::Max {
+        if !matches!(profile, Profile::Max | Profile::Mid) {
             return None;
         }
         if i == 0 {
@@ -479,7 +479,11 @@ impl<'a> DataWriter<'a> {
         };
         let encoded = encode_window(&items, first_index, opts.profile, threads, tail);
         for ((raw_len, raw), enc) in items.into_iter().zip(encoded.into_iter()) {
-            self.history_tail = if opts.profile == Profile::Max { raw } else { Vec::new() };
+            self.history_tail = if matches!(opts.profile, Profile::Max | Profile::Mid) {
+                raw
+            } else {
+                Vec::new()
+            };
             let stored_len = enc.payload.len() as u32;
             let index = self.blocks.len() as u32;
             let h = format::BlockHeader {
@@ -563,7 +567,7 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     // small next to a max-profile pack.
     let want_probe = opts.block_size.is_none()
         && opts.level.is_none()
-        && opts.profile == Profile::Max;
+        && matches!(opts.profile, Profile::Max | Profile::Mid);
     let mut file_digests: Vec<u64> = vec![0u64; scanned.len()];
     let most_copied_pm = {
         let mut probe = DupProbe::new();
@@ -647,7 +651,7 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
         && scanned.len() <= 64
         && opts.block_size.is_none()
         && opts.level.is_none()
-        && opts.profile == Profile::Max;
+        && matches!(opts.profile, Profile::Max | Profile::Mid);
     let large_align = version_series && opts.block_size.is_none() && opts.level.is_none();
 
     for s in &scanned {
@@ -736,9 +740,10 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
         // conservative figure that lets the 4 GiB default keep 7 blocks in flight
         // instead of 3. The old 36 B/byte was the original engine's LZ table figure and wasted
         // two thirds of the memory budget on this block geometry.
-        Profile::Max => 16,
+        Profile::Max | Profile::Mid => 16,
     };
-    let fixed_per_block: usize = if opts.profile == Profile::Max { 64 << 20 } else { 0 };
+    let fixed_per_block: usize =
+        if matches!(opts.profile, Profile::Max | Profile::Mid) { 64 << 20 } else { 0 };
     let by_memory = (opts.memory as usize / (block_size * footprint + fixed_per_block).max(1)).max(1);
     let window = threads.saturating_mul(2).min(by_memory).max(1);
 

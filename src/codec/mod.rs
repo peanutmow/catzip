@@ -53,6 +53,16 @@ pub enum Profile {
     Balanced,
     /// LZ vs context mixing, smaller wins, CM only where it pays.
     Max,
+    /// The same lane and model ladder as [`Profile::Max`] on 8 MiB blocks.
+    ///
+    /// `Max` resets the model per block, so its 32 MiB geometry gives a 200 MB
+    /// corpus 7 blocks and a 56 MB tree 2 blocks - fewer than the thread pool, and
+    /// the CM is memory-latency bound, so the spare cores cannot help. Measured on
+    /// silesia: 32 MiB 4.667 at 2.3 MB/s, 8 MiB **4.609 at 3.3 MB/s** (-1.2 % ratio
+    /// for 1.43x the speed); on `tree`: 5.546 at 0.80 MB/s, 5.517 at 2.42 MB/s and
+    /// 5.454 at 3.47 MB/s with 4 MiB. `Mid` is the point that buys the speed back
+    /// without giving up the ratio-focused `Max`.
+    Mid,
 }
 
 impl Profile {
@@ -61,6 +71,7 @@ impl Profile {
             Profile::Fast => "fast",
             Profile::Balanced => "balanced",
             Profile::Max => "max",
+            Profile::Mid => "mid",
         }
     }
 
@@ -77,6 +88,10 @@ impl Profile {
             Profile::Fast => 1 << 20,
             Profile::Balanced => 4 << 20,
             Profile::Max => 32 << 20,
+            // See `Profile::Mid`: eight megabytes is where the block count overtakes
+            // the thread pool on every corpus above 100 MB while the model reset
+            // still costs about a percent.
+            Profile::Mid => 8 << 20,
         }
     }
 }
@@ -320,7 +335,7 @@ pub fn encode_with_history(
             };
             // The delta is cheap for LZ; CM can still win on the residual, but it
             // costs a full pass, so it is only tried when the block is small.
-            if profile == Profile::Max && delta.len() <= 4 << 20 {
+            if matches!(profile, Profile::Max | Profile::Mid) && delta.len() <= 4 << 20 {
                 let mut cmp = cm::CmParams::max();
                 cmp.mem_bits = 26;
                 let cm_payload = cm::encode_tuned_v5_apm_block(&delta, &cmp);
@@ -390,7 +405,7 @@ pub fn encode_with_history(
                 Encoded::stored(data, Reason::StoredIncompressible)
             }
         }
-        Profile::Max => {
+        Profile::Max | Profile::Mid => {
             // A history prefix is only usable where the dictionary method allows
             // it: no filter in front (the transform rewrites positions), a block
             // no larger than the method's limit, and a predecessor that shares

@@ -12,7 +12,8 @@ and the measured improvement round in the notes.
 
 ```text
 cat compress backup.cat ~/projects -T 8          # balanced (default)
-cat compress max.cat ~/projects --profile max    # LZ vs CM per block
+cat compress mid.cat ~/projects --profile mid    # LZ vs CM, 8 MiB blocks: 1.5-5x faster than max
+cat compress max.cat ~/projects --profile max    # LZ vs CM per block, smallest archive
 cat extract backup.cat -C /restore -T 8
 cat extract backup.cat -C /restore projects/src/main.rs   # one member, only its blocks
 cat list backup.cat --long
@@ -26,7 +27,7 @@ cat info backup.cat
 |---|---|
 | Container | 24-byte header, metadata before data, 32-byte block headers, footer index (72 bytes), the notes |
 | Integrity | XXH64 of every block's **stored** bytes, checked before decode; XXH64 per entry; CRC32C on every header/footer; XXH64 over metadata and index |
-| Codecs | 0 store, 1 fast token stream, 2 LZ77 + optimal parse + range coder, 3 context mixing (max profile only) |
+| Codecs | 0 store, 1 fast token stream, 2 LZ77 + optimal parse + range coder, 3 context mixing (mid and max profiles) |
 | Filters | x86 BCJ (self-verified, sample-gated); CSV columnar transform implemented but not selected — it did not pay (see the report) |
 | Dedupe | whole-file, by size + XXH64 |
 | History | `max` lane: a block may decode against its predecessor as a dictionary (format 1.1, `HISTORY` feature); blocks that do not pay stay independent |
