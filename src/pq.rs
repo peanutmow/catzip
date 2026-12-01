@@ -309,7 +309,13 @@ struct Pq {
     sm: Vec<StateMap>,
     isse: Isse,
     mix: Mixer,
-    slots: Vec<Vec<u16>>,
+    /// `n` slots laid out as blocks of 16, one block per (context hash, nibble), with one
+    /// check byte per block. The nibble's own path indexes inside the block, so the per-bit
+    /// cost is an add instead of a hash and a probe; the check byte is 1/16 of a byte per
+    /// slot instead of the 2 bytes that made the earlier tagged-bucket attempt lose more to
+    /// footprint than it gained (section 27).
+    blocks: Vec<Vec<u16>>,
+    tags: Vec<Vec<u8>>,
     mask: usize,
     mm: MatchModel,
     mm2: MatchModel,
@@ -320,6 +326,11 @@ struct Pq {
     /// Per-bit state: the slot index, the state, and the probabilities the update
     /// pass must see again, so predict and update cannot disagree.
     idx: [usize; NCTX],
+    /// Block base and check byte for each context, refreshed at the nibble boundary.
+    blk: [usize; NCTX],
+    tag: [u8; NCTX],
+    /// Partial path inside the current nibble, 1..=15.
+    path: usize,
     p_sm: [u32; NCTX],
     x_sm: [i32; NCTX],
     p_is: [u32; NCTX],
@@ -339,13 +350,17 @@ impl Pq {
             sm: (0..NCTX).map(|_| StateMap::new(NSTATES)).collect(),
             isse: Isse::new(256),
             mix: Mixer::new(NINPUTS, 2048),
-            slots: (0..NCTX).map(|_| vec![0u16; n]).collect(),
-            mask: n - 1,
+            blocks: (0..NCTX).map(|_| vec![0u16; n]).collect(),
+            tags: (0..NCTX).map(|_| vec![0u8; (n / 16).max(1)]).collect(),
+            mask: (n / 16).max(1) - 1,
             mm: MatchModel::new(mem_bits.min(20), 6),
             mm2: MatchModel::new(mem_bits.min(20), 12),
             base: [0; NCTX],
             c0: 1,
             idx: [0; NCTX],
+            blk: [0; NCTX],
+            tag: [0; NCTX],
+            path: 1,
             p_sm: [P_MAX / 2; NCTX],
             x_sm: [0; NCTX],
             p_is: [P_MAX / 2; NCTX],
@@ -353,6 +368,18 @@ impl Pq {
             sel: 0,
             p_mix: P_MAX / 2,
             p_final: P_MAX / 2,
+        }
+    }
+
+    /// Recompute each context's 16-slot block for the nibble starting now.
+    #[inline]
+    fn new_nibble(&mut self, nib: u64) {
+        self.path = 1;
+        for ctx in 0..NCTX {
+            let h = (self.base[ctx] as u64).wrapping_add(nib.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let h = h.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            self.blk[ctx] = (((h >> 20) as usize) & self.mask) * 16;
+            self.tag[ctx] = ((h >> 56) as u8) | 1;
         }
     }
 
@@ -564,6 +591,13 @@ fn code_into(
         m.new_byte(&acc, pos);
         let mut byte = 0u32;
         for i in 0..8u32 {
+            if i == 0 {
+                m.new_nibble(1);
+            } else if i == 4 {
+                // The high nibble picks the second block: without it the second nibble's
+                // slots are shared by all 16 high nibbles, which cost 12 % of ratio.
+                m.new_nibble((m.c0 - 14) as u64);
+            }
             let p = predict(&mut m);
             let want = src.map(|s| ((s[pos] >> (7 - i)) & 1) as u32);
             let bit = c.bit(p, want)?;
@@ -581,9 +615,11 @@ fn predict(m: &mut Pq) -> u32 {
     let tb = tables();
     let mut x_prev = 0i32;
     for ctx in 0..NCTX {
-        let idx = (m.base[ctx].wrapping_add((m.c0 as usize).wrapping_mul(0x9E37_79B1))) & m.mask;
+        let base = m.blk[ctx];
+        let idx = base + m.path.min(15);
         m.idx[ctx] = idx;
-        let st = m.slots[ctx][idx] as usize;
+        let hit = m.tags[ctx][base / 16] == m.tag[ctx];
+        let st = if hit { m.blocks[ctx][idx] as usize } else { 0 };
         let p = m.sm[ctx].p(st);
         let x = tb.stretch(p);
         m.p_sm[ctx] = p;
@@ -619,12 +655,18 @@ fn predict(m: &mut Pq) -> u32 {
 fn update(m: &mut Pq, bit: u32) {
     for ctx in 0..NCTX {
         let idx = m.idx[ctx];
-        let st = m.slots[ctx][idx];
+        let base = m.blk[ctx];
+        let hit = m.tags[ctx][base / 16] == m.tag[ctx];
+        let st = if hit { m.blocks[ctx][idx] } else { 0 };
         m.sm[ctx].update(st as usize, bit);
         m.isse
             .update(m.c0 as usize & 255, m.x_sm[ctx], if ctx == 0 { 0 } else { m.x_is[ctx - 1] }, m.p_is[ctx], bit);
-        m.slots[ctx][idx] = next_state(st, bit);
+        // A block owned by someone else's context is simply taken: the check byte is the
+        // ownership record, so a stale block resets instead of polluting a stranger.
+        m.blocks[ctx][idx] = next_state(st, bit);
+        m.tags[ctx][base / 16] = m.tag[ctx];
     }
+    m.path = (m.path << 1) | bit as usize;
     m.mix.update(bit, m.p_mix.max(1));
     m.mm.update(bit);
     m.mm2.update(bit);
