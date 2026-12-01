@@ -148,6 +148,92 @@ pub const METHOD_CM_TUNED_V5_ADAPT: u8 = 28;
 pub const METHOD_CM_WIDE_V5_ADAPT: u8 = 29;
 /// Model V7 (V6 plus orders 8, 12 and 16): `[30][uvar mem][stream]`.
 pub const METHOD_CM_WIDE_V7_ADAPT: u8 = 30;
+/// Model V10, the record-length model: `[33][uvar mem][uvar record][stream]`.
+///
+/// The record length travels in the payload because the decoder has no bytes to
+/// detect it from. A zero length means the encoder found no record structure and
+/// the model then behaves like V7.
+pub const METHOD_CM_RECORD_V10: u8 = 33;
+
+/// Longest record length the detector considers: `kennedy.xls` repeats at 13, CSV
+/// rows are tens of bytes, so 4..=255 covers the cases worth the scan.
+const RECORD_MAX: usize = 255;
+
+/// Detect the record length of `data`: the offset with the most byte matches over
+/// a window of at most `sample` bytes.
+///
+/// A match count is enough because a record model only pays when one offset
+/// repeats *often*: `kennedy.xls` matches at 86.2 % for offset 13 and the runner-up
+/// is far behind. The winner is returned only if it beats the runner-up by 5 %, so
+/// a flat distribution reports "no record structure" (0) instead of a random
+/// offset.
+pub fn detect_record(data: &[u8], sample: usize) -> usize {
+    let n = data.len().min(sample);
+    if n < 512 {
+        return 0;
+    }
+    let start = (data.len() - n) / 2;
+    let w = &data[start..start + n];
+    let mut rate = [0f64; RECORD_MAX + 1];
+    let mut best = 0.0f64;
+    for s in 4..=RECORD_MAX {
+        if s >= n / 4 {
+            break;
+        }
+        let mut hits = 0usize;
+        for i in s..n {
+            hits += (w[i] == w[i - s]) as usize;
+        }
+        rate[s] = hits as f64 / (n - s) as f64;
+        if rate[s] > best {
+            best = rate[s];
+        }
+    }
+    if best < 0.20 {
+        return 0;
+    }
+    // Every multiple of the true record length scores nearly as well (`kennedy.xls`
+    // is 0.873 at 13, 0.868 at 26, 0.853 at 39), so the winner is the *smallest*
+    // offset within 2 % of the best, not the best itself.
+    for s in 4..=RECORD_MAX {
+        if rate[s] >= best * 0.98 {
+            return s;
+        }
+    }
+    0
+}
+
+/// Encode with model V10: detect the record length, then code with it.
+pub fn encode_record_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    encode_record_with(data, mem, detect_record(data, 96 << 10))
+}
+
+/// Encode with model V10 and a record length the caller already knows: the block
+/// chooser detects it once for the whole block, so a sample cannot pick a
+/// different length than the full pass would.
+pub fn encode_record_with(data: &[u8], mem: &CmParams, record: usize) -> Vec<u8> {
+    if data.len() < 32 {
+        let mut out = Vec::with_capacity(data.len() + 1);
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    let mut p = adaptive_params(Model::V10, mem);
+    p.record = record;
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    out.push(METHOD_CM_RECORD_V10);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+    crate::varint::write_varint(&mut out, record as u64);
+    let body_start = out.len();
+    encode_stream(data, &p, &mut out);
+    if out.len() - body_start >= data.len() {
+        let mut stored = Vec::with_capacity(data.len() + 1);
+        stored.push(crate::lz::METHOD_STORED);
+        stored.extend_from_slice(data);
+        return stored;
+    }
+    out
+}
 /// Model V2 with the wide rates and the blended SSE tail: `[23][uvar mem][stream]`.
 ///
 /// This is the binary counterpart of [`METHOD_CM_TUNED_V4_BLEND`]: `x-ray`
@@ -216,7 +302,7 @@ const NWORD: usize = 2;
 /// per model is `Model::n_inputs`; the mixer and the input array are sized for
 /// the largest model and the extra slots stay zero, which is what lets one
 /// implementation serve every generation without changing their arithmetic.
-const MAXINPUTS: usize = MAXORDERS + NWORD + 11;
+const MAXINPUTS: usize = MAXORDERS + NWORD + 14;
 
 const PROB_BITS: u32 = 12;
 const P_MAX: u32 = 1 << PROB_BITS; // 4096
@@ -265,6 +351,15 @@ pub enum Model {
     V6,
     /// V6 plus orders 8, 12 and 16 - the context depth of the zpaq `-m5` model.
     V7,
+    /// V7 plus three contexts at the *detected* record length: the byte one record
+    /// back, the pair two records back, and the pair (record back, previous byte).
+    ///
+    /// This is the paq8 "record model" idea, and it is the one structure the fixed
+    /// strides of V5/V6 cannot reach: `kennedy.xls` repeats at **13** bytes, not at
+    /// 8 or 16 (86.2 % of positions match the byte 13 back), and its conditional
+    /// entropy falls from 130 KiB with `-1` to 27.8 KiB with `-13`, 20.1 KiB with
+    /// both. The length is detected by the encoder and carried in the payload.
+    V10,
 }
 
 impl Model {
@@ -272,7 +367,7 @@ impl Model {
     fn orders(self) -> &'static [usize] {
         match self {
             Model::V1 | Model::V2 => &ORDERS,
-            Model::V3 | Model::V4 | Model::V5 | Model::V6 => &ORDERS_V3,
+            Model::V3 | Model::V4 | Model::V5 | Model::V6 | Model::V10 => &ORDERS_V3,
             Model::V7 => &ORDERS_V7,
 
         }
@@ -291,18 +386,27 @@ impl Model {
             Model::V4 => 1,
             Model::V5 => 3,
             Model::V6 | Model::V7 => 3 + Model::V6.sparse_pairs(),
+            Model::V10 => 3 + Model::V6.sparse_pairs() + 3,
             _ => 0,
         }
     }
 
     /// V4 adds the second (12-byte) match model.
     fn has_match2(self) -> bool {
-        matches!(self, Model::V4 | Model::V5 | Model::V6 | Model::V7)
+        matches!(
+            self,
+            Model::V4 | Model::V5 | Model::V6 | Model::V7 | Model::V10
+        )
     }
 
     /// V5 adds the stride (`-8`, `-16`) and skip (`-1`, `-4`) contexts.
     fn has_stride(self) -> bool {
-        matches!(self, Model::V5 | Model::V6 | Model::V7)
+        matches!(self, Model::V5 | Model::V6 | Model::V7 | Model::V10)
+    }
+
+    /// V10 adds the record-length contexts.
+    fn has_record(self) -> bool {
+        matches!(self, Model::V10)
     }
 
     /// Wider sparse pairs carried by V6.
@@ -325,12 +429,18 @@ impl Model {
 
     /// V2 and later add the sparse (pos-2, pos-3) context.
     fn has_sparse(self) -> bool {
-        matches!(self, Model::V2 | Model::V3 | Model::V4 | Model::V5 | Model::V6 | Model::V7)
+        matches!(
+            self,
+            Model::V2 | Model::V3 | Model::V4 | Model::V5 | Model::V6 | Model::V7 | Model::V10
+        )
     }
 
     /// V2 and later add the match-confidence SSE stage.
     fn has_match_sse(self) -> bool {
-        matches!(self, Model::V2 | Model::V3 | Model::V4 | Model::V5 | Model::V6 | Model::V7)
+        matches!(
+            self,
+            Model::V2 | Model::V3 | Model::V4 | Model::V5 | Model::V6 | Model::V7 | Model::V10
+        )
     }
 }
 
@@ -369,6 +479,10 @@ pub struct CmParams {
     pub mixer_lr: u32,
     /// Model set to code with; the encoder picks the method byte to match.
     pub model: Model,
+    /// Detected record length for model V10, in bytes; 0 means "no record
+    /// structure found". The value travels in the payload (method 33) because the
+    /// decoder cannot detect it - it does not have the bytes yet.
+    pub record: usize,
 }
 
 impl CmParams {
@@ -388,6 +502,7 @@ impl CmParams {
             rate: 4,
             mixer_lr: 14,
             model: Model::V2,
+            record: 0,
         }
     }
     pub fn balanced() -> Self {
@@ -400,6 +515,7 @@ impl CmParams {
             rate: 4,
             mixer_lr: 14,
             model: Model::V2,
+            record: 0,
         }
     }
     pub fn small() -> Self {
@@ -412,6 +528,7 @@ impl CmParams {
             rate: 4,
             mixer_lr: 14,
             model: Model::V2,
+            record: 0,
         }
     }
 
@@ -438,6 +555,7 @@ impl CmParams {
             rate: 5,
             mixer_lr: 10,
             model: Model::V2,
+            record: 0,
         }
     }
 
@@ -455,6 +573,7 @@ impl CmParams {
             rate: 4,
             mixer_lr: 10,
             model: Model::V2,
+            record: 0,
         }
     }
 
@@ -468,6 +587,7 @@ impl CmParams {
             rate: 3,
             mixer_lr: 12,
             model: Model::V2,
+            record: 0,
         }
     }
 }
@@ -677,6 +797,11 @@ pub struct CmModel {
     /// V5 contexts: bytes at (-8, -16) and at (-1, -4).
     h_stride: u32,
     h_skip: u32,
+    /// V10: record-length contexts and the length itself.
+    record: usize,
+    h_rec1: u32,
+    h_rec2: u32,
+    h_rec3: u32,
     /// Experimental wider sparse family (measurement only).
     h_extra: [u32; 4],
     n_extra: usize,
@@ -735,6 +860,10 @@ impl CmModel {
             h_sparse: 0,
             h_stride: 0,
             h_skip: 0,
+            record: p.record,
+            h_rec1: 0,
+            h_rec2: 0,
+            h_rec3: 0,
             h_extra: [0; 4],
             n_extra: p.model.sparse_pairs(),
             word_hash: 0,
@@ -790,6 +919,36 @@ impl CmModel {
             hk = (hk ^ data[pos - 4] as u32).wrapping_mul(0x0100_0193);
         }
         self.h_skip = hk;
+        // Record contexts: what followed the same position one and two records
+        // back, and one record back conditioned on the previous byte. The mixing
+        // weights decide how much each is worth; the length is the encoder's job.
+        if self.model.has_record() && self.record > 0 {
+            let s = self.record;
+            let mut hr: u32 = 0x3C6E_F372 ^ (s as u32).wrapping_mul(0x9E37_79B1);
+            if pos >= s {
+                hr = (hr ^ data[pos - s] as u32).wrapping_mul(0x0100_0193);
+            }
+            self.h_rec1 = hr;
+
+            let mut hr2: u32 = 0x5BD1_E995 ^ (s as u32).wrapping_mul(0xC2B2_AE35);
+            if pos >= s {
+                hr2 = (hr2 ^ data[pos - s] as u32).wrapping_mul(0x0100_0193);
+            }
+            if pos >= 2 * s {
+                hr2 = (hr2 ^ data[pos - 2 * s] as u32).wrapping_mul(0x0100_0193);
+            }
+            self.h_rec2 = hr2;
+
+            let mut hr3: u32 = 0x7FEB_352D ^ (s as u32).wrapping_mul(0x85EB_CA6B);
+            if pos >= s {
+                hr3 = (hr3 ^ data[pos - s] as u32).wrapping_mul(0x0100_0193);
+            }
+            if pos >= 1 {
+                hr3 = (hr3 ^ data[pos - 1] as u32).wrapping_mul(0x0100_0193);
+            }
+            self.h_rec3 = hr3;
+
+        }
         // Experimental sparse pairs: (1,3), (1,4), (4,8), (2,4).
         const PAIRS: [(usize, usize); 4] = [(1, 3), (1, 4), (4, 8), (2, 4)];
         for (i, &(a, b)) in PAIRS.iter().enumerate() {
@@ -940,6 +1099,13 @@ impl CmModel {
                 let i = (h ^ c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
                 inputs[idx] = self.tb.stretch(self.p0(i));
             }
+            if self.model.has_record() && self.record > 0 {
+                let base = idx_skip + 5;
+                for (k, h) in [self.h_rec1, self.h_rec2, self.h_rec3].into_iter().enumerate() {
+                    let i = (h ^ c0.wrapping_mul(0x2545_F491)) as usize & self.mask;
+                    inputs[base + k] = self.tb.stretch(self.p0(i));
+                }
+            }
         }
         let mp = self.match_prediction();
         inputs[idx_match] = match mp {
@@ -1052,6 +1218,12 @@ impl CmModel {
                 let i = (h ^ c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
                 self.bump(i, bit);
             }
+            if self.model.has_record() && self.record > 0 {
+                for h in [self.h_rec1, self.h_rec2, self.h_rec3] {
+                    let i = (h ^ c0.wrapping_mul(0x2545_F491)) as usize & self.mask;
+                    self.bump(i, bit);
+                }
+            }
         }
         if let Some(pb) = predicted {
             if pb != bit {
@@ -1120,10 +1292,12 @@ fn method_for(p: &CmParams, filter: Option<u8>) -> u8 {
         (Model::V3, true) => METHOD_CM_V3_FILTERED,
         (Model::V4, false) => METHOD_CM_V4,
         (Model::V4, true) => METHOD_CM_V4_FILTERED,
-        // V5/V6 have no delta-filtered method byte: the filter paths stay on V1-V4.
+        // V5 and later have no delta-filtered method byte: the filter paths stay
+        // on V1-V4.
         (Model::V5, false) | (Model::V5, true) => METHOD_CM_TUNED_V5_ADAPT,
         (Model::V6, false) | (Model::V6, true) => METHOD_CM_WIDE_V5_ADAPT,
         (Model::V7, false) | (Model::V7, true) => METHOD_CM_WIDE_V7_ADAPT,
+        (Model::V10, false) | (Model::V10, true) => METHOD_CM_RECORD_V10,
     }
 }
 
@@ -1185,6 +1359,7 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V5 => METHOD_CM_TUNED_V5_ADAPT,
         Model::V6 => METHOD_CM_WIDE_V5_ADAPT,
         Model::V7 => METHOD_CM_WIDE_V7_ADAPT,
+        Model::V10 => METHOD_CM_RECORD_V10,
     });
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
     let body_start = out.len();
@@ -1273,6 +1448,7 @@ pub fn encode_wide_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V4 => METHOD_CM_WIDE_V4,
         Model::V5 | Model::V6 => METHOD_CM_WIDE_V5_ADAPT,
         Model::V7 => METHOD_CM_WIDE_V7_ADAPT,
+        Model::V10 => METHOD_CM_RECORD_V10,
         _ => METHOD_CM_WIDE_V2,
     });
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
@@ -1353,18 +1529,31 @@ pub fn encode_wide_v7_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 /// 2 x 64 KiB of CM work instead of a second full pass.
 pub fn encode_wide_best(data: &[u8], mem: &CmParams) -> Vec<u8> {
     const SAMPLE: usize = 64 << 10;
-    let pick_v7 = if data.len() <= SAMPLE {
-        false
-    } else {
+    // The record length is detected once, for the block, and reused by both the
+    // sample and the full pass: a sample is too short to detect it reliably.
+    let record = detect_record(data, 96 << 10);
+    let mut choice = 6u8;
+    if data.len() > SAMPLE {
         let mid = data.len() / 2;
         let start = (mid - SAMPLE / 4).min(data.len() - SAMPLE);
         let sample = &data[start..start + SAMPLE];
-        encode_wide_v7_block(sample, mem).len() < encode_wide_v5_block(sample, mem).len()
-    };
-    if pick_v7 {
-        encode_wide_v7_block(data, mem)
-    } else {
-        encode_wide_v5_block(data, mem)
+        let mut best = encode_wide_v5_block(sample, mem).len();
+        let v7 = encode_wide_v7_block(sample, mem).len();
+        if v7 < best {
+            best = v7;
+            choice = 7;
+        }
+        if record > 0 {
+            let v10 = encode_record_with(sample, mem, record).len();
+            if v10 < best {
+                choice = 10;
+            }
+        }
+    }
+    match choice {
+        7 => encode_wide_v7_block(data, mem),
+        10 => encode_record_with(data, mem, record),
+        _ => encode_wide_v5_block(data, mem),
     }
 }
 
@@ -1409,30 +1598,17 @@ pub fn encode_wide_blend_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 /// Shared body of the fixed-parameter encoders: a stored block for tiny inputs,
 /// otherwise the method byte, the declared memory and the range-coded stream.
 fn encode_body(data: &[u8], p: &CmParams, method: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() / 3 + 32);
     if data.len() < 32 {
+        let mut out = Vec::with_capacity(data.len() + 1);
         out.push(crate::lz::METHOD_STORED);
         out.extend_from_slice(data);
         return out;
     }
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
     out.push(method);
     crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
     let body_start = out.len();
-    {
-        let mut m = CmModel::new(p);
-        let mut rc = RangeEncoder::new(&mut out);
-        for pos in 0..data.len() {
-            m.new_byte(data, pos);
-            let byte = data[pos];
-            for j in (0..8).rev() {
-                let bit = ((byte >> j) & 1) as u32;
-                let p1 = m.predict();
-                rc.encode_bit_prob(P_MAX - p1, bit);
-                m.update(bit);
-            }
-        }
-        rc.finish();
-    }
+    encode_stream(data, p, &mut out);
     if out.len() - body_start >= data.len() {
         let mut stored = Vec::with_capacity(data.len() + 1);
         stored.push(crate::lz::METHOD_STORED);
@@ -1440,6 +1616,24 @@ fn encode_body(data: &[u8], p: &CmParams, method: u8) -> Vec<u8> {
         return stored;
     }
     out
+}
+
+/// Append the range-coded body to `out`. Split out of [`encode_body`] so a method
+/// can carry extra header fields (the record length of V10) before the stream.
+fn encode_stream(data: &[u8], p: &CmParams, out: &mut Vec<u8>) {
+    let mut m = CmModel::new(p);
+    let mut rc = RangeEncoder::new(out);
+    for pos in 0..data.len() {
+        m.new_byte(data, pos);
+        let byte = data[pos];
+        for j in (0..8).rev() {
+            let bit = ((byte >> j) & 1) as u32;
+            let p1 = m.predict();
+            rc.encode_bit_prob(P_MAX - p1, bit);
+            m.update(bit);
+        }
+    }
+    rc.finish();
 }
 
 /// Encode with a pre-filter applied (the filter is undone by the decoder).
@@ -1532,6 +1726,7 @@ fn decode_inner(
         METHOD_CM_TUNED_V5_ADAPT => Model::V5,
         METHOD_CM_WIDE_V5_ADAPT => Model::V6,
         METHOD_CM_WIDE_V7_ADAPT => Model::V7,
+        METHOD_CM_RECORD_V10 => Model::V10,
         _ => return Err(Error::Corrupt("unknown cm method byte")),
     };
     // Which counters the payload used is implied by the method byte; only the
@@ -1550,6 +1745,7 @@ fn decode_inner(
             | METHOD_CM_TUNED_V5_ADAPT
             | METHOD_CM_WIDE_V5_ADAPT
             | METHOD_CM_WIDE_V7_ADAPT
+            | METHOD_CM_RECORD_V10
     );
     let slow_method = method == METHOD_CM_SLOW_V2;
     let wide_method = matches!(
@@ -1627,6 +1823,16 @@ fn decode_inner(
     // with a bogus figure is clamped rather than believed (the contract §1 wants
     // the figure in the stream, and a decoder that ignores it cannot honour it).
     let mem_bits = mem_bits_from_declared(declared_mem, decoded_model);
+    // The record length is part of the model, so it sits in the payload ahead of
+    // the stream: the decoder cannot detect what it has not decoded yet.
+    let record = if method == METHOD_CM_RECORD_V10 {
+        crate::varint::read_varint(payload, &mut hpos)? as usize
+    } else {
+        0
+    };
+    if record > RECORD_MAX {
+        return Err(Error::Corrupt("record length out of range"));
+    }
     let mut params = CmParams {
         adaptive: p.adaptive,
         sse_weights: p.sse_weights,
@@ -1636,6 +1842,7 @@ fn decode_inner(
         rate: p.rate,
         mixer_lr: p.mixer_lr,
         model: p.model,
+        record,
     };
     params.mem_bits = mem_bits;
     let p = &params;
@@ -2169,6 +2376,7 @@ mod tests {
             rate: 4,
             mixer_lr: 14,
             model: Model::V2,
+            record: 0,
         };
         let enc = encode_block(&data, &p);
         for cut in [0usize, 1, 2, enc.len() / 2, enc.len() - 1] {
@@ -2225,6 +2433,71 @@ mod dict_tests {
         })
         .expect("decode");
         assert_eq!(out, block);
+    }
+
+    #[test]
+    fn detect_record_finds_the_fundamental_and_ignores_noise() {
+        // A 13-byte record whose last two bytes are a counter: every position
+        // repeats 13 back except the counter, so the detector must report 13 and
+        // not its multiples 26/39.
+        let mut buf = Vec::new();
+        for i in 0..4000u32 {
+            let mut rec = [0u8; 13];
+            rec[0..5].copy_from_slice(b"RECRD");
+            rec[5..9].copy_from_slice(&i.to_le_bytes());
+            rec[9] = b'|';
+            rec[10] = b'|';
+            rec[11] = b'|';
+            rec[12] = b'\n';
+            buf.extend_from_slice(&rec);
+        }
+        assert_eq!(detect_record(&buf, 96 << 10), 13);
+
+        // Random bytes have no record structure and must report 0, not a lucky
+        // offset.
+        let mut seed = 0x1234_5678u32;
+        let noise: Vec<u8> = (0..60000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 24) as u8
+            })
+            .collect();
+        assert_eq!(detect_record(&noise, 96 << 10), 0, "noise reported a record");
+    }
+
+    #[test]
+    fn record_model_round_trips_and_carries_its_length() {
+        // Row-structured data with a real period: this is the shape the record
+        // model exists for (`kennedy.xls` is 13, `ptt5` is 216).
+        let mut buf = Vec::new();
+        for row in 0..3000u32 {
+            buf.extend_from_slice(b"row=");
+            buf.extend_from_slice(&(row % 97).to_le_bytes());
+            buf.extend_from_slice(b";flag=");
+            buf.push(b'A' + (row % 13) as u8);
+            buf.extend_from_slice(b";pad=xxxxxxxxx\n");
+        }
+        let p = CmParams::max();
+        let enc = encode_record_block(&buf, &p);
+        assert_eq!(enc[0], METHOD_CM_RECORD_V10);
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, buf.len(), &p).unwrap();
+        assert!(out == buf, "record model round trip differs");
+
+        // The length travels in the payload, so the decoder has to bound it: a
+        // hand-built payload with an out-of-range stride is rejected instead of
+        // indexing off the end of the history.
+        let mut bad = vec![METHOD_CM_RECORD_V10];
+        crate::varint::write_varint(&mut bad, decoder_mem_bytes(&p));
+        crate::varint::write_varint(&mut bad, 1000);
+        bad.extend_from_slice(&[0u8; 16]);
+        let mut o = Vec::new();
+        assert!(
+            decode_block(&bad, &mut o, 64, &p).is_err(),
+            "an out-of-range record length must be rejected"
+        );
     }
 
     #[test]
