@@ -162,6 +162,11 @@ pub const METHOD_CM_RECORD_V10_APM: u8 = 35;
 pub const METHOD_CM_WIDE_V6_APM: u8 = 36;
 /// Model V7 with the sharpened first SSE stage: `[37][uvar mem][stream]`.
 pub const METHOD_CM_WIDE_V7_APM: u8 = 37;
+/// Model V11 (V5 with the six-bucket match SSE): `[38][uvar mem][stream]`.
+pub const METHOD_CM_TUNED_V11_APM: u8 = 38;
+/// Probe-only sweep method: `[41][uvar exp][uvar mem][stream]`, see
+/// [`CmParams::exp`]. No chooser ever emits it.
+pub const METHOD_CM_EXPERIMENT: u8 = 41;
 
 /// Longest record length the detector considers: `kennedy.xls` repeats at 13, CSV
 /// rows are tens of bytes, so 4..=255 covers the cases worth the scan.
@@ -230,6 +235,39 @@ pub fn encode_tuned_v5_apm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     let mut p = adaptive_params(Model::V5, mem);
     p.sharp_apm = true;
     encode_body(data, &p, METHOD_CM_TUNED_V5_APM)
+}
+
+/// Encode with the probe method (`[41][uvar exp][uvar mem][stream]`): model V11
+/// with the switches in [`CmParams::exp`]. This is a sweep harness, not a shipped
+/// lane - nothing in the chooser emits it - and the payload stays self-describing
+/// so the probe can decode what it wrote.
+pub fn encode_experiment(data: &[u8], mem: &CmParams, exp: u8) -> Vec<u8> {
+    if data.len() < 32 {
+        let mut out = Vec::with_capacity(data.len() + 1);
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    // Bit 7 selects the model family so a sweep compares like with like: the text
+    // lane's V5 contexts, or the binary lane's V6 (V5 plus the wide sparse pairs).
+    let model = if exp & 0x80 != 0 { Model::V6 } else { Model::V11 };
+    let mut p = adaptive_params(model, mem);
+    p.sharp_apm = true;
+    p.exp = exp;
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    out.push(METHOD_CM_EXPERIMENT);
+    crate::varint::write_varint(&mut out, exp as u64);
+    crate::varint::write_varint(&mut out, p.mem_bits as u64);
+    encode_stream(data, &p, &mut out);
+    out
+}
+
+/// Encode with model V11: V5 contexts, the six-bucket match SSE stage, adaptive
+/// counters and the sharpened first SSE stage (method 38).
+pub fn encode_tuned_v11_apm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V11, mem);
+    p.sharp_apm = true;
+    encode_body(data, &p, METHOD_CM_TUNED_V11_APM)
 }
 
 /// Encode with model V10, a known record length and the sharpened first SSE stage
@@ -407,6 +445,16 @@ pub enum Model {
     V6,
     /// V6 plus orders 8, 12 and 16 - the context depth of the zpaq `-m5` model.
     V7,
+    /// V5 plus a six-bucket match-confidence SSE stage (method 38).
+    ///
+    /// V5 and every model after it already feed the mixer a match input scaled by
+    /// `match_len`, and V2 and later refine the mixed probability through an SSE
+    /// stage keyed on three match states (none, short, long). Three buckets cannot
+    /// tell a 16-byte match from a 200-byte one, and that is exactly the range where
+    /// the match model's reliability changes: `kennedy.xls` has no repeat longer than
+    /// 12 bytes, source text has repeats of hundreds. Six buckets cost 768 more
+    /// `u16` cells (1.5 KiB) and no extra pass.
+    V11,
     /// V7 plus three contexts at the *detected* record length: the byte one record
     /// back, the pair two records back, and the pair (record back, previous byte).
     ///
@@ -423,7 +471,12 @@ impl Model {
     fn orders(self) -> &'static [usize] {
         match self {
             Model::V1 | Model::V2 => &ORDERS,
-            Model::V3 | Model::V4 | Model::V5 | Model::V6 | Model::V10 => &ORDERS_V3,
+            Model::V3
+            | Model::V4
+            | Model::V5
+            | Model::V6
+            | Model::V10
+            | Model::V11 => &ORDERS_V3,
             Model::V7 => &ORDERS_V7,
 
         }
@@ -440,7 +493,7 @@ impl Model {
     fn extra_inputs(self) -> usize {
         match self {
             Model::V4 => 1,
-            Model::V5 => 3,
+            Model::V5 | Model::V11 => 3,
             Model::V6 | Model::V7 => 3 + Model::V6.sparse_pairs(),
             Model::V10 => 3 + Model::V6.sparse_pairs() + 3,
             _ => 0,
@@ -451,13 +504,25 @@ impl Model {
     fn has_match2(self) -> bool {
         matches!(
             self,
-            Model::V4 | Model::V5 | Model::V6 | Model::V7 | Model::V10
+            Model::V4
+                | Model::V5
+                | Model::V6
+                | Model::V7
+                | Model::V10
+                | Model::V11
         )
     }
 
     /// V5 adds the stride (`-8`, `-16`) and skip (`-1`, `-4`) contexts.
     fn has_stride(self) -> bool {
-        matches!(self, Model::V5 | Model::V6 | Model::V7 | Model::V10)
+        matches!(
+            self,
+            Model::V5
+                | Model::V6
+                | Model::V7
+                | Model::V10
+                | Model::V11
+        )
     }
 
     /// V10 adds the record-length contexts.
@@ -487,7 +552,14 @@ impl Model {
     fn has_sparse(self) -> bool {
         matches!(
             self,
-            Model::V2 | Model::V3 | Model::V4 | Model::V5 | Model::V6 | Model::V7 | Model::V10
+            Model::V2
+                | Model::V3
+                | Model::V4
+                | Model::V5
+                | Model::V6
+                | Model::V7
+                | Model::V10
+                | Model::V11
         )
     }
 
@@ -495,8 +567,25 @@ impl Model {
     fn has_match_sse(self) -> bool {
         matches!(
             self,
-            Model::V2 | Model::V3 | Model::V4 | Model::V5 | Model::V6 | Model::V7 | Model::V10
+            Model::V2
+                | Model::V3
+                | Model::V4
+                | Model::V5
+                | Model::V6
+                | Model::V7
+                | Model::V10
+                | Model::V11
         )
+    }
+
+    /// How many match-state buckets the third SSE stage keys on: the original
+    /// three (none, `match_len < 16`, longer) or, for V11, six.
+    fn match_sse_buckets(self) -> usize {
+        if matches!(self, Model::V11) {
+            6
+        } else {
+            3
+        }
     }
 }
 
@@ -542,6 +631,13 @@ pub struct CmParams {
     /// The first SSE stage is keyed on (previous byte, partial byte) instead of the
     /// previous byte alone: methods 34/35.
     pub sharp_apm: bool,
+    /// Probe-only switches carried by method 41 (`[41][uvar exp][uvar mem][stream]`):
+    /// bit0 = 2^22 match slots instead of the shipped budget, bit1 = a 2048-way
+    /// mixer keyed on the match-length bucket as well as `c0`, bit2 = ten SSE
+    /// buckets instead of six. Nothing in an archive ever emits 41; it exists so a
+    /// sweep costs one rebuild instead of one rebuild per knob, and the payload is
+    /// still self-describing.
+    pub exp: u8,
 }
 
 impl CmParams {
@@ -563,6 +659,7 @@ impl CmParams {
             model: Model::V2,
             record: 0,
             sharp_apm: false,
+            exp: 0,
         }
     }
     pub fn balanced() -> Self {
@@ -577,6 +674,7 @@ impl CmParams {
             model: Model::V2,
             record: 0,
             sharp_apm: false,
+            exp: 0,
         }
     }
     pub fn small() -> Self {
@@ -591,6 +689,7 @@ impl CmParams {
             model: Model::V2,
             record: 0,
             sharp_apm: false,
+            exp: 0,
         }
     }
 
@@ -619,6 +718,7 @@ impl CmParams {
             model: Model::V2,
             record: 0,
             sharp_apm: false,
+            exp: 0,
         }
     }
 
@@ -638,6 +738,7 @@ impl CmParams {
             model: Model::V2,
             record: 0,
             sharp_apm: false,
+            exp: 0,
         }
     }
 
@@ -653,6 +754,7 @@ impl CmParams {
             model: Model::V2,
             record: 0,
             sharp_apm: false,
+            exp: 0,
         }
     }
 }
@@ -869,6 +971,8 @@ pub struct CmModel {
     h_rec1: u32,
     h_rec2: u32,
     h_rec3: u32,
+    /// Probe switches (method 41): see [`CmParams::exp`].
+    exp: u8,
     /// Experimental wider sparse family (measurement only).
     h_extra: [u32; 4],
     n_extra: usize,
@@ -912,7 +1016,17 @@ fn hash_history(data: &[u8], pos: usize, order: usize, salt: u32) -> u32 {
 impl CmModel {
     pub fn new(p: &CmParams) -> Self {
         let size = 1usize << p.mem_bits;
-        let match_bits = (p.mem_bits.saturating_sub(2)).clamp(12, 20);
+        let match_bits = if p.exp & 1 != 0 {
+            22
+        } else {
+            (p.mem_bits.saturating_sub(2)).clamp(12, 20)
+        };
+        let mixer_ctxs = if p.exp & 2 != 0 { 2048 } else { 512 };
+        let sse_buckets = if p.exp & 4 != 0 {
+            10
+        } else {
+            p.model.match_sse_buckets()
+        };
         Self {
             tb: tables(),
             model: p.model,
@@ -933,6 +1047,7 @@ impl CmModel {
             h_rec2: 0,
             h_rec3: 0,
             h_extra: [0; 4],
+            exp: p.exp,
             n_extra: p.model.sparse_pairs(),
             word_hash: 0,
             word_pair: 0,
@@ -951,14 +1066,14 @@ impl CmModel {
             bitpos: 0,
             prev_byte: 0,
             c0: 1,
-            mixer: Mixer::new(512, p.model.n_inputs()),
+            mixer: Mixer::new(mixer_ctxs, p.model.n_inputs()),
             apm1: Apm::new(
                 tables(),
                 if p.sharp_apm { 1 << 16 } else { 256 },
                 p.apm_rate,
             ),
             apm2: Apm::new(tables(), 256, p.apm_rate),
-            apm3: Apm::new(tables(), 768, p.apm_rate),
+            apm3: Apm::new(tables(), sse_buckets * 256, p.apm_rate),
         }
     }
 
@@ -1208,7 +1323,22 @@ impl CmModel {
         inputs[idx_bias] = 256; // bias
         self.mixer.inputs = inputs;
 
-        let ctx = ((c0 & 0xFF) as usize) | ((mp.is_some() as usize) << 8);
+        let len_bucket = match mp {
+            None => 0usize,
+            Some(_) => match self.match_len {
+                0..=7 => 1,
+                8..=15 => 2,
+                16..=31 => 3,
+                32..=63 => 4,
+                64..=127 => 5,
+                _ => 6,
+            },
+        };
+        let ctx = if self.exp & 2 != 0 {
+            ((c0 & 0xFF) as usize) | (len_bucket << 8)
+        } else {
+            ((c0 & 0xFF) as usize) | ((mp.is_some() as usize) << 8)
+        };
         let p = self.mixer.mix(self.tb, ctx);
         let apm1_ctx = if self.sharp_apm {
             ((self.prev_byte as usize) << 8) | (c0 & 0xFF) as usize
@@ -1223,8 +1353,30 @@ impl CmModel {
         if self.model.has_match_sse() {
             let mstate = match mp {
                 None => 0usize,
-                Some(_) if self.match_len < 16 => 1,
-                Some(_) => 2,
+                Some(_) if self.model.match_sse_buckets() == 3 => {
+                    if self.match_len < 16 {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                Some(_) if self.exp & 4 != 0 => match self.match_len {
+                    0..=3 => 1,
+                    4..=7 => 2,
+                    8..=15 => 3,
+                    16..=31 => 4,
+                    32..=63 => 5,
+                    64..=127 => 6,
+                    128..=191 => 7,
+                    _ => 8,
+                },
+                Some(_) => match self.match_len {
+                    0..=7 => 1,
+                    8..=15 => 2,
+                    16..=31 => 3,
+                    32..=63 => 4,
+                    _ => 5,
+                },
             };
             let a3 = self
                 .apm3
@@ -1375,6 +1527,7 @@ fn method_for(p: &CmParams, filter: Option<u8>) -> u8 {
         (Model::V6, false) | (Model::V6, true) => METHOD_CM_WIDE_V5_ADAPT,
         (Model::V7, false) | (Model::V7, true) => METHOD_CM_WIDE_V7_ADAPT,
         (Model::V10, false) | (Model::V10, true) => METHOD_CM_RECORD_V10,
+        (Model::V11, false) | (Model::V11, true) => METHOD_CM_TUNED_V11_APM,
     }
 }
 
@@ -1437,6 +1590,7 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V6 => METHOD_CM_WIDE_V5_ADAPT,
         Model::V7 => METHOD_CM_WIDE_V7_ADAPT,
         Model::V10 => METHOD_CM_RECORD_V10,
+        Model::V11 => METHOD_CM_TUNED_V11_APM,
     });
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
     let body_start = out.len();
@@ -1808,6 +1962,8 @@ fn decode_inner(
         METHOD_CM_RECORD_V10_APM => Model::V10,
         METHOD_CM_WIDE_V6_APM => Model::V6,
         METHOD_CM_WIDE_V7_APM => Model::V7,
+        METHOD_CM_TUNED_V11_APM => Model::V11,
+        METHOD_CM_EXPERIMENT => Model::V11,
         _ => return Err(Error::Corrupt("unknown cm method byte")),
     };
     // Which counters the payload used is implied by the method byte; only the
@@ -1831,6 +1987,8 @@ fn decode_inner(
             | METHOD_CM_RECORD_V10_APM
             | METHOD_CM_WIDE_V6_APM
             | METHOD_CM_WIDE_V7_APM
+            | METHOD_CM_TUNED_V11_APM
+            | METHOD_CM_EXPERIMENT
     );
     let slow_method = method == METHOD_CM_SLOW_V2;
     let wide_method = matches!(
@@ -1853,6 +2011,8 @@ fn decode_inner(
                 | METHOD_CM_RECORD_V10_APM
                 | METHOD_CM_WIDE_V6_APM
                 | METHOD_CM_WIDE_V7_APM
+                | METHOD_CM_TUNED_V11_APM
+                | METHOD_CM_EXPERIMENT
         );
         t.mixer_lr = 12;
         t.sse_weights = CmParams::BLEND;
@@ -1907,6 +2067,12 @@ fn decode_inner(
     } else {
         crate::filters::FILTER_NONE
     };
+    // The probe method carries its switches in the payload, ahead of the table size.
+    let exp = if method == METHOD_CM_EXPERIMENT {
+        crate::varint::read_varint(payload, &mut hpos)?
+    } else {
+        0
+    };
     let declared_mem = crate::varint::read_varint(payload, &mut hpos)?;
     // The declared decoder memory *is* the counter-table size, so the payload is
     // self-describing: the decoder derives `mem_bits` from it instead of trusting
@@ -1914,7 +2080,16 @@ fn decode_inner(
     // what they used, so this changes no existing archive; a hand-built payload
     // with a bogus figure is clamped rather than believed (the contract §1 wants
     // the figure in the stream, and a decoder that ignores it cannot honour it).
-    let mem_bits = mem_bits_from_declared(declared_mem, decoded_model);
+    // `decoder_mem_bytes` models the shipped lanes; the probe method changes the
+    // match-table size with its own switches, so it declares the table size itself.
+    let mem_bits = if method == METHOD_CM_EXPERIMENT {
+        if declared_mem > 26 {
+            return Err(Error::Corrupt("experimental table size out of range"));
+        }
+        declared_mem as u32
+    } else {
+        mem_bits_from_declared(declared_mem, decoded_model)
+    };
     // The record length is part of the model, so it sits in the payload ahead of
     // the stream: the decoder cannot detect what it has not decoded yet.
     let record = if matches!(method, METHOD_CM_RECORD_V10 | METHOD_CM_RECORD_V10_APM) {
@@ -1930,6 +2105,7 @@ fn decode_inner(
         sse_weights: p.sse_weights,
         match_conf: p.match_conf,
         apm_rate: p.apm_rate,
+        exp: p.exp,
         mem_bits,
         rate: p.rate,
         mixer_lr: p.mixer_lr,
@@ -1938,6 +2114,15 @@ fn decode_inner(
         sharp_apm: p.sharp_apm,
     };
     params.mem_bits = mem_bits;
+    if method == METHOD_CM_EXPERIMENT {
+        if exp > 0x87 {
+            return Err(Error::Corrupt("experimental switches out of range"));
+        }
+        params.exp = exp as u8;
+        if exp & 0x80 != 0 {
+            params.model = Model::V6;
+        }
+    }
     let p = &params;
     let body = &payload[hpos..];
     let mut m = CmModel::new(p);
@@ -2471,6 +2656,7 @@ mod tests {
             model: Model::V2,
             record: 0,
             sharp_apm: false,
+            exp: 0,
         };
         let enc = encode_block(&data, &p);
         for cut in [0usize, 1, 2, enc.len() / 2, enc.len() - 1] {

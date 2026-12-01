@@ -294,6 +294,54 @@ pub fn encode_with_history(
         return Encoded::stored(data, Reason::StoredIncompressible);
     }
 
+    // A block that is a near-copy of its predecessor is coded as the XOR against
+    // it: a version series differs in a few hundred small regions (99.961 % of the
+    // bytes identical on the measured corpus), and the XOR turns that into zero
+    // runs. The trial is a fast-coder sample on both forms, so a block that is not
+    // a near-duplicate keeps the normal path.
+    if let Some((_id, hist)) = history {
+        if prev_delta_wins(data, hist) {
+            let mut delta = data.to_vec();
+            filters::prev_xor(hist, &mut delta);
+            // The delta is a transform, not a coder choice: it follows the same
+            // profile ladder as an ordinary block, so a fast run stays fast.
+            let (mut payload, mut codec, mut reason) = if profile == Profile::Fast {
+                (
+                    fast::encode_block(&delta, &fast::FastParams::fast()),
+                    CODEC_FAST,
+                    Reason::FastWon,
+                )
+            } else {
+                (
+                    lz::encode_block(&delta, &lz_max()),
+                    CODEC_LZ,
+                    Reason::LzWon,
+                )
+            };
+            // The delta is cheap for LZ; CM can still win on the residual, but it
+            // costs a full pass, so it is only tried when the block is small.
+            if profile == Profile::Max && delta.len() <= 4 << 20 {
+                let mut cmp = cm::CmParams::max();
+                cmp.mem_bits = 26;
+                let cm_payload = cm::encode_tuned_v5_apm_block(&delta, &cmp);
+                if cm_payload.len() < payload.len() {
+                    payload = cm_payload;
+                    codec = CODEC_CM;
+                    reason = Reason::CmWon;
+                }
+            }
+            if payload.len() < data.len() {
+                return Encoded {
+                    codec,
+                    filter: filters::FILTER_PREV,
+                    payload,
+                    reason,
+                    history: true,
+                };
+            }
+        }
+    }
+
     // The header may only name a filter that the payload actually carries. A
     // rejected filter (gain gate or self-verify) must fall back to `none`, or
     // extraction would invert a transform that was never applied.
@@ -382,7 +430,7 @@ pub fn encode_with_history(
                         let mut cmp = cm::CmParams::max();
                         cmp.mem_bits = 26;
                         let cm_try = if cm_candidate(data) {
-                            cm::encode_tuned_v5_apm_block(&filtered, &cmp)
+                            cm::encode_tuned_v11_apm_block(&filtered, &cmp)
                         } else {
                             let mut wide = cm::CmParams::wide();
                             wide.mem_bits = 26;
@@ -448,7 +496,7 @@ pub fn encode_with_history(
                 let mut cmp = cm::CmParams::max();
                 cmp.mem_bits = 26;
                 cm_payload = Some(if cm_candidate(data) {
-                    cm::encode_tuned_v5_apm_block(&filtered, &cmp)
+                    cm::encode_tuned_v11_apm_block(&filtered, &cmp)
                 } else {
                     let mut wide = cm::CmParams::wide();
                     wide.mem_bits = 26;
@@ -487,6 +535,27 @@ pub fn encode_with_history(
 /// cannot tell whether the *previous* block adds anything. This encodes a 512 KiB
 /// slice of the block with the cheap greedy lane twice, once with the predecessor
 /// as dictionary, and keeps the prefix only when it is at least 2 % smaller.
+/// Does the XOR against the predecessor actually pay?
+///
+/// A snapshot series is decided on a 64 KiB sample: the block and its XOR are both
+/// coded with the cheap fast coder, and the delta is taken only when it is at least
+/// twice as small. That is a low bar on purpose - a near-duplicate is 10-50x
+/// smaller - and it keeps ordinary blocks out of the path entirely.
+fn prev_delta_wins(data: &[u8], history: &[u8]) -> bool {
+    if history.len() < data.len() || data.len() < 4096 {
+        return false;
+    }
+    const N: usize = 64 << 10;
+    let n = data.len().min(N);
+    let start = (data.len() - n) / 2;
+    let raw = &data[start..start + n];
+    let mut delta = raw.to_vec();
+    filters::prev_xor(&history[start..], &mut delta);
+    let plain = fast::encode_block(raw, &fast::FastParams::fast());
+    let with = fast::encode_block(&delta, &fast::FastParams::fast());
+    with.len().saturating_mul(2) < plain.len()
+}
+
 fn history_sample_gain(data: &[u8], history: &[u8]) -> bool {
     const N: usize = 512 << 10;
     if data.len() < 64 << 10 || history.len() < 4096 {
@@ -609,6 +678,14 @@ pub fn decode_with_dict(
     }
     match filter {
         FILTER_NONE => {}
+        filters::FILTER_PREV => {
+            let reference = dict.ok_or(Error::Corrupt("prev filter without history"))?;
+            if reference.len() < expected_len {
+                return Err(Error::Corrupt("prev filter reference too short"));
+            }
+            out.truncate(start + expected_len);
+            filters::prev_xor(reference, &mut out[start..]);
+        }
         FILTER_RECORDS => {
             let decoded = records::decode(&out[start..], expected_len)?;
             out.truncate(start);
