@@ -51,14 +51,14 @@ const NINPUTS: usize = NCTX + 3;
 /// Counts above this sum are halved on the next update: the nonstationary rule that
 /// lets a context forget evidence that has stopped predicting (`zpaq` calls the same
 /// idea a discount, `lpaq` bakes it into its state table).
-const LIMIT: u32 = 24;
-/// States a slot can hold, as `((n0 * (LIMIT+1) + n1) << 1) | last_bit`.
+const LIMIT: u32 = 40;
+/// States a slot can hold, as `((n0 * (LIMIT+1) + n1) << 3) | last_three_bits`.
 ///
 /// The pair alone collapses "010" and "110" into one state and then reads as order-1
 /// evidence; the last bit is the cheapest part of the bit history that separates them,
 /// and the sum cap is what keeps the state set finite (882 values) instead of growing
 /// without bound as a context is visited.
-const NSTATES: usize = (((LIMIT + 1) * (LIMIT + 1)) * 2) as usize;
+const NSTATES: usize = (((LIMIT + 1) * (LIMIT + 1)) * 16) as usize;
 /// Adapting probability, 22 bits, shared by `StateMap` and `ISSE`.
 type Prob22 = i32;
 
@@ -406,13 +406,13 @@ impl Pq {
 
 #[inline]
 fn counts_of(state: u16) -> (u32, u32) {
-    let pair = (state >> 1) as u32;
+    let pair = (state >> 4) as u32;
     (pair / (LIMIT + 1), pair % (LIMIT + 1))
 }
 
 #[inline]
 fn state_id(n0: u32, n1: u32, last: u32) -> u16 {
-    (((n0 * (LIMIT + 1) + n1) << 1) | last) as u16
+    (((n0 * (LIMIT + 1) + n1) << 4) | last) as u16
 }
 
 #[inline]
@@ -428,7 +428,14 @@ fn next_state(state: u16, bit: u32) -> u16 {
         n0 = (n0 + 1) / 2;
         n1 = (n1 + 1) / 2;
     }
-    state_id(n0, n1, bit)
+    // Keep the last four bits. The run structure inside a byte is what a count pair
+    // cannot show: 1, 2, 3, 4 and 5 history bits measured 4.144 / 4.152 / 4.157 /
+    // 4.160 / 4.162 on the text slice and 8.452 / 8.540 / 8.584 / 8.610 / 8.641 on csv,
+    // so four is the last one that pays for itself (five costs 7 % more time for
+    // 0.05 %). With four bits kept, the discount threshold was re-tuned: 16 4.146,
+    // 24 4.160, 32 4.164, 40 4.165, 56 4.163, so `LIMIT` is 40.
+    let rec = ((state & 15) << 1) | bit as u16;
+    state_id(n0, n1, (rec & 15) as u32)
 }
 
 // ---------------------------------------------------------------- shared loop
