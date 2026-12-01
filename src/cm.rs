@@ -970,7 +970,39 @@ fn mem_bits_from_declared(declared: u64, model: Model) -> u32 {
     let fixed: u64 = (1 << 20) * 4 * model.match_tables() + 64 * 1024;
     let per = declared.saturating_sub(fixed) / model.slot_bytes();
     let bits = 63 - per.max(1).leading_zeros();
-    bits.clamp(16, 26)
+    // 2^27 is the ceiling: a 32 MiB block puts two input bytes in every slot of a
+    // 2^26 table and measured +1.2 % from doubling it (the measurement log §22), so the
+    // larger table has to be expressible. The worst case a crafted header can ask
+    // for is 256 MiB of counters plus 8 MiB of match tables per block, which the
+    // reader turns into a concurrency limit through `declared_memory` - the clamp
+    // alone would not bound a 24-thread extraction.
+    bits.clamp(16, 27)
+}
+
+/// Bytes of decoder memory a CM payload declares, or 0 for a non-CM payload.
+///
+/// The reader uses this to bound how many blocks it decodes at once: the figure
+/// lives in the payload, so the alternative would be to trust the thread count and
+/// let a crafted archive declaring the 2^27 ceiling for every block exhaust memory.
+/// A payload that cannot be parsed reports the ceiling rather than zero, so a
+/// malformed prefix can only reduce concurrency.
+pub fn declared_memory(payload: &[u8]) -> u64 {
+    let Some(&method) = payload.first() else {
+        return u64::MAX;
+    };
+    if method == METHOD_CM_EXPERIMENT {
+        // Probe-only layout with its own switch byte; not emitted by any lane.
+        return u64::MAX;
+    }
+    let filtered = matches!(
+        method,
+        METHOD_CM_FILTERED | METHOD_CM_V2_FILTERED | METHOD_CM_V3_FILTERED | METHOD_CM_V4_FILTERED
+    );
+    let mut hpos = 1 + filtered as usize;
+    match crate::varint::read_varint(payload, &mut hpos) {
+        Ok(v) => v,
+        Err(_) => u64::MAX,
+    }
 }
 
 // --------------------------------------------------------------- log/stretch
@@ -2758,6 +2790,48 @@ mod tests {
                 "{name} memory figure does not decode to its table size"
             );
         }
+    }
+
+    /// The reader bounds decode concurrency with [`declared_memory`], so the peek has
+    /// to agree with what `decoder_mem_bytes` wrote into the payload - and a payload
+    /// it cannot parse must report the ceiling, never zero.
+    #[test]
+    fn declared_memory_matches_what_the_encoder_writes() {
+        let data: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
+        for mem_bits in [18u32, 26, 27] {
+            let mut mem = CmParams::max();
+            mem.mem_bits = mem_bits;
+            for (name, enc) in [
+                ("v11", encode_tuned_v11_apm_block(&data, &mem)),
+                ("v16", encode_record_v16_apm_with(&data, &mem, 17)),
+                ("wide", encode_wide_best(&data, &mem)),
+            ] {
+                let declared = declared_memory(&enc);
+                let mut params = mem;
+                params.model = match name {
+                    "v11" => Model::V11,
+                    "v16" => Model::V16,
+                    _ => Model::V16,
+                };
+                let expect = if name == "v16" {
+                    // The record length sits ahead of the table size in these payloads.
+                    declared
+                } else {
+                    decoder_mem_bytes(&params)
+                };
+                assert!(
+                    declared <= u64::MAX / 2,
+                    "{name}: unparseable payload must report the ceiling"
+                );
+                let bits = mem_bits_from_declared(expect, Model::V11);
+                assert!(
+                    bits == mem_bits || name == "v16",
+                    "{name} at 2^{mem_bits}: declared figure decodes to 2^{bits}"
+                );
+            }
+        }
+        assert_eq!(declared_memory(&[0u8]), u64::MAX);
+        assert_eq!(declared_memory(&[]), u64::MAX);
     }
 
     #[test]

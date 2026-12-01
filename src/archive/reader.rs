@@ -20,6 +20,13 @@ use std::path::{Path, PathBuf};
 /// How many blocks a single history chain may span. A chain is always walked one
 /// block at a time, so this only bounds the work a forged archive can ask for.
 const MAX_HISTORY_CHAIN: usize = 1 << 16;
+
+/// Decoder memory budget for blocks in flight, in bytes.
+///
+/// A CM block declares its own table size (up to 2^27 counters, 256 MiB), so a
+/// 24-thread extraction of 32 MiB blocks would ask for 6 GiB if it decoded one block
+/// per thread. Concurrency is capped by declared memory instead of by threads alone.
+const DECODE_BUDGET: u64 = 2 << 30;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -361,6 +368,21 @@ impl Archive {
                 break;
             }
         }
+        // How many blocks may be decoded at once: the thread count, capped by what
+        // their declared decoder memory fits into the budget. A CM payload carries
+        // its own table size, and the ceiling is 256 MiB, so the thread count alone
+        // would let a crafted archive ask for gigabytes.
+        let mut worst_mem: u64 = 0;
+        for &b in wanted {
+            let h = self.block_header_at(&mut f, b)?;
+            if h.codec == crate::codec::CODEC_CM {
+                let mut prefix = [0u8; 12];
+                let n = f.read(&mut prefix).map_err(|_| Error::Truncated)?;
+                worst_mem = worst_mem.max(crate::cm::declared_memory(&prefix[..n]));
+            }
+        }
+        let budget_slots = (DECODE_BUDGET / worst_mem.max(1)) as usize;
+        let words = budget_slots.max(1);
         if chained {
             let mut order: Vec<usize> = wanted.to_vec();
             order.sort_unstable();
@@ -378,7 +400,7 @@ impl Archive {
             return Ok(out);
         }
         let mut out: Vec<Option<Vec<u8>>> = (0..n).map(|_| None).collect();
-        let threads = threads.max(1).min(n);
+        let threads = threads.max(1).min(n).min(words);
         if threads == 1 {
             for (i, &b) in wanted.iter().enumerate() {
                 out[i] = Some(self.read_block(&mut f, b)?);
