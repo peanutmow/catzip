@@ -78,13 +78,13 @@ struct StateMap {
 }
 
 /// Visits after which a state map stops slowing down.
-const SM_LIMIT: u32 = 4095;
+const SM_LIMIT: u32 = 1023;
 
 /// Learning-rate shifts, swept on an 8 MiB text slice (see `the measurement log`
 /// section 27). The mixer step is `err*x >> MIX_SHIFT`, the refinement's
 /// `err*x >> ISSE_SHIFT`; slower than these loses 1-2 % of ratio, faster loses more.
-const MIX_SHIFT: u32 = 13;
-const ISSE_SHIFT: u32 = 15;
+const MIX_SHIFT: u32 = 12;
+const ISSE_SHIFT: u32 = 17;
 
 impl StateMap {
     fn new(n: usize) -> Self {
@@ -350,7 +350,9 @@ impl Pq {
         let n = 1usize << bits;
         Pq {
             sm: (0..NCTX).map(|_| StateMap::new(NSTATES)).collect(),
-            isse: Isse::new(256),
+            // One weight pair per (context, bit position): a shared set averages the
+            // refinement over orders, which is the one thing an ISSE must not do.
+            isse: Isse::new(NCTX * 256),
             mix: Mixer::new(NINPUTS, 2048),
             blocks: (0..NCTX).map(|_| vec![0u16; n]).collect(),
             tags: (0..NCTX).map(|_| vec![0u8; (n / 16).max(1)]).collect(),
@@ -646,7 +648,7 @@ fn predict(m: &mut Pq) -> u32 {
         m.x_sm[ctx] = x;
         // The ISSE sees this stage against the previous context's prediction, so
         // each context refines what the one below it already knows.
-        let pi = m.isse.p(m.c0 as usize & 255, x, x_prev);
+        let pi = m.isse.p(ctx * 256 + (m.c0 as usize & 255), x, x_prev);
         m.p_is[ctx] = pi;
         m.x_is[ctx] = tb.stretch(pi);
         x_prev = m.x_is[ctx];
@@ -678,8 +680,13 @@ fn update(m: &mut Pq, bit: u32) {
         let base = m.blk[ctx];
         let st = if m.hit[ctx] { m.blocks[ctx][idx] } else { 0 };
         m.sm[ctx].update(st as usize, bit);
-        m.isse
-            .update(m.c0 as usize & 255, m.x_sm[ctx], if ctx == 0 { 0 } else { m.x_is[ctx - 1] }, m.p_is[ctx], bit);
+        m.isse.update(
+            ctx * 256 + (m.c0 as usize & 255),
+            m.x_sm[ctx],
+            if ctx == 0 { 0 } else { m.x_is[ctx - 1] },
+            m.p_is[ctx],
+            bit,
+        );
         // A block owned by someone else's context is simply taken: the check byte is the
         // ownership record, so a stale block resets instead of polluting a stranger.
         m.blocks[ctx][idx] = next_state(st, bit);
