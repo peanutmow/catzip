@@ -326,9 +326,11 @@ struct Pq {
     /// Per-bit state: the slot index, the state, and the probabilities the update
     /// pass must see again, so predict and update cannot disagree.
     idx: [usize; NCTX],
-    /// Block base and check byte for each context, refreshed at the nibble boundary.
+    /// Chosen block base and its check byte for each context, refreshed at the nibble
+    /// boundary; `hit` records whether the block was already ours.
     blk: [usize; NCTX],
     tag: [u8; NCTX],
+    hit: [bool; NCTX],
     /// Partial path inside the current nibble, 1..=15.
     path: usize,
     p_sm: [u32; NCTX],
@@ -360,6 +362,7 @@ impl Pq {
             idx: [0; NCTX],
             blk: [0; NCTX],
             tag: [0; NCTX],
+            hit: [false; NCTX],
             path: 1,
             p_sm: [P_MAX / 2; NCTX],
             x_sm: [0; NCTX],
@@ -378,8 +381,27 @@ impl Pq {
         for ctx in 0..NCTX {
             let h = (self.base[ctx] as u64).wrapping_add(nib.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let h = h.wrapping_mul(0x2545_F491_4F6C_DD1D);
-            self.blk[ctx] = (((h >> 20) as usize) & self.mask) * 16;
-            self.tag[ctx] = ((h >> 56) as u8) | 1;
+            // Two candidate blocks, as `zpaq` gives each hash a pair of slots: without a
+            // second chance a collision evicts a live context every time.
+            let t = ((h >> 56) as u8) | 1;
+            let b0 = (((h >> 20) as usize) & self.mask) * 16;
+            let b1 = (((h >> 36) as usize) & self.mask) * 16;
+            let (blk, hit) = if self.tags[ctx][b0 / 16] == t {
+                (b0, true)
+            } else if self.tags[ctx][b1 / 16] == t {
+                (b1, true)
+            } else {
+                // Neither is ours: take the one whose state at this path is weaker, so a
+                // spent context goes before a fresh one.
+                let a = self.blocks[ctx][b0 + self.path.min(15)];
+                let b = self.blocks[ctx][b1 + self.path.min(15)];
+                let ca = ((a >> 5) & 15) + ((a >> 1) & 15);
+                let cb = ((b >> 5) & 15) + ((b >> 1) & 15);
+                (if ca <= cb { b0 } else { b1 }, false)
+            };
+            self.blk[ctx] = blk;
+            self.tag[ctx] = t;
+            self.hit[ctx] = hit;
         }
     }
 
@@ -615,11 +637,9 @@ fn predict(m: &mut Pq) -> u32 {
     let tb = tables();
     let mut x_prev = 0i32;
     for ctx in 0..NCTX {
-        let base = m.blk[ctx];
-        let idx = base + m.path.min(15);
+        let idx = m.blk[ctx] + m.path.min(15);
         m.idx[ctx] = idx;
-        let hit = m.tags[ctx][base / 16] == m.tag[ctx];
-        let st = if hit { m.blocks[ctx][idx] as usize } else { 0 };
+        let st = if m.hit[ctx] { m.blocks[ctx][idx] as usize } else { 0 };
         let p = m.sm[ctx].p(st);
         let x = tb.stretch(p);
         m.p_sm[ctx] = p;
@@ -656,8 +676,7 @@ fn update(m: &mut Pq, bit: u32) {
     for ctx in 0..NCTX {
         let idx = m.idx[ctx];
         let base = m.blk[ctx];
-        let hit = m.tags[ctx][base / 16] == m.tag[ctx];
-        let st = if hit { m.blocks[ctx][idx] } else { 0 };
+        let st = if m.hit[ctx] { m.blocks[ctx][idx] } else { 0 };
         m.sm[ctx].update(st as usize, bit);
         m.isse
             .update(m.c0 as usize & 255, m.x_sm[ctx], if ctx == 0 { 0 } else { m.x_is[ctx - 1] }, m.p_is[ctx], bit);
