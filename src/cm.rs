@@ -164,6 +164,8 @@ pub const METHOD_CM_WIDE_V6_APM: u8 = 36;
 pub const METHOD_CM_WIDE_V7_APM: u8 = 37;
 /// Model V11 (V5 with the six-bucket match SSE): `[38][uvar mem][stream]`.
 pub const METHOD_CM_TUNED_V11_APM: u8 = 38;
+/// Model V14 (V10 with the fast-start mixer): `[43][uvar mem][uvar record][stream]`.
+pub const METHOD_CM_RECORD_V14_APM: u8 = 43;
 /// Probe-only sweep method: `[41][uvar exp][uvar mem][stream]`, see
 /// [`CmParams::exp`]. No chooser ever emits it.
 pub const METHOD_CM_EXPERIMENT: u8 = 41;
@@ -235,6 +237,26 @@ pub fn encode_tuned_v5_apm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     let mut p = adaptive_params(Model::V5, mem);
     p.sharp_apm = true;
     encode_body(data, &p, METHOD_CM_TUNED_V5_APM)
+}
+
+/// Encode with model V14: V10's record contexts with the fast-start mixer, with a
+/// record length the caller already detected (method 43).
+pub fn encode_record_v14_apm_with(data: &[u8], mem: &CmParams, record: usize) -> Vec<u8> {
+    if data.len() < 32 {
+        let mut out = Vec::with_capacity(data.len() + 1);
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    let mut p = adaptive_params(Model::V14, mem);
+    p.record = record;
+    p.sharp_apm = true;
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    out.push(METHOD_CM_RECORD_V14_APM);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+    crate::varint::write_varint(&mut out, record as u64);
+    encode_stream(data, &p, &mut out);
+    out
 }
 
 /// Encode with the probe method (`[41][uvar exp][uvar mem][stream]`): model V11
@@ -455,6 +477,14 @@ pub enum Model {
     /// 12 bytes, source text has repeats of hundreds. Six buckets cost 768 more
     /// `u16` cells (1.5 KiB) and no extra pass.
     V11,
+    /// V10 plus the mixer learning-rate schedule (method 43).
+    ///
+    /// A fresh mixer starts from weights of `1/n`, which is nowhere near right for
+    /// a structured block, and one learning rate cannot serve both the first part
+    /// of the block and the rest. Measured on `kennedy.xls`: **-4.5 %** against V6
+    /// (44,144 -> 42,157) and -5.1 % on V11, while every other sample costs
+    /// 0.03-0.6 % - so it is offered as a candidate for record blocks only.
+    V14,
     /// V7 plus three contexts at the *detected* record length: the byte one record
     /// back, the pair two records back, and the pair (record back, previous byte).
     ///
@@ -476,7 +506,8 @@ impl Model {
             | Model::V5
             | Model::V6
             | Model::V10
-            | Model::V11 => &ORDERS_V3,
+            | Model::V11
+            | Model::V14 => &ORDERS_V3,
             Model::V7 => &ORDERS_V7,
 
         }
@@ -495,7 +526,7 @@ impl Model {
             Model::V4 => 1,
             Model::V5 | Model::V11 => 3,
             Model::V6 | Model::V7 => 3 + Model::V6.sparse_pairs(),
-            Model::V10 => 3 + Model::V6.sparse_pairs() + 3,
+            Model::V10 | Model::V14 => 3 + Model::V6.sparse_pairs() + 3,
             _ => 0,
         }
     }
@@ -510,6 +541,7 @@ impl Model {
                 | Model::V7
                 | Model::V10
                 | Model::V11
+                | Model::V14
         )
     }
 
@@ -522,12 +554,13 @@ impl Model {
                 | Model::V7
                 | Model::V10
                 | Model::V11
+                | Model::V14
         )
     }
 
     /// V10 adds the record-length contexts.
     fn has_record(self) -> bool {
-        matches!(self, Model::V10)
+        matches!(self, Model::V10 | Model::V14)
     }
 
     /// Wider sparse pairs carried by V6.
@@ -560,6 +593,7 @@ impl Model {
                 | Model::V7
                 | Model::V10
                 | Model::V11
+                | Model::V14
         )
     }
 
@@ -575,7 +609,13 @@ impl Model {
                 | Model::V7
                 | Model::V10
                 | Model::V11
+                | Model::V14
         )
+    }
+
+    /// V14 starts the mixer learning rate high and settles down after 64 KiB.
+    fn warm_lr(self) -> bool {
+        matches!(self, Model::V14)
     }
 
     /// How many match-state buckets the third SSE stage keys on: the original
@@ -995,6 +1035,8 @@ pub struct CmModel {
     match2_byte: u8,
     match2_ok: bool,
     bitpos: u32,
+    /// Bytes coded so far, for the learning-rate schedule of `exp` bit 3.
+    seen: usize,
     prev_byte: u8,
     c0: u32,
     mixer: Mixer,
@@ -1064,6 +1106,7 @@ impl CmModel {
             match2_byte: 0,
             match2_ok: false,
             bitpos: 0,
+            seen: 0,
             prev_byte: 0,
             c0: 1,
             mixer: Mixer::new(mixer_ctxs, p.model.n_inputs()),
@@ -1079,6 +1122,7 @@ impl CmModel {
 
     /// Byte-boundary update: new context hashes and match-model lookup.
     fn new_byte(&mut self, data: &[u8], pos: usize) {
+        self.seen = pos;
         // Sparse context: bytes at pos-2 and pos-3, skipping the immediate
         // predecessor.
         let mut hs = 0x811C_9DC5u32 ^ 0x5BD1_E995;
@@ -1418,7 +1462,16 @@ impl CmModel {
         } else {
             None
         };
-        self.mixer.update(bit, self.mixer_lr);
+        // paq8 warms the mixer up with a larger step and settles down after the
+        // first blocks (`exp` bit 3): a fresh weight vector starts at 1/n, which is
+        // nowhere near right for this block, and one learning rate cannot serve
+        // both phases.
+        let lr = if (self.exp & 8 != 0 || self.model.warm_lr()) && self.seen < (64 << 10) {
+            self.mixer_lr.saturating_sub(3)
+        } else {
+            self.mixer_lr
+        };
+        self.mixer.update(bit, lr);
         self.apm1.update(bit);
         self.apm2.update(bit);
         self.apm3.update(bit);
@@ -1528,6 +1581,7 @@ fn method_for(p: &CmParams, filter: Option<u8>) -> u8 {
         (Model::V7, false) | (Model::V7, true) => METHOD_CM_WIDE_V7_ADAPT,
         (Model::V10, false) | (Model::V10, true) => METHOD_CM_RECORD_V10,
         (Model::V11, false) | (Model::V11, true) => METHOD_CM_TUNED_V11_APM,
+        (Model::V14, false) | (Model::V14, true) => METHOD_CM_RECORD_V14_APM,
     }
 }
 
@@ -1591,6 +1645,7 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V7 => METHOD_CM_WIDE_V7_ADAPT,
         Model::V10 => METHOD_CM_RECORD_V10,
         Model::V11 => METHOD_CM_TUNED_V11_APM,
+        Model::V14 => METHOD_CM_RECORD_V14_APM,
     });
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
     let body_start = out.len();
@@ -1777,13 +1832,23 @@ pub fn encode_wide_best(data: &[u8], mem: &CmParams) -> Vec<u8> {
         if record > 0 {
             let v10 = encode_record_apm_with(sample, mem, record).len();
             if v10 < best {
+                best = v10;
                 choice = 10;
+            }
+            // A fresh mixer starts at 1/n and one learning rate cannot serve both
+            // the first part of a block and the rest. V14 ramps it. Measured on the
+            // full block: `kennedy.xls` -2.2 % (22,338 -> 21,855), a 64 KiB slice
+            // of it -17.3 % (2,775 -> 2,294), `osdb` -0.2 %, while `ptt5` costs
+            // 1.2 % and `xml` 0.35 % - so it is a candidate the sample decides.
+            if encode_record_v14_apm_with(sample, mem, record).len() < best {
+                choice = 14;
             }
         }
     }
     match choice {
         7 => encode_wide_v7_apm_block(data, mem),
         10 => encode_record_apm_with(data, mem, record),
+        14 => encode_record_v14_apm_with(data, mem, record),
         _ => encode_wide_v6_apm_block(data, mem),
     }
 }
@@ -1963,6 +2028,7 @@ fn decode_inner(
         METHOD_CM_WIDE_V6_APM => Model::V6,
         METHOD_CM_WIDE_V7_APM => Model::V7,
         METHOD_CM_TUNED_V11_APM => Model::V11,
+        METHOD_CM_RECORD_V14_APM => Model::V14,
         METHOD_CM_EXPERIMENT => Model::V11,
         _ => return Err(Error::Corrupt("unknown cm method byte")),
     };
@@ -1988,6 +2054,7 @@ fn decode_inner(
             | METHOD_CM_WIDE_V6_APM
             | METHOD_CM_WIDE_V7_APM
             | METHOD_CM_TUNED_V11_APM
+            | METHOD_CM_RECORD_V14_APM
             | METHOD_CM_EXPERIMENT
     );
     let slow_method = method == METHOD_CM_SLOW_V2;
@@ -2012,6 +2079,7 @@ fn decode_inner(
                 | METHOD_CM_WIDE_V6_APM
                 | METHOD_CM_WIDE_V7_APM
                 | METHOD_CM_TUNED_V11_APM
+                | METHOD_CM_RECORD_V14_APM
                 | METHOD_CM_EXPERIMENT
         );
         t.mixer_lr = 12;
@@ -2092,7 +2160,10 @@ fn decode_inner(
     };
     // The record length is part of the model, so it sits in the payload ahead of
     // the stream: the decoder cannot detect what it has not decoded yet.
-    let record = if matches!(method, METHOD_CM_RECORD_V10 | METHOD_CM_RECORD_V10_APM) {
+    let record = if matches!(
+        method,
+        METHOD_CM_RECORD_V10 | METHOD_CM_RECORD_V10_APM | METHOD_CM_RECORD_V14_APM
+    ) {
         crate::varint::read_varint(payload, &mut hpos)? as usize
     } else {
         0
@@ -2115,7 +2186,7 @@ fn decode_inner(
     };
     params.mem_bits = mem_bits;
     if method == METHOD_CM_EXPERIMENT {
-        if exp > 0x87 {
+        if exp > 0x8f {
             return Err(Error::Corrupt("experimental switches out of range"));
         }
         params.exp = exp as u8;
