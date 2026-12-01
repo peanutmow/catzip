@@ -492,7 +492,9 @@ const MAXINPUTS: usize = MAXORDERS + NWORD + 14;
 /// Context groups that get their own StateMap in the count-pair mode.
 const SM_GROUPS: usize = 32;
 const PROB_BITS: u32 = 12;
-const P_MAX: u32 = 1 << PROB_BITS; // 4096
+/// The 11-bit probability of "1" is what every model predicts; the domain is
+/// shared with the range coder, and the compression models in `pq` need it too.
+pub(crate) const P_MAX: u32 = 1 << PROB_BITS; // 4096
 
 /// Which model set a payload was written with.
 ///
@@ -1026,7 +1028,7 @@ fn log2_fp12(x: u32) -> i64 {
     (e << 12) + frac
 }
 
-struct Tables {
+pub(crate) struct Tables {
     stretch: [i16; P_MAX as usize],
     squash: [u16; 4096],
 }
@@ -1052,18 +1054,18 @@ fn build_tables() -> Tables {
 
 impl Tables {
     #[inline]
-    fn stretch(&self, p: u32) -> i32 {
+    pub(crate) fn stretch(&self, p: u32) -> i32 {
         self.stretch[(p.min(P_MAX - 1)) as usize] as i32
     }
     #[inline]
-    fn squash(&self, x: i32) -> u32 {
+    pub(crate) fn squash(&self, x: i32) -> u32 {
         self.squash[(x.clamp(-2047, 2047) + 2048) as usize] as u32
     }
 }
 
 static TABLES: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
 
-fn tables() -> &'static Tables {
+pub(crate) fn tables() -> &'static Tables {
     TABLES.get_or_init(build_tables)
 }
 

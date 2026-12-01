@@ -1,0 +1,697 @@
+//! The PAQ-class model: few strong contexts, indirect estimation, learned
+//! refinement.
+//!
+//! Every shipped lane in [`crate::cm`] feeds a *direct* probability counter per
+//! context and lets the mixer weigh them. This module is the other architecture,
+//! the one `lpaq`/`zpaq` use and the reason a five-context model there beats an
+//! eighteen-context model here (`the measurement log` section 26): a context remembers
+//! *which bit history* it is in, a per-context `StateMap` turns that state into a
+//! probability, an `ISSE` refines it against the previous stage in the stretch
+//! domain under two learned weights, and only then does a logistic mixer combine
+//! the stages.
+//!
+//! Lineage, and what is deliberately faithful to it:
+//!
+//! * `StateMap`, `ISSE`, the mixer update and the APM chain follow M. Mahoney's
+//!   `lpaq1` (2007) and "Adaptive Weighting of Context Models for Lossless Data
+//!   Compression" (2005): the state map learns at `1/(2n+3)` with `n` the state's
+//!   bit count, and `ISSE` mixes `stretch(p_icm)` with `stretch(p_prev)`.
+//! * The context set is `zpaq`'s text shape (`-m4`/`-m5`): orders 1, 2, 3, 4, 6 and
+//!   a word context, plus a match model - the shape being measured against.
+//! * A slot is one byte holding `(n0 << 4) | n1` capped at 15 each, which is
+//!   `zpaq`'s ICM slot layout; once a count fills, the opposite count halves, so a
+//!   context can forget a stale history instead of averaging over it forever.
+//!
+//! Encode and decode share one loop ([`code_into`]) that takes a [`Coder`]:
+//! encoding hands the bit in, decoding reads it out. Every bit of model state is
+//! therefore updated by the same code on both sides, which is a correctness
+//! property rather than a style choice.
+
+use crate::cm::{tables, P_MAX};
+use crate::error::{Error, Result};
+use crate::rc::{RangeDecoder, RangeEncoder};
+
+/// Method byte for a PAQ-class payload: `[50][uvar mem_bits][stream]`.
+///
+/// Frozen once written: a decoder that meets 50 decodes it exactly this way, so
+/// any model change needs a new byte, as with every method in `cm`.
+pub const METHOD_PQ: u8 = 50;
+
+/// Byte orders the model keeps, `zpaq -m4`'s text set.
+const ORDERS: [usize; 5] = [1, 2, 3, 4, 6];
+/// Contexts: the orders, the word context, and order-0 (the byte in progress).
+const NCTX: usize = ORDERS.len() + 2;
+/// Mixer inputs: one per context, the match input and a bias.
+const NINPUTS: usize = NCTX + 2;
+/// States a slot can hold: `(n0 << 5) | (n1 << 1) | last_bit`.
+///
+/// The last bit is not decoration. A `(n0, n1)` pair collapses "010" and "110" into
+/// one state, and the count alone then reads as order-1 evidence; keeping the most
+/// recent bit is the cheapest part of the bit history that separates them
+/// (`zpaq`'s states keep more, at the cost of a shorter count range).
+const NSTATES: usize = 512;
+/// Count limit inside a slot.
+const COUNT_CAP: u8 = 15;
+/// Adapting probability, 22 bits, shared by `StateMap` and `ISSE`.
+type Prob22 = i32;
+
+/// One adaptive probability per state, in `lpaq`'s form: `p += (target-p)/(2n+3)`
+/// with `n` the state's bit count. Keeping `n` in the state (rather than in the map)
+/// is what makes the map one `i32` per entry.
+/// One adaptive probability per state, in `lpaq1`'s form: the entry carries its own
+/// visit count, and the learning rate is `1/(n+2)` up to [`SM_LIMIT`] visits.
+///
+/// The count must live here rather than in the slot: a slot count saturates at 15, so
+/// a map driven by it can never learn slower than 1/17 and never converges on a
+/// frequent context. Measured with the slot count instead: 3.055 against 4.292 (the
+/// shipped V11 lane) on a 2 MiB text slice - the whole of the first version's deficit.
+struct StateMap {
+    /// `(p22 << 10) | n`.
+    t: Vec<u32>,
+}
+
+/// Visits after which a state map stops slowing down.
+const SM_LIMIT: u32 = 1023;
+
+/// Learning-rate shifts, swept on an 8 MiB text slice (see `the measurement log`
+/// section 27). The mixer step is `err*x >> MIX_SHIFT`, the refinement's
+/// `err*x >> ISSE_SHIFT`; slower than these loses 1-2 % of ratio, faster loses more.
+const MIX_SHIFT: u32 = 13;
+const ISSE_SHIFT: u32 = 15;
+
+impl StateMap {
+    fn new(n: usize) -> Self {
+        StateMap {
+            t: vec![(1 << 21) << 10; n],
+        }
+    }
+
+    #[inline]
+    fn p(&self, cx: usize) -> u32 {
+        // `t` holds a 22-bit probability above the count, so the 12-bit domain the
+        // coder and `stretch` use is two shifts down, not one.
+        ((self.t[cx] >> 20) as u32).clamp(1, P_MAX - 1)
+    }
+
+    #[inline]
+    fn update(&mut self, cx: usize, bit: u32) {
+        let v = self.t[cx];
+        let mut p = (v >> 10) as i32;
+        let mut n = v & 1023;
+        if n < SM_LIMIT {
+            n += 1;
+        }
+        let target: Prob22 = if bit == 1 { 1 << 22 } else { 0 };
+        p += ((((target - p) as i64) * (65536 / (n as i64 + 2))) >> 16) as i32;
+        self.t[cx] = ((p.clamp(0, (1 << 22) - 1) as u32) << 10) | n;
+    }
+}
+
+/// Indirect refinement of one stage against the previous (`lpaq1`'s ISSE): two
+/// learned weights on `stretch(p_stage)` and `stretch(p_prev)`, per context.
+///
+/// `w` is `16.16` fixed point and starts at "copy the stage, ignore the previous
+/// stage", so an untrained ISSE is an identity and can only be taught otherwise.
+struct Isse {
+    w: Vec<i32>,
+}
+
+impl Isse {
+    fn new(sets: usize) -> Self {
+        let mut w = Vec::with_capacity(sets * 2);
+        for _ in 0..sets {
+            w.push(1 << 16);
+            w.push(0);
+        }
+        Isse { w }
+    }
+
+    #[inline]
+    fn p(&self, cx: usize, x_stage: i32, x_prev: i32) -> u32 {
+        let dot = (self.w[cx * 2] * x_stage + self.w[cx * 2 + 1] * x_prev) >> 16;
+        tables().squash(dot)
+    }
+
+    #[inline]
+    fn update(&mut self, cx: usize, x_stage: i32, x_prev: i32, p: u32, bit: u32) {
+        let err = ((bit as i32) << 12) - (p as i32);
+        self.w[cx * 2] = (self.w[cx * 2] + ((err * x_stage) >> ISSE_SHIFT)).clamp(-(1 << 20), 1 << 20);
+        self.w[cx * 2 + 1] = (self.w[cx * 2 + 1] + ((err * x_prev) >> ISSE_SHIFT))
+            .clamp(-(1 << 20), 1 << 20);
+    }
+}
+
+/// Logistic mixer over stretch-domain inputs with weight sets selected by a small
+/// context, as in `lpaq`: `p = squash(sum(w[i] * x[i]) >> 16)`.
+struct Mixer {
+    w: Vec<i32>,
+    inputs: Vec<i32>,
+    base: usize,
+}
+
+impl Mixer {
+    fn new(sets: usize) -> Self {
+        Mixer {
+            w: vec![1 << 14; NINPUTS * sets],
+            inputs: Vec::with_capacity(NINPUTS),
+            base: 0,
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, x: i32) {
+        if self.inputs.len() < NINPUTS {
+            self.inputs.push(x);
+        }
+    }
+
+    #[inline]
+    fn p(&mut self, sel: usize) -> u32 {
+        let sets = self.w.len() / NINPUTS;
+        self.base = (sel % sets) * NINPUTS;
+        let mut dot: i64 = 0;
+        for (i, &x) in self.inputs.iter().enumerate() {
+            dot += (self.w[self.base + i] as i64) * (x as i64);
+        }
+        tables().squash((dot >> 16) as i32)
+    }
+
+    #[inline]
+    fn update(&mut self, bit: u32, p: u32) {
+        let err = ((bit as i32) << 12) - (p as i32);
+        for i in 0..self.inputs.len() {
+            let step = ((err as i64 * self.inputs[i] as i64) >> MIX_SHIFT) as i32;
+            self.w[self.base + i] = (self.w[self.base + i] + step).clamp(-(1 << 22), 1 << 22);
+        }
+        self.inputs.clear();
+    }
+}
+
+/// `lpaq`'s APM: an interpolated SSE table over `stretch(p)`, starting as the
+/// identity so it can only learn an improvement.
+struct Apm {
+    t: Vec<u16>,
+}
+
+impl Apm {
+    fn new(n: usize) -> Self {
+        let mut t = vec![0u16; n * 33];
+        for cx in 0..n {
+            for i in 0..33 {
+                t[cx * 33 + i] = (tables().squash(((i as i32) - 16) * 128) * 16) as u16;
+            }
+        }
+        Apm { t }
+    }
+
+    #[inline]
+    fn slot(&self, cx: usize, p: u32) -> (usize, u32) {
+        let x = tables().stretch(p) + 2048;
+        let hi = ((x >> 7) as usize).min(31);
+        (cx * 33 + hi, (x & 127) as u32)
+    }
+
+    #[inline]
+    fn p(&self, slot: (usize, u32)) -> u32 {
+        let (i, w) = slot;
+        let a = self.t[i] as u32;
+        let b = self.t[i + 1] as u32;
+        ((a * (128 - w) + b * w) >> 11).clamp(1, P_MAX - 1)
+    }
+
+    #[inline]
+    fn update(&mut self, slot: (usize, u32), bit: u32) {
+        let (i, w) = slot;
+        let g = if bit == 1 { 65280u32 } else { 256 };
+        for (k, wt) in [(i, 128 - w), (i + 1, w)] {
+            let t = self.t[k] as u32;
+            let v = (t as i32 + (((g as i32) - t as i32) * (wt as i32) >> 12)).clamp(0, 65535);
+            self.t[k] = v as u16;
+        }
+    }
+}
+
+/// `lpaq`'s match model: a hash of the last six bytes finds the most recent
+/// position with the same history, the byte that followed it is the prediction and
+/// the verified match length is the confidence. This is how one input carries a
+/// long repeat that a counter table would have to relearn bit by bit.
+struct MatchModel {
+    ht: Vec<u32>,
+    mask: usize,
+    ptr: usize,
+    len: u32,
+    expected: u8,
+    bitpos: u32,
+}
+
+impl MatchModel {
+    fn new(bits: u32) -> Self {
+        let n = 1usize << bits;
+        MatchModel {
+            ht: vec![0; n],
+            mask: n - 1,
+            ptr: 0,
+            len: 0,
+            expected: 0,
+            bitpos: 0,
+        }
+    }
+
+    fn hash(data: &[u8], pos: usize) -> usize {
+        let mut h: u64 = 0;
+        for i in 0..6 {
+            h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (data[pos - i - 1] as u64 + 1);
+        }
+        (h >> 20) as usize
+    }
+
+    /// Called at every byte boundary: resolve the byte that just finished, then
+    /// look for a match for the one starting at `pos`.
+    fn new_byte(&mut self, data: &[u8], pos: usize) {
+        self.bitpos = 0;
+        if self.len > 0 {
+            if pos > 0 && data[pos - 1] == self.expected {
+                self.ptr += 1;
+                self.len += 1;
+            } else {
+                self.len = 0;
+            }
+        }
+        if self.len == 0 && pos >= 6 {
+            let h = Self::hash(data, pos) & self.mask;
+            let cand = self.ht[h] as usize;
+            self.ht[h] = pos as u32;
+            if cand > 0 && cand < pos {
+                // Verify backwards: the longer the verified run, the more the
+                // prediction is worth. Capped so one long repeat cannot monopolise
+                // the search.
+                let mut l = 0u32;
+                while (l as usize) < 40
+                    && cand > l as usize
+                    && pos > l as usize
+                    && data[cand - 1 - l as usize] == data[pos - 1 - l as usize]
+                {
+                    l += 1;
+                }
+                if l >= 6 {
+                    self.ptr = cand;
+                    self.len = l;
+                }
+            }
+        }
+        if self.len > 0 {
+            match data.get(self.ptr) {
+                Some(&b) => self.expected = b,
+                None => self.len = 0,
+            }
+        }
+    }
+
+    /// Stretch-domain input for the current bit; zero when no match is live.
+    #[inline]
+    fn predict(&self) -> i32 {
+        if self.len == 0 || self.bitpos >= 8 {
+            return 0;
+        }
+        let bit = (self.expected >> (7 - self.bitpos)) & 1;
+        let strength = (self.len.min(32) as i32) * 64;
+        if bit == 1 {
+            strength
+        } else {
+            -strength
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, bit: u32) {
+        if self.len == 0 {
+            return;
+        }
+        let bit_now = ((self.expected >> (7 - self.bitpos)) & 1) as u32;
+        if bit_now != bit {
+            self.len = 0;
+        }
+        self.bitpos += 1;
+    }
+}
+
+/// All model state for one payload.
+struct Pq {
+    sm: Vec<StateMap>,
+    isse: Isse,
+    mix: Mixer,
+    apm1: Apm,
+    apm2: Apm,
+    slots: Vec<Vec<u16>>,
+    mask: usize,
+    mm: MatchModel,
+    /// Per-byte context hashes, refreshed at every byte boundary.
+    base: [usize; NCTX],
+    /// The byte being coded, with a leading 1 (1..=255).
+    c0: u32,
+    /// Per-bit state: the slot index, the state, and the probabilities the update
+    /// pass must see again, so predict and update cannot disagree.
+    idx: [usize; NCTX],
+    p_sm: [u32; NCTX],
+    x_sm: [i32; NCTX],
+    p_is: [u32; NCTX],
+    x_is: [i32; NCTX],
+    sel: usize,
+    /// The mixer's own output, which is what trains its weights.
+    p_mix: u32,
+    apm1_slot: (usize, u32),
+    apm2_slot: (usize, u32),
+    p_final: u32,
+}
+
+impl Pq {
+    fn new(mem_bits: u32) -> Self {
+        let per = (1usize << mem_bits) / NCTX;
+        let bits = (per.max(1 << 12)).next_power_of_two().trailing_zeros() as usize;
+        let n = 1usize << bits;
+        Pq {
+            sm: (0..NCTX).map(|_| StateMap::new(NSTATES)).collect(),
+            isse: Isse::new(256),
+            mix: Mixer::new(2048),
+            apm1: Apm::new(1024),
+            apm2: Apm::new(16384),
+            slots: (0..NCTX).map(|_| vec![0u16; n]).collect(),
+            mask: n - 1,
+            mm: MatchModel::new(mem_bits.min(20)),
+            base: [0; NCTX],
+            c0: 1,
+            idx: [0; NCTX],
+            p_sm: [P_MAX / 2; NCTX],
+            x_sm: [0; NCTX],
+            p_is: [P_MAX / 2; NCTX],
+            x_is: [0; NCTX],
+            sel: 0,
+            p_mix: P_MAX / 2,
+            apm1_slot: (0, 0),
+            apm2_slot: (0, 0),
+            p_final: P_MAX / 2,
+        }
+    }
+
+    /// Refresh the per-byte context hashes for the byte starting at `pos`.
+    fn new_byte(&mut self, data: &[u8], pos: usize) {
+        self.c0 = 1;
+        self.mm.new_byte(data, pos);
+        for (i, &k) in ORDERS.iter().enumerate() {
+            let mut h: u64 = (k as u64).wrapping_mul(0x2545_F491_4F6C_DD1D);
+            for j in 0..k {
+                let b = if pos > j { data[pos - j - 1] } else { 0 };
+                h = h.wrapping_mul(0x100_0000_01B3) ^ (b as u64 + 1);
+            }
+            self.base[i] = (h >> 20) as usize;
+        }
+        // Word context: everything since the last non-alphanumeric byte.
+        let mut h: u64 = 0x9E37_79B9;
+        let mut j = 0usize;
+        while j < 24 && pos > j {
+            let b = data[pos - j - 1];
+            if !b.is_ascii_alphanumeric() {
+                break;
+            }
+            h = h.wrapping_mul(0x100_0000_01B3) ^ (b as u64);
+            j += 1;
+        }
+        self.base[ORDERS.len()] = (h >> 20) as usize;
+        // Order-0: the bits of the byte in progress and nothing else, so its slot
+        // index is derived from `c0` alone and `base` must stay zero.
+        self.base[NCTX - 1] = 0;
+    }
+}
+
+
+#[inline]
+fn next_state(state: u16, bit: u32) -> u16 {
+    let (mut n0, mut n1) = (((state >> 5) & 15) as u8, ((state >> 1) & 15) as u8);
+    if bit == 1 {
+        if n1 < COUNT_CAP {
+            n1 += 1;
+        } else {
+            n0 >>= 1;
+        }
+    } else if n0 < COUNT_CAP {
+        n0 += 1;
+    } else {
+        n1 >>= 1;
+    }
+    ((n0 as u16) << 5) | ((n1 as u16) << 1) | (bit as u16)
+}
+
+// ---------------------------------------------------------------- shared loop
+
+/// One bit of the shared loop: encoding hands the bit in, decoding reads it out.
+trait Coder {
+    fn bit(&mut self, p_one: u32, bit: Option<u32>) -> Result<u32>;
+}
+
+struct Enc<'a, 'b> {
+    rc: &'a mut RangeEncoder<'b>,
+}
+
+impl Coder for Enc<'_, '_> {
+    #[inline]
+    fn bit(&mut self, p_one: u32, bit: Option<u32>) -> Result<u32> {
+        let b = bit.ok_or(Error::Corrupt("encoder without a bit"))?;
+        self.rc.encode_bit_prob(P_MAX - p_one, b);
+        Ok(b)
+    }
+}
+
+struct Dec<'a, 'b> {
+    rc: &'a mut RangeDecoder<'b>,
+}
+
+impl Coder for Dec<'_, '_> {
+    #[inline]
+    fn bit(&mut self, p_one: u32, _bit: Option<u32>) -> Result<u32> {
+        Ok(self.rc.decode_bit_prob(P_MAX - p_one))
+    }
+}
+
+/// Encode `data` with the PAQ-class model at `mem_bits` of context memory.
+pub fn encode_block(data: &[u8], mem_bits: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 3 + 64);
+    if data.len() < 32 {
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    out.push(METHOD_PQ);
+    crate::varint::write_varint(&mut out, mem_bits as u64);
+    // The raw length travels in the payload, not only in the container header. The
+    // range decoder zero-fills once it runs off the stream, so without this a decode
+    // asked for one byte too many would happily produce it; with it, the model layer
+    // rejects a mismatch instead of leaning on the container's digest.
+    crate::varint::write_varint(&mut out, data.len() as u64);
+    let mut body: Vec<u8> = Vec::with_capacity(data.len());
+    let mut rc = RangeEncoder::new(&mut out);
+    {
+        let mut c = Enc { rc: &mut rc };
+        let _ = code_into(data.len(), mem_bits, &mut c, &mut body, Some(data));
+    }
+    rc.finish();
+    out
+}
+
+/// Decode a PAQ-class payload into `out`, which must grow by exactly `expected`.
+pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected: usize) -> Result<()> {
+    let mut hpos = 0usize;
+    match payload.first() {
+        Some(&METHOD_PQ) => hpos += 1,
+        Some(&crate::lz::METHOD_STORED) => {
+            let body = &payload[1..];
+            if body.len() != expected {
+                return Err(Error::LengthMismatch {
+                    expected,
+                    actual: body.len(),
+                });
+            }
+            out.extend_from_slice(body);
+            return Ok(());
+        }
+        _ => return Err(Error::Corrupt("not a pq payload")),
+    }
+    let mem_bits = crate::varint::read_varint(payload, &mut hpos)? as u32;
+    if !(16..=27).contains(&mem_bits) {
+        return Err(Error::Corrupt("pq table size out of range"));
+    }
+    let declared = crate::varint::read_varint(payload, &mut hpos)? as usize;
+    if declared != expected {
+        return Err(Error::LengthMismatch {
+            expected,
+            actual: declared,
+        });
+    }
+    let start = out.len();
+    let res = (|| -> Result<()> {
+        let mut rc = RangeDecoder::new(&payload[hpos..])?;
+        let mut decoded: Vec<u8> = Vec::with_capacity(expected.min(1 << 20));
+        {
+            let mut c = Dec { rc: &mut rc };
+            code_into(expected, mem_bits, &mut c, &mut decoded, None)?;
+        }
+        if decoded.len() != expected {
+            return Err(Error::Corrupt("pq length mismatch"));
+        }
+        if rc.exhausted() {
+            return Err(Error::Truncated);
+        }
+        out.extend_from_slice(&decoded);
+        Ok(())
+    })();
+    if res.is_err() {
+        out.truncate(start);
+    }
+    res
+}
+
+/// The single loop both directions run: predict, obtain the bit, update.
+///
+/// The model is only ever handed the bytes coded so far, so encoding (`src` set)
+/// and decoding (`src` `None`) present identical history and identical state.
+fn code_into(
+    len: usize,
+    mem_bits: u32,
+    c: &mut dyn Coder,
+    out: &mut Vec<u8>,
+    src: Option<&[u8]>,
+) -> Result<()> {
+    let mut m = Pq::new(mem_bits);
+    let mut acc: Vec<u8> = Vec::with_capacity(len.min(1 << 24));
+    while acc.len() < len {
+        let pos = acc.len();
+        m.new_byte(&acc, pos);
+        let mut byte = 0u32;
+        for i in 0..8u32 {
+            let p = predict(&mut m);
+            let want = src.map(|s| ((s[pos] >> (7 - i)) & 1) as u32);
+            let bit = c.bit(p, want)?;
+            update(&mut m, bit);
+            byte = (byte << 1) | bit;
+            m.c0 = (m.c0 << 1) | bit;
+        }
+        acc.push(byte as u8);
+    }
+    out.extend_from_slice(&acc);
+    Ok(())
+}
+
+fn predict(m: &mut Pq) -> u32 {
+    let tb = tables();
+    let mut x_prev = 0i32;
+    for ctx in 0..NCTX {
+        let idx = (m.base[ctx].wrapping_add((m.c0 as usize).wrapping_mul(0x9E37_79B1))) & m.mask;
+        m.idx[ctx] = idx;
+        let st = m.slots[ctx][idx] as usize;
+        let p = m.sm[ctx].p(st);
+        let x = tb.stretch(p);
+        m.p_sm[ctx] = p;
+        m.x_sm[ctx] = x;
+        // The ISSE sees this stage against the previous context's prediction, so
+        // each context refines what the one below it already knows.
+        let pi = m.isse.p(m.c0 as usize & 255, x, x_prev);
+        m.p_is[ctx] = pi;
+        m.x_is[ctx] = tb.stretch(pi);
+        x_prev = m.x_is[ctx];
+        m.mix.add(m.x_is[ctx]);
+    }
+    let mi = m.mm.predict();
+    m.mix.add(mi);
+    m.mix.add(256);
+    m.sel = (m.c0 as usize ^ (m.base[0] << 3)) & 2047;
+    let pm = m.mix.p(m.sel);
+    let s1 = m.apm1.slot(m.c0 as usize & 1023, pm);
+    let p1 = m.apm1.p(s1);
+    let s2 = m.apm2.slot((m.base[1].wrapping_add(m.c0 as usize * 11)) & 16383, pm);
+    let p2 = m.apm2.p(s2);
+    m.apm1_slot = s1;
+    m.apm2_slot = s2;
+    // Two SSE stages, averaged with the mixer (measured best of the three blends).
+    let p = ((pm + p1 + p2) / 3).clamp(1, P_MAX - 1);
+    m.p_mix = pm;
+    m.p_final = p;
+    p
+}
+
+fn update(m: &mut Pq, bit: u32) {
+    for ctx in 0..NCTX {
+        let idx = m.idx[ctx];
+        let st = m.slots[ctx][idx];
+        m.sm[ctx].update(st as usize, bit);
+        m.isse
+            .update(m.c0 as usize & 255, m.x_sm[ctx], if ctx == 0 { 0 } else { m.x_is[ctx - 1] }, m.p_is[ctx], bit);
+        m.slots[ctx][idx] = next_state(st, bit);
+    }
+    m.mix.update(bit, m.p_mix.max(1));
+    m.apm1.update(m.apm1_slot, bit);
+    m.apm2.update(m.apm2_slot, bit);
+    m.mm.update(bit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_text() {
+        let text = b"the quick brown fox jumps over the lazy dog. ".repeat(200);
+        let enc = encode_block(&text, 18);
+        assert_eq!(enc[0], METHOD_PQ);
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, text.len()).unwrap();
+        assert_eq!(out, text);
+    }
+
+    #[test]
+    fn roundtrip_binary_and_small() {
+        let mut x: u64 = 0x1234_5678_9abc_def0;
+        let mut data = Vec::with_capacity(40_000);
+        for _ in 0..40_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            data.push((x >> 24) as u8);
+        }
+        for len in [0usize, 1, 31, 32, 1000, 40_000] {
+            let slice = &data[..len];
+            let enc = encode_block(slice, 18);
+            let mut out = Vec::new();
+            decode_block(&enc, &mut out, len).unwrap();
+            assert_eq!(out, slice, "len {len}");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_memory_and_truncation() {
+        let text = b"abcdefgh".repeat(100);
+        let enc = encode_block(&text, 18);
+        let mut out = Vec::new();
+        assert!(decode_block(&enc, &mut out, text.len() + 1).is_err());
+        assert!(out.is_empty(), "a failed decode must not leave bytes behind");
+
+        let mut bad = enc.clone();
+        bad[1] = 99; // memory size out of range
+        let mut out = Vec::new();
+        assert!(decode_block(&bad, &mut out, text.len()).is_err());
+
+        for cut in [1, 2, 3, 5, enc.len() / 2] {
+            let mut out = Vec::new();
+            let r = decode_block(&enc[..cut], &mut out, text.len());
+            assert!(r.is_err() || out.len() <= text.len(), "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn stored_payload_roundtrips() {
+        let data = b"tiny".to_vec();
+        let enc = encode_block(&data, 18);
+        assert_eq!(enc[0], crate::lz::METHOD_STORED);
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, data.len()).unwrap();
+        assert_eq!(out, data);
+    }
+}

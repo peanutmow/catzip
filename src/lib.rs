@@ -21,6 +21,7 @@ pub mod cm;
 pub mod fast;
 pub mod filters;
 pub mod lz;
+pub mod pq;
 pub mod rc;
 pub mod records;
 pub mod stats;
