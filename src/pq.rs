@@ -196,50 +196,6 @@ impl Mixer {
     }
 }
 
-/// `lpaq`'s APM: an interpolated SSE table over `stretch(p)`, starting as the
-/// identity so it can only learn an improvement.
-struct Apm {
-    t: Vec<u16>,
-}
-
-impl Apm {
-    fn new(n: usize) -> Self {
-        let mut t = vec![0u16; n * 33];
-        for cx in 0..n {
-            for i in 0..33 {
-                t[cx * 33 + i] = (tables().squash(((i as i32) - 16) * 128) * 16) as u16;
-            }
-        }
-        Apm { t }
-    }
-
-    #[inline]
-    fn slot(&self, cx: usize, p: u32) -> (usize, u32) {
-        let x = tables().stretch(p) + 2048;
-        let hi = ((x >> 7) as usize).min(31);
-        (cx * 33 + hi, (x & 127) as u32)
-    }
-
-    #[inline]
-    fn p(&self, slot: (usize, u32)) -> u32 {
-        let (i, w) = slot;
-        let a = self.t[i] as u32;
-        let b = self.t[i + 1] as u32;
-        ((a * (128 - w) + b * w) >> 11).clamp(1, P_MAX - 1)
-    }
-
-    #[inline]
-    fn update(&mut self, slot: (usize, u32), bit: u32) {
-        let (i, w) = slot;
-        let g = if bit == 1 { 65280u32 } else { 256 };
-        for (k, wt) in [(i, 128 - w), (i + 1, w)] {
-            let t = self.t[k] as u32;
-            let v = (t as i32 + (((g as i32) - t as i32) * (wt as i32) >> 12)).clamp(0, 65535);
-            self.t[k] = v as u16;
-        }
-    }
-}
-
 /// `lpaq`'s match model: a hash of the last six bytes finds the most recent
 /// position with the same history, the byte that followed it is the prediction and
 /// the verified match length is the confidence. This is how one input carries a
@@ -353,8 +309,6 @@ struct Pq {
     sm: Vec<StateMap>,
     isse: Isse,
     mix: Mixer,
-    apm1: Apm,
-    apm2: Apm,
     slots: Vec<Vec<u16>>,
     mask: usize,
     mm: MatchModel,
@@ -373,8 +327,6 @@ struct Pq {
     sel: usize,
     /// The mixer's own output, which is what trains its weights.
     p_mix: u32,
-    apm1_slot: (usize, u32),
-    apm2_slot: (usize, u32),
     p_final: u32,
 }
 
@@ -387,8 +339,6 @@ impl Pq {
             sm: (0..NCTX).map(|_| StateMap::new(NSTATES)).collect(),
             isse: Isse::new(256),
             mix: Mixer::new(NINPUTS, 2048),
-            apm1: Apm::new(1024),
-            apm2: Apm::new(16384),
             slots: (0..NCTX).map(|_| vec![0u16; n]).collect(),
             mask: n - 1,
             mm: MatchModel::new(mem_bits.min(20), 6),
@@ -402,8 +352,6 @@ impl Pq {
             x_is: [0; NCTX],
             sel: 0,
             p_mix: P_MAX / 2,
-            apm1_slot: (0, 0),
-            apm2_slot: (0, 0),
             p_final: P_MAX / 2,
         }
     }
@@ -651,15 +599,11 @@ fn predict(m: &mut Pq) -> u32 {
     let conf = (m.mm.len.min(15) as usize) << 7;
     m.sel = (m.c0 as usize ^ (m.base[0] << 3) ^ conf) & 2047;
     let pm = m.mix.p(m.sel);
-    let s1 = m.apm1.slot(m.c0 as usize & 1023, pm);
-    let p1 = m.apm1.p(s1);
-    let s2 = m.apm2.slot((m.base[1].wrapping_add(m.c0 as usize * 11)) & 16383, pm);
-    let p2 = m.apm2.p(s2);
-    m.apm1_slot = s1;
-    m.apm2_slot = s2;
-    // Two SSE stages, averaged with the mixer: measured better than a learned final
-    // layer (3.981 against 3.950 on the 2 MiB slice), so the average stays.
-    let p = ((pm + p1 + p2) / 3).clamp(1, P_MAX - 1);
+    // No SSE stage: both APM variants were measured here and cost ratio (two stages
+    // 4.128, one 4.139, none 4.144 on the text slice), which is the opposite of what
+    // they do in `lpaq`. The mixer's own output is already well calibrated on this
+    // model, and an identity-initialised APM that adapts over 33 buckets only blurs it.
+    let p = pm.clamp(1, P_MAX - 1);
     m.p_mix = pm;
     m.p_final = p;
     p
@@ -675,8 +619,6 @@ fn update(m: &mut Pq, bit: u32) {
         m.slots[ctx][idx] = next_state(st, bit);
     }
     m.mix.update(bit, m.p_mix.max(1));
-    m.apm1.update(m.apm1_slot, bit);
-    m.apm2.update(m.apm2_slot, bit);
     m.mm.update(bit);
     m.mm2.update(bit);
 }
