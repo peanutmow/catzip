@@ -168,6 +168,12 @@ pub const METHOD_CM_TUNED_V11_APM: u8 = 38;
 pub const METHOD_CM_RECORD_V14_APM: u8 = 43;
 /// Model V16 (V10 with the three-phase warm-up): `[45][uvar mem][uvar record][stream]`.
 pub const METHOD_CM_RECORD_V16_APM: u8 = 45;
+/// Model V17 (V11 on count-pair counters): `[46][uvar mem][stream]`.
+pub const METHOD_CM_TUNED_V17_STATE: u8 = 46;
+/// Model V18 (V6 on count-pair counters): `[47][uvar mem][stream]`.
+pub const METHOD_CM_WIDE_V18_STATE: u8 = 47;
+/// Model V19 (V10 on count-pair counters): `[48][uvar mem][uvar record][stream]`.
+pub const METHOD_CM_RECORD_V19_STATE: u8 = 48;
 /// Probe-only sweep method: `[41][uvar exp][uvar mem][stream]`, see
 /// [`CmParams::exp`]. No chooser ever emits it.
 pub const METHOD_CM_EXPERIMENT: u8 = 41;
@@ -274,6 +280,39 @@ pub fn encode_record_v16_apm_with(data: &[u8], mem: &CmParams, record: usize) ->
     p.sharp_apm = true;
     let mut out = Vec::with_capacity(data.len() / 3 + 32);
     out.push(METHOD_CM_RECORD_V16_APM);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+    crate::varint::write_varint(&mut out, record as u64);
+    encode_stream(data, &p, &mut out);
+    out
+}
+
+/// Encode with model V17 (method 46): the text lane on count-pair counters.
+pub fn encode_tuned_v17_state_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V17, mem);
+    p.sharp_apm = true;
+    encode_body(data, &p, METHOD_CM_TUNED_V17_STATE)
+}
+
+/// Encode with model V18 (method 47): the wide binary model on count-pair counters.
+pub fn encode_wide_v18_state_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V18, mem);
+    p.sharp_apm = true;
+    encode_body(data, &p, METHOD_CM_WIDE_V18_STATE)
+}
+
+/// Encode with model V19 (method 48): the record model on count-pair counters.
+pub fn encode_record_v19_state_with(data: &[u8], mem: &CmParams, record: usize) -> Vec<u8> {
+    if data.len() < 32 {
+        let mut out = Vec::with_capacity(data.len() + 1);
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    let mut p = adaptive_params(Model::V19, mem);
+    p.record = record;
+    p.sharp_apm = true;
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    out.push(METHOD_CM_RECORD_V19_STATE);
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
     crate::varint::write_varint(&mut out, record as u64);
     encode_stream(data, &p, &mut out);
@@ -441,6 +480,8 @@ const NWORD: usize = 2;
 /// implementation serve every generation without changing their arithmetic.
 const MAXINPUTS: usize = MAXORDERS + NWORD + 14;
 
+/// Context groups that get their own StateMap in the count-pair mode.
+const SM_GROUPS: usize = 32;
 const PROB_BITS: u32 = 12;
 const P_MAX: u32 = 1 << PROB_BITS; // 4096
 
@@ -516,6 +557,21 @@ pub enum Model {
     /// V14 on V11's contexts, 3,818 -> 3,781 on a 64 KiB slice of it. Text stays
     /// within 0.3 % either way, so it is a candidate for record blocks, like V14.
     V16,
+    /// V11 with count-pair counters: one byte per slot holding `(n0 << 4) | n1`,
+    /// and one 256-entry StateMap per context group turning that pair into a
+    /// probability (method 46).
+    ///
+    /// This is the ICM of the PAQ line reduced to its essential parts: the slot
+    /// remembers *how many* of each bit the context produced, not just a running
+    /// probability, and a learned map per context translates that into `P(1)`.
+    /// Measured at 1 MiB blocks against V11: `kennedy.xls` **-26.2 %**
+    /// (45,379 -> 33,474), `tree` **-2.2 %**, `smallfiles` **-2.2 %**, `enwik8`
+    /// -1.2 %, `csv` -0.4 %, `xml` -0.2 %, and `dickens` +0.7 % as the only loss.
+    V17,
+    /// V6 with count-pair counters (method 47): the wide binary model, same idea.
+    V18,
+    /// V10 with count-pair counters (method 48): the record model, same idea.
+    V19,
     /// V7 plus three contexts at the *detected* record length: the byte one record
     /// back, the pair two records back, and the pair (record back, previous byte).
     ///
@@ -539,7 +595,10 @@ impl Model {
             | Model::V10
             | Model::V11
             | Model::V14
-            | Model::V16 => &ORDERS_V3,
+            | Model::V16
+            | Model::V17
+            | Model::V18
+            | Model::V19 => &ORDERS_V3,
             Model::V7 => &ORDERS_V7,
 
         }
@@ -556,9 +615,11 @@ impl Model {
     fn extra_inputs(self) -> usize {
         match self {
             Model::V4 => 1,
-            Model::V5 | Model::V11 => 3,
-            Model::V6 | Model::V7 => 3 + Model::V6.sparse_pairs(),
-            Model::V10 | Model::V14 | Model::V16 => 3 + Model::V6.sparse_pairs() + 3,
+            Model::V5 | Model::V11 | Model::V17 => 3,
+            Model::V6 | Model::V7 | Model::V18 => 3 + Model::V6.sparse_pairs(),
+            Model::V10 | Model::V14 | Model::V16 | Model::V19 => {
+                3 + Model::V6.sparse_pairs() + 3
+            }
             _ => 0,
         }
     }
@@ -575,6 +636,9 @@ impl Model {
                 | Model::V11
                 | Model::V14
                 | Model::V16
+                | Model::V17
+                | Model::V18
+                | Model::V19
         )
     }
 
@@ -589,18 +653,21 @@ impl Model {
                 | Model::V11
                 | Model::V14
                 | Model::V16
+                | Model::V17
+                | Model::V18
+                | Model::V19
         )
     }
 
     /// V10 adds the record-length contexts.
     fn has_record(self) -> bool {
-        matches!(self, Model::V10 | Model::V14 | Model::V16)
+        matches!(self, Model::V10 | Model::V14 | Model::V16 | Model::V19)
     }
 
     /// Wider sparse pairs carried by V6.
     fn sparse_pairs(self) -> usize {
         match self {
-            Model::V6 | Model::V7 => 4,
+            Model::V6 | Model::V7 | Model::V18 | Model::V19 => 4,
             _ => 0,
         }
     }
@@ -629,6 +696,9 @@ impl Model {
                 | Model::V11
                 | Model::V14
                 | Model::V16
+                | Model::V17
+                | Model::V18
+                | Model::V19
         )
     }
 
@@ -646,12 +716,29 @@ impl Model {
                 | Model::V11
                 | Model::V14
                 | Model::V16
+                | Model::V17
+                | Model::V18
+                | Model::V19
         )
     }
 
     /// V14 starts the mixer learning rate high and settles down after 64 KiB.
     fn warm_lr(self) -> bool {
         matches!(self, Model::V14)
+    }
+
+    /// V17-V19 store count pairs and predict through a per-context StateMap.
+    fn state_counters(self) -> bool {
+        matches!(self, Model::V17 | Model::V18 | Model::V19)
+    }
+
+    /// Bytes per slot in the counter table.
+    fn slot_bytes(self) -> u64 {
+        if self.state_counters() {
+            1
+        } else {
+            2
+        }
     }
 
     /// V16 instead falls by one shift per doubling of the block position.
@@ -842,7 +929,9 @@ impl CmParams {
 
 /// Declared decoder memory for this method (counters + hash table + tables).
 pub fn decoder_mem_bytes(p: &CmParams) -> u64 {
-    (1u64 << p.mem_bits) * 2 + (1 << 20) * 4 * p.model.match_tables() + 64 * 1024
+    (1u64 << p.mem_bits) * p.model.slot_bytes()
+        + (1 << 20) * 4 * p.model.match_tables()
+        + 64 * 1024
 }
 
 /// Recover the counter-table size from the declared decoder memory.
@@ -853,7 +942,7 @@ pub fn decoder_mem_bytes(p: &CmParams) -> u64 {
 /// 128 MiB of counters, and a truncated one cannot make it allocate nothing.
 fn mem_bits_from_declared(declared: u64, model: Model) -> u32 {
     let fixed: u64 = (1 << 20) * 4 * model.match_tables() + 64 * 1024;
-    let per = declared.saturating_sub(fixed) / 2;
+    let per = declared.saturating_sub(fixed) / model.slot_bytes();
     let bits = 63 - per.max(1).leading_zeros();
     bits.clamp(16, 26)
 }
@@ -1041,6 +1130,13 @@ pub struct CmModel {
     /// First SSE stage keyed on (b1, c0): methods 34/35.
     sharp_apm: bool,
     t: Vec<u16>,
+    /// Bit-history counters (`exp` bit 4): one byte of `(n0 << 4) | n1` per slot.
+    t_state: Vec<u8>,
+    /// One 256-entry StateMap per context group: the ICM's second table. A single
+    /// shared map does not work - it is dominated by whichever contexts update most
+    /// often and lost 7.6 % on the record model - so each context gets its own.
+    sm: Vec<u16>,
+    state_mode: bool,
     mask: usize,
     h: [u32; MAXORDERS],
     h_sparse: u32,
@@ -1105,6 +1201,8 @@ impl CmModel {
             (p.mem_bits.saturating_sub(2)).clamp(12, 20)
         };
         let mixer_ctxs = if p.exp & 2 != 0 { 2048 } else { 512 };
+        // Count-pair counters: V17-V19, or the probe switch.
+        let state_mode = p.model.state_counters() || p.exp & 16 != 0;
         let sse_buckets = if p.exp & 4 != 0 {
             10
         } else {
@@ -1119,7 +1217,18 @@ impl CmModel {
             sse_weights: p.sse_weights,
             adaptive: p.adaptive,
             sharp_apm: p.sharp_apm,
-            t: vec![32768; size],
+            t: if state_mode {
+                Vec::new()
+            } else {
+                vec![32768; size]
+            },
+            t_state: if state_mode {
+                vec![0u8; size]
+            } else {
+                Vec::new()
+            },
+            sm: vec![32768u16; SM_GROUPS * 256],
+            state_mode,
             mask: size - 1,
             h: [0; MAXORDERS],
             h_sparse: 0,
@@ -1346,36 +1455,36 @@ impl CmModel {
         let mut inputs = [0i32; MAXINPUTS];
         for (i, slot) in inputs.iter_mut().enumerate().take(nord) {
             let idx = ((self.h[i] ^ c0.wrapping_mul(0x9E37_79B1)) as usize) & self.mask;
-            *slot = self.tb.stretch(self.p0(idx));
+            *slot = self.tb.stretch(self.p0(idx, i));
         }
         for (k, h) in [self.word_hash, self.word_pair].iter().enumerate() {
             let idx = ((*h ^ c0.wrapping_mul(0x85EB_CA6B)) as usize) & self.mask;
-            inputs[nord + k] = self.tb.stretch(self.p0(idx));
+            inputs[nord + k] = self.tb.stretch(self.p0(idx, nord + k));
         }
         let idx0 = (c0.wrapping_mul(0x2545_F491) as usize) & self.mask;
-        inputs[idx_order0] = self.tb.stretch(self.p0(idx0));
+        inputs[idx_order0] = self.tb.stretch(self.p0(idx0, nord + 2));
         if self.model.has_sparse() {
             let idxs = ((self.h_sparse ^ c0.wrapping_mul(0xC2B2_AE35)) as usize) & self.mask;
-            inputs[idx_sparse] = self.tb.stretch(self.p0(idxs));
+            inputs[idx_sparse] = self.tb.stretch(self.p0(idxs, nord + 3));
         } else {
             inputs[idx_sparse] = 0;
         }
         if self.model.has_stride() {
             let i1 = (self.h_stride ^ c0.wrapping_mul(0x9E37_79B1)) as usize & self.mask;
-            inputs[idx_stride] = self.tb.stretch(self.p0(i1));
+            inputs[idx_stride] = self.tb.stretch(self.p0(i1, nord + 4));
             let i2 = (self.h_skip ^ c0.wrapping_mul(0x85EB_CA6B)) as usize & self.mask;
-            inputs[idx_skip] = self.tb.stretch(self.p0(i2));
+            inputs[idx_skip] = self.tb.stretch(self.p0(i2, nord + 5));
             for k in 0..self.n_extra {
                 let idx = idx_skip + 1 + k;
                 let h = self.h_extra[k];
                 let i = (h ^ c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
-                inputs[idx] = self.tb.stretch(self.p0(i));
+                inputs[idx] = self.tb.stretch(self.p0(i, nord + 6 + k));
             }
             if self.model.has_record() && self.record > 0 {
                 let base = idx_skip + 5;
                 for (k, h) in [self.h_rec1, self.h_rec2, self.h_rec3].into_iter().enumerate() {
                     let i = (h ^ c0.wrapping_mul(0x2545_F491)) as usize & self.mask;
-                    inputs[base + k] = self.tb.stretch(self.p0(i));
+                    inputs[base + k] = self.tb.stretch(self.p0(i, nord + 10 + k));
                 }
             }
         }
@@ -1497,6 +1606,7 @@ impl CmModel {
     }
 
     fn update(&mut self, bit: u32) {
+        let nord = self.model.orders().len();
         let predicted = self.match_prediction();
         let predicted2 = if self.model.has_match2() {
             self.match2_prediction()
@@ -1532,32 +1642,32 @@ impl CmModel {
         let c0 = self.c0;
         for i in 0..self.model.orders().len() {
             let idx = ((self.h[i] ^ c0.wrapping_mul(0x9E37_79B1)) as usize) & self.mask;
-            self.bump(idx, bit);
+            self.bump(idx, bit, i);
         }
-        for h in [self.word_hash, self.word_pair] {
-            let idx = ((h ^ c0.wrapping_mul(0x85EB_CA6B)) as usize) & self.mask;
-            self.bump(idx, bit);
+        for (k, h) in [self.word_hash, self.word_pair].iter().enumerate() {
+            let idx = ((*h ^ c0.wrapping_mul(0x85EB_CA6B)) as usize) & self.mask;
+            self.bump(idx, bit, nord + k);
         }
         let idx0 = (c0.wrapping_mul(0x2545_F491) as usize) & self.mask;
-        self.bump(idx0, bit);
+        self.bump(idx0, bit, nord + 2);
         if self.model.has_sparse() {
             let idxs = ((self.h_sparse ^ c0.wrapping_mul(0xC2B2_AE35)) as usize) & self.mask;
-            self.bump(idxs, bit);
+            self.bump(idxs, bit, nord + 3);
         }
         if self.model.has_stride() {
             let i1 = (self.h_stride ^ c0.wrapping_mul(0x9E37_79B1)) as usize & self.mask;
-            self.bump(i1, bit);
+            self.bump(i1, bit, nord + 4);
             let i2 = (self.h_skip ^ c0.wrapping_mul(0x85EB_CA6B)) as usize & self.mask;
-            self.bump(i2, bit);
+            self.bump(i2, bit, nord + 5);
             for k in 0..self.n_extra {
                 let h = self.h_extra[k];
                 let i = (h ^ c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
-                self.bump(i, bit);
+                self.bump(i, bit, nord + 6 + k);
             }
             if self.model.has_record() && self.record > 0 {
-                for h in [self.h_rec1, self.h_rec2, self.h_rec3] {
+                for (k, h) in [self.h_rec1, self.h_rec2, self.h_rec3].into_iter().enumerate() {
                     let i = (h ^ c0.wrapping_mul(0x2545_F491)) as usize & self.mask;
-                    self.bump(i, bit);
+                    self.bump(i, bit, nord + 10 + k);
                 }
             }
         }
@@ -1585,9 +1695,12 @@ const ADAPT_RECIP: [i32; 16] = [
 ];
 
 impl CmModel {
-    /// 12-bit P(0) held by counter `idx`.
+    /// 12-bit P(1) held by counter `idx` of context group `g`.
     #[inline]
-    fn p0(&self, idx: usize) -> u32 {
+    fn p0(&self, idx: usize, g: usize) -> u32 {
+        if self.state_mode {
+            return (self.sm[g * 256 + self.t_state[idx] as usize] >> 4) as u32;
+        }
         let v = self.t[idx] as u32;
         if self.adaptive {
             4096 - (v >> 4)
@@ -1596,9 +1709,37 @@ impl CmModel {
         }
     }
 
-    /// Move counter `idx` towards the observed bit.
+    /// Move counter `idx` of context group `g` towards the observed bit.
     #[inline]
-    fn bump(&mut self, idx: usize, bit: u32) {
+    fn bump(&mut self, idx: usize, bit: u32, g: usize) {
+        if self.state_mode {
+            let st = self.t_state[idx] as usize;
+            let slot = g * 256 + st;
+            let v = self.sm[slot];
+            let p = (v >> 4) as i32;
+            let c = (v & 15) as usize;
+            let target = if bit == 1 { 4096 } else { 0 };
+            let np = (p + (((target - p) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
+            let nc = if c < 15 { c + 1 } else { 15 } as u16;
+            self.sm[slot] = ((np as u16) << 4) | nc;
+            // Counts pair: increment the observed side, halve the opposite one once
+            // it is stale evidence rather than fact.
+            let mut n0 = (st >> 4) as u32;
+            let mut n1 = (st & 15) as u32;
+            if bit == 1 {
+                n1 = (n1 + 1).min(15);
+                if n0 >= 8 {
+                    n0 /= 2;
+                }
+            } else {
+                n0 = (n0 + 1).min(15);
+                if n1 >= 8 {
+                    n1 /= 2;
+                }
+            }
+            self.t_state[idx] = ((n0 << 4) | n1) as u8;
+            return;
+        }
         if self.adaptive {
             let v = self.t[idx];
             let p = (v >> 4) as i32;
@@ -1637,6 +1778,9 @@ fn method_for(p: &CmParams, filter: Option<u8>) -> u8 {
         (Model::V11, false) | (Model::V11, true) => METHOD_CM_TUNED_V11_APM,
         (Model::V14, false) | (Model::V14, true) => METHOD_CM_RECORD_V14_APM,
         (Model::V16, false) | (Model::V16, true) => METHOD_CM_RECORD_V16_APM,
+        (Model::V17, false) | (Model::V17, true) => METHOD_CM_TUNED_V17_STATE,
+        (Model::V18, false) | (Model::V18, true) => METHOD_CM_WIDE_V18_STATE,
+        (Model::V19, false) | (Model::V19, true) => METHOD_CM_RECORD_V19_STATE,
     }
 }
 
@@ -1702,6 +1846,9 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V11 => METHOD_CM_TUNED_V11_APM,
         Model::V14 => METHOD_CM_RECORD_V14_APM,
         Model::V16 => METHOD_CM_RECORD_V16_APM,
+        Model::V17 => METHOD_CM_TUNED_V17_STATE,
+        Model::V18 => METHOD_CM_WIDE_V18_STATE,
+        Model::V19 => METHOD_CM_RECORD_V19_STATE,
     });
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
     let body_start = out.len();
@@ -1891,11 +2038,7 @@ pub fn encode_wide_best(data: &[u8], mem: &CmParams) -> Vec<u8> {
                 best = v10;
                 choice = 10;
             }
-            // A fresh mixer starts at 1/n and one learning rate cannot serve both
-            // the first part of a block and the rest. V14 ramps it. Measured on the
-            // full block: `kennedy.xls` -2.2 % (22,338 -> 21,855), a 64 KiB slice
-            // of it -17.3 % (2,775 -> 2,294), `osdb` -0.2 %, while `ptt5` costs
-            // 1.2 % and `xml` 0.35 % - so it is a candidate the sample decides.
+            // V16's warm-up, kept for the record blocks it wins.
             if encode_record_v16_apm_with(sample, mem, record).len() < best {
                 choice = 16;
             }
@@ -2086,6 +2229,9 @@ fn decode_inner(
         METHOD_CM_TUNED_V11_APM => Model::V11,
         METHOD_CM_RECORD_V14_APM => Model::V14,
         METHOD_CM_RECORD_V16_APM => Model::V16,
+        METHOD_CM_TUNED_V17_STATE => Model::V17,
+        METHOD_CM_WIDE_V18_STATE => Model::V18,
+        METHOD_CM_RECORD_V19_STATE => Model::V19,
         METHOD_CM_EXPERIMENT => Model::V11,
         _ => return Err(Error::Corrupt("unknown cm method byte")),
     };
@@ -2113,6 +2259,9 @@ fn decode_inner(
             | METHOD_CM_TUNED_V11_APM
             | METHOD_CM_RECORD_V14_APM
             | METHOD_CM_RECORD_V16_APM
+            | METHOD_CM_TUNED_V17_STATE
+            | METHOD_CM_WIDE_V18_STATE
+            | METHOD_CM_RECORD_V19_STATE
             | METHOD_CM_EXPERIMENT
     );
     let slow_method = method == METHOD_CM_SLOW_V2;
@@ -2139,6 +2288,9 @@ fn decode_inner(
                 | METHOD_CM_TUNED_V11_APM
                 | METHOD_CM_RECORD_V14_APM
                 | METHOD_CM_RECORD_V16_APM
+                | METHOD_CM_TUNED_V17_STATE
+                | METHOD_CM_WIDE_V18_STATE
+                | METHOD_CM_RECORD_V19_STATE
                 | METHOD_CM_EXPERIMENT
         );
         t.mixer_lr = 12;
@@ -2225,6 +2377,7 @@ fn decode_inner(
             | METHOD_CM_RECORD_V10_APM
             | METHOD_CM_RECORD_V14_APM
             | METHOD_CM_RECORD_V16_APM
+            | METHOD_CM_RECORD_V19_STATE
     ) {
         crate::varint::read_varint(payload, &mut hpos)? as usize
     } else {
@@ -2248,7 +2401,7 @@ fn decode_inner(
     };
     params.mem_bits = mem_bits;
     if method == METHOD_CM_EXPERIMENT {
-        if exp > 0x8f {
+        if exp > 0x8f && exp != 0x10 && exp != 0x90 {
             return Err(Error::Corrupt("experimental switches out of range"));
         }
         params.exp = exp as u8;
@@ -2399,6 +2552,44 @@ mod tests {
             t.stretch(2048)
         );
         assert!(t.stretch(3000) > t.stretch(2048));
+    }
+
+    /// The count-pair models declare one byte per slot instead of two, so the
+    /// decoder has to derive the same table size from the payload it is given; a
+    /// mismatch would either mis-size the table or trip the hostile-input clamp.
+    #[test]
+    fn state_counter_models_roundtrip_and_declare_their_table() {
+        let data: Vec<u8> = (0..40_000u32)
+            .map(|i| (i.wrapping_mul(37) % 7) as u8 + b'a')
+            .collect();
+        let mut mem = CmParams::max();
+        mem.mem_bits = 18;
+        for (name, enc) in [
+            (
+                "v17",
+                encode_tuned_v17_state_block(&data, &mem) as Vec<u8>,
+            ),
+            ("v18", encode_wide_v18_state_block(&data, &mem)),
+            ("v19", encode_record_v19_state_with(&data, &mem, 13)),
+        ] {
+            let mut out = Vec::new();
+            decode_block(&enc, &mut out, data.len(), &mem)
+                .unwrap_or_else(|e| panic!("{name} decode failed: {e}"));
+            assert!(out == data, "{name} did not round-trip");
+            // The payload must declare what the model actually allocates.
+            let mut params = mem;
+            params.model = match name {
+                "v17" => Model::V17,
+                "v18" => Model::V18,
+                _ => Model::V19,
+            };
+            let declared = decoder_mem_bytes(&params);
+            assert_eq!(
+                mem_bits_from_declared(declared, params.model),
+                mem.mem_bits,
+                "{name} memory figure does not decode to its table size"
+            );
+        }
     }
 
     #[test]
