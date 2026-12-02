@@ -17,6 +17,9 @@ pub const VERSION_MINOR: u16 = 0;
 /// reader accepts any minor; the `HISTORY` feature bit is what a reader must
 /// implement, and an older one refuses instead of decoding garbage.
 pub const VERSION_MINOR_HISTORY: u16 = 1;
+/// Minor version written when a block uses the PAQ-class codec. Same contract as
+/// `HISTORY`: the feature bit is what matters, and a reader without it refuses.
+pub const VERSION_MINOR_PQ: u16 = 2;
 pub const HEADER_BYTES: usize = 24;
 pub const FOOTER_BYTES: usize = 72;
 pub const BLOCK_HEADER_BYTES: usize = 32;
@@ -30,7 +33,11 @@ pub mod features {
     pub const CDC: u32 = 1 << 0;
     /// Reserved for a v1.1 cross-block history dictionary.
     pub const HISTORY: u32 = 1 << 1;
-    pub const KNOWN: u32 = CDC | HISTORY;
+    /// A block carries codec 4, the PAQ-class model. A reader that does not know
+    /// codec 4 must refuse the archive rather than guess, and this bit is what makes
+    /// it refuse at the header instead of at the first block.
+    pub const PQ: u32 = 1 << 2;
+    pub const KNOWN: u32 = CDC | HISTORY | PQ;
 }
 
 /// Record kinds. 0x00..0x7f are required: a reader that does not know one must

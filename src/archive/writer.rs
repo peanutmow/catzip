@@ -439,6 +439,8 @@ struct DataWriter<'a> {
     /// True once any block referenced its predecessor, so the header has to
     /// declare the feature.
     used_history: bool,
+    /// A block went out as codec 4, so the header must name the `PQ` feature.
+    used_pq: bool,
 }
 
 impl<'a> DataWriter<'a> {
@@ -447,8 +449,18 @@ impl<'a> DataWriter<'a> {
     /// first), so the bit can only be set afterwards; the write is at offset 0 and
     /// the file is seekable, and the header checksum is recomputed.
     fn patch_header_features(&mut self) -> Result<()> {
-        if !self.used_history {
+        if !self.used_history && !self.used_pq {
             return Ok(());
+        }
+        let mut required = features::NONE;
+        let mut minor = format::VERSION_MINOR;
+        if self.used_history {
+            required |= features::HISTORY;
+            minor = minor.max(format::VERSION_MINOR_HISTORY);
+        }
+        if self.used_pq {
+            required |= features::PQ;
+            minor = minor.max(format::VERSION_MINOR_PQ);
         }
         self.w.flush().map_err(io)?;
         let f = self.w.get_mut();
@@ -456,8 +468,8 @@ impl<'a> DataWriter<'a> {
             .map_err(|e| Error::Io(format!("seek: {e}")))?;
         let header = format::Header {
             major: format::VERSION_MAJOR,
-            minor: format::VERSION_MINOR_HISTORY,
-            required_features: features::HISTORY,
+            minor,
+            required_features: required,
             header_bytes: format::HEADER_BYTES as u32,
         };
         f.write_all(&header.encode()).map_err(io)?;
@@ -517,6 +529,9 @@ impl<'a> DataWriter<'a> {
             self.per_codec[enc.codec as usize] += 1;
             if enc.history {
                 self.used_history = true;
+            }
+            if enc.codec == crate::codec::CODEC_PQ {
+                self.used_pq = true;
             }
         }
         Ok(())
@@ -758,6 +773,7 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
         pos,
         history_tail: Vec::new(),
         used_history: false,
+        used_pq: false,
         blocks: Vec::with_capacity(block_raw.len()),
         per_codec: [0; 5],
     };
