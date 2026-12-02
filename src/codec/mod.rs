@@ -805,6 +805,15 @@ fn hash24(b: &[u8]) -> u64 {
 /// profile stays at 2^26 or lower.
 fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
     let cap = if matches!(profile, Profile::Ultra) { 27 } else { 26 };
+    // Testing hook: `CAT_CM_BITS` pins the table size so two settings can be
+    // measured in one build, interleaved. Same purpose as `CM_EXP` in
+    // `a measurement probe`. A pinned size is declared in the payload as usual, so an
+    // archive written with it decodes without the variable set.
+    if let Ok(v) = std::env::var("CAT_CM_BITS") {
+        if let Ok(v) = v.parse::<u32>() {
+            return v.clamp(16, 30);
+        }
+    }
     // Size the table to the block, not to the profile. The CM lane feeds 22
     // context inputs into this one table on every bit - about 176 probes per
     // byte - so a block wants slots roughly proportional to its own length.
@@ -823,6 +832,13 @@ fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
     // moved canterbury from 7.7389 to 7.7368 (its smallest files are 3.7 KiB and
     // 4.2 KiB), which is exactly the margin the corpus was won by.
     if matches!(profile, Profile::Max | Profile::Ultra) {
+        // Measured, and rejected: sizing `max` by block (2^23 on an 8 MiB block)
+        // packed json in 21.6 s instead of 25.7 s, but at 10.674 instead of 10.763,
+        // and canterbury 4.6 s instead of 6.0 s at 7.635 instead of 7.739. A 1.1x
+        // for half a percent of ratio is the wrong trade for the ratio profiles,
+        // and the 1.40x the single-block probe showed does not survive the trip
+        // through the container's block pool. `CAT_CM_BITS` can pin a size for
+        // anyone retrying it.
         return cap;
     }
     let bits = (usize::BITS - len.max(1).leading_zeros()) + 8;

@@ -25,6 +25,11 @@ use std::time::Instant;
 pub struct Options {
     pub profile: Profile,
     pub block_size: Option<usize>,
+    /// Split the input into (about) this many blocks instead of using the
+    /// profile geometry. Explicit geometry, like `block_size`: it turns off the
+    /// automatic block plan. Useful for a single huge file on a many-core
+    /// machine, where the profile's block leaves every core but one idle.
+    pub blocks: Option<usize>,
     pub threads: usize,
     pub memory: u64,
     pub dedupe: bool,
@@ -37,6 +42,7 @@ impl Default for Options {
         Options {
             profile: Profile::Balanced,
             block_size: None,
+            blocks: None,
             threads: std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
@@ -581,6 +587,7 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     // up to 32 MiB of the input, enough for the first versions of a series and
     // small next to a max-profile pack.
     let want_probe = opts.block_size.is_none()
+        && opts.blocks.is_none()
         && opts.level.is_none()
         && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra);
     let mut file_digests: Vec<u64> = vec![0u64; scanned.len()];
@@ -649,7 +656,9 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     // the documented way to trade it for speed (measured on `json`: 2.7x faster
     // for 0.4 % ratio). An explicit `-b` or `-l` always wins.
     let total_bytes: u64 = scanned.iter().map(|s| s.size).sum();
-    let auto_block = !matches!(opts.block_size, Some(_)) && opts.level.is_none();
+    let auto_block = !matches!(opts.block_size, Some(_))
+        && opts.blocks.is_none()
+        && opts.level.is_none();
     // `fast` and `balanced` only: they are LZ on every block, so splitting one
     // big block into several changes throughput and nothing else. `mid` is
     // excluded on purpose - splitting a 32 MiB executable block into 1.3 MiB ones
@@ -673,15 +682,22 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     } else {
         usize::MAX
     };
-    let block_size = opts
-        .block_size
-        .unwrap_or_else(|| match opts.level {
-            Some(0) => 4 << 20,
-            Some(1..=3) => 1 << 20,
-            Some(8..=9) => 8 << 20,
-            _ => opts.profile.block_size().min(thread_sized),
-        })
-        .clamp(64 << 10, format::MAX_BLOCK_RAW as usize);
+    let block_size = match opts.blocks {
+        // `--blocks N`: the smallest block that still yields N of them.
+        Some(n) if n > 0 => {
+            let n = n as u64;
+            ((total_bytes + n - 1) / n).max(1) as usize
+        }
+        _ => opts
+            .block_size
+            .unwrap_or_else(|| match opts.level {
+                Some(0) => 4 << 20,
+                Some(1..=3) => 1 << 20,
+                Some(8..=9) => 8 << 20,
+                _ => opts.profile.block_size().min(thread_sized),
+            }),
+    }
+    .clamp(64 << 10, format::MAX_BLOCK_RAW as usize);
 
     // ---- plan -------------------------------------------------------------
     let mut entries: Vec<Entry> = Vec::with_capacity(scanned.len());
@@ -701,9 +717,11 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     let per_file = mixed_content
         && scanned.len() <= 64
         && opts.block_size.is_none()
+        && opts.blocks.is_none()
         && opts.level.is_none()
         && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra);
-    let large_align = version_series && opts.block_size.is_none() && opts.level.is_none();
+    let large_align =
+        version_series && opts.block_size.is_none() && opts.blocks.is_none() && opts.level.is_none();
 
     for s in &scanned {
         let mut e = Entry {
