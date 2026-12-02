@@ -787,6 +787,8 @@ impl Model {
 
 #[derive(Clone, Copy)]
 pub struct CmParams {
+    // Declared-memory ceiling, see `encode_body`; `mem_bits` above this would not
+    // round-trip because the decoder clamps the reconstructed size.
     /// Count-based adaptive counter rate instead of the fixed `rate` shift.
     ///
     /// Each counter then carries a 12-bit probability and a 4-bit hit count in the
@@ -837,6 +839,14 @@ pub struct CmParams {
 }
 
 impl CmParams {
+    /// The same parameters with `mem_bits` inside the range the decoder can
+    /// reconstruct, so an encode never declares a table it cannot read back.
+    pub fn clamped(&self) -> Self {
+        let mut c = *self;
+        c.mem_bits = c.mem_bits.clamp(16, 27);
+        c
+    }
+
     pub fn max() -> Self {
         // 2^24 counters. Measured at 1 MiB blocks against 2^22: `wiki4m` -0.73%,
         // `dickens` -0.53%, `samba` -0.42%, for +7% encode time (the table is
@@ -957,7 +967,11 @@ impl CmParams {
 
 /// Declared decoder memory for this method (counters + hash table + tables).
 pub fn decoder_mem_bytes(p: &CmParams) -> u64 {
-    (1u64 << p.mem_bits) * p.model.slot_bytes()
+    // Clamped for the same reason `CmModel::new` is: the declared figure is what the
+    // decoder reconstructs the table size from, and it cannot reconstruct more than
+    // `mem_bits_from_declared` allows, so an unclamped declaration is a payload that
+    // does not round-trip.
+    (1u64 << p.mem_bits.clamp(16, 27)) * p.model.slot_bytes()
         + (1 << 20) * 4 * p.model.match_tables()
         + 64 * 1024
 }
@@ -1264,7 +1278,10 @@ fn hash_history(data: &[u8], pos: usize, order: usize, salt: u32) -> u32 {
 
 impl CmModel {
     pub fn new(p: &CmParams) -> Self {
-        let size = 1usize << p.mem_bits;
+        // The ceiling is `mem_bits_from_declared`'s, so a model built by an encoder
+        // always matches the model the decoder rebuilds from the payload. Every encoder
+        // path gets this, including the ones that write their own header.
+        let size = 1usize << p.mem_bits.clamp(16, 27);
         let match_bits = if p.exp & 1 != 0 {
             22
         } else {
@@ -2289,6 +2306,12 @@ pub fn encode_wide_blend_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 /// Shared body of the fixed-parameter encoders: a stored block for tiny inputs,
 /// otherwise the method byte, the declared memory and the range-coded stream.
 fn encode_body(data: &[u8], p: &CmParams, method: u8) -> Vec<u8> {
+    // The payload declares `decoder_mem_bytes(p)` and the decoder recovers the table
+    // size from that figure, clamped to 16..=27. Encoding above the ceiling therefore
+    // used to build a larger model than the one the decoder could reconstruct, and the
+    // payload did not round-trip (found by probing `kennedy.xls` at 2^28, which
+    // reported MISMATCH). Clamping here keeps the declaration and the model in step.
+    let p = &p.clamped();
     if data.len() < 32 {
         let mut out = Vec::with_capacity(data.len() + 1);
         out.push(crate::lz::METHOD_STORED);
@@ -2757,7 +2780,39 @@ mod tests {
     /// the merged pair slot), so the decoder has to derive the same table size from
     /// the payload it is given; a mismatch would either mis-size the table or trip
     /// the hostile-input clamp.
+    /// A table above the decoder's ceiling must encode as the ceiling, not as the size
+    /// asked for: the payload declares the memory and the decoder rebuilds the table from
+    /// that declaration, so an unclamped model encoded into a payload the decoder then
+    /// rebuilt smaller did not round-trip.
+    ///
+    /// Found by probing `kennedy.xls` at 2^28 with `cmprobe`, which reported MISMATCH;
+    /// the record path (`encode_record_apm_with`) writes its own header and was the one
+    /// that escaped, which is why the clamp lives where the model and the declaration are
+    /// both derived rather than in the shared body.
     #[test]
+    fn memory_above_the_ceiling_encodes_as_the_ceiling() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let data: Vec<u8> = (0..40_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect();
+        let mut hi = CmParams::max();
+        hi.mem_bits = 30;
+        let mut lo = CmParams::max();
+        lo.mem_bits = 27;
+        let enc_hi = encode_wide_v6_apm_block(&data, &hi);
+        let enc_lo = encode_wide_v6_apm_block(&data, &lo);
+        assert_eq!(enc_hi, enc_lo, "above-ceiling tables must clamp, not diverge");
+        let mut out = Vec::new();
+        decode_block(&enc_hi, &mut out, data.len(), &hi).expect("decode");
+        assert_eq!(out, data, "and the payload must round-trip");
+    }
+
+    #[test]
     fn state_counter_models_roundtrip_and_declare_their_table() {
         let data: Vec<u8> = (0..40_000u32)
             .map(|i| (i.wrapping_mul(37) % 7) as u8 + b'a')
