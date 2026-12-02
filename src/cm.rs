@@ -332,13 +332,18 @@ pub fn encode_record_v19_state_with(data: &[u8], mem: &CmParams, record: usize) 
 /// with the switches in [`CmParams::exp`]. This is a sweep harness, not a shipped
 /// lane - nothing in the chooser emits it - and the payload stays self-describing
 /// so the probe can decode what it wrote.
-pub fn encode_experiment(data: &[u8], mem: &CmParams, exp: u8) -> Vec<u8> {
+pub fn encode_experiment(data: &[u8], mem: &CmParams, exp: u16) -> Vec<u8> {
     if data.len() < 32 {
         let mut out = Vec::with_capacity(data.len() + 1);
         out.push(crate::lz::METHOD_STORED);
         out.extend_from_slice(data);
         return out;
     }
+    // Mask the switch channel to the bits `decode_block` accepts, so a probe run
+    // cannot write a payload the decoder would reject. The encoder and the decoder
+    // agree on the same 10 bits; anything above them is a caller mistake, not a
+    // format.
+    let exp = exp & 0x3ff;
     // Bit 7 selects the model family so a sweep compares like with like: the text
     // lane's V5 contexts, or the binary lane's V6 (V5 plus the wide sparse pairs).
     let model = if exp & 0x80 != 0 { Model::V6 } else { Model::V11 };
@@ -832,10 +837,13 @@ pub struct CmParams {
     /// Probe-only switches carried by method 41 (`[41][uvar exp][uvar mem][stream]`):
     /// bit0 = 2^22 match slots instead of the shipped budget, bit1 = a 2048-way
     /// mixer keyed on the match-length bucket as well as `c0`, bit2 = ten SSE
-    /// buckets instead of six. Nothing in an archive ever emits 41; it exists so a
-    /// sweep costs one rebuild instead of one rebuild per knob, and the payload is
-    /// still self-describing.
-    pub exp: u8,
+    /// buckets instead of six, bit3 = the mixer learning-rate warm-up schedule,
+    /// bit4 = state counters, bit5 = ISSE, bit6 = pair counters, bit7 = the binary
+    /// lane's V6 contexts, bit8 = a fourth SSE stage keyed on the byte the match
+    /// model predicts, bit9 = that stage's weight knob (1 instead of 2).
+    /// Nothing in an archive ever emits 41; it exists so a sweep costs one rebuild
+    /// instead of one rebuild per knob, and the payload is still self-describing.
+    pub exp: u16,
 }
 
 impl CmParams {
@@ -1233,7 +1241,7 @@ pub struct CmModel {
     h_rec2: u32,
     h_rec3: u32,
     /// Probe switches (method 41): see [`CmParams::exp`].
-    exp: u8,
+    exp: u16,
     /// Experimental wider sparse family (measurement only).
     h_extra: [u32; 4],
     n_extra: usize,
@@ -1264,6 +1272,11 @@ pub struct CmModel {
     apm1: Apm,
     apm2: Apm,
     apm3: Apm,
+    /// Fourth SSE stage keyed on the *byte the match model predicts* (`exp` bit 4).
+    /// The third stage only knows how many bytes have matched so far, which cannot
+    /// distinguish "matches 30 bytes and expects `,`" from "matches 30 bytes and
+    /// expects `9`". 256 * 256 cells, allocated only when the bit is set.
+    apm_mb: Apm,
 }
 
 #[inline]
@@ -1369,6 +1382,11 @@ impl CmModel {
             ),
             apm2: Apm::new(tables(), 256, p.apm_rate),
             apm3: Apm::new(tables(), sse_buckets * 256, p.apm_rate),
+            apm_mb: Apm::new(
+                tables(),
+                if p.exp & 256 != 0 { 256 * 256 } else { 1 },
+                p.apm_rate,
+            ),
         }
     }
 
@@ -1678,8 +1696,32 @@ impl CmModel {
                 .apm3
                 .pp(self.tb, p, mstate * 256 + (c0 & 0xFF) as usize);
             let w = self.sse_weights;
-            let tot = w[0] + w[1] + w[2] + w[3];
-            let sum = p * w[0] + a1 * w[1] + a2 * w[2] + a3 * w[3];
+            let mut tot = w[0] + w[1] + w[2] + w[3];
+            let mut sum = p * w[0] + a1 * w[1] + a2 * w[2] + a3 * w[3];
+            // Fourth stage (`exp` bit 4): the same refinement keyed on the byte the
+            // match model expects. It is only a prediction when a match is live, so
+            // it joins the blend with weight 2 then and weight 0 otherwise - the
+            // table still has to be walked every bit so its own state stays in
+            // step with the decoder's.
+            if self.exp & 256 != 0 {
+                // `match_ok` alone is not the condition: it stays true until the
+                // *next* match is found, so it also covers positions where the bits
+                // seen so far already contradict the expected byte. `mp` is the
+                // live prediction (prefix still agrees), which is what a stage
+                // keyed on that byte needs.
+                let live = mp.is_some();
+                let key = if live {
+                    ((self.match_byte as usize) << 8) | (c0 & 0xFF) as usize
+                } else {
+                    0
+                };
+                let a4 = self.apm_mb.pp(self.tb, p, key);
+                let w4 = if self.exp & 512 != 0 { 1 } else { 2 };
+                if live {
+                    sum += a4 * w4;
+                    tot += w4;
+                }
+            }
             (sum / tot).clamp(1, P_MAX - 1)
         } else {
             self.apm3.pp(self.tb, p, 0);
@@ -1741,6 +1783,9 @@ impl CmModel {
         self.apm1.update(bit);
         self.apm2.update(bit);
         self.apm3.update(bit);
+        if self.exp & 256 != 0 && self.model.has_match_sse() {
+            self.apm_mb.update(bit);
+        }
         let c0 = self.c0;
         for i in 0..self.model.orders().len() {
             let idx = ((self.h[i] ^ c0.wrapping_mul(0x9E37_79B1)) as usize) & self.mask;
@@ -2623,10 +2668,10 @@ fn decode_inner(
     };
     params.mem_bits = mem_bits;
     if method == METHOD_CM_EXPERIMENT {
-        if exp > 0x8f && exp != 0x10 && exp != 0x90 {
+        if exp & !0x3ff != 0 {
             return Err(Error::Corrupt("experimental switches out of range"));
         }
-        params.exp = exp as u8;
+        params.exp = exp as u16;
         if exp & 0x80 != 0 {
             params.model = Model::V6;
         }
@@ -2751,6 +2796,25 @@ pub fn decode_block_with_dicts<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The probe switch channel is 10 bits wide and both sides must agree on it:
+    /// `encode_experiment` masks what `decode_block` accepts, so a caller that
+    /// passes junk switches still writes a payload that reads back, and anything
+    /// above bit 9 is dropped rather than encoded into an undecodable stream.
+    #[test]
+    fn the_probe_channel_is_masked_to_the_bits_the_decoder_accepts() {
+        let data: Vec<u8> = (0..2048u32).map(|i| (i.wrapping_mul(37) >> 3) as u8).collect();
+        let p = CmParams::clamped(&CmParams {
+            mem_bits: 16,
+            ..CmParams::max()
+        });
+        let masked = encode_experiment(&data, &p, 0x3ff);
+        let junk = encode_experiment(&data, &p, 0xffff);
+        assert_eq!(masked, junk, "switches above bit 9 must be dropped");
+        // `decode_block` appends to the vector, it does not fill a sized buffer.
+        let mut out = Vec::new();
+        decode_block(&junk, &mut out, data.len(), &p).expect("probe payload decodes");
+        assert_eq!(out, data);
+    }
 
     #[test]
     fn tables_are_sane() {
