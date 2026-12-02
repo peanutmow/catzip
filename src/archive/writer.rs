@@ -656,9 +656,15 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     // moves it under the 4 MiB CM-trial gate, so mid on the binaries corpus went
     // 7.5 s -> 23 s (denser, 3.054 -> 3.378, but three times slower), which is the
     // opposite of what the profile promises. `max`/`ultra` keep their geometry too.
+    // `ultra` alone keeps a fixed geometry, because there ratio is the whole
+    // point. `max` and `mid` take an *8 MiB* floor: still above the 4 MiB CM-trial
+    // gate, so the codec decision for a binary block does not change (that is what
+    // broke `mid` at 4 MiB), while a corpus that would have been one or two blocks
+    // gets one block per worker.
     let speed_floor = match opts.profile {
         Profile::Fast => 1 << 20,
         Profile::Balanced => 2 << 20,
+        Profile::Mid | Profile::Max => 8 << 20,
         _ => usize::MAX,
     };
     let thread_sized = if auto_block && speed_floor != usize::MAX {
