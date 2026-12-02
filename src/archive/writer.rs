@@ -637,13 +637,43 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     }
     let series_len = big_sizes.values().copied().max().unwrap_or(0);
     let version_series = series_len >= 2 && most_copied_pm >= 250;
+    // A block is the unit of parallelism, so a fixed per-profile size leaves the
+    // pool idle on corpora that fit in one or two blocks: `json` (25 files,
+    // 35.5 MB) was packed as **2 blocks** and `binaries` (32 MB) as **1 block**, so
+    // 24 threads compressed at single-thread throughput (0.5 and 0.7 MB/s).
+    //
+    // The speed profiles therefore size the default block from the work and the
+    // threads - roughly one block per worker, never below a floor that keeps the
+    // model warm - and the ratio profiles keep their documented geometry (`max`
+    // 32 MiB, `ultra` 32 MiB): there a bigger block is the ratio, and `-b 8M` is
+    // the documented way to trade it for speed (measured on `json`: 2.7x faster
+    // for 0.4 % ratio). An explicit `-b` or `-l` always wins.
+    let total_bytes: u64 = scanned.iter().map(|s| s.size).sum();
+    let auto_block = !matches!(opts.block_size, Some(_)) && opts.level.is_none();
+    // `fast` and `balanced` only: they are LZ on every block, so splitting one
+    // big block into several changes throughput and nothing else. `mid` is
+    // excluded on purpose - splitting a 32 MiB executable block into 1.3 MiB ones
+    // moves it under the 4 MiB CM-trial gate, so mid on the binaries corpus went
+    // 7.5 s -> 23 s (denser, 3.054 -> 3.378, but three times slower), which is the
+    // opposite of what the profile promises. `max`/`ultra` keep their geometry too.
+    let speed_floor = match opts.profile {
+        Profile::Fast => 1 << 20,
+        Profile::Balanced => 2 << 20,
+        _ => usize::MAX,
+    };
+    let thread_sized = if auto_block && speed_floor != usize::MAX {
+        let target = (opts.threads.max(1) as u64).max(1);
+        ((total_bytes / target) as usize).max(speed_floor)
+    } else {
+        usize::MAX
+    };
     let block_size = opts
         .block_size
         .unwrap_or_else(|| match opts.level {
             Some(0) => 4 << 20,
             Some(1..=3) => 1 << 20,
             Some(8..=9) => 8 << 20,
-            _ => opts.profile.block_size(),
+            _ => opts.profile.block_size().min(thread_sized),
         })
         .clamp(64 << 10, format::MAX_BLOCK_RAW as usize);
 

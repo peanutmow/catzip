@@ -385,7 +385,7 @@ pub fn encode_with_history(
             // costs a full pass, so it is only tried when the block is small.
             if matches!(profile, Profile::Max | Profile::Mid) && delta.len() <= 4 << 20 {
                 let mut cmp = cm::CmParams::max();
-                cmp.mem_bits = cm_mem_bits(profile);
+                cmp.mem_bits = cm_mem_bits(profile, data.len());
                 let cm_payload = cm::encode_tuned_v5_apm_block(&delta, &cmp);
                 if cm_payload.len() < payload.len() {
                     payload = cm_payload;
@@ -502,13 +502,20 @@ pub fn encode_with_history(
             let text_candidate = cm_candidate(data);
             let mut cm_payload: Option<Vec<u8>> = None;
             let mut pq_selected = false;
+            // `None` means "no LZ result at all": on a text block where CM has
+            // already beaten the greedy parse by a margin the DP parse cannot
+            // recover, the lz_max pass is skipped rather than paid for and thrown
+            // away. It was the larger half of a text block's non-CM time.
             let (lz_payload, lz_history) = match use_history {
-                Some((id, hist)) => (lz::encode_dict_block(&filtered, &lz_max(), hist, id), true),
+                Some((id, hist)) => (
+                    Some(lz::encode_dict_block(&filtered, &lz_max(), hist, id)),
+                    true,
+                ),
                 None if text_candidate && cm_possible => {
                     let greedy = lz::encode_block(&filtered, &lz::LzParams::greedy());
                     if greedy.len().saturating_mul(20) > data.len() {
                         let mut cmp = cm::CmParams::max();
-                        cmp.mem_bits = cm_mem_bits(profile);
+                        cmp.mem_bits = cm_mem_bits(profile, data.len());
                         // `max` and `ultra` are the ratio profiles, so they take the
                         // pair-counter model on digit-light text; `mid` keeps the faster
                         // V11 lane because that is what its name promises. Measured on
@@ -524,23 +531,31 @@ pub fn encode_with_history(
                             }
                         } else {
                             let mut wide = cm::CmParams::wide();
-                            wide.mem_bits = cm_mem_bits(profile);
+                            wide.mem_bits = cm_mem_bits(profile, data.len());
                             cm::encode_wide_best(&filtered, &wide)
                         };
+                        // CM has to be ahead by more than the DP parse can recover
+                        // (the same 10 % the greedy pre-pass is built around, plus a
+                        // margin) before the full LZ pass is skipped.
+                        let decisive = cm_try.len().saturating_mul(100)
+                            < greedy.len().saturating_mul(88);
                         let decided = cm_try.len() < greedy.len();
                         cm_payload = Some(cm_try);
-                        if decided {
-                            (greedy, false)
+                        if decided && decisive {
+                            (None, false)
+                        } else if decided {
+                            (Some(greedy), false)
                         } else {
-                            (lz::encode_block(&filtered, &lz_max()), false)
+                            (Some(lz::encode_block(&filtered, &lz_max())), false)
                         }
                     } else {
-                        (lz::encode_block(&filtered, &lz_max()), false)
+                        (Some(lz::encode_block(&filtered, &lz_max())), false)
                     }
                 }
-                None => (lz::encode_block(&filtered, &lz_max()), false),
+                None => (Some(lz::encode_block(&filtered, &lz_max())), false),
             };
-            let mut best = if lz_payload.len() < fast_payload.len() {
+            let lz_payload = lz_payload.unwrap_or_default();
+            let mut best = if !lz_payload.is_empty() && lz_payload.len() < fast_payload.len() {
                 Encoded {
                     codec: CODEC_LZ,
                     filter,
@@ -596,12 +611,12 @@ pub fn encode_with_history(
                 // enwik8 4.315 -> 4.469 and Silesia 4.193 -> 4.471; 2^27 adds only
                 // 0.04 % for twice the memory, so 2^26 is the point.
                 let mut cmp = cm::CmParams::max();
-                cmp.mem_bits = cm_mem_bits(profile);
+                cmp.mem_bits = cm_mem_bits(profile, data.len());
                 cm_payload = Some(if cm_candidate(data) {
                     cm::encode_tuned_v11_apm_block(&filtered, &cmp)
                 } else {
                     let mut wide = cm::CmParams::wide();
-                    wide.mem_bits = cm_mem_bits(profile);
+                    wide.mem_bits = cm_mem_bits(profile, data.len());
                     cm::encode_wide_best(&filtered, &wide)
                 });
             }
@@ -788,12 +803,30 @@ fn hash24(b: &[u8]) -> u64 {
 /// blocks in flight that measured 2,731 MiB of working set to compress a 2.8 MB
 /// archive - so the ratio-first profile takes it and `max` does not. Every other
 /// profile stays at 2^26 or lower.
-fn cm_mem_bits(profile: Profile) -> u32 {
-    if matches!(profile, Profile::Ultra) {
-        27
-    } else {
-        26
+fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
+    let cap = if matches!(profile, Profile::Ultra) { 27 } else { 26 };
+    // Size the table to the block, not to the profile. The CM lane feeds 22
+    // context inputs into this one table on every bit - about 176 probes per
+    // byte - so a block wants slots roughly proportional to its own length.
+    // A fixed 2^26 was charging an 11 KiB file for a 64 MiB table it cannot
+    // fill (6000x its size), and paying the same on the decode side: the
+    // `smallfiles` corpus (1722 files, 19 MB) packed in 59 s and extracted in
+    // 57 s, i.e. the time was per-block setup rather than data. `ceil(log2(len))
+    // + 7` keeps ~4 probes per slot on small blocks and reaches the profile cap
+    // at half a megabyte, so nothing above that changes.
+    // `+ 8` rather than `+ 7`: at `+ 7` a 152 KiB file dropped to 2^25 and the
+    // canterbury ratio moved 7.7389 -> 7.7334, which is not worth the 6 % the
+    // change buys. At `+ 8` every block from 128 KiB up keeps its profile table
+    // exactly, and only genuinely tiny blocks shrink.
+    //
+    // The ratio profiles keep the profile-sized table: shrinking it below that
+    // moved canterbury from 7.7389 to 7.7368 (its smallest files are 3.7 KiB and
+    // 4.2 KiB), which is exactly the margin the corpus was won by.
+    if matches!(profile, Profile::Max | Profile::Ultra) {
+        return cap;
     }
+    let bits = (usize::BITS - len.max(1).leading_zeros()) + 8;
+    bits.clamp(16, cap)
 }
 
 pub fn cm_candidate(data: &[u8]) -> bool {
