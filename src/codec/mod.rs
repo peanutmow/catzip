@@ -493,8 +493,19 @@ pub fn encode_with_history(
                     if greedy.len().saturating_mul(20) > data.len() {
                         let mut cmp = cm::CmParams::max();
                         cmp.mem_bits = 26;
+                        // `max` and `ultra` are the ratio profiles, so they take the
+                        // pair-counter model on digit-light text; `mid` keeps the faster
+                        // V11 lane because that is what its name promises. Measured on
+                        // canterbury this is the first configuration that beats
+                        // `zpaq -m5` on ratio *and* speed: see the measurement log 34.3.
+                        let dense_text = matches!(profile, Profile::Max | Profile::Ultra)
+                            && digit_pct(data) <= 5;
                         let cm_try = if cm_candidate(data) {
-                            cm::encode_tuned_v11_apm_block(&filtered, &cmp)
+                            if dense_text {
+                                cm::encode_tuned_v20_pair_block(&filtered, &cmp)
+                            } else {
+                                cm::encode_tuned_v11_apm_block(&filtered, &cmp)
+                            }
                         } else {
                             let mut wide = cm::CmParams::wide();
                             wide.mem_bits = 26;
@@ -605,6 +616,23 @@ pub fn encode_with_history(
             }
         }
     }
+}
+
+/// Digits per hundred bytes, over a sample: the one statistic that tells the pair-counter
+/// model's good cases from its bad ones.
+///
+/// Measured on the corpora at 2^26 against the V11 lane (ratio change, and the time it
+/// costs): canterbury **+3.87 %** (0.6 % digits) for 1.36x, logs **+1.50 %** (25.4 %) for
+/// 1.30x, csv **+0.88 %** (30.7 %) for 1.34x, json **-0.28 %** (15.3 %) for 1.50x. The
+/// model wants text whose numbers are rare; where numbers are the structure, the wide lane
+/// already models them better.
+fn digit_pct(data: &[u8]) -> usize {
+    let s = sample(data, 1 << 14);
+    if s.is_empty() {
+        return 0;
+    }
+    let digits = s.iter().filter(|b| b.is_ascii_digit()).count();
+    digits * 100 / s.len()
 }
 
 /// Whether a block is prose: mostly letters and spaces, almost no digits.
