@@ -176,6 +176,17 @@ pub const METHOD_CM_TUNED_V20_PAIR: u8 = 49;
 pub const METHOD_CM_WIDE_V18_STATE: u8 = 47;
 /// Model V19 (V10 on count-pair counters): `[48][uvar mem][uvar record][stream]`.
 pub const METHOD_CM_RECORD_V19_STATE: u8 = 48;
+/// Model V21 (V7's nine orders plus V10's three record contexts, on state
+/// counters): `[51][uvar mem][uvar record][stream]`.
+///
+/// V7 reaches depth 16 and V10 reaches the record stride, and no model had both:
+/// V10 carries V5's six orders, V7 has no record contexts. `kennedy.xls` is the
+/// file where that matters - 13-byte records where the byte one record back is
+/// worth 0.544 bits and the previous byte 2.777 - and the two lanes measured
+/// 22,338 (record, six orders) and 21,198 (wide, no record) without ever being
+/// asked together.
+pub const METHOD_CM_DEEP_RECORD_V21: u8 = 51;
+
 /// Probe-only sweep method: `[41][uvar exp][uvar mem][stream]`, see
 /// [`CmParams::exp`]. No chooser ever emits it.
 pub const METHOD_CM_EXPERIMENT: u8 = 41;
@@ -322,6 +333,26 @@ pub fn encode_record_v19_state_with(data: &[u8], mem: &CmParams, record: usize) 
     p.sharp_apm = true;
     let mut out = Vec::with_capacity(data.len() / 3 + 32);
     out.push(METHOD_CM_RECORD_V19_STATE);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+    crate::varint::write_varint(&mut out, record as u64);
+    encode_stream(data, &p, &mut out);
+    out
+}
+
+/// Encode with model V21, a known record length and the sharpened first SSE stage
+/// (method 51): V7's nine orders plus V10's three record contexts.
+pub fn encode_record_v21_with(data: &[u8], mem: &CmParams, record: usize) -> Vec<u8> {
+    if data.len() < 32 {
+        let mut out = Vec::with_capacity(data.len() + 1);
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    let mut p = adaptive_params(Model::V21, mem);
+    p.record = record;
+    p.sharp_apm = true;
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    out.push(METHOD_CM_DEEP_RECORD_V21);
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
     crate::varint::write_varint(&mut out, record as u64);
     encode_stream(data, &p, &mut out);
@@ -602,6 +633,14 @@ pub enum Model {
     /// entropy falls from 130 KiB with `-1` to 27.8 KiB with `-13`, 20.1 KiB with
     /// both. The length is detected by the encoder and carried in the payload.
     V10,
+    /// V7's nine orders plus V10's three record contexts, on state counters.
+    ///
+    /// V10's own documentation calls it "V7 plus three record contexts", but its
+    /// order set is V5's six - so the combination was never actually measured.
+    /// Depth and stride answer different questions (`kennedy.xls` needs the stride,
+    /// `dickens` needs depth 16), and a file can have both, so this model asks for
+    /// both at once: nine orders, four wide sparse pairs, three record contexts.
+    V21,
 }
 
 impl Model {
@@ -621,7 +660,7 @@ impl Model {
             | Model::V18
             | Model::V19
             | Model::V20 => &ORDERS_V3,
-            Model::V7 => &ORDERS_V7,
+            Model::V7 | Model::V21 => &ORDERS_V7,
 
         }
     }
@@ -639,7 +678,7 @@ impl Model {
             Model::V4 => 1,
             Model::V5 | Model::V11 | Model::V17 | Model::V20 => 3,
             Model::V6 | Model::V7 | Model::V18 => 3 + Model::V6.sparse_pairs(),
-            Model::V10 | Model::V14 | Model::V16 | Model::V19 => {
+            Model::V10 | Model::V14 | Model::V16 | Model::V19 | Model::V21 => {
                 3 + Model::V6.sparse_pairs() + 3
             }
             _ => 0,
@@ -662,6 +701,7 @@ impl Model {
                 | Model::V18
                 | Model::V19
                 | Model::V20
+                | Model::V21
         )
     }
 
@@ -680,18 +720,22 @@ impl Model {
                 | Model::V18
                 | Model::V19
                 | Model::V20
+                | Model::V21
         )
     }
 
     /// V10 adds the record-length contexts.
     fn has_record(self) -> bool {
-        matches!(self, Model::V10 | Model::V14 | Model::V16 | Model::V19)
+        matches!(
+            self,
+            Model::V10 | Model::V14 | Model::V16 | Model::V19 | Model::V21
+        )
     }
 
     /// Wider sparse pairs carried by V6.
     fn sparse_pairs(self) -> usize {
         match self {
-            Model::V6 | Model::V7 | Model::V18 | Model::V19 => 4,
+            Model::V6 | Model::V7 | Model::V18 | Model::V19 | Model::V21 => 4,
             _ => 0,
         }
     }
@@ -745,6 +789,7 @@ impl Model {
                 | Model::V18
                 | Model::V19
                 | Model::V20
+                | Model::V21
         )
     }
 
@@ -755,7 +800,7 @@ impl Model {
 
     /// V17-V19 store count pairs and predict through a per-context StateMap.
     fn state_counters(self) -> bool {
-        matches!(self, Model::V17 | Model::V18 | Model::V19)
+        matches!(self, Model::V17 | Model::V18 | Model::V19 | Model::V21)
     }
 
     /// V20 keeps both counters in one 32-bit slot.
@@ -2038,6 +2083,7 @@ fn method_for(p: &CmParams, filter: Option<u8>) -> u8 {
         (Model::V20, false) | (Model::V20, true) => METHOD_CM_TUNED_V20_PAIR,
         (Model::V18, false) | (Model::V18, true) => METHOD_CM_WIDE_V18_STATE,
         (Model::V19, false) | (Model::V19, true) => METHOD_CM_RECORD_V19_STATE,
+        (Model::V21, false) | (Model::V21, true) => METHOD_CM_DEEP_RECORD_V21,
     }
 }
 
@@ -2107,6 +2153,7 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V20 => METHOD_CM_TUNED_V20_PAIR,
         Model::V18 => METHOD_CM_WIDE_V18_STATE,
         Model::V19 => METHOD_CM_RECORD_V19_STATE,
+        Model::V21 => METHOD_CM_DEEP_RECORD_V21,
     });
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
     let body_start = out.len();
@@ -2300,12 +2347,34 @@ pub fn encode_wide_best(data: &[u8], mem: &CmParams) -> Vec<u8> {
             if encode_record_v16_apm_with(sample, mem, record).len() < best {
                 choice = 16;
             }
+            // V21: V7's depth plus the same record contexts. Measured on
+            // `kennedy.xls` at 2^26 with the true stride 13: 19,404 bytes against
+            // 22,488 for V19 and 21,198 for the wide lane this tournament used to
+            // pick. It has to win twice, though: on `ptt5` the 64 KiB window above
+            // prefers V21 (27,448 against 27,224) while the whole 513 KB block
+            // prefers the incumbent (27,695 against 29,535), so a single window is
+            // not evidence enough for this candidate. A second, disjoint window
+            // decides - the model has to beat the winner on both.
+            if encode_record_v21_with(sample, mem, record).len() < best {
+                let second_start = (data.len() / 4).min(data.len() - SAMPLE.min(data.len()));
+                let second = &data[second_start..second_start + SAMPLE];
+                let incumbent = encode_choice(second, mem, choice, record).len();
+                if encode_record_v21_with(second, mem, record).len() < incumbent {
+                    choice = 21;
+                }
+            }
         }
     }
+    encode_choice(data, mem, choice, record)
+}
+
+/// Encode with the candidate the sample tournament picked.
+fn encode_choice(data: &[u8], mem: &CmParams, choice: u8, record: usize) -> Vec<u8> {
     match choice {
         7 => encode_wide_v7_apm_block(data, mem),
         10 => encode_record_apm_with(data, mem, record),
         16 => encode_record_v16_apm_with(data, mem, record),
+        21 => encode_record_v21_with(data, mem, record),
         _ => encode_wide_v6_apm_block(data, mem),
     }
 }
@@ -2497,6 +2566,7 @@ fn decode_inner(
         METHOD_CM_TUNED_V20_PAIR => Model::V20,
         METHOD_CM_WIDE_V18_STATE => Model::V18,
         METHOD_CM_RECORD_V19_STATE => Model::V19,
+        METHOD_CM_DEEP_RECORD_V21 => Model::V21,
         METHOD_CM_EXPERIMENT => Model::V11,
         _ => return Err(Error::Corrupt("unknown cm method byte")),
     };
@@ -2528,6 +2598,7 @@ fn decode_inner(
             | METHOD_CM_TUNED_V20_PAIR
             | METHOD_CM_WIDE_V18_STATE
             | METHOD_CM_RECORD_V19_STATE
+            | METHOD_CM_DEEP_RECORD_V21
             | METHOD_CM_EXPERIMENT
     );
     let slow_method = method == METHOD_CM_SLOW_V2;
@@ -2558,6 +2629,7 @@ fn decode_inner(
                 | METHOD_CM_TUNED_V20_PAIR
                 | METHOD_CM_WIDE_V18_STATE
                 | METHOD_CM_RECORD_V19_STATE
+                | METHOD_CM_DEEP_RECORD_V21
                 | METHOD_CM_EXPERIMENT
         );
         t.mixer_lr = 12;
@@ -2645,6 +2717,7 @@ fn decode_inner(
             | METHOD_CM_RECORD_V14_APM
             | METHOD_CM_RECORD_V16_APM
             | METHOD_CM_RECORD_V19_STATE
+            | METHOD_CM_DEEP_RECORD_V21
     ) {
         crate::varint::read_varint(payload, &mut hpos)? as usize
     } else {
@@ -2891,6 +2964,7 @@ mod tests {
             ("v18", encode_wide_v18_state_block(&data, &mem)),
             ("v19", encode_record_v19_state_with(&data, &mem, 13)),
             ("v20", encode_tuned_v20_pair_block(&data, &mem)),
+            ("v21", encode_record_v21_with(&data, &mem, 13)),
         ] {
             let mut out = Vec::new();
             decode_block(&enc, &mut out, data.len(), &mem)
@@ -2902,6 +2976,7 @@ mod tests {
                 "v17" => Model::V17,
                 "v18" => Model::V18,
                 "v19" => Model::V19,
+                "v21" => Model::V21,
                 _ => Model::V20,
             };
             let declared = decoder_mem_bytes(&params);
