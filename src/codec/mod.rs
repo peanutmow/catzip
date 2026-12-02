@@ -27,13 +27,28 @@ pub const CODEC_CM: u8 = 3;
 /// The PAQ-class lane (`pq`): the densest model, used where `Profile::Max` has already
 /// decided that ratio matters more than speed.
 pub const CODEC_PQ: u8 = 4;
-/// Context memory the PAQ-class lane gets inside the archive: 256 MiB of tables.
+/// Context memory the PAQ-class lane gets inside the archive: 2^28 slots of two bytes,
+/// i.e. 512 MiB of tables plus 8 MiB of match tables. Measured peak RSS on an 8 MiB block
+/// is 372 MiB, because a small block only touches part of the table, but the charge has to
+/// cover the allocation, not the residency.
 ///
 /// Measured on a 32 MiB enwik8 block, which is `Profile::Max`'s geometry: 2^28 gives
 /// 4.645 at 0.633 MB/s against the CM lane's 4.567 at 0.425. A 2^29 table would be denser
 /// still - the whole-corpus ladder gains 0.94 % per doubling - but it doubles the charge
 /// below, and at the default 1 GiB budget that costs more workers than the ratio is worth.
 const PQ_MEM_BITS: u32 = 28;
+
+/// Bytes a block of `len` will allocate while the PAQ lane encodes it, or 0 if the lane
+/// will not run. The writer's pool budget is sized from this per block, because charging
+/// the lane's 512 MiB for every block of the profile would run one worker on corpora where
+/// the lane never fires (silesia) and cost 5x the wall time for no ratio.
+pub fn pq_block_memory(profile: Profile, len: usize) -> u64 {
+    if profile == Profile::Ultra && len >= (8 << 20) {
+        (1u64 << PQ_MEM_BITS) * 2 + (2 * (1u64 << PQ_MEM_BITS.min(20)) * 4)
+    } else {
+        0
+    }
+}
 
 /// Filter ids. Applied before the codec and inverted after it.
 pub const FILTER_NONE: u8 = 0;
@@ -75,11 +90,12 @@ pub enum Profile {
     /// 4.517 at 0.689 MB/s against 4.431 at 0.492, 16 MiB 4.577 against 4.487, 32 MiB
     /// 4.645 against 4.567 - denser *and* faster from 8 MiB up, because the CM lane's
     /// 2^26 counters collide where the PAQ lane's 2^28 blocks do not. It is a separate
-    /// profile rather than part of `Max` for two measured reasons: it costs 256 MiB of
-    /// tables per block where the CM lane costs 64, so a 1 GiB budget runs three workers
-    /// instead of five, and three concurrent PAQ workers saturate this host's DRAM
-    /// (0.71 MB/s wall against `max`'s 1.34 on a 100 MB enwik8 file). `Max` keeps its
-    /// speed story; `Ultra` spends it on ratio.
+    /// profile rather than part of `Max` because it allocates 512 MiB of tables per block
+    /// against the CM lane's 128, so at the default 1 GiB budget only one block runs at a
+    /// time and the LZ trial of the next block no longer overlaps the coder: 253 s for a
+    /// 100 MB enwik8 archive against `max`'s 88-95 s (221 s at `--memory 4G`, 310 s at 2G:
+    /// this host is noisy when one worker is running). `Max` keeps its speed story;
+    /// `Ultra` spends it on 1.6 % of ratio.
     Ultra,
     /// The same lane and model ladder as [`Profile::Max`] on 8 MiB blocks.
     ///
@@ -565,7 +581,7 @@ pub fn encode_with_history(
             // The crossover is measured per block on enwik8: 8 MiB 4.517 at 0.689 MB/s
             // against the CM lane's 4.431 at 0.492, 16 MiB 4.577 against 4.487, 32 MiB
             // 4.645 against 4.567 - the PAQ lane is denser *and* faster from 8 MiB up.
-            // Below that its 256 MiB of tables warm up too slowly to pay: a 4 MiB block
+            // Below that its 512 MiB of tables warm up too slowly to pay: a 4 MiB block
             // came out 1.8 % denser and 1.7x slower.
             if pq_eligible {
                 cm_payload = Some(pq::encode_block(&filtered, PQ_MEM_BITS));
@@ -611,7 +627,7 @@ pub fn encode_with_history(
 /// At 80 % letters and 5 % digits only prose passes, which is exactly the measured win.
 /// The cheaper test the chooser already had (`cm_candidate`, 60 % printable) cannot tell
 /// prose from json or logs, and using it cost 5 % of ratio on both.
-fn prose_like(data: &[u8]) -> bool {
+pub(crate) fn prose_like(data: &[u8]) -> bool {
     if data.is_empty() {
         return false;
     }

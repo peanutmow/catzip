@@ -744,14 +744,11 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     let per_block: usize = match opts.profile {
         Profile::Fast => block_size * 4 + (1 << 20),
         Profile::Balanced => block_size * 36 + (1 << 20),
-        // `Max` may run the PAQ-class lane, which keeps 256 MiB of tables against the CM
-        // lane's 64, so the charge has to cover the denser candidate or the pool can
-        // oversubscribe memory. That lane only runs on blocks of 8 MiB or more
-        // (`codec::encode`), so a smaller geometry keeps the wider pool.
-        // `Ultra` runs the PAQ-class lane, which keeps 256 MiB of tables against the CM
-        // lane's 64, so the charge has to cover it or the pool oversubscribes memory.
-        Profile::Ultra => (264 << 20) + block_size * 2,
-        Profile::Max | Profile::Mid => (136 << 20) + block_size * 2,
+        // `Ultra` pays the CM lane's charge here and the PAQ lane's per block, only for
+        // the blocks that will actually run it (`codec::pq_block_memory`, below). Charging
+        // 512 MiB to every block of the profile instead would size this window at one and
+        // run silesia - where the lane never fires - 37 % slower for an identical archive.
+        Profile::Ultra | Profile::Max | Profile::Mid => (136 << 20) + block_size * 2,
     };
     let by_memory = (opts.memory as usize / per_block.max(1)).max(1);
     let window = threads.saturating_mul(2).min(by_memory).max(1);
@@ -765,6 +762,10 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
         per_codec: [0; 5],
     };
     let mut pending: Vec<(u32, Vec<u8>)> = Vec::with_capacity(window);
+    // What the blocks already in `pending` will allocate, so the budget below bounds real
+    // memory rather than an average: the PAQ lane's 512 MiB per prose block is charged to
+    // the blocks that will use it and to nothing else.
+    let mut pending_mem: u64 = 0;
     let mut buf: Vec<u8> = Vec::with_capacity(block_size);
     let mut block_id = 0usize;
     let mut chunk = vec![0u8; 1 << 20];
@@ -793,12 +794,21 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
                 buf.extend_from_slice(&part[..take]);
                 part = &part[take..];
                 if buf.len() == target {
+                    let mut estimate = per_block as u64;
+                    let pq = crate::codec::pq_block_memory(opts.profile, target);
+                    if pq > 0 && crate::codec::prose_like(&buf) {
+                        estimate = pq + (target as u64) * 3;
+                    }
+                    if !pending.is_empty()
+                        && (pending_mem + estimate > opts.memory || pending.len() >= window)
+                    {
+                        dw.flush_window(&mut pending, opts, threads)?;
+                        pending_mem = 0;
+                    }
                     pending.push((target as u32, std::mem::take(&mut buf)));
+                    pending_mem += estimate;
                     buf.reserve(block_size);
                     block_id += 1;
-                    if pending.len() >= window {
-                        dw.flush_window(&mut pending, opts, threads)?;
-                    }
                 }
             }
         }
