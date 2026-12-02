@@ -62,9 +62,6 @@ const NSTATES: usize = (((LIMIT + 1) * (LIMIT + 1)) * 16) as usize;
 /// Adapting probability, 22 bits, shared by `StateMap` and `ISSE`.
 type Prob22 = i32;
 
-/// One adaptive probability per state, in `lpaq`'s form: `p += (target-p)/(2n+3)`
-/// with `n` the state's bit count. Keeping `n` in the state (rather than in the map)
-/// is what makes the map one `i32` per entry.
 /// One adaptive probability per state, in `lpaq1`'s form: the entry carries its own
 /// visit count, and the learning rate is `1/(n+2)` up to [`SM_LIMIT`] visits.
 ///
@@ -72,11 +69,6 @@ type Prob22 = i32;
 /// a map driven by it can never learn slower than 1/17 and never converges on a
 /// frequent context. Measured with the slot count instead: 3.055 against 4.292 (the
 /// shipped V11 lane) on a 2 MiB text slice - the whole of the first version's deficit.
-struct StateMap {
-    /// `(p22 << 10) | n`.
-    t: Vec<u32>,
-}
-
 /// Visits after which a state map stops slowing down.
 const SM_LIMIT: u32 = 1023;
 
@@ -86,32 +78,24 @@ const SM_LIMIT: u32 = 1023;
 const MIX_SHIFT: u32 = 12;
 const ISSE_SHIFT: u32 = 17;
 
-impl StateMap {
-    fn new(n: usize) -> Self {
-        StateMap {
-            t: vec![(1 << 21) << 10; n],
-        }
-    }
+#[inline]
+fn sm_p(t: &[u32], cx: usize) -> u32 {
+    // The entry holds a 22-bit probability above the count, so the 12-bit domain the
+    // coder and `stretch` use is two shifts down, not one.
+    ((t[cx] >> 20) as u32).clamp(1, P_MAX - 1)
+}
 
-    #[inline]
-    fn p(&self, cx: usize) -> u32 {
-        // `t` holds a 22-bit probability above the count, so the 12-bit domain the
-        // coder and `stretch` use is two shifts down, not one.
-        ((self.t[cx] >> 20) as u32).clamp(1, P_MAX - 1)
+#[inline]
+fn sm_update(t: &mut [u32], cx: usize, bit: u32) {
+    let v = t[cx];
+    let mut p = (v >> 10) as i32;
+    let mut n = v & 1023;
+    if n < SM_LIMIT {
+        n += 1;
     }
-
-    #[inline]
-    fn update(&mut self, cx: usize, bit: u32) {
-        let v = self.t[cx];
-        let mut p = (v >> 10) as i32;
-        let mut n = v & 1023;
-        if n < SM_LIMIT {
-            n += 1;
-        }
-        let target: Prob22 = if bit == 1 { 1 << 22 } else { 0 };
-        p += ((((target - p) as i64) * (65536 / (n as i64 + 2))) >> 16) as i32;
-        self.t[cx] = ((p.clamp(0, (1 << 22) - 1) as u32) << 10) | n;
-    }
+    let target: Prob22 = if bit == 1 { 1 << 22 } else { 0 };
+    p += ((((target - p) as i64) * (65536 / (n as i64 + 2))) >> 16) as i32;
+    t[cx] = ((p.clamp(0, (1 << 22) - 1) as u32) << 10) | n;
 }
 
 /// Indirect refinement of one stage against the previous (`lpaq1`'s ISSE): two
@@ -306,7 +290,9 @@ impl MatchModel {
 
 /// All model state for one payload.
 struct Pq {
-    sm: Vec<StateMap>,
+    /// The per-context prediction maps, flattened for the same reason as the blocks:
+    /// `ctx * NSTATES + state` is one address calculation, not two loads.
+    sm: Vec<u32>,
     isse: Isse,
     mix: Mixer,
     /// `n` slots laid out as blocks of 16, one block per (context hash, nibble), with one
@@ -314,8 +300,14 @@ struct Pq {
     /// cost is an add instead of a hash and a probe; the check byte is 1/16 of a byte per
     /// slot instead of the 2 bytes that made the earlier tagged-bucket attempt lose more to
     /// footprint than it gained (section 27).
-    blocks: Vec<Vec<u16>>,
-    tags: Vec<Vec<u8>>,
+    /// One allocation for all contexts, addressed as `ctx * per + idx`. A vector of
+    /// vectors costs two dependent loads per context per bit just to find the table
+    /// (section 35); a stride costs one multiply that the compiler folds into the
+    /// addressing. `per` is the context's slot count and `per_tag` its block count.
+    blocks: Vec<u16>,
+    tags: Vec<u8>,
+    per: usize,
+    per_tag: usize,
     mask: usize,
     mm: MatchModel,
     mm2: MatchModel,
@@ -349,13 +341,15 @@ impl Pq {
         let bits = (per.max(1 << 12)).next_power_of_two().trailing_zeros() as usize;
         let n = 1usize << bits;
         Pq {
-            sm: (0..NCTX).map(|_| StateMap::new(NSTATES)).collect(),
+            sm: vec![(1 << 21) << 10; NSTATES * NCTX],
             // One weight pair per (context, bit position): a shared set averages the
             // refinement over orders, which is the one thing an ISSE must not do.
             isse: Isse::new(NCTX * 256),
             mix: Mixer::new(NINPUTS, 2048),
-            blocks: (0..NCTX).map(|_| vec![0u16; n]).collect(),
-            tags: (0..NCTX).map(|_| vec![0u8; (n / 16).max(1)]).collect(),
+            blocks: vec![0u16; n * NCTX],
+            tags: vec![0u8; (n / 16).max(1) * NCTX],
+            per: n,
+            per_tag: n / 16,
             mask: (n / 16).max(1) - 1,
             mm: MatchModel::new(mem_bits.min(20), 6),
             mm2: MatchModel::new(mem_bits.min(20), 12),
@@ -388,15 +382,15 @@ impl Pq {
             let t = ((h >> 56) as u8) | 1;
             let b0 = (((h >> 20) as usize) & self.mask) * 16;
             let b1 = (((h >> 36) as usize) & self.mask) * 16;
-            let (blk, hit) = if self.tags[ctx][b0 / 16] == t {
+            let (blk, hit) = if self.tags[ctx * self.per_tag + b0 / 16] == t {
                 (b0, true)
-            } else if self.tags[ctx][b1 / 16] == t {
+            } else if self.tags[ctx * self.per_tag + b1 / 16] == t {
                 (b1, true)
             } else {
                 // Neither is ours: take the one whose state at this path is weaker, so a
                 // spent context goes before a fresh one.
-                let a = self.blocks[ctx][b0 + self.path.min(15)];
-                let b = self.blocks[ctx][b1 + self.path.min(15)];
+                let a = self.blocks[ctx * self.per + b0 + self.path.min(15)];
+                let b = self.blocks[ctx * self.per + b1 + self.path.min(15)];
                 let ca = ((a >> 5) & 15) + ((a >> 1) & 15);
                 let cb = ((b >> 5) & 15) + ((b >> 1) & 15);
                 (if ca <= cb { b0 } else { b1 }, false)
@@ -564,7 +558,9 @@ pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected: usize) -> Resul
         _ => return Err(Error::Corrupt("not a pq payload")),
     }
     let mem_bits = crate::varint::read_varint(payload, &mut hpos)? as u32;
-    if !(16..=27).contains(&mem_bits) {
+    // `zpaq -m5` holds 1466 MiB of tables on this corpus, so the ceiling that matters is
+    // where the ratio stops paying, not 128 MiB (section 35).
+    if !(16..=30).contains(&mem_bits) {
         return Err(Error::Corrupt("pq table size out of range"));
     }
     let declared = crate::varint::read_varint(payload, &mut hpos)? as usize;
@@ -641,8 +637,8 @@ fn predict(m: &mut Pq) -> u32 {
     for ctx in 0..NCTX {
         let idx = m.blk[ctx] + m.path.min(15);
         m.idx[ctx] = idx;
-        let st = if m.hit[ctx] { m.blocks[ctx][idx] as usize } else { 0 };
-        let p = m.sm[ctx].p(st);
+        let st = if m.hit[ctx] { m.blocks[ctx * m.per + idx] as usize } else { 0 };
+        let p = sm_p(&m.sm, ctx * NSTATES + st);
         let x = tb.stretch(p);
         m.p_sm[ctx] = p;
         m.x_sm[ctx] = x;
@@ -678,8 +674,8 @@ fn update(m: &mut Pq, bit: u32) {
     for ctx in 0..NCTX {
         let idx = m.idx[ctx];
         let base = m.blk[ctx];
-        let st = if m.hit[ctx] { m.blocks[ctx][idx] } else { 0 };
-        m.sm[ctx].update(st as usize, bit);
+        let st = if m.hit[ctx] { m.blocks[ctx * m.per + idx] } else { 0 };
+        sm_update(&mut m.sm, ctx * NSTATES + st as usize, bit);
         m.isse.update(
             ctx * 256 + (m.c0 as usize & 255),
             m.x_sm[ctx],
@@ -689,8 +685,8 @@ fn update(m: &mut Pq, bit: u32) {
         );
         // A block owned by someone else's context is simply taken: the check byte is the
         // ownership record, so a stale block resets instead of polluting a stranger.
-        m.blocks[ctx][idx] = next_state(st, bit);
-        m.tags[ctx][base / 16] = m.tag[ctx];
+        m.blocks[ctx * m.per + idx] = next_state(st, bit);
+        m.tags[ctx * m.per_tag + base / 16] = m.tag[ctx];
     }
     m.path = (m.path << 1) | bit as usize;
     m.mix.update(bit, m.p_mix.max(1));
