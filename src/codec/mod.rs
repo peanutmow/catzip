@@ -478,8 +478,24 @@ pub fn encode_with_history(
             // Silesia, CSV, JSON and logs keep the same ratio while packing 1.5-2x
             // faster (the measurement log §11). A block with a history prefix - a
             // snapshot duplicate - is cheap to parse and keeps the DP path.
-            let cm_possible =
-                data.len() <= 64 << 20 && (cm_candidate(data) || data.len() <= 4 << 20);
+            // Non-text blocks only get a CM trial below 4 MiB, because the trial is
+            // slow and usually loses on media and archives. Executables are the
+            // exception and were being thrown away with it: `cargo.exe` (12.7 MB)
+            // measures 3.624 with the wide lane against 3.301 for the LZ path this
+            // gate left it to, i.e. 9.8 % of ratio lost to a size check. `ultra`
+            // therefore raises the cap to the block size it already allows, which
+            // takes the binaries corpus 3.1353 -> 3.4583 for 42 s -> 149 s. `max`
+            // keeps the 4 MiB cap: `zpaq -m5` is 3.5971 in 60 s on those binaries, so
+            // the dense setting is still dominated there and only makes sense in the
+            // profile that puts ratio above speed. `lz_is_decisive` and
+            // `lz_is_hopeless` still bound the trial, and the `best.payload`
+            // comparison still keeps LZ when LZ is smaller.
+            let cm_cap = if matches!(profile, Profile::Ultra) {
+                64 << 20
+            } else {
+                4 << 20
+            };
+            let cm_possible = data.len() <= 64 << 20 && (cm_candidate(data) || data.len() <= cm_cap);
             // The greedy pre-pass only pays where CM can win by a wide margin, and
             // that is text: on mixed or binary blocks it would be one more pass over
             // 32 MiB for nothing (media and the executables measured slower).

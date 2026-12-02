@@ -174,6 +174,15 @@ pub const METHOD_CM_TUNED_V17_STATE: u8 = 46;
 pub const METHOD_CM_TUNED_V20_PAIR: u8 = 49;
 /// Model V18 (V6 on count-pair counters): `[47][uvar mem][stream]`.
 pub const METHOD_CM_WIDE_V18_STATE: u8 = 47;
+/// Model V22 (V7 on count-pair counters): `[52][uvar mem][stream]`.
+///
+/// V18 is the binary lane's counter scheme on V6's contexts; V7 is the same
+/// contexts plus orders 8, 12 and 16. The two had never been combined, and on a
+/// 4 MB slice of `cargo.exe` the counter scheme alone is worth more than the
+/// depth (`V6` apm 3.324, `V7` apm 3.377, V18 3.427), so the pair is asked for
+/// together here. V22 is the deep counterpart of V18, exactly as V21 is the
+/// deep counterpart of the record lane.
+pub const METHOD_CM_WIDE_V22_STATE: u8 = 52;
 /// Model V19 (V10 on count-pair counters): `[48][uvar mem][uvar record][stream]`.
 pub const METHOD_CM_RECORD_V19_STATE: u8 = 48;
 /// Model V21 (V7's nine orders plus V10's three record contexts, on state
@@ -311,6 +320,13 @@ pub fn encode_tuned_v17_state_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     let mut p = adaptive_params(Model::V17, mem);
     p.sharp_apm = true;
     encode_body(data, &p, METHOD_CM_TUNED_V17_STATE)
+}
+
+/// Encode with model V22 (method 52): V7's nine orders on count-pair counters.
+pub fn encode_wide_v22_state_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V22, mem);
+    p.sharp_apm = true;
+    encode_body(data, &p, METHOD_CM_WIDE_V22_STATE)
 }
 
 /// Encode with model V18 (method 47): the wide binary model on count-pair counters.
@@ -641,6 +657,9 @@ pub enum Model {
     /// `dickens` needs depth 16), and a file can have both, so this model asks for
     /// both at once: nine orders, four wide sparse pairs, three record contexts.
     V21,
+    /// V18's counter scheme on V7's nine orders: depth and state counters, which
+    /// the binary lane had only ever been offered separately.
+    V22,
 }
 
 impl Model {
@@ -660,7 +679,7 @@ impl Model {
             | Model::V18
             | Model::V19
             | Model::V20 => &ORDERS_V3,
-            Model::V7 | Model::V21 => &ORDERS_V7,
+            Model::V7 | Model::V21 | Model::V22 => &ORDERS_V7,
 
         }
     }
@@ -677,7 +696,7 @@ impl Model {
         match self {
             Model::V4 => 1,
             Model::V5 | Model::V11 | Model::V17 | Model::V20 => 3,
-            Model::V6 | Model::V7 | Model::V18 => 3 + Model::V6.sparse_pairs(),
+            Model::V6 | Model::V7 | Model::V18 | Model::V22 => 3 + Model::V6.sparse_pairs(),
             Model::V10 | Model::V14 | Model::V16 | Model::V19 | Model::V21 => {
                 3 + Model::V6.sparse_pairs() + 3
             }
@@ -699,6 +718,7 @@ impl Model {
                 | Model::V16
                 | Model::V17
                 | Model::V18
+                | Model::V22
                 | Model::V19
                 | Model::V20
                 | Model::V21
@@ -718,6 +738,7 @@ impl Model {
                 | Model::V16
                 | Model::V17
                 | Model::V18
+                | Model::V22
                 | Model::V19
                 | Model::V20
                 | Model::V21
@@ -735,7 +756,7 @@ impl Model {
     /// Wider sparse pairs carried by V6.
     fn sparse_pairs(self) -> usize {
         match self {
-            Model::V6 | Model::V7 | Model::V18 | Model::V19 | Model::V21 => 4,
+            Model::V6 | Model::V7 | Model::V18 | Model::V19 | Model::V21 | Model::V22 => 4,
             _ => 0,
         }
     }
@@ -787,6 +808,7 @@ impl Model {
                 | Model::V16
                 | Model::V17
                 | Model::V18
+                | Model::V22
                 | Model::V19
                 | Model::V20
                 | Model::V21
@@ -800,7 +822,10 @@ impl Model {
 
     /// V17-V19 store count pairs and predict through a per-context StateMap.
     fn state_counters(self) -> bool {
-        matches!(self, Model::V17 | Model::V18 | Model::V19 | Model::V21)
+        matches!(
+            self,
+            Model::V17 | Model::V18 | Model::V19 | Model::V21 | Model::V22
+        )
     }
 
     /// V20 keeps both counters in one 32-bit slot.
@@ -2082,6 +2107,7 @@ fn method_for(p: &CmParams, filter: Option<u8>) -> u8 {
         (Model::V17, false) | (Model::V17, true) => METHOD_CM_TUNED_V17_STATE,
         (Model::V20, false) | (Model::V20, true) => METHOD_CM_TUNED_V20_PAIR,
         (Model::V18, false) | (Model::V18, true) => METHOD_CM_WIDE_V18_STATE,
+        (Model::V22, false) | (Model::V22, true) => METHOD_CM_WIDE_V22_STATE,
         (Model::V19, false) | (Model::V19, true) => METHOD_CM_RECORD_V19_STATE,
         (Model::V21, false) | (Model::V21, true) => METHOD_CM_DEEP_RECORD_V21,
     }
@@ -2152,6 +2178,7 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V17 => METHOD_CM_TUNED_V17_STATE,
         Model::V20 => METHOD_CM_TUNED_V20_PAIR,
         Model::V18 => METHOD_CM_WIDE_V18_STATE,
+        Model::V22 => METHOD_CM_WIDE_V22_STATE,
         Model::V19 => METHOD_CM_RECORD_V19_STATE,
         Model::V21 => METHOD_CM_DEEP_RECORD_V21,
     });
@@ -2337,6 +2364,14 @@ pub fn encode_wide_best(data: &[u8], mem: &CmParams) -> Vec<u8> {
             best = v7;
             choice = 7;
         }
+        // The state-counter variants were never in this tournament, and on a 4 MB
+        // slice of `cargo.exe` V18 beats both apm candidates by 3.1 % (3.427
+        // against 3.376 for V7-apm and 3.324 for V6-apm): the counter scheme is
+        // worth more on binaries than the depth is, so both are asked now.
+        if let Some(choice_state) = try_state_candidates(sample, mem, best) {
+            best = choice_state.0;
+            choice = choice_state.1;
+        }
         if record > 0 {
             let v10 = encode_record_apm_with(sample, mem, record).len();
             if v10 < best {
@@ -2368,6 +2403,27 @@ pub fn encode_wide_best(data: &[u8], mem: &CmParams) -> Vec<u8> {
     encode_choice(data, mem, choice, record)
 }
 
+/// Ask the state-counter candidates on a sample.
+///
+/// Returns `(best_size, choice)` when one of them beats `best`, so the caller can
+/// keep the same "smallest sample wins" rule as the apm candidates. V18 is V6's
+/// contexts on state counters, V22 is V7's nine orders on the same counters.
+fn try_state_candidates(data: &[u8], mem: &CmParams, best: usize) -> Option<(usize, u8)> {
+    let mut best = best;
+    let mut choice = None;
+    let v18 = encode_wide_v18_state_block(data, mem).len();
+    if v18 < best {
+        best = v18;
+        choice = Some(18u8);
+    }
+    let v22 = encode_wide_v22_state_block(data, mem).len();
+    if v22 < best {
+        best = v22;
+        choice = Some(22u8);
+    }
+    choice.map(|c| (best, c))
+}
+
 /// Encode with the candidate the sample tournament picked.
 fn encode_choice(data: &[u8], mem: &CmParams, choice: u8, record: usize) -> Vec<u8> {
     match choice {
@@ -2375,6 +2431,8 @@ fn encode_choice(data: &[u8], mem: &CmParams, choice: u8, record: usize) -> Vec<
         10 => encode_record_apm_with(data, mem, record),
         16 => encode_record_v16_apm_with(data, mem, record),
         21 => encode_record_v21_with(data, mem, record),
+        18 => encode_wide_v18_state_block(data, mem),
+        22 => encode_wide_v22_state_block(data, mem),
         _ => encode_wide_v6_apm_block(data, mem),
     }
 }
@@ -2565,6 +2623,7 @@ fn decode_inner(
         METHOD_CM_TUNED_V17_STATE => Model::V17,
         METHOD_CM_TUNED_V20_PAIR => Model::V20,
         METHOD_CM_WIDE_V18_STATE => Model::V18,
+        METHOD_CM_WIDE_V22_STATE => Model::V22,
         METHOD_CM_RECORD_V19_STATE => Model::V19,
         METHOD_CM_DEEP_RECORD_V21 => Model::V21,
         METHOD_CM_EXPERIMENT => Model::V11,
@@ -2597,6 +2656,7 @@ fn decode_inner(
             | METHOD_CM_TUNED_V17_STATE
             | METHOD_CM_TUNED_V20_PAIR
             | METHOD_CM_WIDE_V18_STATE
+            | METHOD_CM_WIDE_V22_STATE
             | METHOD_CM_RECORD_V19_STATE
             | METHOD_CM_DEEP_RECORD_V21
             | METHOD_CM_EXPERIMENT
@@ -2628,6 +2688,7 @@ fn decode_inner(
                 | METHOD_CM_TUNED_V17_STATE
                 | METHOD_CM_TUNED_V20_PAIR
                 | METHOD_CM_WIDE_V18_STATE
+                | METHOD_CM_WIDE_V22_STATE
                 | METHOD_CM_RECORD_V19_STATE
                 | METHOD_CM_DEEP_RECORD_V21
                 | METHOD_CM_EXPERIMENT
@@ -2965,6 +3026,7 @@ mod tests {
             ("v19", encode_record_v19_state_with(&data, &mem, 13)),
             ("v20", encode_tuned_v20_pair_block(&data, &mem)),
             ("v21", encode_record_v21_with(&data, &mem, 13)),
+            ("v22", encode_wide_v22_state_block(&data, &mem)),
         ] {
             let mut out = Vec::new();
             decode_block(&enc, &mut out, data.len(), &mem)
@@ -2977,6 +3039,7 @@ mod tests {
                 "v18" => Model::V18,
                 "v19" => Model::V19,
                 "v21" => Model::V21,
+                "v22" => Model::V22,
                 _ => Model::V20,
             };
             let declared = decoder_mem_bytes(&params);
