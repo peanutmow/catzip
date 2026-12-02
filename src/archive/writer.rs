@@ -591,6 +591,42 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
         && opts.level.is_none()
         && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra);
     let mut file_digests: Vec<u64> = vec![0u64; scanned.len()];
+    // The digest pass reads every input byte before any block is encoded. It is
+    // one hash per file with no shared state, so it shards cleanly - and it is the
+    // whole cost of a `fast` pack on a tree of small files. The probe path below
+    // stays serial on purpose: `DupProbe` sees files in order and its rolling
+    // state decides per-file blocks and series detection, so reordering it would
+    // change ratios.
+    if !want_probe && scanned.len() > 1 {
+        let n = opts.threads.max(1).min(scanned.len());
+        let chunk = scanned.len().div_ceil(n).max(1);
+        let err: Mutex<Option<Error>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            for (dchunk, schunk) in file_digests
+                .chunks_mut(chunk)
+                .zip(scanned.chunks(chunk))
+            {
+                let err = &err;
+                s.spawn(move || {
+                    for (d, sf) in dchunk.iter_mut().zip(schunk.iter()) {
+                        if sf.kind != EntryKind::File {
+                            continue;
+                        }
+                        match hash_file(&sf.disk) {
+                            Ok(v) => *d = v,
+                            Err(e) => {
+                                *err.lock().unwrap() = Some(e);
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = err.into_inner().unwrap() {
+            return Err(e);
+        }
+    }
     let most_copied_pm = {
         let mut probe = DupProbe::new();
         let mut budget: u64 = 32 << 20;
@@ -623,7 +659,7 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
                         seen_binary = true;
                     }
                 }
-            } else {
+            } else if want_probe {
                 file_digests[i] = hash_file(&s.disk)?;
             }
         }

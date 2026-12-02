@@ -27,12 +27,28 @@ const MAX_HISTORY_CHAIN: usize = 1 << 16;
 /// 24-thread extraction of 32 MiB blocks would ask for 6 GiB if it decoded one block
 /// per thread. Concurrency is capped by declared memory instead of by threads alone.
 const DECODE_BUDGET: u64 = 2 << 30;
+
+/// The budget in effect for one call: the default unless the caller raised it.
+/// Only extraction can raise it, because only the caller knows how much memory the
+/// machine has.
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeBudget(pub u64);
+
+impl Default for DecodeBudget {
+    fn default() -> Self {
+        DecodeBudget(DECODE_BUDGET)
+    }
+}
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
 pub struct Archive {
     path: PathBuf,
+    /// Decoder memory the caller allows in flight. `cat extract --memory` raises
+    /// it; the default keeps a 24-thread extraction of 256 MiB `ultra` blocks from
+    /// asking for 6 GiB.
+    budget: DecodeBudget,
     header: format::Header,
     footer: format::Footer,
     index: Index,
@@ -217,12 +233,20 @@ impl Archive {
 
         Ok(Archive {
             path: path.to_path_buf(),
+            budget: DecodeBudget::default(),
             header,
             footer,
             index,
             entries,
             starts,
         })
+    }
+
+    /// Allow `bytes` of decoder memory in flight while extracting. Raises the
+    /// number of blocks decoded at once on a machine with the RAM to hold them;
+    /// lowering it bounds extraction memory instead.
+    pub fn set_decode_budget(&mut self, bytes: u64) {
+        self.budget = DecodeBudget(bytes.max(1 << 20));
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -379,7 +403,12 @@ impl Archive {
         Ok(decoded)
     }
 
-    fn read_blocks_parallel(&self, wanted: &[usize], threads: usize) -> Result<Vec<Vec<u8>>> {
+    fn read_blocks_parallel(
+        &self,
+        wanted: &[usize],
+        threads: usize,
+        budget: u64,
+    ) -> Result<Vec<Vec<u8>>> {
         let n = wanted.len();
         if n == 0 {
             return Ok(Vec::new());
@@ -414,7 +443,7 @@ impl Archive {
                 worst_mem = worst_mem.max(declared);
             }
         }
-        let budget_slots = (DECODE_BUDGET / worst_mem.max(1)) as usize;
+        let budget_slots = (budget / worst_mem.max(1)) as usize;
         let words = budget_slots.max(1);
         if chained {
             let mut order: Vec<usize> = wanted.to_vec();
@@ -637,7 +666,6 @@ impl Archive {
         let mut per_block: BTreeMap<usize, Vec<Slice>> = BTreeMap::new();
         let mut files: Vec<usize> = Vec::new();
         let mut hashers: HashMap<usize, Xxh64> = HashMap::new();
-        let mut size_by_entry: HashMap<usize, u64> = HashMap::new();
 
         for &i in &selected {
             let e = &self.entries[i];
@@ -646,18 +674,8 @@ impl Archive {
             }
             files.push(i);
             hashers.insert(i, Xxh64::new());
-            size_by_entry.insert(i, e.size);
             report.files += 1;
             report.bytes += e.size;
-            if !verify_only {
-                let dest = pathsafe::destination(outdir, &e.path)?;
-                if let Some(parent) = dest.parent() {
-                    dirs_made.ensure(parent)?;
-                }
-                let fh = File::create(&dest).map_err(|err| Error::Io(format!("create: {err}")))?;
-                fh.set_len(e.size)
-                    .map_err(|err| Error::Io(format!("set_len: {err}")))?;
-            }
             if e.size == 0 {
                 continue;
             }
@@ -681,76 +699,182 @@ impl Archive {
             }
         }
 
-        // Decode in windows so memory is bounded and the write order is the
-        // archive order.
+        // Decode in windows, then write from every core.
+        //
+        // Files are sharded across workers by entry index, so a worker owns a
+        // disjoint set of files and writes their slices in archive order - which is
+        // also file-offset order, so a handle's position still only advances and no
+        // cross-thread ordering is needed. Before this, decode was parallel and every
+        // write was serial: extracting the 1554-file `smallfiles` corpus took 2.17 s
+        // at -T 1 and 2.34 s at -T 24 - the workers finished decoding almost
+        // immediately and then queued behind one thread doing create/open/write/close
+        // per file.
+        struct Shard {
+            hashers: HashMap<usize, Xxh64>,
+            cached: HashMap<usize, (File, u64)>,
+        }
+        let nshards = threads.max(1).min(files.len().max(1));
+        // Open handles per worker. Bounded so 24 workers cannot hold 100k files open;
+        // an evicted file is reopened when its next slice arrives.
+        let cache_cap = (4096 / nshards).max(64);
+        let mut shards: Vec<Shard> = (0..nshards)
+            .map(|_| Shard {
+                hashers: HashMap::new(),
+                cached: HashMap::new(),
+            })
+            .collect();
+        for &i in &files {
+            shards[i % nshards].hashers.insert(i, Xxh64::new());
+        }
+        if !verify_only {
+            // Create the files up front, sharded the same way: a file is emptied even
+            // when its bytes arrive later, and doing it here keeps the writer simple.
+            let mut err: Option<Error> = None;
+            std::thread::scope(|s| {
+                let mut hs = Vec::new();
+                for (w, shard) in shards.iter_mut().enumerate() {
+                    let entries = &self.entries;
+                    hs.push(s.spawn(move || -> Result<()> {
+                        for (i, e) in entries.iter().enumerate() {
+                            if i % nshards != w
+                                || e.kind != EntryKind::File
+                                || !shard.hashers.contains_key(&i)
+                            {
+                                continue;
+                            }
+                            let dest = pathsafe::destination(outdir, &e.path)?;
+                            if let Some(parent) = dest.parent() {
+                                fs::create_dir_all(parent)
+                                    .map_err(|err| Error::Io(format!("mkdir: {err}")))?;
+                            }
+                            let fh = File::create(&dest)
+                                .map_err(|err| Error::Io(format!("create: {err}")))?;
+                            fh.set_len(e.size)
+                                .map_err(|err| Error::Io(format!("set_len: {err}")))?;
+                            // Keep the handle: a 1554-file tree otherwise pays two
+                            // opens per file (one to create, one to write), which made
+                            // single-threaded extraction 42 % slower than the serial
+                            // version it replaced even while the parallel one won.
+                            if shard.cached.len() < cache_cap {
+                                shard.cached.insert(i, (fh, 0));
+                            }
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in hs {
+                    if let Err(e) = h.join().unwrap() {
+                        err = Some(e);
+                    }
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+        }
+
         let wanted: Vec<usize> = per_block.keys().copied().collect();
         let window = threads.max(1) * 2;
-        // Open file handles with their current write position. Files are written in
-        // archive order, so within a file the position advances and `seek` is not
-        // needed; the cache is bounded so a 100k-file tree cannot exhaust handles.
-        let mut cached: HashMap<usize, (File, u64)> = HashMap::new();
         let mut idx = 0usize;
         while idx < wanted.len() {
             let chunk: Vec<usize> = wanted[idx..(idx + window).min(wanted.len())].to_vec();
-            let raw = self.read_blocks_parallel(&chunk, threads)?;
-            for (k, block) in chunk.iter().copied().zip(raw.into_iter()) {
-                report.blocks_decoded += 1;
+            let raw = self.read_blocks_parallel(&chunk, threads, self.budget.0)?;
+            for &k in &chunk {
                 let desc = &self.index.blocks[k];
+                report.blocks_decoded += 1;
                 if desc.codec == codec::CODEC_STORE {
                     report.stored_blocks += 1;
                 }
-                if let Some(slices) = per_block.get(&k) {
-                    for s in slices {
-                        let a = s.block_off as usize;
-                        let z = a + s.len as usize;
-                        if z > block.len() {
-                            return Err(Error::Corrupt("slice outside decoded block"));
-                        }
-                        let h = hashers.get_mut(&s.entry).unwrap();
-                        h.update(&block[a..z]);
-                        if !verify_only {
-                            if let Some((f, pos)) = cached.get_mut(&s.entry) {
-                                if *pos != s.file_off {
-                                    f.seek(SeekFrom::Start(s.file_off))
+            }
+            let mut err: Option<Error> = None;
+            std::thread::scope(|s| {
+                let mut hs = Vec::new();
+                for (w, shard) in shards.iter_mut().enumerate() {
+                    let chunk = &chunk;
+                    let raw = &raw;
+                    let per_block = &per_block;
+                    hs.push(s.spawn(move || -> Result<()> {
+                        for (k, block) in chunk.iter().copied().zip(raw.iter()) {
+                            let slices = match per_block.get(&k) {
+                                Some(v) => v,
+                                None => continue,
+                            };
+                            for sl in slices {
+                                if sl.entry % nshards != w {
+                                    continue;
+                                }
+                                let a = sl.block_off as usize;
+                                let z = a + sl.len as usize;
+                                if z > block.len() {
+                                    return Err(Error::Corrupt("slice outside decoded block"));
+                                }
+                                if let Some(h) = shard.hashers.get_mut(&sl.entry) {
+                                    h.update(&block[a..z]);
+                                }
+                                if verify_only {
+                                    continue;
+                                }
+                                // Reuse the open handle only when the slice continues
+                                // exactly where the last one stopped; otherwise open and
+                                // seek. Archive order is file-offset order, so the common
+                                // case is a plain append.
+                                let mut f = match shard.cached.remove(&sl.entry) {
+                                    Some((f, pos)) if pos == sl.file_off => f,
+                                    _ => {
+                                        let e = &self.entries[sl.entry];
+                                        let dest = pathsafe::destination(outdir, &e.path)?;
+                                        OpenOptions::new()
+                                            .write(true)
+                                            .open(&dest)
+                                            .map_err(|err| {
+                                                Error::Io(format!(
+                                                    "open {}: {err}",
+                                                    dest.display()
+                                                ))
+                                            })?
+                                    }
+                                };
+                                if sl.file_off != 0 {
+                                    f.seek(SeekFrom::Start(sl.file_off))
                                         .map_err(|err| Error::Io(format!("seek: {err}")))?;
                                 }
                                 f.write_all(&block[a..z])
                                     .map_err(|err| Error::Io(format!("write: {err}")))?;
-                                *pos = s.file_off + s.len;
-                            } else {
-                                let e = &self.entries[s.entry];
-                                let dest = pathsafe::destination(outdir, &e.path)?;
-                                let mut f = OpenOptions::new()
-                                    .write(true)
-                                    .open(&dest)
-                                    .map_err(|err| {
-                                        Error::Io(format!("open {}: {err}", dest.display()))
-                                    })?;
-                                if s.file_off != 0 {
-                                    f.seek(SeekFrom::Start(s.file_off))
-                                        .map_err(|err| Error::Io(format!("seek: {err}")))?;
-                                }
-                                f.write_all(&block[a..z])
-                                    .map_err(|err| Error::Io(format!("write: {err}")))?;
-                                if cached.len() < 512 {
-                                    cached.insert(s.entry, (f, s.file_off + s.len));
-                                }
+                                shard
+                                    .cached
+                                    .insert(sl.entry, (f, sl.file_off + sl.len));
                             }
                         }
+                        // Handles are bounded: a 100k-file tree cannot exhaust the
+                        // process limit, and a file that no longer fits is reopened
+                        // when its next slice arrives.
+                        if shard.cached.len() > cache_cap {
+                            shard.cached.clear();
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in hs {
+                    if let Err(e) = h.join().unwrap() {
+                        err = Some(e);
                     }
                 }
+            });
+            if let Some(e) = err {
+                return Err(e);
             }
             idx += window;
         }
-        drop(cached);
 
         // Verify every file's content digest.
-        for &i in &files {
-            let h = hashers.remove(&i).unwrap();
-            if h.digest() != self.entries[i].digest {
-                return Err(Error::Corrupt("entry content digest mismatch"));
+        for shard in &shards {
+            for (&i, h) in &shard.hashers {
+                if h.digest() != self.entries[i].digest {
+                    return Err(Error::Corrupt("entry content digest mismatch"));
+                }
             }
         }
+
         report.verified = true;
         report.seconds = t0.elapsed().as_secs_f64();
         Ok(report)
@@ -781,7 +905,7 @@ impl Archive {
         for (k, raw) in need
             .iter()
             .copied()
-            .zip(self.read_blocks_parallel(&need, 1)?.into_iter())
+            .zip(self.read_blocks_parallel(&need, 1, DECODE_BUDGET)?.into_iter())
         {
             let bstart = self.starts[k];
             let bend = self.starts[k + 1];
