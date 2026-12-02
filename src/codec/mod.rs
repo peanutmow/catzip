@@ -385,7 +385,7 @@ pub fn encode_with_history(
             // costs a full pass, so it is only tried when the block is small.
             if matches!(profile, Profile::Max | Profile::Mid) && delta.len() <= 4 << 20 {
                 let mut cmp = cm::CmParams::max();
-                cmp.mem_bits = 26;
+                cmp.mem_bits = cm_mem_bits(profile);
                 let cm_payload = cm::encode_tuned_v5_apm_block(&delta, &cmp);
                 if cm_payload.len() < payload.len() {
                     payload = cm_payload;
@@ -492,7 +492,7 @@ pub fn encode_with_history(
                     let greedy = lz::encode_block(&filtered, &lz::LzParams::greedy());
                     if greedy.len().saturating_mul(20) > data.len() {
                         let mut cmp = cm::CmParams::max();
-                        cmp.mem_bits = 26;
+                        cmp.mem_bits = cm_mem_bits(profile);
                         // `max` and `ultra` are the ratio profiles, so they take the
                         // pair-counter model on digit-light text; `mid` keeps the faster
                         // V11 lane because that is what its name promises. Measured on
@@ -508,7 +508,7 @@ pub fn encode_with_history(
                             }
                         } else {
                             let mut wide = cm::CmParams::wide();
-                            wide.mem_bits = 26;
+                            wide.mem_bits = cm_mem_bits(profile);
                             cm::encode_wide_best(&filtered, &wide)
                         };
                         let decided = cm_try.len() < greedy.len();
@@ -580,12 +580,12 @@ pub fn encode_with_history(
                 // enwik8 4.315 -> 4.469 and Silesia 4.193 -> 4.471; 2^27 adds only
                 // 0.04 % for twice the memory, so 2^26 is the point.
                 let mut cmp = cm::CmParams::max();
-                cmp.mem_bits = 26;
+                cmp.mem_bits = cm_mem_bits(profile);
                 cm_payload = Some(if cm_candidate(data) {
                     cm::encode_tuned_v11_apm_block(&filtered, &cmp)
                 } else {
                     let mut wide = cm::CmParams::wide();
-                    wide.mem_bits = 26;
+                    wide.mem_bits = cm_mem_bits(profile);
                     cm::encode_wide_best(&filtered, &wide)
                 });
             }
@@ -761,6 +761,25 @@ fn hash24(b: &[u8]) -> u64 {
 /// Cheap pre-check for the CM lane: the original engine's mixer loses on executables and on
 /// already-compressed data, wins on text/records. The detector is deliberately
 /// conservative — a block that is not clearly text skips the (very slow) trial.
+/// Counter-table depth for the CM lane: 2^26 at `max`, 2^27 at `ultra`.
+///
+/// The table is one hash table that 22 contexts index every bit, so a 500 KB
+/// block oversubscribes 2^26 slots and the extra capacity is not wasted: on
+/// canterbury 2^27 is worth 480 bytes of a 363 KB archive (`kennedy.xls`
+/// 19,609 -> 19,467, `plrabn12` +0.11 %, `lcet10` +0.13 %, `alice29.txt` +0.05 %)
+/// and that is the difference between 0.06 % behind `zpaq -m5` and 0.06 % ahead.
+/// It also doubles the declared per-block decoder memory to 128 MiB, and with 24
+/// blocks in flight that measured 2,731 MiB of working set to compress a 2.8 MB
+/// archive - so the ratio-first profile takes it and `max` does not. Every other
+/// profile stays at 2^26 or lower.
+fn cm_mem_bits(profile: Profile) -> u32 {
+    if matches!(profile, Profile::Ultra) {
+        27
+    } else {
+        26
+    }
+}
+
 pub fn cm_candidate(data: &[u8]) -> bool {
     if data.len() < 4096 {
         return false;
