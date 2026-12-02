@@ -375,10 +375,15 @@ impl Archive {
         let mut worst_mem: u64 = 0;
         for &b in wanted {
             let h = self.block_header_at(&mut f, b)?;
-            if h.codec == crate::codec::CODEC_CM {
+            if h.codec == crate::codec::CODEC_CM || h.codec == crate::codec::CODEC_PQ {
                 let mut prefix = [0u8; 12];
                 let n = f.read(&mut prefix).map_err(|_| Error::Truncated)?;
-                worst_mem = worst_mem.max(crate::cm::declared_memory(&prefix[..n]));
+                let declared = if h.codec == crate::codec::CODEC_PQ {
+                    crate::pq::declared_memory(&prefix[..n])
+                } else {
+                    crate::cm::declared_memory(&prefix[..n])
+                };
+                worst_mem = worst_mem.max(declared);
             }
         }
         let budget_slots = (DECODE_BUDGET / worst_mem.max(1)) as usize;

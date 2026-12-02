@@ -17,13 +17,23 @@
 use crate::error::{Error, Result};
 use crate::filters;
 use crate::xxh64::xxh64;
-use crate::{cm, fast, lz, records};
+use crate::{cm, fast, lz, pq, records};
 
 /// Codec ids as written in the block header. Frozen at format 1.0.
 pub const CODEC_STORE: u8 = 0;
 pub const CODEC_FAST: u8 = 1;
 pub const CODEC_LZ: u8 = 2;
 pub const CODEC_CM: u8 = 3;
+/// The PAQ-class lane (`pq`): the densest model, used where `Profile::Max` has already
+/// decided that ratio matters more than speed.
+pub const CODEC_PQ: u8 = 4;
+/// Context memory the PAQ-class lane gets inside the archive: 256 MiB of tables.
+///
+/// Measured on a 32 MiB enwik8 block, which is `Profile::Max`'s geometry: 2^28 gives
+/// 4.645 at 0.633 MB/s against the CM lane's 4.567 at 0.425. A 2^29 table would be denser
+/// still - the whole-corpus ladder gains 0.94 % per doubling - but it doubles the charge
+/// below, and at the default 1 GiB budget that costs more workers than the ratio is worth.
+const PQ_MEM_BITS: u32 = 28;
 
 /// Filter ids. Applied before the codec and inverted after it.
 pub const FILTER_NONE: u8 = 0;
@@ -53,6 +63,24 @@ pub enum Profile {
     Balanced,
     /// LZ vs context mixing, smaller wins, CM only where it pays.
     Max,
+    /// The densest point *on text*: [`Profile::Max`]'s geometry and lane, except that
+    /// text-like blocks of 8 MiB or more go through the PAQ-class lane instead of the CM
+    /// lane. It is not a universal densest point - on log data the CM lane is 5.1 %
+    /// denser in the archive (14.678 against 13.923 on the 10 MB corpus) because the PAQ
+    /// lane's word contexts carry nothing on machine-formatted lines, and on csv the two
+    /// are a dead heat (9.184 against 9.179). Where logs or record streams dominate, use
+    /// `Max`.
+    ///
+    /// Measured per block on enwik8 against the CM lane in the same geometry: 8 MiB
+    /// 4.517 at 0.689 MB/s against 4.431 at 0.492, 16 MiB 4.577 against 4.487, 32 MiB
+    /// 4.645 against 4.567 - denser *and* faster from 8 MiB up, because the CM lane's
+    /// 2^26 counters collide where the PAQ lane's 2^28 blocks do not. It is a separate
+    /// profile rather than part of `Max` for two measured reasons: it costs 256 MiB of
+    /// tables per block where the CM lane costs 64, so a 1 GiB budget runs three workers
+    /// instead of five, and three concurrent PAQ workers saturate this host's DRAM
+    /// (0.71 MB/s wall against `max`'s 1.34 on a 100 MB enwik8 file). `Max` keeps its
+    /// speed story; `Ultra` spends it on ratio.
+    Ultra,
     /// The same lane and model ladder as [`Profile::Max`] on 8 MiB blocks.
     ///
     /// `Max` resets the model per block, so its 32 MiB geometry gives a 200 MB
@@ -72,6 +100,7 @@ impl Profile {
             Profile::Balanced => "balanced",
             Profile::Max => "max",
             Profile::Mid => "mid",
+            Profile::Ultra => "ultra",
         }
     }
 
@@ -92,6 +121,7 @@ impl Profile {
             // the thread pool on every corpus above 100 MB while the model reset
             // still costs about a percent.
             Profile::Mid => 8 << 20,
+            Profile::Ultra => 32 << 20,
         }
     }
 }
@@ -105,6 +135,7 @@ pub enum Reason {
     FastWon,
     LzWon,
     CmWon,
+    PqWon,
     ForcedStore,
 }
 
@@ -116,6 +147,7 @@ impl Reason {
             Reason::FastWon => "fast",
             Reason::LzWon => "lz",
             Reason::CmWon => "cm",
+            Reason::PqWon => "pq",
             Reason::ForcedStore => "store:forced",
         }
     }
@@ -405,7 +437,7 @@ pub fn encode_with_history(
                 Encoded::stored(data, Reason::StoredIncompressible)
             }
         }
-        Profile::Max | Profile::Mid => {
+        Profile::Max | Profile::Mid | Profile::Ultra => {
             // A history prefix is only usable where the dictionary method allows
             // it: no filter in front (the transform rewrites positions), a block
             // no larger than the method's limit, and a predecessor that shares
@@ -437,6 +469,7 @@ pub fn encode_with_history(
             // 32 MiB for nothing (media and the executables measured slower).
             let text_candidate = cm_candidate(data);
             let mut cm_payload: Option<Vec<u8>> = None;
+            let mut pq_selected = false;
             let (lz_payload, lz_history) = match use_history {
                 Some((id, hist)) => (lz::encode_dict_block(&filtered, &lz_max(), hist, id), true),
                 None if text_candidate && cm_possible => {
@@ -503,7 +536,18 @@ pub fn encode_with_history(
             // corpus held 2.758 at 104 s before this guard and 151 s with the
             // wider V5 model, for byte-identical output.
             let lz_is_hopeless = best.payload.len().saturating_mul(100) >= data.len() * 98;
-            if cm_payload.is_none() && cm_possible && !lz_is_decisive && !lz_is_hopeless {
+            // Where the PAQ lane is eligible it *replaces* the CM trial rather than
+            // following it. Running both and keeping the smaller is what the first
+            // version did, and it cost the sum of the two models per block: a 100 MB
+            // enwik8 archive took 141 s against 141 s of model time and came out at
+            // 0.71 MB/s, when the whole point was that this lane is also the faster one
+            // on a big text block. The `best.payload` comparison below still protects
+            // LZ wins, so nothing regresses where the model is the wrong choice.
+            let pq_eligible =
+                profile == Profile::Ultra && data.len() >= (8 << 20) && prose_like(data);
+            if cm_payload.is_none() && cm_possible && !lz_is_decisive && !lz_is_hopeless
+                && !pq_eligible
+            {
                 // Text blocks take the original engine's text path: model V4, adaptive counters,
                 // text-tuned rates, and a 2^26 counter table. The table raises
                 // enwik8 4.315 -> 4.469 and Silesia 4.193 -> 4.471; 2^27 adds only
@@ -518,13 +562,22 @@ pub fn encode_with_history(
                     cm::encode_wide_best(&filtered, &wide)
                 });
             }
+            // The crossover is measured per block on enwik8: 8 MiB 4.517 at 0.689 MB/s
+            // against the CM lane's 4.431 at 0.492, 16 MiB 4.577 against 4.487, 32 MiB
+            // 4.645 against 4.567 - the PAQ lane is denser *and* faster from 8 MiB up.
+            // Below that its 256 MiB of tables warm up too slowly to pay: a 4 MiB block
+            // came out 1.8 % denser and 1.7x slower.
+            if pq_eligible {
+                cm_payload = Some(pq::encode_block(&filtered, PQ_MEM_BITS));
+                pq_selected = true;
+            }
             if let Some(cm_try) = cm_payload {
                 if cm_try.len() < best.payload.len() {
                     best = Encoded {
-                        codec: CODEC_CM,
+                        codec: if pq_selected { CODEC_PQ } else { CODEC_CM },
                         filter,
                         payload: cm_try,
-                        reason: Reason::CmWon,
+                        reason: if pq_selected { Reason::PqWon } else { Reason::CmWon },
                         history: false,
                     };
                 }
@@ -536,6 +589,43 @@ pub fn encode_with_history(
             }
         }
     }
+}
+
+/// Whether a block is prose: mostly letters and spaces, almost no digits.
+///
+/// This is the gate the PAQ-class lane needs, and it is measured rather than guessed.
+/// Over the benchmark corpora, the fraction of bytes that are `[A-Za-z ]` and the
+/// fraction that are digits separate the one corpus where that lane wins from the ones
+/// where it loses:
+///
+/// | corpus | letters+space | digits | PAQ vs CM |
+/// |---|---:|---:|---:|
+/// | enwik8 | 85.0 % | 2.2 % | **+1.6 %** |
+/// | smallfiles | 77.9 % | 4.8 % | - |
+/// | tree | 71.0 % | 5.9 % | - |
+/// | logs | 62.0 % | 25.4 % | -5.1 % |
+/// | json | 54.4 % | 15.3 % | -5.5 % |
+/// | csv | 53.3 % | 30.7 % | +0.0 % |
+/// | silesia | 44.8 % | 10.1 % | -0.2 % |
+///
+/// At 80 % letters and 5 % digits only prose passes, which is exactly the measured win.
+/// The cheaper test the chooser already had (`cm_candidate`, 60 % printable) cannot tell
+/// prose from json or logs, and using it cost 5 % of ratio on both.
+fn prose_like(data: &[u8]) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    let mut letters = 0usize;
+    let mut digits = 0usize;
+    for &b in data {
+        if b.is_ascii_alphabetic() || b == b' ' {
+            letters += 1;
+        } else if b.is_ascii_digit() {
+            digits += 1;
+        }
+    }
+    let n = data.len();
+    letters * 100 >= n * 80 && digits * 100 <= n * 5
 }
 
 /// How much of a block looks like a copy of the previous one: per mille of the
@@ -676,6 +766,7 @@ pub fn decode_with_dict(
             None => lz::decode_block(payload, out, expected_len),
         },
         CODEC_CM => cm::decode_block(payload, out, expected_len, &cm::CmParams::wide()),
+        CODEC_PQ => pq::decode_block(payload, out, expected_len),
         other => Err(Error::Unsupported(match other {
             _ => "unknown block codec",
         })),
@@ -770,6 +861,39 @@ pub fn stored_digest(payload: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prose_gate_separates_text_from_records() {
+        let prose = b"the quick brown fox jumps over the lazy dog, and then some. ".repeat(2000);
+        assert!(prose_like(&prose));
+        // The same text with a third of it replaced by digits is not prose any more:
+        // this is what keeps logs, json and csv on the CM lane.
+        let mut numbers = prose.clone();
+        for i in (0..numbers.len()).step_by(3) {
+            numbers[i] = b'7';
+        }
+        assert!(!prose_like(&numbers));
+        assert!(!prose_like(b""));
+        assert!(!prose_like(&vec![0u8; 1 << 16]));
+    }
+
+    /// The PAQ lane's own round-trips live in `pq::tests`; what this covers is the
+    /// container's dispatch and the length check around it, which is the part the
+    /// archive reader depends on.
+    #[test]
+    fn pq_payload_dispatches() {
+        let data = b"the quick brown fox jumps over the lazy dog. ".repeat(400);
+        let enc = pq::encode_block(&data, 16);
+        assert_eq!(enc[0], 50, "payload must name its method");
+        let mut out = Vec::new();
+        decode(CODEC_PQ, FILTER_NONE, &enc, &mut out, data.len()).unwrap();
+        assert_eq!(out, data);
+
+        // A payload whose declared length disagrees must fail without leaving bytes.
+        let mut bad = Vec::new();
+        assert!(decode(CODEC_PQ, FILTER_NONE, &enc, &mut bad, data.len() + 1).is_err());
+        assert!(bad.is_empty());
+    }
 
     #[test]
     fn store_roundtrip() {

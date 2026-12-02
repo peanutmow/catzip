@@ -60,7 +60,7 @@ pub struct Summary {
     pub dedup_saved_bytes: u64,
     pub pack_seconds: f64,
     /// Blocks written per codec id (store, fast, lz, cm).
-    pub per_codec: [usize; 4],
+    pub per_codec: [usize; 5],
     /// Raw bytes per block in this archive, after any geometry choice.
     pub block_size: usize,
 }
@@ -359,7 +359,7 @@ fn encode_window(
     // that is the previous item, and for the first item it is the last block of
     // the previous window. Only the max lane is allowed to spend it.
     let history_for = |i: usize| -> Option<(u32, &[u8])> {
-        if !matches!(profile, Profile::Max | Profile::Mid) {
+        if !matches!(profile, Profile::Max | Profile::Mid | Profile::Ultra) {
             return None;
         }
         if i == 0 {
@@ -432,7 +432,7 @@ struct DataWriter<'a> {
     w: BufWriter<&'a mut File>,
     pos: u64,
     blocks: Vec<BlockDesc>,
-    per_codec: [usize; 4],
+    per_codec: [usize; 5],
     /// Raw bytes of the last block written, the history candidate for the first
     /// block of the next window.
     history_tail: Vec<u8>,
@@ -479,7 +479,7 @@ impl<'a> DataWriter<'a> {
         };
         let encoded = encode_window(&items, first_index, opts.profile, threads, tail);
         for ((raw_len, raw), enc) in items.into_iter().zip(encoded.into_iter()) {
-            self.history_tail = if matches!(opts.profile, Profile::Max | Profile::Mid) {
+            self.history_tail = if matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra) {
                 raw
             } else {
                 Vec::new()
@@ -567,7 +567,7 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     // small next to a max-profile pack.
     let want_probe = opts.block_size.is_none()
         && opts.level.is_none()
-        && matches!(opts.profile, Profile::Max | Profile::Mid);
+        && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra);
     let mut file_digests: Vec<u64> = vec![0u64; scanned.len()];
     let most_copied_pm = {
         let mut probe = DupProbe::new();
@@ -651,7 +651,7 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
         && scanned.len() <= 64
         && opts.block_size.is_none()
         && opts.level.is_none()
-        && matches!(opts.profile, Profile::Max | Profile::Mid);
+        && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra);
     let large_align = version_series && opts.block_size.is_none() && opts.level.is_none();
 
     for s in &scanned {
@@ -744,6 +744,13 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     let per_block: usize = match opts.profile {
         Profile::Fast => block_size * 4 + (1 << 20),
         Profile::Balanced => block_size * 36 + (1 << 20),
+        // `Max` may run the PAQ-class lane, which keeps 256 MiB of tables against the CM
+        // lane's 64, so the charge has to cover the denser candidate or the pool can
+        // oversubscribe memory. That lane only runs on blocks of 8 MiB or more
+        // (`codec::encode`), so a smaller geometry keeps the wider pool.
+        // `Ultra` runs the PAQ-class lane, which keeps 256 MiB of tables against the CM
+        // lane's 64, so the charge has to cover it or the pool oversubscribes memory.
+        Profile::Ultra => (264 << 20) + block_size * 2,
         Profile::Max | Profile::Mid => (136 << 20) + block_size * 2,
     };
     let by_memory = (opts.memory as usize / per_block.max(1)).max(1);
@@ -755,7 +762,7 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
         history_tail: Vec::new(),
         used_history: false,
         blocks: Vec::with_capacity(block_raw.len()),
-        per_codec: [0; 4],
+        per_codec: [0; 5],
     };
     let mut pending: Vec<(u32, Vec<u8>)> = Vec::with_capacity(window);
     let mut buf: Vec<u8> = Vec::with_capacity(block_size);

@@ -29,10 +29,11 @@ cat info backup.cat
 |---|---|
 | Container | 24-byte header, metadata before data, 32-byte block headers, footer index (72 bytes), the notes |
 | Integrity | XXH64 of every block's **stored** bytes, checked before decode; XXH64 per entry; CRC32C on every header/footer; XXH64 over metadata and index |
-| Codecs | 0 store, 1 fast token stream, 2 LZ77 + optimal parse + range coder, 3 context mixing (mid and max profiles) |
+| Codecs | 0 store, 1 fast token stream, 2 LZ77 + optimal parse + range coder, 3 context mixing (mid and max profiles), 4 PAQ-class model (`ultra` profile, prose blocks of 8 MiB or more) |
 | Filters | x86 BCJ (self-verified, sample-gated); CSV columnar transform implemented but not selected — it did not pay (see the report) |
 | Dedupe | whole-file, by size + XXH64 |
 | History | `max` lane: a block may decode against its predecessor as a dictionary (format 1.1, `HISTORY` feature); blocks that do not pay stay independent |
+| Profiles | `fast` (1 MiB blocks), `balanced` (4 MiB), `mid` (8 MiB), `max` (32 MiB), `ultra` (`max` plus the PAQ lane on prose) |
 | Threads | block pool for compression and decompression; archives byte-identical at any thread count |
 | Extraction disk | output only: no temp copy of the archive, no second copy of the output |
 | Random access | footer → index → entry's block run; `list` reads metadata only |

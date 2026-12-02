@@ -514,6 +514,24 @@ impl Coder for Dec<'_, '_> {
     }
 }
 
+/// Bytes of decoder memory a pq payload declares.
+///
+/// The reader bounds how many blocks it decodes at once by this figure, so a crafted
+/// archive cannot ask for the table size times the thread count. A payload that cannot
+/// be parsed reports the ceiling rather than zero, so a malformed prefix can only reduce
+/// concurrency. The model also keeps two match tables of `2^min(bits, 20)` u32 each.
+pub fn declared_memory(payload: &[u8]) -> u64 {
+    let mut hpos = 1usize;
+    let Ok(bits) = crate::varint::read_varint(payload, &mut hpos) else {
+        return u64::MAX;
+    };
+    if !(16..=30).contains(&bits) {
+        return u64::MAX;
+    }
+    let bits = bits as u32;
+    (1u64 << bits) + 2 * (1u64 << bits.min(20)) * 4
+}
+
 /// Encode `data` with the PAQ-class model at `mem_bits` of context memory.
 pub fn encode_block(data: &[u8], mem_bits: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / 3 + 64);
@@ -724,6 +742,69 @@ mod tests {
             let mut out = Vec::new();
             decode_block(&enc, &mut out, len).unwrap();
             assert_eq!(out, slice, "len {len}");
+        }
+    }
+
+    /// Mutations of a real payload must either fail cleanly or return exactly the
+    /// declared number of bytes: never panic, never leave a partial block behind, never
+    /// return the wrong length.
+    ///
+    /// A payload carries no checksum of its own - the archive's per-block digest is what
+    /// detects corruption, and it is verified before any byte is decoded - so a byte
+    /// flipped inside the arithmetic-coded stream legitimately decodes to different bytes
+    /// of the right length. What must hold here is the part the decoder owns: header
+    /// damage is rejected, and nothing is handed back on failure.
+    ///
+    /// The container's fuzz series cannot reach this decoder - the lane only runs on
+    /// blocks of 8 MiB or more - so the payload is mutated directly. Deterministic
+    /// xorshift, so a failure reproduces from the seed in the message.
+    #[test]
+    fn mutated_payloads_fail_cleanly() {
+        let text = b"the quick brown fox jumps over the lazy dog, and then some. ".repeat(120);
+        let enc = encode_block(&text, 16);
+        let mut x: u64 = 0x2020_1228_1a2b_3c4d;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for i in 0..600 {
+            let mut m = enc.clone();
+            match i % 3 {
+                0 => {
+                    // Single-byte flip anywhere, headers included.
+                    let at = (rnd() as usize) % m.len();
+                    m[at] ^= 1 << ((rnd() % 8) as u32);
+                }
+                1 => {
+                    // Random byte.
+                    let at = (rnd() as usize) % m.len();
+                    m[at] = rnd() as u8;
+                }
+                _ => {
+                    // Truncation.
+                    let keep = (rnd() as usize) % m.len();
+                    m.truncate(keep);
+                }
+            }
+            let mut out = Vec::new();
+            match decode_block(&m, &mut out, text.len()) {
+                Ok(()) => assert_eq!(out.len(), text.len(), "mutation {i} returned a wrong length"),
+                Err(_) => assert!(out.is_empty(), "mutation {i} left bytes behind on failure"),
+            }
+        }
+
+        // Header damage is the decoder's own job, and it is rejected.
+        for bits in [0u8, 15, 31, 99] {
+            let mut bad = enc.clone();
+            bad[1] = bits;
+            let mut out = Vec::new();
+            assert!(
+                decode_block(&bad, &mut out, text.len()).is_err(),
+                "mem_bits {bits} accepted"
+            );
+            assert!(out.is_empty());
         }
     }
 
