@@ -23,6 +23,38 @@ cat test backup.cat
 cat info backup.cat
 ```
 
+## CAT Studio — the desktop app
+
+CAT is not command-line only. `studio/` builds **CAT Studio**, a native window
+that drives the same library the CLI drives: compress a tree, browse an
+archive's members in a columned list, read one back, extract a selection or the
+whole thing, and test it two ways.
+
+![CAT Studio browsing an archive](the earlier notes)
+
+```sh
+cd studio
+cargo run --release            # opens the window
+cargo run --release -- backup.cat        # ...and an archive to browse
+cargo run --release -- ~/projects ~/docs # ...with sources for a new archive
+```
+
+| | |
+|---|---|
+| Compress | add files or folders, pick a destination, choose a profile (`fast` … `ultra`), threads, block size, memory budget, dedupe; progress and the resulting ratio land in the status bar |
+| Browse | footer index read once: name, size, type, per-entry digest, UTC mtime; filter, sort, folders expand as selectors |
+| Read | double-click a member to decode it into a preview pane (text, or a sanitised dump for binary), capped at 1 MiB |
+| Extract | the selection, or everything, to a folder of your choice; ticking a folder restores its subtree |
+| Test | full decode-and-verify, or storage-only hashing of the stored bytes, as `cat test` does |
+| Drag and drop | files or folders onto the window; one `.cat` file opens it instead |
+| No shell | the app never builds a command line, so a path or member name cannot become one |
+
+The app is its own package with its own lockfile and target directory
+(`studio/Cargo.toml` declares an empty `[workspace]`), because it is the only
+part of the repository with dependencies — `eframe`/`egui` for the window,
+`rfd` for the native file dialogs. The format crate at the root stays `std`
+only and `#![forbid(unsafe_code)]`; `cargo build` there still resolves nothing.
+
 ## What it is
 
 | | |
@@ -74,6 +106,7 @@ src/archive/     container: format, entry, index, writer, reader, pathsafe
 src/codec/       the per-block chooser and profile table
 src/lz, src/cm, src/fast, src/filters, src/rc, src/varint   the original engine's engines, adapted
 src/records.rs   CSV columnar transform (measured, not yet selected)
+studio/          CAT Studio, the desktop app (its own package and workspace)
 benchmarks           measurement harness and the raw results it produced
 tests           round-trip, determinism, corruption, random access, fuzzing
 the format specification          the normative format
