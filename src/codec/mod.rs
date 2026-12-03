@@ -495,7 +495,19 @@ pub fn encode_with_history(
             } else {
                 4 << 20
             };
-            let cm_possible = data.len() <= 64 << 20 && (cm_candidate(data) || data.len() <= cm_cap);
+            // An executable block carries the BCJ filter, and CM+BCJ beats the LZ
+            // path on every executable measured (bash.exe 2.642 -> 2.794,
+            // cargo.exe 3.361 -> 3.519, git.exe 2.171 -> 2.206, the three DLLs by
+            // 6-15 %), so the size cap - which exists to stop CM trials on media
+            // and archives, where CM loses - is the wrong gate for it. `mid` keeps
+            // the old cap: its promise is speed, and this changes a 32 MiB
+            // executable block from 8.8 s to 40 s. Measured on the binaries
+            // corpus: max 3.053 -> 3.407 (+11.6 %) for 4.5x the pack time, which
+            // is within 1.5 % of `ultra` at a quarter of its time.
+            let exe_like = filter == FILTER_BCJ
+                && matches!(profile, Profile::Max | Profile::Ultra);
+            let cm_possible =
+                data.len() <= 64 << 20 && (cm_candidate(data) || data.len() <= cm_cap || exe_like);
             // The greedy pre-pass only pays where CM can win by a wide margin, and
             // that is text: on mixed or binary blocks it would be one more pass over
             // 32 MiB for nothing (media and the executables measured slower).
