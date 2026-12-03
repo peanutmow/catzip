@@ -35,6 +35,11 @@ pub struct Options {
     pub dedupe: bool,
     /// `Some(0)` means store only; the CLI maps other levels to a profile.
     pub level: Option<u32>,
+    /// Blocks per recovery group. `Some(n)` writes one XOR parity record per n
+    /// blocks, so any single 16 KiB shard of that group can be rebuilt by
+    /// `Archive::repair`. The record is a skippable one, so an archive carrying
+    /// parity is still an ordinary v1.0 archive to every other reader.
+    pub recovery: Option<u32>,
 }
 
 impl Default for Options {
@@ -50,6 +55,7 @@ impl Default for Options {
             memory: 4 << 30,
             dedupe: true,
             level: None,
+            recovery: None,
         }
     }
 }
@@ -477,6 +483,15 @@ struct DataWriter<'a> {
     used_history: bool,
     /// A block went out as codec 4, so the header must name the `PQ` feature.
     used_pq: bool,
+    /// Recovery group size, if parity is being written.
+    rec_group: Option<u32>,
+    /// One parity shard: every 16 KiB shard of the group XORed together.
+    parity: Vec<u8>,
+    /// Payload bytes seen in the current group, for shard alignment.
+    group_bytes: u64,
+    group_first: u32,
+    group_count: u32,
+    group_index: u32,
 }
 
 impl<'a> DataWriter<'a> {
@@ -520,6 +535,70 @@ impl<'a> DataWriter<'a> {
         Ok(())
     }
 
+    /// XOR one block payload into this group's parity shard, and close the group
+    /// when it holds enough blocks.
+    ///
+    /// The group's payloads are treated as one stream chopped into [`REC_SHARD`]
+    /// byte shards, all XORed into a single 16 KiB line. That keeps the cost one
+    /// shard per group whatever the blocks weigh, instead of one whole block -
+    /// stored payloads vary a lot in size, and padding parity to the largest one
+    /// is what makes a whole-block scheme expensive on small archives.
+    fn parity_add(&mut self, payload: &[u8]) -> Result<()> {
+        let group = match self.rec_group {
+            Some(n) => n,
+            None => return Ok(()),
+        };
+        if self.group_count == 0 {
+            self.group_first = self.blocks.len() as u32;
+        }
+        for (i, b) in payload.iter().enumerate() {
+            let k = ((self.group_bytes + i as u64) % REC_SHARD as u64) as usize;
+            if k >= self.parity.len() {
+                self.parity.resize(k + 1, 0);
+            }
+            self.parity[k] ^= b;
+        }
+        self.group_bytes += payload.len() as u64;
+        self.group_count += 1;
+        if self.group_count >= group {
+            self.write_parity()?;
+        }
+        Ok(())
+    }
+
+    /// Emit the current group's parity as a record a reader can skip.
+    fn write_parity(&mut self) -> Result<()> {
+        // One shard cannot rebuild anything: a "group" of a single shard is just a
+        // second copy of it. Two or more is what makes the line redundant.
+        let shards = (self.group_bytes as usize).div_ceil(REC_SHARD);
+        if self.group_count == 0 || shards < 2 {
+            self.group_count = 0;
+            self.group_bytes = 0;
+            self.parity.clear();
+            return Ok(());
+        }
+        let mut body = Vec::with_capacity(24 + self.parity.len());
+        body.extend_from_slice(b"CRSH");
+        body.extend_from_slice(&self.group_index.to_le_bytes());
+        body.extend_from_slice(&self.group_first.to_le_bytes());
+        body.extend_from_slice(&self.group_count.to_le_bytes());
+        body.extend_from_slice(&(self.parity.len() as u32).to_le_bytes());
+        let crc = crate::crc32::crc32c(&body);
+        body.extend_from_slice(&crc.to_le_bytes());
+        body.extend_from_slice(&self.parity);
+        let mut rec = Vec::with_capacity(12 + body.len());
+        // A skippable record: an older reader knows its length and ignores it.
+        format::record_header(kinds::SKIP, body.len(), &mut rec);
+        rec.extend_from_slice(&body);
+        self.w.write_all(&rec).map_err(io)?;
+        self.pos += rec.len() as u64;
+        self.group_index += 1;
+        self.group_count = 0;
+        self.group_bytes = 0;
+        self.parity.clear();
+        Ok(())
+    }
+
     fn flush_window(&mut self, pending: &mut Vec<(u32, Vec<u8>)>, opts: &Options, threads: usize) -> Result<()> {
         if pending.is_empty() {
             return Ok(());
@@ -560,6 +639,7 @@ impl<'a> DataWriter<'a> {
             rec.extend_from_slice(&hb);
             rec.extend_from_slice(&enc.payload);
             self.w.write_all(&rec).map_err(io)?;
+            self.parity_add(&enc.payload)?;
             self.blocks.push(BlockDesc {
                 record_offset: header_off,
                 raw_len,
@@ -579,6 +659,13 @@ impl<'a> DataWriter<'a> {
         Ok(())
     }
 }
+
+/// Shard size of the recovery record: the unit a parity line can rebuild.
+///
+/// Small enough that a group's cost is a rounding error on a real archive (16 KiB
+/// per group), large enough that a repair is a handful of XORs rather than one per
+/// byte.
+pub const REC_SHARD: usize = 16 * 1024;
 
 /// Create `archive` from `inputs`. Returns what was written and how long it took.
 pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summary> {
@@ -940,6 +1027,12 @@ fn write_archive(
         history_tail: Vec::new(),
         used_history: false,
         used_pq: false,
+        rec_group: opts.recovery,
+        parity: Vec::new(),
+        group_bytes: 0,
+        group_first: 0,
+        group_count: 0,
+        group_index: 0,
         blocks: Vec::with_capacity(block_raw.len()),
         per_codec: [0; 5],
     };
@@ -1010,6 +1103,7 @@ fn write_archive(
     }
 
     // ---- index ------------------------------------------------------------
+    dw.write_parity()?;
     let per_codec = dw.per_codec;
     let blocks_written = dw.blocks;
     let mut w = dw.w;

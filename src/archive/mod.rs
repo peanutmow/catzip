@@ -15,7 +15,7 @@ pub mod writer;
 
 pub use entry::{Entry, EntryKind};
 pub use index::{BlockDesc, Index};
-pub use reader::{Archive, ExtractReport};
+pub use reader::{Archive, ExtractReport, RecoveryGroup, RepairReport};
 pub use writer::{create, create_stream, Options, Summary};
 
 /// Library-level convenience: compress `inputs` into `archive`.

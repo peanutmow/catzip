@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::xxh64::Xxh64;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// How many blocks a single history chain may span. A chain is always walked one
@@ -64,6 +64,33 @@ pub struct StoredReport {
     pub blocks: usize,
     /// Payload bytes hashed (the compressed side of the archive).
     pub payload_bytes: u64,
+    pub seconds: f64,
+}
+
+/// One XOR parity group, as the recovery record describes it.
+#[derive(Debug, Clone)]
+pub struct RecoveryGroup {
+    /// Index of the first block this group covers.
+    pub first_block: u32,
+    /// How many consecutive blocks it covers.
+    pub count: u32,
+    /// XOR of their stored payloads, zero-padded to the longest.
+    pub parity: Vec<u8>,
+}
+
+/// What [`Archive::repair`] found and did.
+#[derive(Debug, Default, Clone)]
+pub struct RepairReport {
+    /// Block indices whose stored payload failed its digest.
+    pub damaged: Vec<usize>,
+    /// Blocks rebuilt from parity.
+    pub fixed: Vec<usize>,
+    /// Blocks that no group can rebuild: no parity, or two bad blocks in one group.
+    pub unfixable: Vec<usize>,
+    /// Parity bytes carried by the archive.
+    pub parity_bytes: u64,
+    /// The repaired archive was reopened and every stored digest checked.
+    pub verified: bool,
     pub seconds: f64,
 }
 
@@ -598,6 +625,267 @@ impl Archive {
         Ok(report)
     }
 
+    /// Every block whose stored payload does not match its header digest.
+    ///
+    /// Unlike [`Archive::verify_stored`] this does not stop at the first fault: a
+    /// repair needs the whole list, because one XOR parity rebuilds one block and
+    /// the caller has to know when a group has two.
+    pub fn check_blocks(&self) -> Result<Vec<usize>> {
+        let mut bad = Vec::new();
+        let mut f = File::open(&self.path).map_err(|e| Error::Io(format!("open: {e}")))?;
+        let mut buf: Vec<u8> = Vec::new();
+        for (b, d) in self.index.blocks.iter().enumerate() {
+            let ok = (|| -> Result<bool> {
+                f.seek(SeekFrom::Start(d.record_offset))
+                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
+                f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
+                let h = format::BlockHeader::parse(&hb)?;
+                if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
+                    return Ok(false);
+                }
+                buf.clear();
+                buf.resize(h.stored_len as usize, 0);
+                f.read_exact(&mut buf).map_err(|_| Error::Truncated)?;
+                Ok(codec::stored_digest(&buf) == h.stored_digest)
+            })();
+            match ok {
+                Ok(true) => {}
+                Ok(false) => bad.push(b),
+                // A truncated or unparsable block is damaged too, not a hard error.
+                Err(_) => bad.push(b),
+            }
+        }
+        Ok(bad)
+    }
+
+    /// The parity groups the writer left behind, oldest first.
+    ///
+    /// Each group is one XOR record over a run of blocks, written as a skippable
+    /// record so a reader that does not know about recovery simply steps over it.
+    /// Reading is a forward walk of the record region between the metadata and the
+    /// index, so it costs one pass over a few bytes per block, not a pass over the
+    /// archive.
+    pub fn recovery_map(&self) -> Result<Vec<RecoveryGroup>> {
+        let start = self.footer.meta_off + self.footer.meta_len;
+        let end = self.footer.index_off;
+        if end <= start {
+            return Ok(Vec::new());
+        }
+        let mut f = File::open(&self.path).map_err(|e| Error::Io(format!("open: {e}")))?;
+        f.seek(SeekFrom::Start(start))
+            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+        let mut r = io::BufReader::with_capacity(1 << 16, f);
+        let mut groups = Vec::new();
+        let mut at = start;
+        while at + 2 <= end {
+            let kind = match read_u8(&mut r)? {
+                Some(k) => k,
+                None => break,
+            };
+            let len = match read_varint_stream(&mut r)? {
+                Some(v) => v as usize,
+                None => return Err(Error::Truncated),
+            };
+            at += 1 + varint_len(len as u64) + len as u64;
+            if at > end {
+                return Err(Error::Corrupt("record runs past the block region"));
+            }
+            if kind != kinds::SKIP {
+                io::copy(&mut (&mut r).take(len as u64), &mut io::sink())
+                    .map_err(|e| Error::Io(format!("skip: {e}")))?;
+                continue;
+            }
+            let mut body = vec![0u8; len];
+            r.read_exact(&mut body).map_err(|_| Error::Truncated)?;
+            if let Some(group) = parse_recovery(&body)? {
+                groups.push(group);
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Rebuild blocks whose stored payload fails its digest, from the parity group
+    /// that covers them, and write the repaired archive to `out`.
+    ///
+    /// Only one damaged block per group can be rebuilt - a single XOR parity has
+    /// that one degree of freedom - so a group with two bad blocks is reported and
+    /// left alone rather than written out wrong. Nothing is written when the
+    /// archive is already sound; the caller gets an empty report instead.
+    pub fn repair(&self, out: &Path) -> Result<RepairReport> {
+        let t0 = Instant::now();
+        let n = self.index.blocks.len();
+        let mut report = RepairReport::default();
+        let mut f = File::open(&self.path).map_err(|e| Error::Io(format!("open: {e}")))?;
+        let mut hdr: Vec<Option<format::BlockHeader>> = Vec::with_capacity(n);
+        let mut payloads: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
+        // Readable is not the same as sound: a damaged block still has bytes to
+        // splice a rebuilt shard into, but its group cannot be trusted.
+        let mut intact: Vec<bool> = Vec::with_capacity(n);
+        for b in 0..n {
+            let d = &self.index.blocks[b];
+            let read = (|| -> Result<(format::BlockHeader, Vec<u8>)> {
+                f.seek(SeekFrom::Start(d.record_offset))
+                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
+                f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
+                let h = format::BlockHeader::parse(&hb)?;
+                if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
+                    return Err(Error::Corrupt("block header disagrees with the index"));
+                }
+                let mut buf = vec![0u8; h.stored_len as usize];
+                f.read_exact(&mut buf).map_err(|_| Error::Truncated)?;
+                Ok((h, buf))
+            })();
+            match read {
+                Ok((h, buf)) if codec::stored_digest(&buf) == h.stored_digest => {
+                    hdr.push(Some(h));
+                    payloads.push(Some(buf));
+                    intact.push(true);
+                }
+                Ok((h, buf)) => {
+                    // Keep the bytes: a repair splices the rebuilt shard into them,
+                    // and every shard it does not touch is assumed to be intact.
+                    report.damaged.push(b);
+                    hdr.push(Some(h));
+                    payloads.push(Some(buf));
+                    intact.push(false);
+                }
+                Err(_) => {
+                    report.damaged.push(b);
+                    hdr.push(None);
+                    payloads.push(None);
+                    intact.push(false);
+                }
+            }
+        }
+        if report.damaged.is_empty() {
+            report.seconds = t0.elapsed().as_secs_f64();
+            return Ok(report);
+        }
+        let groups = self.recovery_map()?;
+        report.parity_bytes = groups.iter().map(|g| g.parity.len() as u64).sum();
+        // Rebuild each damaged block from its group: the parity line rebuilds one
+        // shard, so each shard the block touches is a candidate, and the one that
+        // makes the block's digest match is the damaged one.
+        let shard = crate::archive::writer::REC_SHARD;
+        let mut rebuilt: Vec<(usize, Vec<u8>)> = Vec::new();
+        for &b in &report.damaged {
+            let group = groups
+                .iter()
+                .find(|g| b >= g.first_block as usize && b < (g.first_block + g.count) as usize);
+            let group = match group {
+                Some(g) => g,
+                None => {
+                    report.unfixable.push(b);
+                    continue;
+                }
+            };
+            let lo = group.first_block as usize;
+            let hi = lo + group.count as usize;
+            // Any other damaged block in this group takes the parity with it: one
+            // line has one degree of freedom.
+            if (lo..hi).any(|i| i != b && !intact[i]) {
+                report.unfixable.push(b);
+                continue;
+            }
+            // Where every block sits in the group's concatenated payload stream.
+            let mut starts: Vec<u64> = Vec::with_capacity(hi - lo);
+            let mut at = 0u64;
+            for i in lo..hi {
+                starts.push(at);
+                at += self.index.blocks[i].stored_len as u64;
+            }
+            let total = at;
+            let sb = starts[b - lo];
+            let blen = self.index.blocks[b].stored_len as usize;
+            if blen == 0 {
+                report.unfixable.push(b);
+                continue;
+            }
+            let first_shard = (sb / shard as u64) as usize;
+            let last_shard = ((sb + blen as u64 - 1) / shard as u64) as usize;
+            let mut acc: Vec<u8> = Vec::new();
+            let mut fixed_bytes: Option<Vec<u8>> = None;
+            for j in first_shard..=last_shard {
+                let w0 = j as u64 * shard as u64;
+                let w1 = ((j as u64 + 1) * shard as u64).min(total);
+                let wlen = (w1 - w0) as usize;
+                if wlen == 0 || wlen > group.parity.len() {
+                    continue;
+                }
+                acc.clear();
+                acc.extend_from_slice(&group.parity[..wlen]);
+                // The parity line is one XOR of every byte of the group at its
+                // position inside a shard, so rebuilding shard `j` means XORing
+                // back everything that is *not* in it - other blocks, and the
+                // damaged block's own bytes in its other shards, which are sound.
+                for i in lo..hi {
+                    let p = payloads[i].as_ref().unwrap();
+                    let bs = starts[i - lo];
+                    for (k, byte) in p.iter().enumerate() {
+                        let t = bs + k as u64;
+                        if t >= w0 && t < w1 {
+                            continue;
+                        }
+                        let q = (t % shard as u64) as usize;
+                        if q < acc.len() {
+                            acc[q] ^= byte;
+                        }
+                    }
+                }
+                // Splice the rebuilt shard into a copy of the damaged payload and
+                // let the block's own digest say whether this was the bad shard.
+                let mut cand = payloads[b].as_ref().unwrap().clone();
+                let o0 = sb.max(w0);
+                let o1 = (sb + blen as u64).min(w1);
+                for t in o0..o1 {
+                    cand[(t as usize) - sb as usize] = acc[(t - w0) as usize];
+                }
+                let ok = match &hdr[b] {
+                    Some(h) => codec::stored_digest(&cand) == h.stored_digest,
+                    None => true,
+                };
+                if ok {
+                    fixed_bytes = Some(cand);
+                    break;
+                }
+            }
+            match fixed_bytes {
+                Some(bytes) => rebuilt.push((b, bytes)),
+                None => report.unfixable.push(b),
+            }
+        }
+        if rebuilt.is_empty() {
+            report.seconds = t0.elapsed().as_secs_f64();
+            return Ok(report);
+        }
+        // Copy, then patch only the damaged payloads. Every other byte of the
+        // archive - including its index and footer - is carried over untouched,
+        // because a repair cannot change a length.
+        fs::copy(&self.path, out).map_err(|e| Error::Io(format!("copy: {e}")))?;
+        {
+            let mut w = File::options()
+                .write(true)
+                .open(out)
+                .map_err(|e| Error::Io(format!("open {out:?}: {e}")))?;
+            for (b, bytes) in &rebuilt {
+                let at = self.index.blocks[*b].record_offset + format::BLOCK_HEADER_BYTES as u64;
+                w.seek(SeekFrom::Start(at))
+                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                w.write_all(bytes).map_err(|e| Error::Io(format!("write: {e}")))?;
+                report.fixed.push(*b);
+            }
+        }
+        // Prove the result: reopening re-reads the footer, and the stored digests
+        // say whether every payload - repaired or not - is now what it claims.
+        let check = Archive::open(out)?;
+        check.verify_stored(1)?;
+        report.verified = true;
+        report.seconds = t0.elapsed().as_secs_f64();
+        Ok(report)
+    }
+
     /// Extract (or, with `verify_only`, only verify) the selected entries.
     pub fn extract(
         &self,
@@ -939,4 +1227,67 @@ fn make_symlink(target: &str, dest: &Path) -> Result<()> {
     // writing a regular file with the link text.
     std::os::windows::fs::symlink_file(target, dest)
         .map_err(|e| Error::Io(format!("symlink {}: {e} (needs Developer Mode)", dest.display())))
+}
+
+/// Read one byte, or `None` at a clean end of file.
+fn read_u8<R: io::Read>(r: &mut R) -> Result<Option<u8>> {
+    let mut b = [0u8; 1];
+    match r.read(&mut b) {
+        Ok(0) => Ok(None),
+        Ok(_) => Ok(Some(b[0])),
+        Err(e) => Err(Error::Io(format!("read: {e}"))),
+    }
+}
+
+/// Read a varint from a stream, or `None` when the stream ends before it starts.
+fn read_varint_stream<R: io::Read>(r: &mut R) -> Result<Option<u64>> {
+    let mut shift = 0u32;
+    let mut out = 0u64;
+    loop {
+        let b = match read_u8(r)? {
+            Some(b) => b,
+            None if shift == 0 => return Ok(None),
+            None => return Err(Error::Truncated),
+        };
+        out |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Ok(Some(out));
+        }
+        shift += 7;
+        if shift > 63 {
+            return Err(Error::Corrupt("varint is too long"));
+        }
+    }
+}
+
+fn varint_len(mut v: u64) -> u64 {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// Parse a skippable record body as a recovery record, or `None` if it is some
+/// other skippable record that this version does not know about.
+fn parse_recovery(body: &[u8]) -> Result<Option<RecoveryGroup>> {
+    if body.len() < 24 || &body[0..4] != b"CRSH" {
+        return Ok(None);
+    }
+    let crc = u32::from_le_bytes([body[20], body[21], body[22], body[23]]);
+    if crate::crc32::crc32c(&body[0..20]) != crc {
+        return Err(Error::Corrupt("recovery record checksum mismatch"));
+    }
+    let first_block = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
+    let count = u32::from_le_bytes([body[12], body[13], body[14], body[15]]);
+    let parity_len = u32::from_le_bytes([body[16], body[17], body[18], body[19]]) as usize;
+    if body.len() < 24 + parity_len {
+        return Err(Error::Corrupt("recovery record is shorter than its parity"));
+    }
+    Ok(Some(RecoveryGroup {
+        first_block,
+        count,
+        parity: body[24..24 + parity_len].to_vec(),
+    }))
 }
