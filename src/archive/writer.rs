@@ -504,7 +504,8 @@ impl<'a> DataWriter<'a> {
             return Ok(());
         }
         let mut required = features::NONE;
-        let mut minor = format::VERSION_MINOR;
+        // Never drop the metadata version while adding a feature bit.
+        let mut minor = format::VERSION_MINOR_COMPACT;
         if self.used_history {
             required |= features::HISTORY;
             minor = minor.max(format::VERSION_MINOR_HISTORY);
@@ -955,7 +956,9 @@ fn write_archive(
     // A stream declares now what a file can patch later (see `create_stream`).
     let (head_minor, head_features) = if streaming {
         let mut feats = features::NONE;
-        let mut minor = format::VERSION_MINOR;
+        // 1.3: the metadata uses the front-coded entry record below, so the minor
+        // version has to say so even for a stream that cannot be patched later.
+        let mut minor = format::VERSION_MINOR_COMPACT;
         if matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra) {
             feats |= features::HISTORY;
             minor = minor.max(format::VERSION_MINOR_HISTORY);
@@ -966,7 +969,7 @@ fn write_archive(
         }
         (minor, feats)
     } else {
-        (format::VERSION_MINOR, features::NONE)
+        (format::VERSION_MINOR_COMPACT, features::NONE)
     };
     let header = format::Header {
         major: format::VERSION_MAJOR,
@@ -977,11 +980,19 @@ fn write_archive(
     w.write_all(&header.encode()).map_err(io)?;
     let meta_off = format::HEADER_BYTES as u64;
     let mut meta = Vec::new();
+    // Front-coded against the predecessor: adjacent entries share a directory and
+    // usually a timestamp. On a 1723-file corpus the old fixed-width mtime and mode
+    // alone were 22 KB of a 2.77 MB archive.
+    let mut prev_path = String::new();
+    let mut prev_mtime = 0i64;
     for e in &entries {
         let mut body = Vec::new();
-        e.encode(&mut body);
-        format::record_header(kinds::ENTRY, body.len(), &mut meta);
+        e.encode_compact(&mut body, &prev_path, prev_mtime);
+        format::record_header(kinds::ENTRY_COMPACT, body.len(), &mut meta);
         meta.extend_from_slice(&body);
+        prev_path.clear();
+        prev_path.push_str(&e.path);
+        prev_mtime = e.mtime;
     }
     let mut end = Vec::new();
     write_varint(&mut end, entries.len() as u64);

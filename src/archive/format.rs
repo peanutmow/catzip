@@ -20,6 +20,10 @@ pub const VERSION_MINOR_HISTORY: u16 = 1;
 /// Minor version written when a block uses the PAQ-class codec. Same contract as
 /// `HISTORY`: the feature bit is what matters, and a reader without it refuses.
 pub const VERSION_MINOR_PQ: u16 = 2;
+/// 1.3: metadata entries are front-coded against the previous entry (record kind
+/// 5). Additive - a 1.3 reader accepts the 1.0-1.2 record too, and the older
+/// records are still written by nothing, so the version is the only signal.
+pub const VERSION_MINOR_COMPACT: u16 = 3;
 pub const HEADER_BYTES: usize = 24;
 pub const FOOTER_BYTES: usize = 72;
 pub const BLOCK_HEADER_BYTES: usize = 32;
@@ -49,6 +53,9 @@ pub mod kinds {
     pub const INDEX: u8 = 4;
     /// A skippable record: length is known, contents are ignored.
     pub const SKIP: u8 = 0x80;
+    /// A metadata entry, front-coded against its predecessor (1.3). Replaces
+    /// [`ENTRY`] in new archives; both are accepted on read.
+    pub const ENTRY_COMPACT: u8 = 5;
 }
 
 pub const ENTRY_FILE: u8 = 0;

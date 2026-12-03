@@ -164,7 +164,7 @@ impl Archive {
         if end_meta > len || end_index > len || footer.meta_off < format::HEADER_BYTES as u64 {
             return Err(Error::Corrupt("metadata or index outside the file"));
         }
-        if header.minor > format::VERSION_MINOR {
+        if header.minor > format::VERSION_MINOR_COMPACT {
             // A newer minor version may add skippable records; only an unknown
             // required feature (checked in Header::parse) is fatal.
         }
@@ -193,6 +193,9 @@ impl Archive {
         let mut mb = vec![0u8; footer.meta_len as usize];
         f.read_exact(&mut mb).map_err(|_| Error::Truncated)?;
         let mut entries: Vec<Entry> = Vec::new();
+        // 1.3 entries are coded against their predecessor, so the walk carries it.
+        let mut prev_path = String::new();
+        let mut prev_mtime = 0i64;
         let mut pos = 0usize;
         let mut saw_end = false;
         while pos < mb.len() {
@@ -200,7 +203,18 @@ impl Archive {
             let (kind, len, start) = format::record_at(&mb, &mut pos)?;
             match kind {
                 kinds::ENTRY => {
-                    entries.push(Entry::decode(&mb[start..start + len])?);
+                    let e = Entry::decode(&mb[start..start + len])?;
+                    prev_path.clear();
+                    prev_path.push_str(&e.path);
+                    prev_mtime = e.mtime;
+                    entries.push(e);
+                }
+                kinds::ENTRY_COMPACT => {
+                    let e = Entry::decode_compact(&mb[start..start + len], &prev_path, prev_mtime)?;
+                    prev_path.clear();
+                    prev_path.push_str(&e.path);
+                    prev_mtime = e.mtime;
+                    entries.push(e);
                 }
                 kinds::META_END => {
                     let mut q = start;
