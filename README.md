@@ -65,7 +65,7 @@ only and `#![forbid(unsafe_code)]`; `cargo build` there still resolves nothing.
 | Filters | x86 BCJ (self-verified, sample-gated); CSV columnar transform implemented but not selected — it did not pay (see the report) |
 | Dedupe | whole-file, by size + XXH64 |
 | History | `max` lane: a block may decode against its predecessor as a dictionary (format 1.1, `HISTORY` feature); blocks that do not pay stay independent |
-| Profiles | `fast` (1 MiB blocks), `balanced` (4 MiB), `mid` (8 MiB), `max` (32 MiB), `ultra` (`max` plus the PAQ lane on prose) |
+| Profiles | `fast` (1 MiB blocks), `balanced` (4 MiB), `mid` (8 MiB, speed-first), `max` (32 MiB, ratio-first: the CM lane also takes executable blocks, which is worth +11.6 % on a binaries corpus), `ultra` (`max` with 32 MiB blocks pinned and the PAQ lane on prose) |
 | Threads | block pool for compression and decompression; archives byte-identical at any thread count |
 | Extraction disk | output only: no temp copy of the archive, no second copy of the output |
 | Random access | footer → index → entry's block run; `list` reads metadata only |
