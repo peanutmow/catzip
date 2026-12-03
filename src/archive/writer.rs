@@ -434,8 +434,38 @@ fn allocate(
     }
 }
 
+/// Where the archive bytes go: a file we may seek back over, or a pipe.
+///
+/// A pipe cannot be patched, so the streaming path declares the features its
+/// profile may use before the first byte instead of setting them afterwards.
+enum Sink<'a> {
+    File(&'a mut File),
+    Stream(Box<dyn Write + 'a>),
+}
+
+impl Write for Sink<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Sink::File(f) => f.write(buf),
+            Sink::Stream(w) => w.write(buf),
+        }
+    }
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Sink::File(f) => f.write_all(buf),
+            Sink::Stream(w) => w.write_all(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Sink::File(f) => f.flush(),
+            Sink::Stream(w) => w.flush(),
+        }
+    }
+}
+
 struct DataWriter<'a> {
-    w: BufWriter<&'a mut File>,
+    w: BufWriter<Sink<'a>>,
     pos: u64,
     blocks: Vec<BlockDesc>,
     per_codec: [usize; 5],
@@ -469,18 +499,24 @@ impl<'a> DataWriter<'a> {
             minor = minor.max(format::VERSION_MINOR_PQ);
         }
         self.w.flush().map_err(io)?;
-        let f = self.w.get_mut();
-        f.seek(SeekFrom::Start(0))
-            .map_err(|e| Error::Io(format!("seek: {e}")))?;
         let header = format::Header {
             major: format::VERSION_MAJOR,
             minor,
             required_features: required,
             header_bytes: format::HEADER_BYTES as u32,
         };
-        f.write_all(&header.encode()).map_err(io)?;
-        f.seek(SeekFrom::Start(self.pos))
-            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+        let end = self.pos;
+        match self.w.get_mut() {
+            Sink::File(f) => {
+                f.seek(SeekFrom::Start(0))
+                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                f.write_all(&header.encode()).map_err(io)?;
+                f.seek(SeekFrom::Start(end))
+                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+            }
+            // A stream declared them already, because it had to.
+            Sink::Stream(_) => {}
+        }
         Ok(())
     }
 
@@ -546,14 +582,40 @@ impl<'a> DataWriter<'a> {
 
 /// Create `archive` from `inputs`. Returns what was written and how long it took.
 pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summary> {
+    let mut f = File::create(archive)
+        .map_err(|e| Error::Io(format!("create {}: {e}", archive.display())))?;
+    write_archive(Sink::File(&mut f), Some(archive), inputs, opts)
+}
+
+/// Pack to anything that can be written forward-only, such as a pipe or a socket.
+///
+/// The layout is unchanged - header, metadata, blocks, index, footer - because it
+/// was already written front to back; only the header needs care. It is written
+/// before the blocks, so a file has its `HISTORY`/`PQ` feature bits patched in
+/// afterwards, while a stream declares up front whatever its profile may use. A
+/// streamed `max` archive therefore asks the reader for `HISTORY` even when no
+/// block took one: free on a current reader, and the price of not being able to
+/// seek back.
+pub fn create_stream<W: Write>(out: W, inputs: &[PathBuf], opts: &Options) -> Result<Summary> {
+    write_archive(Sink::Stream(Box::new(out)), None, inputs, opts)
+}
+
+fn write_archive(
+    sink: Sink<'_>,
+    archive: Option<&Path>,
+    inputs: &[PathBuf],
+    opts: &Options,
+) -> Result<Summary> {
     let t0 = Instant::now();
     if inputs.is_empty() {
         return Err(Error::InvalidInput("no input paths"));
     }
-    let archive_abs = if archive.exists() {
-        fs::canonicalize(archive).unwrap_or_else(|_| archive.to_path_buf())
-    } else {
-        archive.to_path_buf()
+    let streaming = archive.is_none();
+    let archive_abs = match archive {
+        Some(p) if p.exists() => fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+        Some(p) => p.to_path_buf(),
+        // Nothing was created, so nothing in the input tree can be the output.
+        None => PathBuf::new(),
     };
 
     let mut scanned: Vec<Scanned> = Vec::new();
@@ -802,13 +864,27 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     }
 
     // ---- metadata ---------------------------------------------------------
-    let mut f = File::create(archive)
-        .map_err(|e| Error::Io(format!("create {}: {e}", archive.display())))?;
-    let mut w = BufWriter::with_capacity(1 << 20, &mut f);
+    let mut w = BufWriter::with_capacity(1 << 20, sink);
+    // A stream declares now what a file can patch later (see `create_stream`).
+    let (head_minor, head_features) = if streaming {
+        let mut feats = features::NONE;
+        let mut minor = format::VERSION_MINOR;
+        if matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra) {
+            feats |= features::HISTORY;
+            minor = minor.max(format::VERSION_MINOR_HISTORY);
+        }
+        if matches!(opts.profile, Profile::Ultra) {
+            feats |= features::PQ;
+            minor = minor.max(format::VERSION_MINOR_PQ);
+        }
+        (minor, feats)
+    } else {
+        (format::VERSION_MINOR, features::NONE)
+    };
     let header = format::Header {
         major: format::VERSION_MAJOR,
-        minor: format::VERSION_MINOR,
-        required_features: features::NONE,
+        minor: head_minor,
+        required_features: head_features,
         header_bytes: format::HEADER_BYTES as u32,
     };
     w.write_all(&header.encode()).map_err(io)?;
@@ -964,9 +1040,12 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     w.write_all(&footer.encode()).map_err(io)?;
     w.flush().map_err(io)?;
     drop(w);
-    let archive_bytes = fs::metadata(archive)
-        .map_err(|e| Error::Io(format!("stat archive: {e}")))?
-        .len();
+    let archive_bytes = match archive {
+        Some(p) => fs::metadata(p)
+            .map_err(|e| Error::Io(format!("stat archive: {e}")))?
+            .len(),
+        None => pos + format::FOOTER_BYTES as u64,
+    };
 
     Ok(Summary {
         entries: entries.len(),

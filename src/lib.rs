@@ -29,6 +29,6 @@ pub mod stats;
 pub mod crc32;
 pub mod xxh64;
 
-pub use archive::{create, Archive, Entry, EntryKind, Options, Summary};
+pub use archive::{create, create_stream, Archive, Entry, EntryKind, Options, Summary};
 pub use codec::Profile;
 pub use error::{Error, Result};
