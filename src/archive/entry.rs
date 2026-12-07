@@ -136,12 +136,17 @@ impl Entry {
             return Err(Error::Corrupt("entry path prefix out of range"));
         }
         let suffix_len = read_varint(buf, &mut p)? as usize;
-        if shared + suffix_len > format::MAX_PATH_BYTES {
+        // Checked: two declared lengths multiplied by a hostile record must not wrap
+        // (release) or panic (debug) before the bound is applied.
+        let path_len = shared
+            .checked_add(suffix_len)
+            .ok_or(Error::Corrupt("entry path length overflow"))?;
+        if path_len > format::MAX_PATH_BYTES {
             return Err(Error::Corrupt("entry path length out of range"));
         }
         let suffix = buf.get(p..p + suffix_len).ok_or(Error::Truncated)?;
         p += suffix_len;
-        let mut path = String::with_capacity(shared + suffix_len);
+        let mut path = String::with_capacity(path_len);
         path.push_str(&prev_path[..shared]);
         path.push_str(
             std::str::from_utf8(suffix).map_err(|_| Error::Corrupt("entry path is not UTF-8"))?,

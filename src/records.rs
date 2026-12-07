@@ -198,7 +198,10 @@ pub fn decode(buf: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     let total = fields
         .checked_mul(records)
         .ok_or(Error::Corrupt("record filter shape"))?;
-    if total > 1 << 26 {
+    // 1 << 26 cells is 512 MiB of `usize` at once, from a payload that may be a few
+    // dozen bytes. A record row is at least one byte of output, so a cell count far
+    // above the declared output length is a crafted shape, not a dense table.
+    if total > 1 << 26 || total > expected_len.saturating_mul(4).max(4096) {
         return Err(Error::Corrupt("record filter cell count"));
     }
     let mut lens = vec![0usize; total];

@@ -40,6 +40,64 @@ pub struct Options {
     /// `Archive::repair`. The record is a skippable one, so an archive carrying
     /// parity is still an ordinary v1.0 archive to every other reader.
     pub recovery: Option<u32>,
+    /// Deduplicate at content-defined chunk granularity (`--dedupe-chunks`).
+    ///
+    /// Whole-file dedupe only collapses files that are byte-identical. A version
+    /// series, a rotated log directory or a source tree with vendored copies shares
+    /// most of its *chunks* while differing in a few hundred bytes, and a chunk map
+    /// recovers that: measured on this project's corpora it is worth 40-49 % of the
+    /// archive at `balanced` and at `ultra` on anything larger than one block. Off by
+    /// default because it changes the archive layout (a reader must rebuild the
+    /// logical stream), and because the map costs bytes when there is nothing to
+    /// dedupe - the writer declines those archives by itself.
+    pub dedupe_chunks: bool,
+    /// Turn the balanced-profile default off (`--no-dedupe-chunks`). The default is on
+    /// because that is the profile people pack backups with and the stage costs nothing
+    /// measurable there; `fast` keeps it off because the extra read doubles the pack, and
+    /// `mid`/`max`/`ultra` keep it off because their coders already reach the duplication
+    /// better (see `DEDUPE_PROFILE_NOTE`).
+    pub no_dedupe_chunks: bool,
+    /// Write a second, unpacked copy of the directory (`--meta-copy`).
+    ///
+    /// The primary region is front-coded, so one damaged byte loses every entry after
+    /// it. The copy costs the region once more (about 8 bytes per file before
+    /// packing) and lets [`Archive::open`] recover the listing. Off by default: it
+    /// makes an archive larger, and the default is never to trade size for anything
+    /// the caller did not ask for.
+    pub meta_copy: bool,
+    /// Lay the payload out grouped by member type (`--group-by-type`): every `.rs`
+    /// together, every `.png` together, and so on, instead of in path order.
+    ///
+    /// Measured, and therefore off by default. The gains shrank as the LZ parse was
+    /// re-tuned (the measurement log §2.47 re-measured all of this): at `balanced` it is -1.0 %
+    /// on Canterbury, -0.3 % on the 1,554-file corpus, +0.4 % on the 494-file source
+    /// tree and -0.05 % on a 32 MB binaries corpus; at `mid` it is +0.0 to +0.2 %
+    /// everywhere; at `max` it is +2.2 % on binaries, +0.1 % on Canterbury and -0.3 % on
+    /// the source tree. At `ultra` it has measured as bad as +5.2 % (the previous-block
+    /// filter wanted those two files adjacent). Nothing here can tell which it is
+    /// without coding the payload twice, so the caller decides.
+    pub group_by_type: bool,
+    /// Try the word transform in front of the `fast` and `balanced` lanes
+    /// (`--words`).
+    ///
+    /// Replacing each repeated word with a short code before the token/LZ lanes
+    /// measured -3.6 % on enwik8, -3.5 % on the source tree, -4.6 % on the many-file
+    /// corpus, -7.6 % on json, -10.8 % on csv and -12.0 % on logs at `fast`, and -1.5 to
+    /// -13.5 % at `balanced`, end to end on whole corpora (the measurement log section 2.54).
+    /// The two token alphabets are tried and the shorter stream coded, so it cannot lose
+    /// ratio. It costs a second pass over a block whose transform shrinks - +86 to +114 %
+    /// pack at `fast` on the text corpora, +107 to +154 % at `balanced` - and nothing
+    /// measurable when it does not, because the one-byte stream is counted first and a
+    /// transform that grows is rejected before either lane runs a second time.
+    ///
+    /// An earlier sweep turned it on *automatically* on those two profiles for the blocks it
+    /// actually wins, which is decided by how far the transform collapses the block: json
+    /// keeps 59.1 % of the bytes and goes -8.28 % at `balanced` / -7.59 % at `fast`, csv
+    /// 57.7 % and -8.44 %, while prose sits at 87-88 % and is left alone. This field
+    /// forces it on every block; [`Options::no_words`] turns the automatic candidate off.
+    pub words: bool,
+    /// Turn the *automatic* word candidate off (`--no-words`). `words` still forces it.
+    pub no_words: bool,
 }
 
 impl Default for Options {
@@ -56,6 +114,12 @@ impl Default for Options {
             dedupe: true,
             level: None,
             recovery: None,
+            meta_copy: false,
+            dedupe_chunks: false,
+            no_dedupe_chunks: false,
+            group_by_type: false,
+            words: false,
+            no_words: false,
         }
     }
 }
@@ -77,6 +141,7 @@ pub struct Summary {
     pub block_size: usize,
 }
 
+#[derive(Clone)]
 struct Scanned {
     disk: PathBuf,
     stored: String,
@@ -85,6 +150,46 @@ struct Scanned {
     mode: u32,
     mtime: i64,
     link: String,
+}
+
+/// Order the members so that alike content lands in the same block.
+///
+/// A block is the unit the coders see: its dictionary, its history chain and, on the
+/// ratio profiles, its context model. The walk hands members over in path order, which
+/// is the right order for the metadata (front-coding codes a path against its
+/// predecessor) and the wrong order for the payload - a source tree interleaves `.rs`
+/// with `.png`, `.woff` and `.json` inside every block, so the model spends its context
+/// on bytes that have nothing to do with each other.
+///
+/// Sorting by extension groups the payload by content class, which is what other
+/// archivers do with their solid blocks (7-Zip sorts by extension for solid archives;
+/// `tar | xz` users do it by hand). It is free: no extra IO, no extra CPU worth
+/// measuring, and the archive is a permutation of the same members. The cost is the
+/// metadata, which can no longer code a path against its directory neighbour - on the
+/// 494-file tree that is 0.3 KB against 88 KB of payload saved.
+///
+/// Measured on the 494-file mixed tree: `balanced` 1,280,582 -> 1,192,043 B (-6.91 %).
+/// Homogeneous corpora are a no-op by construction (one extension sorts by path, which
+/// is the order the walk already produced), so single-file and single-type inputs are
+/// byte-identical.
+fn order_members(scanned: &mut [Scanned]) {
+    if scanned.len() < 2 {
+        return;
+    }
+    // `sort_by_cached_key` computes the key once per member instead of once per
+    // comparison, and the path breaks ties so the order is a function of the input.
+    scanned.sort_by_cached_key(|s| {
+        let ext = Path::new(&s.stored)
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let rank = match s.kind {
+            EntryKind::Dir => 0u8,
+            EntryKind::Symlink => 1,
+            EntryKind::File => 2,
+        };
+        (rank, ext, s.stored.clone())
+    });
 }
 
 fn mtime_of(md: &fs::Metadata) -> i64 {
@@ -106,39 +211,42 @@ fn mode_of(_md: &fs::Metadata) -> u32 {
     0
 }
 
-fn walk(root: &Path, stored: String, out: &mut Vec<Scanned>, skip: &Path) -> Result<()> {
+/// One member's metadata plus, for a directory, its children in name order.
+/// `stored` is filled in by `emit` once the parent's path is known, because the
+/// enumeration below runs out of DFS order.
+struct WalkNode {
+    member: Scanned,
+    children: Vec<(String, PathBuf)>,
+}
+
+/// Stat one path and, for a directory, list its children. No recursion: the
+/// caller drives the levels so it can spread them over the pool.
+fn walk_one(root: &Path, keep_dir_children: &Path) -> Result<WalkNode> {
     let md = fs::symlink_metadata(root)
         .map_err(|e| Error::Io(format!("stat {}: {e}", root.display())))?;
     let ft = md.file_type();
+    let mut member = Scanned {
+        disk: root.to_path_buf(),
+        stored: String::new(),
+        kind: EntryKind::File,
+        size: 0,
+        mode: mode_of(&md),
+        mtime: mtime_of(&md),
+        link: String::new(),
+    };
+    let mut children: Vec<(String, PathBuf)> = Vec::new();
     if ft.is_symlink() {
         let target = fs::read_link(root)
             .map_err(|e| Error::Io(format!("readlink {}: {e}", root.display())))?;
-        let link = target
+        member.kind = EntryKind::Symlink;
+        member.link = target
             .to_str()
             .ok_or(Error::InvalidInput("symlink target is not UTF-8"))?
             .to_string();
-        out.push(Scanned {
-            disk: root.to_path_buf(),
-            stored,
-            kind: EntryKind::Symlink,
-            size: 0,
-            mode: mode_of(&md),
-            mtime: mtime_of(&md),
-            link,
-        });
-        return Ok(());
+        return Ok(WalkNode { member, children });
     }
     if ft.is_dir() {
-        out.push(Scanned {
-            disk: root.to_path_buf(),
-            stored: stored.clone(),
-            kind: EntryKind::Dir,
-            size: 0,
-            mode: mode_of(&md),
-            mtime: mtime_of(&md),
-            link: String::new(),
-        });
-        let mut items: Vec<(String, PathBuf)> = Vec::new();
+        member.kind = EntryKind::Dir;
         for item in fs::read_dir(root)
             .map_err(|e| Error::Io(format!("read_dir {}: {e}", root.display())))?
         {
@@ -147,33 +255,174 @@ fn walk(root: &Path, stored: String, out: &mut Vec<Scanned>, skip: &Path) -> Res
                 .file_name()
                 .into_string()
                 .map_err(|_| Error::InvalidInput("file name is not UTF-8"))?;
-            items.push((name, item.path()));
-        }
-        items.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, path) in items {
-            if path == skip {
+            let path = item.path();
+            if path == keep_dir_children {
                 continue;
             }
-            let child_stored = format!("{stored}/{name}");
-            walk(&path, child_stored, out, skip)?;
+            children.push((name, path));
         }
-        return Ok(());
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        return Ok(WalkNode { member, children });
     }
     if !ft.is_file() {
         return Err(Error::InvalidInput(
             "unsupported file type (device or socket)",
         ));
     }
-    out.push(Scanned {
-        disk: root.to_path_buf(),
-        stored,
-        kind: EntryKind::File,
-        size: md.len(),
-        mode: mode_of(&md),
-        mtime: mtime_of(&md),
-        link: String::new(),
-    });
-    Ok(())
+    member.size = md.len();
+    Ok(WalkNode { member, children })
+}
+
+/// Depth-first, name-sorted member order - the order every archive written before
+/// this function existed has, rebuildable without touching the filesystem again.
+fn emit(path: &Path, stored: &str, nodes: &HashMap<PathBuf, WalkNode>, out: &mut Vec<Scanned>) {
+    let Some(node) = nodes.get(path) else { return };
+    let mut member = node.member.clone();
+    member.stored = stored.to_string();
+    out.push(member);
+    for (name, child) in &node.children {
+        emit(child, &format!("{stored}/{name}"), nodes, out);
+    }
+}
+
+/// Walk every input, spreading the `symlink_metadata` calls over `threads`
+/// workers.
+///
+/// The walk is one stat per member, which costs 45 us on Windows and made it 36 %
+/// of a `fast` pack of a 3090-file tree (139 ms of 390 ms; the measurement log §2.24).
+/// Order is preserved exactly - levels are enumerated in parallel but children
+/// are sorted by name, and `emit` flattens depth-first - so the archive is
+/// byte-identical to the serial walk's.
+fn walk_parallel(
+    inputs: &[PathBuf],
+    skip: &Path,
+    threads: usize,
+) -> Result<Vec<Scanned>> {
+    let mut roots: Vec<(PathBuf, String)> = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let name = input
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or(Error::InvalidInput("input path has no file name component"))?
+            .to_string();
+        roots.push((input.clone(), name));
+    }
+    let workers = threads.max(1);
+    let mut nodes: HashMap<PathBuf, WalkNode> = HashMap::new();
+    let mut level: Vec<PathBuf> = roots.iter().map(|(p, _)| p.clone()).collect();
+    while !level.is_empty() {
+        let chunk = level.len().div_ceil(workers).max(1);
+        let err: Mutex<Option<Error>> = Mutex::new(None);
+        let got: Mutex<Vec<(PathBuf, WalkNode)>> = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for part in level.chunks(chunk) {
+                let err = &err;
+                let got = &got;
+                s.spawn(move || {
+                    let mut mine = Vec::with_capacity(part.len());
+                    for path in part {
+                        match walk_one(path, skip) {
+                            Ok(node) => mine.push((path.clone(), node)),
+                            Err(e) => {
+                                *err.lock().unwrap() = Some(e);
+                                return;
+                            }
+                        }
+                    }
+                    got.lock().unwrap().extend(mine);
+                });
+            }
+        });
+        if let Some(e) = err.into_inner().unwrap() {
+            return Err(e);
+        }
+        let mut next: Vec<PathBuf> = Vec::new();
+        for (path, node) in got.into_inner().unwrap() {
+            for (_, child) in &node.children {
+                next.push(child.clone());
+            }
+            nodes.insert(path, node);
+        }
+        level = next;
+    }
+    let mut out: Vec<Scanned> = Vec::new();
+    for (path, name) in &roots {
+        emit(path, name, &nodes, &mut out);
+    }
+    Ok(out)
+}
+
+/// Members at or below this size are kept in memory after the digest pass, so the
+/// payload pass does not have to open them again. Measured on a 3090-member tree:
+/// the second open plus read was 109 ms of a 324 ms `fast` pack (the measurement log §2.25).
+const KEEP_MAX_FILE: u64 = 256 << 10;
+/// Never hold more than this in the cache, whatever the member count. Above it the
+/// pass falls back to re-reading, which is what it used to do for everything.
+const KEEP_MAX_TOTAL: u64 = 64 << 20;
+
+/// The smallest share of the logical stream a chunk map has to remove before the
+/// writer keeps it. Below this the map is declined and the archive is byte-identical
+/// to one packed without `--dedupe-chunks`.
+///
+/// The threshold is measured, not assumed (the measurement log §2.32): 0.52 % removed costs
+/// 0.83 % of archive size because the coder loses the input's own block boundaries
+/// while LZ was already coding those repeats for a few bytes each, 12.6 % removed
+/// buys 3.01 % on `media` and 39.2 % buys 38.87 % on a version series. Five percent
+/// sits between the losing measurement and the winning ones with room on both sides.
+const DEDUPE_MIN_REMOVED_PCT: u64 = 5;
+
+/// Read a whole small file and hash it, keeping the bytes for the payload pass.
+fn hash_file_keep(path: &Path) -> Result<(u64, Vec<u8>)> {
+    let bytes = fs::read(path).map_err(|e| Error::Io(format!("read {}: {e}", path.display())))?;
+    let mut h = Xxh64::new();
+    h.update(&bytes);
+    Ok((h.digest(), bytes))
+}
+
+/// Per mille of `b`'s sampled windows that also occur in `a`.
+///
+/// This is the series guard's second opinion, and its job is narrower than `DupProbe`'s:
+/// it only has to answer "are these two same-sized members mostly the same bytes", with
+/// windows long enough (32 B) and dense enough (every 4 KiB over 8 MiB, i.e. 2048 probes)
+/// that ordinary text cannot collide its way over the 200 pm line, and it looks each of
+/// `b`'s windows up *anywhere* in `a` rather than at the same offset, so a moved block
+/// still counts. It is alignment-based: an edit that inserts bytes shifts every later
+/// window off the grid, so a series whose versions differ by insertions is not detected -
+/// the rule then simply does not fire, and the profile keeps its pinned geometry.
+fn similar_slices(a: &[u8], b: &[u8]) -> u32 {
+    const STEP: usize = 4 << 10;
+    const WIN: usize = 32;
+    fn windows(x: &[u8]) -> std::collections::HashSet<u64> {
+        let mut set = std::collections::HashSet::with_capacity(x.len() / STEP + 1);
+        let mut at = 0;
+        while at + WIN <= x.len() {
+            set.insert(crate::xxh64::xxh64(&x[at..at + WIN]));
+            at += STEP;
+        }
+        set
+    }
+    let a_set = windows(a);
+    let b_set = windows(b);
+    if a_set.is_empty() || b_set.is_empty() {
+        return 0;
+    }
+    let hit = b_set.iter().filter(|h| a_set.contains(h)).count() as u64;
+    (hit * 1000 / b_set.len() as u64) as u32
+}
+
+/// The same measure for two files, on a bounded prefix: two unrelated 400 MB members
+/// must not cost 800 MB of reads for a decision that is already settled in 8.
+fn similar_files(a: &Path, b: &Path) -> Result<u32> {
+    const PREFIX: u64 = 8 << 20;
+    fn head(path: &Path) -> Result<Vec<u8>> {
+        let f = File::open(path).map_err(|e| Error::Io(format!("open {}: {e}", path.display())))?;
+        let mut buf = Vec::with_capacity(1 << 20);
+        f.take(PREFIX)
+            .read_to_end(&mut buf)
+            .map_err(|e| Error::Io(format!("read {}: {e}", path.display())))?;
+        Ok(buf)
+    }
+    Ok(similar_slices(&head(a)?, &head(b)?))
 }
 
 fn hash_file(path: &Path) -> Result<u64> {
@@ -185,7 +434,15 @@ fn hash_file(path: &Path) -> Result<u64> {
 fn hash_file_probed(path: &Path, probe: Option<(&mut DupProbe, u64)>) -> Result<u64> {
     let mut f = File::open(path).map_err(|e| Error::Io(format!("open {}: {e}", path.display())))?;
     let mut h = Xxh64::new();
-    let mut buf = vec![0u8; 1 << 20];
+    // Sized to the file, capped at the old figure: a tree of small files was paying a
+    // 1 MiB allocation, and a 1 MiB first touch of it, to read a few kilobytes - 1723
+    // files in `smallfiles` meant 1.7 GiB of allocator traffic for 18 MB of input. The
+    // digest covers exactly the same bytes either way.
+    let cap = match f.metadata() {
+        Ok(m) => (m.len() as usize).clamp(4096, 1 << 20),
+        Err(_) => 1 << 20,
+    };
+    let mut buf = vec![0u8; cap];
     let mut probe = probe;
     loop {
         let n = f
@@ -351,6 +608,7 @@ impl DupProbe {
             (self.hits * 1000 / self.samples) as u32
         }
     }
+
 }
 
 /// Read up to `cap` bytes of the files that will be encoded and report how much
@@ -362,6 +620,8 @@ fn encode_window(
     profile: Profile,
     threads: usize,
     tail: Option<&[u8]>,
+    anchor: Option<(u32, &[u8])>,
+    words: codec::WordMode,
 ) -> Vec<codec::Encoded> {
     let n = blocks.len();
     if n == 0 {
@@ -374,6 +634,17 @@ fn encode_window(
         if !matches!(profile, Profile::Max | Profile::Mid | Profile::Ultra) {
             return None;
         }
+        // `ultra` primes every block from one anchor: same prefix for all of them, so the
+        // decoder resolves the anchor once and then decodes the rest in parallel. The
+        // first block of the archive has no anchor to use and stays cold.
+        if profile == Profile::Ultra {
+            return match anchor {
+                Some((id, bytes)) if first_index + i as u32 > 0 && !bytes.is_empty() => {
+                    Some((id, bytes))
+                }
+                _ => None,
+            };
+        }
         if i == 0 {
             return tail
                 .filter(|t| !t.is_empty())
@@ -385,7 +656,9 @@ fn encode_window(
         return blocks
             .iter()
             .enumerate()
-            .map(|(i, (_, b))| codec::encode_with_history(b, profile, history_for(i)))
+            .map(|(i, (_, b))| {
+                codec::encode_with_history(b, profile, history_for(i), words)
+            })
             .collect();
     }
     let next = AtomicUsize::new(0);
@@ -397,7 +670,8 @@ fn encode_window(
                 if i >= n {
                     break;
                 }
-                let enc = codec::encode_with_history(&blocks[i].1, profile, history_for(i));
+                let enc =
+                    codec::encode_with_history(&blocks[i].1, profile, history_for(i), words);
                 slots.lock().unwrap()[i] = Some(enc);
             });
         }
@@ -421,6 +695,14 @@ fn allocate(
     // `align` starts a new block at this file. Snapshot series want one version per
     // block: the first version is the only expensive one, and every later version
     // is then a copy of a whole block that the history chain already holds.
+    //
+    // `close_after` is the other half of that, and it was missing: starting a version
+    // on a boundary is not enough when the version is smaller than the block, because
+    // the next version then fills the rest of it and the pair has to be coded *inside*
+    // one block, where the copy sits only a few megabytes back - past what the match
+    // finder reaches. Measured on the 111 MB snapshot corpus at `max`: 8 MiB blocks
+    // (versions accidentally aligned, 14 blocks) 1,015,134 B, 16 MiB 1,495,530 B
+    // (+47.3 %), 32 MiB 1,291,475 B (+27.2 %), all with the same 8 x 6.9 MB versions.
     if align && *cur > 0 {
         block_raw.push(*cur as u32);
         *cur = 0;
@@ -470,6 +752,39 @@ impl Write for Sink<'_> {
     }
 }
 
+/// Seal a block that has just been filled in `buf`: charge its memory against the
+/// window budget, flush the window when it is full, and queue the bytes for the packer.
+/// `buf` comes back empty with room for the next block.
+#[allow(clippy::too_many_arguments)]
+fn seal_block(
+    dw: &mut DataWriter<'_>,
+    pending: &mut Vec<(u32, Vec<u8>)>,
+    pending_mem: &mut u64,
+    buf: &mut Vec<u8>,
+    block_id: &mut usize,
+    per_block: usize,
+    opts: &Options,
+    threads: usize,
+    window: usize,
+    block_size: usize,
+) -> Result<()> {
+    let target = buf.len();
+    let mut estimate = per_block as u64;
+    let pq = crate::codec::pq_block_memory(opts.profile, target);
+    if pq > 0 && crate::codec::prose_like(buf) {
+        estimate = pq + (target as u64) * 3;
+    }
+    if !pending.is_empty() && (*pending_mem + estimate > opts.memory || pending.len() >= window) {
+        dw.flush_window(pending, opts, threads)?;
+        *pending_mem = 0;
+    }
+    pending.push((target as u32, std::mem::take(buf)));
+    *pending_mem += estimate;
+    buf.reserve(block_size);
+    *block_id += 1;
+    Ok(())
+}
+
 struct DataWriter<'a> {
     w: BufWriter<Sink<'a>>,
     pos: u64,
@@ -478,11 +793,21 @@ struct DataWriter<'a> {
     /// Raw bytes of the last block written, the history candidate for the first
     /// block of the next window.
     history_tail: Vec<u8>,
+    /// Tail of the archive's first block, kept for `ultra`'s anchor priming: every later
+    /// block is primed from this one prefix instead of its predecessor, so the archive
+    /// decodes as one serial step plus a wave instead of a chain (see
+    /// [`format::BLOCK_FLAG_DICT_ANCHOR`]).
+    anchor_tail: Option<Vec<u8>>,
     /// True once any block referenced its predecessor, so the header has to
     /// declare the feature.
     used_history: bool,
     /// A block went out as codec 4, so the header must name the `PQ` feature.
     used_pq: bool,
+    /// At least one block primed from the archive's anchor, so the header has to say 1.6.
+    used_anchor: bool,
+    /// The metadata region was written as one packed record, which the header's
+    /// minor version has to keep saying when the features are patched later.
+    meta_packed: bool,
     /// Recovery group size, if parity is being written.
     rec_group: Option<u32>,
     /// One parity shard: every 16 KiB shard of the group XORed together.
@@ -500,12 +825,16 @@ impl<'a> DataWriter<'a> {
     /// first), so the bit can only be set afterwards; the write is at offset 0 and
     /// the file is seekable, and the header checksum is recomputed.
     fn patch_header_features(&mut self) -> Result<()> {
-        if !self.used_history && !self.used_pq {
+        if !self.used_history && !self.used_pq && !self.used_anchor {
             return Ok(());
         }
         let mut required = features::NONE;
         // Never drop the metadata version while adding a feature bit.
-        let mut minor = format::VERSION_MINOR_COMPACT;
+        let mut minor = if self.meta_packed {
+            format::VERSION_MINOR_META
+        } else {
+            format::VERSION_MINOR_COMPACT
+        };
         if self.used_history {
             required |= features::HISTORY;
             minor = minor.max(format::VERSION_MINOR_HISTORY);
@@ -513,6 +842,11 @@ impl<'a> DataWriter<'a> {
         if self.used_pq {
             required |= features::PQ;
             minor = minor.max(format::VERSION_MINOR_PQ);
+        }
+        if self.used_anchor {
+            // No feature bit of its own: the flag lives in the block header, which a
+            // reader that does not know it refuses (bits it does not define MUST be 0).
+            minor = minor.max(format::VERSION_MINOR_ANCHOR);
         }
         self.w.flush().map_err(io)?;
         let header = format::Header {
@@ -611,23 +945,67 @@ impl<'a> DataWriter<'a> {
         } else {
             Some(self.history_tail.as_slice())
         };
-        let encoded = encode_window(&items, first_index, opts.profile, threads, tail);
+        let words = if opts.words {
+            codec::WordMode::Force
+        } else if opts.no_words {
+            codec::WordMode::Off
+        } else {
+            codec::WordMode::Auto
+        };
+        // The anchor `ultra` primes every block from: the archive's first block. Inside the
+        // first window that block is in hand (`items[0]`), and for later windows it is the
+        // copy kept in `anchor_tail`. Without the in-window case a single-window archive -
+        // which is most of them, because `ultra`'s geometry leaves one or two windows -
+        // would silently lose its priming entirely, which is exactly what a first build
+        // did: byte-identical output to the cold path and 40 % less time.
+        let anchor_held: Option<Vec<u8>> = match (self.anchor_tail.as_ref(), opts.profile) {
+            (Some(a), _) if !a.is_empty() => Some(a.clone()),
+            (None, Profile::Ultra) if first_index == 0 && items.len() > 1 => {
+                let first = &items[0].1;
+                if first.is_empty() {
+                    None
+                } else {
+                    let at = first.len().saturating_sub(codec::PRIME_TAIL_MAX);
+                    Some(first[at..].to_vec())
+                }
+            }
+            _ => None,
+        };
+        let anchor = anchor_held
+            .as_ref()
+            .filter(|a| !a.is_empty())
+            .map(|a| (0u32, a.as_slice()));
+        let encoded = encode_window(&items, first_index, opts.profile, threads, tail, anchor, words);
         for ((raw_len, raw), enc) in items.into_iter().zip(encoded.into_iter()) {
+            let index = self.blocks.len() as u32;
+            // Keep the archive's first block as the anchor later windows prime from.
+            // Unconditional: block 0 never uses history itself, so `enc.history` says
+            // nothing about whether it is a usable anchor.
+            if self.anchor_tail.is_none() && index == 0 && !raw.is_empty() {
+                let tail_at = raw.len().saturating_sub(codec::PRIME_TAIL_MAX);
+                self.anchor_tail = Some(raw[tail_at..].to_vec());
+            }
             self.history_tail = if matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra) {
                 raw
             } else {
                 Vec::new()
             };
             let stored_len = enc.payload.len() as u32;
-            let index = self.blocks.len() as u32;
             let h = format::BlockHeader {
                 block_index: index,
                 raw_len,
                 stored_len,
                 codec: enc.codec,
                 filter: enc.filter,
+                // Which dictionary the payload actually used is the codec's answer, not the
+                // profile's: `max` offers both and keeps the smaller payload, so the header
+                // has to follow the winner.
                 flags: if enc.history {
-                    format::BLOCK_FLAG_HISTORY
+                    if enc.anchor {
+                        format::BLOCK_FLAG_HISTORY | format::BLOCK_FLAG_DICT_ANCHOR
+                    } else {
+                        format::BLOCK_FLAG_HISTORY
+                    }
                 } else {
                     0
                 },
@@ -656,6 +1034,9 @@ impl<'a> DataWriter<'a> {
             if enc.codec == crate::codec::CODEC_PQ {
                 self.used_pq = true;
             }
+            if enc.anchor {
+                self.used_anchor = true;
+            }
         }
         Ok(())
     }
@@ -668,11 +1049,209 @@ impl<'a> DataWriter<'a> {
 /// byte.
 pub const REC_SHARD: usize = 16 * 1024;
 
+/// Block sizes `ultra` packs the payload at before choosing: the profile's own
+/// geometry and the smaller one that wins on data with per-block structure.
+const ULTRA_GEOMETRIES: [usize; 2] = [64 << 20, 8 << 20];
+
+/// Above this many input bytes `ultra` keeps its own geometry and does not run the second
+/// pass. The two geometries differ by how much context a model gets and how often it can
+/// re-choose, which stops mattering once an archive has dozens of blocks either way, while
+/// the second pass would double an already hours-long pack. 128 MiB is four blocks at the
+/// small geometry and two at the large one: below it every benchmark corpus that moves sits.
+/// `-b 64M` restores the single pass at any size.
+const ULTRA_TRIAL_MAX: u64 = 128 << 20;
+
+/// Per mille of sampled 8-byte words that recur in another 64 KiB window at least two
+/// windows away - the signal that the stream carries copies of itself, which is what a
+/// snapshot or version series is and what a small block destroys.
+///
+/// Up to sixteen windows are read at even offsets, so one megabyte of reads answers the
+/// question for a corpus of any size. Windows are hashed word by word; a word that appears
+/// in two windows separated by at least two window widths counts once, and the result is
+/// `hits * 1000 / words`. Measured on the benchmark corpora: `versioned` reads far above
+/// the 300 threshold and every other corpus far below it (the measurement log §2.91).
+fn long_range_dup_pm(scanned: &[Scanned], total: u64) -> u32 {
+    /// Window compared against itself at each candidate version stride.
+    const WINDOW: u64 = 64 << 10;
+    if total < (8 << 20) {
+        return 0;
+    }
+    let Some(big) = scanned
+        .iter()
+        .filter(|s| s.kind == EntryKind::File && s.size >= (8 << 20))
+        .max_by_key(|s| s.size)
+    else {
+        return 0;
+    };
+    let Ok(mut f) = File::open(&big.disk) else {
+        return 0;
+    };
+    let mut head = vec![0u8; WINDOW as usize];
+    if f.read_exact(&mut head).is_err() {
+        return 0;
+    }
+    let mut best = 0u32;
+    let mut other = vec![0u8; WINDOW as usize];
+    // A version series is one document written over and over, so the stream repeats at
+    // exactly its own version length: compare the first 64 KiB with the 64 KiB at
+    // `size/k` for every plausible version count. A table or a log repeats *fragments*, not
+    // a whole window at a fixed stride, which is what separates the two - measured across
+    // the corpora, `versioned` scores 951 per mille here and nothing else reaches 200
+    // (the measurement log §2.91).
+    for k in 2..=8u64 {
+        let stride = big.size / k;
+        if stride < WINDOW * 2 || stride + WINDOW > big.size {
+            continue;
+        }
+        if f.seek(SeekFrom::Start(stride)).is_err() || f.read_exact(&mut other).is_err() {
+            continue;
+        }
+        let mut same = 0u64;
+        let mut words = 0u64;
+        for (x, y) in head.chunks_exact(8).zip(other.chunks_exact(8)) {
+            words += 1;
+            if x == y {
+                same += 1;
+            }
+        }
+        if words > 0 {
+            best = best.max(((same * 1000) / words) as u32);
+        }
+    }
+    best
+}
+
 /// Create `archive` from `inputs`. Returns what was written and how long it took.
 pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summary> {
+    // `ultra` exists to maximise ratio, and its block size is a ratio knob with no right
+    // answer for every corpus: 64 MiB is one model reset and one candidate comparison for
+    // the whole file, 8 MiB primes each block from its predecessor and chooses a candidate
+    // per block. Measured on whole corpora (the measurement log §2.58): json packs 0.36 % smaller at
+    // 8 MiB, csv 0.27 % larger, logs 0.18 % larger, the many-file corpus 1.23 % larger. A
+    // sample cannot be trusted to pick that - unlike a codec candidate, nothing compares the
+    // result afterwards, and this profile may not take a change that can grow an archive -
+    // so the payload is packed at both geometries and the smaller archive is kept.
+    //
+    // Only when the geometry was left automatic: `-b`, `--blocks` and an explicit `-l` all
+    // fix it, and a caller who fixed it meant it.
+    if opts.profile == Profile::Ultra
+        && opts.block_size.is_none()
+        && opts.blocks.is_none()
+        && opts.level.is_none()
+    {
+        return create_dual_geometry(archive, inputs, opts);
+    }
     let mut f = File::create(archive)
         .map_err(|e| Error::Io(format!("create {}: {e}", archive.display())))?;
     write_archive(Sink::File(&mut f), Some(archive), inputs, opts)
+}
+
+/// Pack at [`ULTRA_GEOMETRIES`], keep the smaller archive, and move it into place.
+///
+/// Each candidate is written to a temporary file beside the destination (the same filesystem,
+/// so the final step is a rename) and the loser is removed. Peak disk is two archives for the
+/// duration of the run, which is what the profile already spends in memory: at `ultra` a block
+/// in flight holds three 2^27 counter tables.
+///
+/// The candidates are independent pure functions of the same input and write different files,
+/// so they run *concurrently*: same payloads, same comparison, same archive, one pack of wall
+/// clock instead of two (the measurement log §2.75). Each one gets half the caller's `--memory` budget
+/// while both are live, because the writer's block pool charges that budget per writer.
+fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summary> {
+    let t0 = Instant::now();
+    // Appended, not `with_extension`: an archive already named `x.geom8192` must not have its
+    // own name handed to the temporary file.
+    let temp_for = |size: usize| -> PathBuf {
+        let mut tmp = archive.to_path_buf().into_os_string();
+        tmp.push(format!(".geom{}", size >> 10));
+        PathBuf::from(tmp)
+    };
+    // Whether the second geometry can differ at all, decided before either pass runs instead
+    // of after the first one: nothing can differ below one block of the smaller geometry,
+    // where both runs produce exactly the same single block, and above `ULTRA_TRIAL_MAX` the
+    // second pass would double an already hours-long pack. The walk is metadata only and the
+    // skip path is the one the first candidate will pass to `write_archive`, so the total is
+    // the same number that pass would have reported.
+    let first = temp_for(ULTRA_GEOMETRIES[0]);
+    let small_block = ULTRA_GEOMETRIES[ULTRA_GEOMETRIES.len() - 1] as u64;
+    let total: u64 = walk_parallel(inputs, &first, opts.threads)?
+        .iter()
+        .map(|s| s.size)
+        .sum();
+    let want_second = total > small_block && total <= ULTRA_TRIAL_MAX;
+    let sizes: Vec<usize> = if want_second {
+        ULTRA_GEOMETRIES.to_vec()
+    } else {
+        vec![ULTRA_GEOMETRIES[0]]
+    };
+    let share = (opts.memory / sizes.len() as u64).max(1);
+    let outcomes: Vec<Result<(PathBuf, Summary)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = sizes
+            .iter()
+            .map(|&size| {
+                let tmp = temp_for(size);
+                let mut o = opts.clone();
+                o.block_size = Some(size);
+                o.memory = share;
+                s.spawn(move || {
+                    let attempt = File::create(&tmp)
+                        .map_err(|e| Error::Io(format!("create {}: {e}", tmp.display())))
+                        // The candidate is the archive for this pass: `write_archive` stats
+                        // that path at the end for the byte count, and uses it to keep the
+                        // output out of the input walk - both have to name the file actually
+                        // being written, not the destination.
+                        .and_then(|mut f| {
+                            write_archive(Sink::File(&mut f), Some(tmp.as_path()), inputs, &o)
+                        });
+                    match attempt {
+                        Ok(summary) => Ok((tmp, summary)),
+                        Err(e) => {
+                            let _ = fs::remove_file(&tmp);
+                            Err(e)
+                        }
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(Error::Io("geometry candidate panicked".into())))
+            })
+            .collect()
+    });
+    let mut candidates: Vec<(PathBuf, Summary)> = Vec::with_capacity(outcomes.len());
+    let mut first_err = None;
+    for outcome in outcomes {
+        match outcome {
+            Ok(candidate) => candidates.push(candidate),
+            Err(e) => {
+                first_err = Some(e);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        // Nothing was written, so leave whatever the destination held alone.
+        return Err(first_err.unwrap_or_else(|| Error::Io("no candidate archive".into())));
+    }
+    let mut best = 0usize;
+    for (i, (_, s)) in candidates.iter().enumerate() {
+        if s.archive_bytes < candidates[best].1.archive_bytes {
+            best = i;
+        }
+    }
+    for (i, (tmp, _)) in candidates.iter().enumerate() {
+        if i == best {
+            fs::rename(tmp, archive)
+                .map_err(|e| Error::Io(format!("rename {}: {e}", tmp.display())))?;
+        } else {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+    let mut summary = candidates.swap_remove(best).1;
+    summary.pack_seconds = t0.elapsed().as_secs_f64();
+    Ok(summary)
 }
 
 /// Pack to anything that can be written forward-only, such as a pipe or a socket.
@@ -706,15 +1285,7 @@ fn write_archive(
         None => PathBuf::new(),
     };
 
-    let mut scanned: Vec<Scanned> = Vec::new();
-    for input in inputs {
-        let name = input
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or(Error::InvalidInput("input path has no file name component"))?
-            .to_string();
-        walk(input, name, &mut scanned, &archive_abs)?;
-    }
+    let mut scanned: Vec<Scanned> = walk_parallel(inputs, &archive_abs, opts.threads)?;
 
     // Normalize and reject duplicates early: two members with one name would make
     // extraction order-dependent.
@@ -724,6 +1295,10 @@ fn write_archive(
         if seen.insert(s.stored.clone(), i).is_some() {
             return Err(Error::InvalidInput("duplicate member path"));
         }
+    }
+
+    if opts.group_by_type {
+        order_members(&mut scanned);
     }
 
     // Snapshot data (a series of near-identical versions) is coded better one
@@ -742,37 +1317,96 @@ fn write_archive(
         && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra);
     let mut file_digests: Vec<u64> = vec![0u64; scanned.len()];
     // The digest pass reads every input byte before any block is encoded. It is
-    // one hash per file with no shared state, so it shards cleanly - and it is the
-    // whole cost of a `fast` pack on a tree of small files. The probe path below
+    // one hash per file with no shared state, so it shards cleanly. It is *not* the
+    // cost of a `fast` pack on a tree of small files - that was the walk (36 %,
+    // the measurement log §2.24) - but the payload pass used to open every member a second
+    // time, which was 109 ms of a 324 ms pack; the cache above removes it. The
+    // probe path below
     // stays serial on purpose: `DupProbe` sees files in order and its rolling
     // state decides per-file blocks and series detection, so reordering it would
     // change ratios.
-    if !want_probe && scanned.len() > 1 {
+    // Every file needs a digest even when there is exactly one of them: the
+    // content pass compares its own hash against `file_digests[i]` and reports a
+    // mismatch otherwise, so a single-file input used to fail its integrity check
+    // ("changed while packing") at every profile that does not run the probe.
+    let any_file = scanned.iter().any(|s| s.kind == EntryKind::File);
+    // Keep the small members' bytes from the digest pass so the payload pass can
+    // take them from memory. The sizes are already known, so whether the cache
+    // fits is a decision made once, before any thread starts - no atomics, and a
+    // corpus of big files never allocates it at all.
+    let small_total: u64 = scanned
+        .iter()
+        .filter(|s| s.kind == EntryKind::File && s.size <= KEEP_MAX_FILE)
+        .map(|s| s.size)
+        .sum();
+    let keep_small = !want_probe && small_total > 0 && small_total <= KEEP_MAX_TOTAL;
+    let mut kept: Vec<Option<Vec<u8>>> = if keep_small {
+        vec![None; scanned.len()]
+    } else {
+        Vec::new()
+    };
+    if !want_probe && any_file {
         let n = opts.threads.max(1).min(scanned.len());
         let chunk = scanned.len().div_ceil(n).max(1);
         let err: Mutex<Option<Error>> = Mutex::new(None);
-        std::thread::scope(|s| {
-            for (dchunk, schunk) in file_digests
-                .chunks_mut(chunk)
-                .zip(scanned.chunks(chunk))
-            {
-                let err = &err;
-                s.spawn(move || {
-                    for (d, sf) in dchunk.iter_mut().zip(schunk.iter()) {
-                        if sf.kind != EntryKind::File {
-                            continue;
-                        }
-                        match hash_file(&sf.disk) {
-                            Ok(v) => *d = v,
-                            Err(e) => {
-                                *err.lock().unwrap() = Some(e);
-                                return;
+        if keep_small {
+            std::thread::scope(|s| {
+                for ((dslice, sslice), kslice) in file_digests
+                    .chunks_mut(chunk)
+                    .zip(scanned.chunks(chunk))
+                    .zip(kept.chunks_mut(chunk))
+                {
+                    let err = &err;
+                    s.spawn(move || {
+                        for (i, (d, sf)) in dslice.iter_mut().zip(sslice.iter()).enumerate() {
+                            if sf.kind != EntryKind::File {
+                                continue;
+                            }
+                            if sf.size <= KEEP_MAX_FILE {
+                                match hash_file_keep(&sf.disk) {
+                                    Ok((v, bytes)) => {
+                                        *d = v;
+                                        kslice[i] = Some(bytes);
+                                    }
+                                    Err(e) => {
+                                        *err.lock().unwrap() = Some(e);
+                                        return;
+                                    }
+                                }
+                                continue;
+                            }
+                            match hash_file(&sf.disk) {
+                                Ok(v) => *d = v,
+                                Err(e) => {
+                                    *err.lock().unwrap() = Some(e);
+                                    return;
+                                }
                             }
                         }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
+        } else {
+            std::thread::scope(|s| {
+                for (dslice, sslice) in file_digests.chunks_mut(chunk).zip(scanned.chunks(chunk)) {
+                    let err = &err;
+                    s.spawn(move || {
+                        for (d, sf) in dslice.iter_mut().zip(sslice.iter()) {
+                            if sf.kind != EntryKind::File {
+                                continue;
+                            }
+                            match hash_file(&sf.disk) {
+                                Ok(v) => *d = v,
+                                Err(e) => {
+                                    *err.lock().unwrap() = Some(e);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
         if let Some(e) = err.into_inner().unwrap() {
             return Err(e);
         }
@@ -791,7 +1425,7 @@ fn write_archive(
             // zero, so they must be hashed like any other file.
             if want_probe && s.size > 0 {
                 probe.next_file();
-                let take = (budget as usize).min(s.size as usize).max(1);
+                let take = budget.min(s.size).max(1);
                 file_digests[i] = hash_file_probed(&s.disk, Some((&mut probe, take as u64)))?;
                 budget = budget.saturating_sub(take as u64);
                 // A whole large file that copies earlier data is one version of a
@@ -828,7 +1462,43 @@ fn write_archive(
             *big_sizes.entry(s.size).or_insert(0) += 1;
         }
     }
-    let series_len = big_sizes.values().copied().max().unwrap_or(0);
+    // The largest group of equal-sized large members, and their size. Ties go to the
+    // smaller size so the choice does not depend on hash-map iteration order.
+    let (series_size, series_len) = big_sizes
+        .iter()
+        .map(|(&size, &count)| (size, count))
+        .fold((0u64, 0u32), |acc, x| {
+            if x.1 > acc.1 || (x.1 == acc.1 && x.0 < acc.0) {
+                x
+            } else {
+                acc
+            }
+        });
+    // A version series edited with inserts and deletes is invisible to `DupProbe`'s
+    // fixed grid - its 24-byte windows stop lining up, so `versioned` reads as 0 pm of
+    // copies while the LZ lane still finds 99 % of the bytes - so it is recognised
+    // directly: several large members of exactly the same size, whose contents are *not*
+    // identical (identical ones are collapsed by whole-file dedupe) and whose samples
+    // mostly match. Measured: `versioned` group=8 distinct=8 similar=997 pm; `enwik8`
+    // has a group of 2 but distinct=1, and no other corpus has a group at all.
+    let series_guard = if series_len >= 2 && most_copied_pm < 250 {
+        let group: Vec<usize> = scanned
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == EntryKind::File && s.size == series_size)
+            .map(|(i, _)| i)
+            .collect();
+        let distinct: std::collections::HashSet<u64> =
+            group.iter().map(|&i| file_digests[i]).collect();
+        distinct.len() >= 2
+            && similar_files(&scanned[group[0]].disk, &scanned[group[1]].disk)? >= 200
+    } else {
+        false
+    };
+    // Deliberately *not* OR-ed with `series_guard`: aligning one block per version was
+    // measured on this shape and loses (max 1,015,134 -> 1,132,133 B, ultra 914,316 ->
+    // 1,034,200 B, mid 1,015,160 -> 1,132,162 B), because a block cut on a version
+    // boundary has no neighbour left to match against. the measurement log §2.28.
     let version_series = series_len >= 2 && most_copied_pm >= 250;
     // A block is the unit of parallelism, so a fixed per-profile size leaves the
     // pool idle on corpora that fit in one or two blocks: `json` (25 files,
@@ -856,14 +1526,53 @@ fn write_archive(
     // gate, so the codec decision for a binary block does not change (that is what
     // broke `mid` at 4 MiB), while a corpus that would have been one or two blocks
     // gets one block per worker.
+    // `max` stays in this arm, and a twelve-corpus sweep says why (the measurement log §2.20):
+    // bigger blocks win on homogeneous data - enwik8 22,199,794 -> 21,811,980 (16 MiB)
+    // -> 21,538,971 (32 MiB), smallfiles 5,232,776 -> 5,103,704 -> 4,602,650 - and lose
+    // far more on the corpora that carry a copy of themselves a few megabytes later:
+    // versioned 1,015,134 -> 1,495,530 -> 1,291,475 B, logs 1,070,821 -> 1,065,479 ->
+    // 1,254,787 B. The 8 MiB floor is what makes the snapshot corpus land one version
+    // per block, and no single constant beats it across the set. `-b 16M` / `-b 32M`
+    // remain the way to ask for the homogeneous-data trade.
+    // A version series must keep the block that lines up with one version: below 8 MiB the
+    // `versioned` corpus goes 769,639 -> 4,457,267 B (+479 %), because the per-version
+    // alignment and the CM trial that depends on it both stop working (the measurement log §2.91).
+    // The series is detected by sampling the stream for 8-byte words that recur megabytes
+    // away - the same signal §2.85's long-range statistic used, but taken here over a few
+    // 64 KiB windows, which costs one megabyte of reads and no extra pass.
+    let copies_itself = if auto_block && matches!(opts.profile, Profile::Mid | Profile::Max) {
+        // Two shapes of the same thing: several snapshot files, which the walk's own
+        // cross-file coverage already measures, and one file that repeats at its own version
+        // length, which the alignment test below catches.
+        most_copied_pm >= 500 || long_range_dup_pm(&scanned, total_bytes) >= 20
+    } else {
+        false
+    };
     let speed_floor = match opts.profile {
         Profile::Fast => 1 << 20,
         Profile::Balanced => 2 << 20,
+        // `mid` and `max` run two candidate passes per block, so the pool fills at half the
+        // thread count and a block per thread oversubscribes it: `tree` at `-T 24` packs in
+        // 8 MiB blocks in 49.8 s, in 4 MiB blocks in 49.6 s and in 2 MiB blocks in 71.5 s
+        // (the measurement log §2.91). 2 MiB is the floor that fills a 24-thread pool on a 20-40 MB
+        // corpus - csv 32 MiB 70.5 s, 8 MiB 60.7 s, 4 MiB 34.6 s, 2 MiB 21.5 s for +1.26 %
+        // of archive - and a version series keeps 8 MiB.
+        Profile::Mid | Profile::Max if !copies_itself => 2 << 20,
         Profile::Mid | Profile::Max => 8 << 20,
         _ => usize::MAX,
     };
-    let thread_sized = if auto_block && speed_floor != usize::MAX {
-        let target = (opts.threads.max(1) as u64).max(1);
+    // Below 8 MiB there is nothing to fill: the pool would get two blocks of a megabyte
+    // each and the run is dominated by fixed cost, which measured *slower* (canterbury at
+    // `-T 24`: 399,704 B in 9.0 s before, 372,567 B in 10.4 s after), so a small corpus
+    // keeps one block.
+    let thread_sized = if auto_block && speed_floor != usize::MAX && total_bytes >= (8 << 20) {
+        // Blocks wanted: one per *lane*, not one per thread, because a `mid`/`max` block
+        // runs its own two candidate passes concurrently.
+        let lanes: u64 = match opts.profile {
+            Profile::Mid | Profile::Max => 2,
+            _ => 1,
+        };
+        let target = ((opts.threads.max(1) as u64) / lanes).max(1);
         ((total_bytes / target) as usize).max(speed_floor)
     } else {
         usize::MAX
@@ -885,6 +1594,7 @@ fn write_archive(
     }
     .clamp(64 << 10, format::MAX_BLOCK_RAW as usize);
 
+
     // ---- plan -------------------------------------------------------------
     let mut entries: Vec<Entry> = Vec::with_capacity(scanned.len());
     let mut digests: Vec<u64> = Vec::with_capacity(scanned.len());
@@ -900,15 +1610,51 @@ fn write_archive(
     // 6.877 -> 4.358, json -4.8 %, logs -3.8 %), because homogeneous files share
     // their model. So they are only enabled for a detected mix, a small file count
     // and a small corpus; an explicit `-b` or `-l` always wins.
-    let per_file = mixed_content
-        && scanned.len() <= 64
+    // A block per member only where a member is big enough to be a block.
+    //
+    // An earlier sweep added this rule against a per-block LZ lane, and it won 9.4 % on Canterbury
+    // then. The ratio lanes have since grown a 2^27-counter context model and a PAQ-class
+    // lane, and a 470 KB block can amortize neither: re-measured on the same corpus, one
+    // solid block is **-30.6 %** at `max` (724,840 -> 502,791 B) and **-44.2 %** at
+    // `ultra` (722,304 -> 403,013 B), and it also decodes 47 % faster, because twelve CM
+    // tables in flight were being serialized by the memory budget anyway.
+    //
+    // Where the members are a few megabytes the rule is still the better half of the
+    // trade: twelve 3 MB mixed files pack to the same size either way (16,737,162 B
+    // per-file against 16,744,367 B solid at `ultra`, i.e. a wash) but the solid block
+    // takes 142 s against 37 s, because a 35 MB block is long enough for the PAQ lane to
+    // join in. So the median member has to clear the 1 MiB floor below, which is the
+    // point where a block is bigger than the model's own ramp-up and the codecs' framing.
+    let median_member = {
+        let mut sizes: Vec<u64> = scanned
+            .iter()
+            .filter(|s| s.kind == EntryKind::File && s.size > 0)
+            .map(|s| s.size)
+            .collect();
+        sizes.sort_unstable();
+        sizes.get(sizes.len() / 2).copied().unwrap_or(0)
+    };
+    let per_file = mixed_content && scanned.len() <= 64 && median_member >= (1 << 20)
         && opts.block_size.is_none()
         && opts.blocks.is_none()
         && opts.level.is_none()
         && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra);
     let large_align =
         version_series && opts.block_size.is_none() && opts.blocks.is_none() && opts.level.is_none();
-
+    // `ultra`'s pinned 64 MiB is the wrong shape for a series: six near-identical versions
+    // inside one block leave the matcher and the model far less than one version at a time.
+    // Measured on `versioned`: 64 MiB 2,276,680 B, 16 MiB 914,316 B, 8 MiB 941,387 B, so the
+    // rule sets 16 MiB rather than scaling the block. The alignment above then cuts at the
+    // version boundaries anyway, which is where the remaining gain comes from.
+    let mut block_size = block_size;
+    if series_guard
+        && opts.profile == Profile::Ultra
+        && opts.block_size.is_none()
+        && opts.blocks.is_none()
+        && opts.level.is_none()
+    {
+        block_size = block_size.min(16 << 20);
+    }
     for s in &scanned {
         let mut e = Entry {
             path: s.stored.clone(),
@@ -951,6 +1697,111 @@ fn write_archive(
         block_raw.push(cur as u32);
     }
 
+    // ---- chunk dedupe (opt-in, 1.5) ---------------------------------------
+    // Whole-file dedupe above collapses byte-identical files. What it cannot see is
+    // two files that share most of their *chunks* and differ in a few hundred bytes,
+    // which is what a version series or a vendored source tree looks like: measured
+    // on this project's corpora, 48.5 % of the 112 MB source tree's archive and 49.6 %
+    // of the log corpus at `balanced`, and 40.2 % at `ultra` where the corpus spans
+    // more than one block.
+    //
+    // The stage runs before the metadata region is built, because the region has to
+    // carry the map. It reads the members once, in the order the data pass below would
+    // stream them, feeds each straight into the chunker - so the logical stream is
+    // never held in memory, only the unique stream it produces - and then re-plans the
+    // blocks against those unique bytes. Entries keep pointing into the *logical*
+    // stream; a reader restores it from the map and slices entries out of it exactly
+    // as before.
+    let mut cdc_unique: Option<Vec<u8>> = None;
+    let mut cdc_map: Option<Vec<u8>> = None;
+    // The chunk stage is on by default at `balanced`, the profile backups are packed
+    // with. Measured on the versioned corpus at `balanced`: 8,009,783 -> 4,896,383 B
+    // (**-38.9 %**) at the same wall clock (1.98 s -> 1.84 s), because the map replaces
+    // bytes that the 4 MiB window could not reach. The profile gate is what keeps the
+    // trade honest: the same flag at `max` *grows* that archive 769,253 -> 1,001,576 B
+    // (+30.2 %), since the CM lane reaches the duplication itself and the re-cut blocks
+    // cost more than the map saves; at `fast` it doubles the pack (0.08 -> 0.16 s) for
+    // the same read. The size gate keeps the unique stream - which is held in memory -
+    // inside a quarter of the budget.
+    let input_bytes: u64 = scanned
+        .iter()
+        .filter(|s| s.kind == EntryKind::File && s.size > 0)
+        .map(|s| s.size)
+        .sum();
+    let cdc_default = matches!(opts.profile, Profile::Balanced)
+        && input_bytes > 0
+        && input_bytes <= opts.memory / 4;
+    let want_cdc = (opts.dedupe_chunks || cdc_default) && !opts.no_dedupe_chunks;
+    if want_cdc && !streaming {
+        let mut builder = crate::cdc::Builder::new(crate::cdc::Chunker::default());
+        let mut fed: u64 = 0;
+        for (idx, s) in scanned.iter().enumerate() {
+            let e = &entries[idx];
+            if s.kind != EntryKind::File || e.dedup || e.size == 0 {
+                continue;
+            }
+            match std::fs::read(&s.disk) {
+                Ok(bytes) => {
+                    if crate::xxh64::xxh64(&bytes) != e.digest {
+                        return Err(Error::Io(format!(
+                            "{} changed while packing (digest mismatch)",
+                            s.disk.display()
+                        )));
+                    }
+                    fed += bytes.len() as u64;
+                    builder.feed(&bytes)?;
+                }
+                Err(err) => {
+                    return Err(Error::Io(format!("read {}: {err}", s.disk.display())));
+                }
+            }
+        }
+        match builder.finish()? {
+            // Removing *a little* duplication is worse than removing none: the coder
+            // then sees a slightly denser stream whose blocks were re-cut on chunk
+            // boundaries instead of the input's own, while LZ was already coding those
+            // repeats for a handful of bytes each. Measured at `balanced` on the
+            // single-framing corpora, removed fraction against archive size:
+            //
+            // | corpus    | bytes removed | archive vs no map |
+            // |-----------|--------------:|------------------:|
+            // | versioned |        39.2 % |         **-38.87 %** |
+            // | media     |        12.6 % |          **-3.01 %** |
+            // | tree      |         0.52 % |            **+0.83 %** |
+            // | logs      |         0.0 %  |              0 (declined) |
+            //
+            // So the map has to buy at least `DEDUPE_MIN_REMOVED_PCT` of the stream to
+            // be worth its layout change; below that it is declined and the archive is
+            // byte-identical to one packed without the flag.
+            Some(built)
+                if fed > 0
+                    && 100 - (built.unique.len() as u64) * 100 / fed < DEDUPE_MIN_REMOVED_PCT =>
+            {
+                // Too little duplication to pay for the layout change; fall through as
+                // if `build` had declined the stream.
+            }
+            Some(built) => {
+                // Blocks now hold the unique stream; the entry offsets above still
+                // index the logical one, which is what the map restores.
+                let mut remaining = built.unique.len();
+                block_raw.clear();
+                while remaining > 0 {
+                    let take = remaining.min(block_size);
+                    block_raw.push(take as u32);
+                    remaining -= take;
+                }
+                if block_raw.is_empty() {
+                    block_raw.push(0);
+                }
+                cdc_map = Some(built.map_body());
+                cdc_unique = Some(built.unique);
+            }
+            // `build` declines a stream with nothing to dedupe, and only reports a
+            // map when the map itself is smaller than what it saves.
+            None => {}
+        }
+    }
+
     // ---- metadata ---------------------------------------------------------
     let mut w = BufWriter::with_capacity(1 << 20, sink);
     // A stream declares now what a file can patch later (see `create_stream`).
@@ -966,19 +1817,15 @@ fn write_archive(
         if matches!(opts.profile, Profile::Ultra) {
             feats |= features::PQ;
             minor = minor.max(format::VERSION_MINOR_PQ);
+            // A stream cannot patch its header, so it declares the anchor flag up front.
+            minor = minor.max(format::VERSION_MINOR_ANCHOR);
         }
         (minor, feats)
     } else {
         (format::VERSION_MINOR_COMPACT, features::NONE)
     };
-    let header = format::Header {
-        major: format::VERSION_MAJOR,
-        minor: head_minor,
-        required_features: head_features,
-        header_bytes: format::HEADER_BYTES as u32,
-    };
-    w.write_all(&header.encode()).map_err(io)?;
-    let meta_off = format::HEADER_BYTES as u64;
+    // The region is built before the header so that packing it can raise the minor
+    // version: a stream cannot seek back to patch a field it got wrong.
     let mut meta = Vec::new();
     // Front-coded against the predecessor: adjacent entries share a directory and
     // usually a timestamp. On a 1723-file corpus the old fixed-width mtime and mode
@@ -994,6 +1841,10 @@ fn write_archive(
         prev_path.push_str(&e.path);
         prev_mtime = e.mtime;
     }
+    if let Some(map) = &cdc_map {
+        format::record_header(kinds::CDC_MAP, map.len(), &mut meta);
+        meta.extend_from_slice(map);
+    }
     let mut end = Vec::new();
     write_varint(&mut end, entries.len() as u64);
     // The metadata has no per-record checksum, so one digest over the whole
@@ -1002,6 +1853,66 @@ fn write_archive(
     end.extend_from_slice(&crate::xxh64::xxh64(&meta).to_le_bytes());
     format::record_header(kinds::META_END, end.len(), &mut meta);
     meta.extend_from_slice(&end);
+    // ---- metadata packing (1.4) -------------------------------------------
+    // Entry records are text: paths, UTF-8 link targets, digests. On a 1723-file
+    // corpus the region is 43,743 B of a 2,711,080 B archive (1.6 %), and the cheap
+    // token lane takes roughly half of it. Packing is applied only when it pays, so
+    // an archive can never grow because of this.
+    // Keep the plain region if a redundant copy was asked for; it is written
+    // *unpacked* on purpose, so a reader can recover the listing even when the
+    // packed primary cannot be decoded.
+    let plain_meta = if opts.meta_copy {
+        Some(meta.clone())
+    } else {
+        None
+    };
+    let (meta, meta_packed) = {
+        // The ratio profiles ask their own ladder instead: the region is text with
+        // repetition across entries, which is exactly what the CM lane is for, and at
+        // `max`/`ultra` a few tens of kilobytes cost a fraction of a block's time. The
+        // fast profiles keep the token lane, which is what makes packing nearly free
+        // there. Still only when it pays, so no profile can lose a byte to this.
+        let pack_profile = match opts.profile {
+            Profile::Max | Profile::Ultra => Profile::Max,
+            _ => Profile::Fast,
+        };
+        let packed = codec::encode(&meta, pack_profile);
+        if packed.payload.len() + 8 < meta.len() {
+            let mut body = Vec::with_capacity(packed.payload.len() + 8);
+            body.push(packed.codec);
+            write_varint(&mut body, meta.len() as u64);
+            body.extend_from_slice(&packed.payload);
+            let mut region = Vec::with_capacity(body.len() + 8);
+            format::record_header(kinds::META_PACK, body.len(), &mut region);
+            region.extend_from_slice(&body);
+            (region, true)
+        } else {
+            (meta, false)
+        }
+    };
+    let mut meta = meta;
+    if let Some(plain) = plain_meta {
+        format::record_header(kinds::META_COPY, plain.len(), &mut meta);
+        meta.extend_from_slice(&plain);
+    }
+    let mut head_minor = if meta_packed {
+        head_minor.max(format::VERSION_MINOR_META)
+    } else {
+        head_minor
+    };
+    let mut head_features = head_features;
+    if cdc_map.is_some() {
+        head_features |= features::CDC;
+        head_minor = head_minor.max(format::VERSION_MINOR_CDC);
+    }
+    let header = format::Header {
+        major: format::VERSION_MAJOR,
+        minor: head_minor,
+        required_features: head_features,
+        header_bytes: format::HEADER_BYTES as u32,
+    };
+    w.write_all(&header.encode()).map_err(io)?;
+    let meta_off = format::HEADER_BYTES as u64;
     w.write_all(&meta).map_err(io)?;
     let meta_len = meta.len() as u64;
     let pos = meta_off + meta_len;
@@ -1023,11 +1934,22 @@ fn write_archive(
     let per_block: usize = match opts.profile {
         Profile::Fast => block_size * 4 + (1 << 20),
         Profile::Balanced => block_size * 36 + (1 << 20),
-        // `Ultra` pays the CM lane's charge here and the PAQ lane's per block, only for
-        // the blocks that will actually run it (`codec::pq_block_memory`, below). Charging
-        // 512 MiB to every block of the profile instead would size this window at one and
-        // run silesia - where the lane never fires - 37 % slower for an identical archive.
-        Profile::Ultra | Profile::Max | Profile::Mid => (136 << 20) + block_size * 2,
+        // `Ultra` also pays the PAQ lane's charge per block, only for the blocks that will
+        // actually run it (`codec::pq_block_memory`, below). Charging 1 GiB to every block
+        // of the profile instead would size this window at one and run silesia - where the
+        // lane loses - 37 % slower for an identical archive.
+        //
+        // It holds *three* CM counter tables per block: the four candidate passes are
+        // trialled concurrently (3 x 256 MiB at 2^27 - the two counter schemes, the V24
+        // pair lane and the selector lane), which is byte-identical and faster, and the
+        // charge has to say so or the pool admits more footprint than it was given.
+        // Measured before the fix: 4,518 MiB peak on canterbury against a 4 GiB budget.
+        // ... and the indirect line lane (method 70) makes it a fourth 2^27 table.
+        Profile::Ultra => (136 << 20) + (1024 << 20) + block_size * 2,
+        // `max` and `mid` also hold two: the block's first candidate and the second one
+        // (line model or selector lane) are trialled concurrently, which is byte-identical
+        // and faster (the measurement log §2.74). 2 x 2^26 counters is 2 x 128 MiB.
+        Profile::Max | Profile::Mid => (136 << 20) + (128 << 20) + block_size * 2,
     };
     let by_memory = (opts.memory as usize / per_block.max(1)).max(1);
     let window = threads.saturating_mul(2).min(by_memory).max(1);
@@ -1036,8 +1958,11 @@ fn write_archive(
         w,
         pos,
         history_tail: Vec::new(),
+        anchor_tail: None,
         used_history: false,
         used_pq: false,
+        used_anchor: false,
+        meta_packed,
         rec_group: opts.recovery,
         parity: Vec::new(),
         group_bytes: 0,
@@ -1054,47 +1979,102 @@ fn write_archive(
     let mut pending_mem: u64 = 0;
     let mut buf: Vec<u8> = Vec::with_capacity(block_size);
     let mut block_id = 0usize;
-    let mut chunk = vec![0u8; 1 << 20];
 
+    if let Some(unique) = cdc_unique.as_ref() {
+        // The unique chunk stream replaces the per-file pass: same block plan, same
+        // packing, different bytes. The entry offsets in the metadata still index the
+        // logical stream, which the map on the reader's side restores.
+        let mut part = unique.as_slice();
+        while !part.is_empty() {
+            let target = block_raw[block_id] as usize;
+            let space = target - buf.len();
+            let take = space.min(part.len());
+            buf.extend_from_slice(&part[..take]);
+            part = &part[take..];
+            if buf.len() == target {
+                seal_block(
+                    &mut dw,
+                    &mut pending,
+                    &mut pending_mem,
+                    &mut buf,
+                    &mut block_id,
+                    per_block,
+                    opts,
+                    threads,
+                    window,
+                    block_size,
+                )?;
+            }
+        }
+    }
     for (idx, s) in scanned.iter().enumerate() {
         let e = &entries[idx];
-        if s.kind != EntryKind::File || e.dedup || e.size == 0 {
+        if cdc_unique.is_some() || s.kind != EntryKind::File || e.dedup || e.size == 0 {
             continue;
         }
-        let mut fh = File::open(&s.disk)
-            .map_err(|err| Error::Io(format!("open {}: {err}", s.disk.display())))?;
         let mut hasher = Xxh64::new();
-        loop {
-            let n = fh
-                .read(&mut chunk)
-                .map_err(|err| Error::Io(format!("read {}: {err}", s.disk.display())))?;
-            if n == 0 {
-                break;
+        // The digest pass already had this member's bytes: take them from the cache
+        // instead of opening the file a second time.
+        let cached: Option<&[u8]> = kept.get(idx).and_then(|o| o.as_deref());
+        match cached {
+            Some(data) => {
+                hasher.update(data);
+                let mut part = data;
+                while !part.is_empty() {
+                    let target = block_raw[block_id] as usize;
+                    let space = target - buf.len();
+                    let take = space.min(part.len());
+                    buf.extend_from_slice(&part[..take]);
+                    part = &part[take..];
+                    if buf.len() == target {
+                        seal_block(
+                            &mut dw,
+                            &mut pending,
+                            &mut pending_mem,
+                            &mut buf,
+                            &mut block_id,
+                            per_block,
+                            opts,
+                            threads,
+                            window,
+                            block_size,
+                        )?;
+                    }
+                }
             }
-            hasher.update(&chunk[..n]);
-            let mut part = &chunk[..n];
-            while !part.is_empty() {
-                let target = block_raw[block_id] as usize;
-                let space = target - buf.len();
-                let take = space.min(part.len());
-                buf.extend_from_slice(&part[..take]);
-                part = &part[take..];
-                if buf.len() == target {
-                    let mut estimate = per_block as u64;
-                    let pq = crate::codec::pq_block_memory(opts.profile, target);
-                    if pq > 0 && crate::codec::prose_like(&buf) {
-                        estimate = pq + (target as u64) * 3;
+            None => {
+                // Read straight into the block buffer: those bytes are hashed, kept and
+                // packed, so an input byte is copied once instead of twice (the staging
+                // read through 1 MiB of `chunk` was the second copy and showed up in
+                // `fast`, whose fill is not thread bound).
+                let mut fh = File::open(&s.disk)
+                    .map_err(|err| Error::Io(format!("open {}: {err}", s.disk.display())))?;
+                while block_id < block_raw.len() {
+                    let target = block_raw[block_id] as usize;
+                    let space = target - buf.len();
+                    let start = buf.len();
+                    let n = Read::by_ref(&mut fh)
+                        .take(space as u64)
+                        .read_to_end(&mut buf)
+                        .map_err(|err| Error::Io(format!("read {}: {err}", s.disk.display())))?;
+                    if n == 0 {
+                        break;
                     }
-                    if !pending.is_empty()
-                        && (pending_mem + estimate > opts.memory || pending.len() >= window)
-                    {
-                        dw.flush_window(&mut pending, opts, threads)?;
-                        pending_mem = 0;
+                    hasher.update(&buf[start..]);
+                    if buf.len() == target {
+                        seal_block(
+                            &mut dw,
+                            &mut pending,
+                            &mut pending_mem,
+                            &mut buf,
+                            &mut block_id,
+                            per_block,
+                            opts,
+                            threads,
+                            window,
+                            block_size,
+                        )?;
                     }
-                    pending.push((target as u32, std::mem::take(&mut buf)));
-                    pending_mem += estimate;
-                    buf.reserve(block_size);
-                    block_id += 1;
                 }
             }
         }
@@ -1176,7 +2156,7 @@ fn io(e: std::io::Error) -> Error {
 
 #[cfg(test)]
 mod dup_probe_tests {
-    use super::DupProbe;
+    use super::{similar_slices, DupProbe};
 
     #[test]
     fn a_copied_file_shows_up_and_self_repeats_do_not() {
@@ -1209,5 +2189,47 @@ mod dup_probe_tests {
         probe.next_file();
         probe.feed(&block);
         assert_eq!(probe.cross_share_pm(), 0);
+    }
+    /// The series guard's statistic: an *edited, shifted* copy has to score as a copy,
+    /// The series guard's statistic: an *edited, shifted* copy has to score as a copy,
+    /// The series guard's statistic: an edited copy has to score as a copy, and two
+    /// The series guard's statistic: an edited copy has to score as a copy, and two
+    /// unrelated files of the same size as nothing.
+    #[test]
+    fn similarity_guard_sees_edited_copies_and_rejects_strangers() {
+        let mut a = String::new();
+        for i in 0..40_000u64 {
+            a.push_str(&format!(
+                "GET /api/v{} rid={:08x} lat={}ms",
+                i,
+                i.wrapping_mul(2_654_435_761),
+                i % 997
+            ));
+            a.push('\n');
+        }
+        // The shape `versioned` has: every 40th line edited, and the edit is the same
+        // length, so the bytes after it stay on the sampling grid.
+        let mut b = String::new();
+        for (i, line) in a.lines().enumerate() {
+            if i % 40 == 0 {
+                b.push_str(&line.replace("GET ", "PUT "));
+            } else {
+                b.push_str(line);
+            }
+            b.push('\n');
+        }
+        let mut c = String::new();
+        for i in 0..40_000u64 {
+            c.push_str(&format!("{:064x}", i.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+            c.push('\n');
+        }
+        assert_eq!(a.len(), b.len(), "the edit must not shift the file");
+        let edited = similar_slices(a.as_bytes(), b.as_bytes());
+        let stranger = similar_slices(a.as_bytes(), c.as_bytes());
+        assert!(
+            edited >= 200,
+            "an edited copy must score as one, got {edited} pm"
+        );
+        assert!(stranger < 200, "unrelated files must not, got {stranger} pm");
     }
 }

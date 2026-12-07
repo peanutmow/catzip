@@ -52,8 +52,11 @@ pub fn normalize_stored(raw: &str) -> Result<String> {
     if out.is_empty() {
         return Err(Error::Corrupt("member path normalizes to nothing"));
     }
-    let last = out.rsplit('/').next().unwrap_or("");
-    validate_component(last)?;
+    // Every component, not only the last: extraction validates all of them, so a
+    // writer that checked one could produce an archive its own reader refuses.
+    for part in out.split('/') {
+        validate_component(part)?;
+    }
     Ok(out)
 }
 
@@ -84,6 +87,13 @@ pub fn validate_for_extract(stored: &str) -> Result<()> {
     }
     if stored.contains(':') {
         return Err(Error::Corrupt("drive or stream separator in member path"));
+    }
+    // A backslash is a separator on Windows, so `a\..\..\evil` is three
+    // components with two parent steps there while it reads as one innocent
+    // component here. The writer refuses backslashes; a reader is handed archives
+    // it did not write, so it must refuse them itself.
+    if stored.contains('\\') {
+        return Err(Error::Corrupt("member path contains a backslash"));
     }
     for part in stored.split('/') {
         if part.is_empty() || part == "." || part == ".." {
@@ -166,5 +176,39 @@ mod tests {
         assert!(validate_for_extract("a//b").is_err());
         assert!(validate_for_extract("a/b:stream").is_err());
         assert!(validate_for_extract("../x").is_err());
+    }
+
+    /// A backslash is a separator on Windows, where `Path::join` resolves
+    /// `a\..\..\evil` two levels above the destination. The writer refuses these
+    /// paths, but a reader must refuse them on its own: an archive is untrusted
+    /// input, and this one was accepted before the fix.
+    #[test]
+    fn extract_validation_rejects_backslash_escapes() {
+        for bad in [
+            r"a\..\..\evil.txt",
+            r"a\b",
+            r"ok\file.txt",
+            r"..\x",
+            r"a/..\..\x",
+        ] {
+            assert!(
+                validate_for_extract(bad).is_err(),
+                "accepted a backslash path: {bad:?}"
+            );
+            assert!(
+                destination(Path::new("root"), bad).is_err(),
+                "resolved a backslash path: {bad:?}"
+            );
+        }
+        // The positive case must keep working, or every ordinary archive breaks.
+        assert!(validate_for_extract("a/b/c.txt").is_ok());
+    }
+
+    /// The writer and the reader must agree on what a storable path is.
+    #[test]
+    fn write_side_validates_every_component() {
+        assert!(normalize_stored("con/a.txt").is_err());
+        assert!(normalize_stored("a/con.txt").is_err());
+        assert!(normalize_stored("a/bok.txt").is_ok());
     }
 }

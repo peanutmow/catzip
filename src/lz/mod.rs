@@ -61,6 +61,10 @@ pub const METHOD_LZ_DICT: u8 = 5;
 /// only selected for `ContentType::Structured` blocks that pass the wordiness
 /// probe, because on prose it buys ~0.5% and on binary it can lose.
 pub const METHOD_LZ_WORDS: u8 = 6;
+
+/// The LZ payload inside a one-byte-code word wrapper
+/// (`filters::words_encode_1b`): `[7][uvar tokenised_len][lz payload]`.
+pub const METHOD_LZ_WORDS_1B: u8 = 7;
 /// Self-describing wrapper: `[7][params][inner payload]`, where the inner payload
 /// is any of methods 0/1/3/5/6 and `params` says which model the stream was
 /// coded with.
@@ -735,18 +739,40 @@ pub fn encode_words_block(data: &[u8], p: &LzParams) -> Vec<u8> {
     if tokenised.len() >= data.len() {
         return encode_block(data, p);
     }
-    let inner = encode_block(&tokenised, p);
+    encode_tokenised_words_block(&tokenised, data.len(), p)
+}
+
+/// Encode an already-tokenised stream (see [`encode_words_block`]).
+///
+/// Split out for the same reason as the fast lane's twin: a caller comparing the token
+/// form against the plain one holds the token stream already, and calling
+/// `encode_words_block` with the raw bytes would transform them a second time - and,
+/// when the transform does not shrink, run a whole duplicate `encode_block` for a
+/// payload the caller already has. Returns an empty vector when the wrapper cannot beat
+/// a stored block, which the caller reads as "not worth it".
+pub fn encode_tokenised_words_block(tokenised: &[u8], raw_len: usize, p: &LzParams) -> Vec<u8> {
+    tokenised_wrapper(METHOD_LZ_WORDS, tokenised, raw_len, p)
+}
+
+/// [`encode_tokenised_words_block`] over a one-byte-code token stream.
+pub fn encode_tokenised_words_block_1b(
+    tokenised: &[u8],
+    raw_len: usize,
+    p: &LzParams,
+) -> Vec<u8> {
+    tokenised_wrapper(METHOD_LZ_WORDS_1B, tokenised, raw_len, p)
+}
+
+fn tokenised_wrapper(method: u8, tokenised: &[u8], raw_len: usize, p: &LzParams) -> Vec<u8> {
+    let inner = encode_block(tokenised, p);
     let mut out = Vec::with_capacity(inner.len() + 8);
-    out.push(METHOD_LZ_WORDS);
+    out.push(method);
     write_varint(&mut out, tokenised.len() as u64);
     out.extend_from_slice(&inner);
     // The token stream may be incompressible where the original was not; a
     // wrapper that does not beat the plain block is not worth its header.
-    if out.len() >= data.len() {
-        let mut stored = Vec::with_capacity(data.len() + 1);
-        stored.push(METHOD_STORED);
-        stored.extend_from_slice(data);
-        return stored;
+    if out.len() >= raw_len || inner.len() == tokenised.len() + 1 {
+        return Vec::new();
     }
     out
 }
@@ -1184,13 +1210,19 @@ impl Node {
 ///
 /// Price snapshot of the live models, taken at chunk boundaries.
 #[derive(Clone)]
-struct Snapshot {
+struct Snapshot<'a> {
     lit_ctx_bits: u32,
     lit_pos_bits: u32,
     /// Percent multiplier applied to the literal price; see
     /// [`LzParams::literal_price_percent`].
     literal_price_percent: u32,
-    lit: Vec<Prob>,
+    /// Borrowed, not copied: the table is 96 KiB (49,152 `Prob`s at `lc = 6`) and
+    /// the parser takes a snapshot once per price-refresh chunk - every 8 KiB at the
+    /// `max` settings, i.e. 768 MiB of `memcpy` for one 64 MiB block, twelve bytes
+    /// copied per byte parsed. The snapshot only has to *read* the model (the chunk
+    /// is encoded after the parse, where the model is mutated), so a borrow is
+    /// enough.
+    lit: &'a [Prob],
     is_match: [[Prob; POS_STATES]; NUM_STATES],
     is_rep: [Prob; NUM_STATES],
     is_rep_g0: [Prob; NUM_STATES],
@@ -1216,7 +1248,7 @@ struct Snapshot {
     rep_len_price: [[u32; MATCH_LEN_MAX + 1]; POS_STATES],
 }
 
-impl Snapshot {
+impl<'a> Snapshot<'a> {
     #[inline]
     fn lit_offset(&self, prev_byte: u8, pos: usize) -> usize {
         let lc_ctx = prev_byte as u32 >> (8 - self.lit_ctx_bits);
@@ -1228,7 +1260,7 @@ impl Snapshot {
         ((pctx | lc_ctx) as usize) * LIT_SIZE
     }
 
-    fn take(m: &LzModels, literal_price_percent: u32) -> Self {
+    fn take(m: &'a LzModels, literal_price_percent: u32) -> Self {
         let mut len_price = [[0u32; MATCH_LEN_MAX + 1]; POS_STATES];
         let mut rep_len_price = [[0u32; MATCH_LEN_MAX + 1]; POS_STATES];
         for pos_state in 0..POS_STATES {
@@ -1241,7 +1273,7 @@ impl Snapshot {
             lit_ctx_bits: m.lit_ctx_bits,
             lit_pos_bits: m.lit_pos_bits,
             literal_price_percent,
-            lit: m.lit.clone(),
+            lit: &m.lit,
             is_match: m.is_match,
             is_rep: m.is_rep,
             is_rep_g0: m.is_rep_g0,
@@ -1580,7 +1612,7 @@ const REPS_NEW_MATCH: u8 = 4;
 fn dp_chunk(
     data: &[u8],
     mf: &mut Finder,
-    snap: &Snapshot,
+    snap: &Snapshot<'_>,
     reps: &[u32; 4],
     start_state: usize,
     start: usize,
@@ -2019,7 +2051,7 @@ pub fn parse_ops(data: &[u8], p: &LzParams) -> Vec<(usize, usize, u32)> {
 /// Partial output is rolled back on error.
 pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Result<()> {
     let start = out.len();
-    let res = decode_inner(payload, out, expected_len, 0);
+    let res = decode_inner(payload, out, expected_len, 0, 0);
     if res.is_err() {
         out.truncate(start);
     }
@@ -2089,7 +2121,7 @@ pub fn decode_block_with_dicts<'a>(
     let mut window = Vec::with_capacity(dict.len() + expected_len.min(1 << 20));
     window.extend_from_slice(dict);
     let start = window.len();
-    decode_inner(&plain, &mut window, expected_len, start)?;
+    decode_inner(&plain, &mut window, expected_len, start, 0)?;
     out.extend_from_slice(&window[start..]);
     Ok(())
 }
@@ -2104,7 +2136,7 @@ pub fn decode_block_with_dicts<'a>(
 /// length, the common case for runs) is satisfied by doubling the available
 /// pattern, so a distance-1 run costs ~log2(len) memcpys instead of `len` copies.
 #[inline]
-fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize) {
+pub(crate) fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize) {
     debug_assert!(dist >= 1, "match distance is 1-based");
     debug_assert!(dist <= out.len(), "match distance beyond block start");
     crate::stats::bump(crate::stats::Counter::CopyBytes, len as u64);
@@ -2125,6 +2157,7 @@ fn decode_inner(
     out: &mut Vec<u8>,
     expected_len: usize,
     allow_back: usize,
+    depth: u32,
 ) -> Result<()> {
     let start = out.len();
     let mut hpos = 0usize;
@@ -2156,7 +2189,8 @@ fn decode_inner(
             return Err(Error::Corrupt("nested LZ parameters wrapper"));
         }
     }
-    if method == METHOD_LZ_WORDS {
+    if method == METHOD_LZ_WORDS || method == METHOD_LZ_WORDS_1B {
+        let words_1b = method == METHOD_LZ_WORDS_1B;
         let tok_len = read_varint(payload, &mut hpos)?;
         if tok_len > (expected_len as u64) * 2 + 64 {
             return Err(Error::LengthMismatch {
@@ -2165,9 +2199,19 @@ fn decode_inner(
             });
         }
         let mut tokenised = Vec::with_capacity(tok_len as usize);
-        decode_inner(&payload[hpos..], &mut tokenised, tok_len as usize, 0)?;
-        let plain = crate::filters::words_decode(&tokenised)
-            .ok_or(Error::Corrupt("word token stream malformed"))?;
+        // Bounded: a payload of repeated `METHOD_LZ_WORDS` bytes used to recurse once
+    // per layer and overflow the stack instead of returning an error. One wrapper is
+    // all the encoder ever writes.
+    if depth >= 1 {
+        return Err(Error::Corrupt("nested word-wrapper payload"));
+    }
+    decode_inner(&payload[hpos..], &mut tokenised, tok_len as usize, 0, depth + 1)?;
+        let expanded = if words_1b {
+            crate::filters::words_decode_1b(&tokenised)
+        } else {
+            crate::filters::words_decode(&tokenised)
+        };
+        let plain = expanded.ok_or(Error::Corrupt("word token stream malformed"))?;
         if plain.len() != expected_len {
             return Err(Error::LengthMismatch {
                 expected: expected_len,

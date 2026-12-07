@@ -23,3 +23,6 @@ __pycache__/
 
 # input reports and spreadsheets from the source formats
 /Archive-Format-Benchmark-*
+
+# release binaries are published, not committed
+/site/downloads/

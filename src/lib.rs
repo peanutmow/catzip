@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod archive;
+pub mod cdc;
 pub mod codec;
 pub mod error;
 pub mod varint;

@@ -24,6 +24,21 @@ pub const VERSION_MINOR_PQ: u16 = 2;
 /// 5). Additive - a 1.3 reader accepts the 1.0-1.2 record too, and the older
 /// records are still written by nothing, so the version is the only signal.
 pub const VERSION_MINOR_COMPACT: u16 = 3;
+/// 1.5: the archive carries a chunk map (`CDC_MAP`), so the stored blocks hold the
+/// unique chunks and a reader rebuilds the logical stream before slicing entries out
+/// of it. Additive: the `CDC` feature bit is what a reader must understand, and an
+/// archive without the record is a 1.0-1.4 archive in every respect.
+pub const VERSION_MINOR_CDC: u16 = 5;
+/// 1.6: block flag bit1, "this block's dictionary is the archive's first block". An
+/// archive that contains one declares it, because a reader that predates the flag would
+/// otherwise prime such a block from its predecessor and decode a different file.
+pub const VERSION_MINOR_ANCHOR: u16 = 6;
+
+/// 1.4: the metadata region may be a single `META_PACK` record whose body is one
+/// codec payload. A reader that does not know kind 6 stops (it is a *required*
+/// kind, §3), which is the same contract as a feature bit without needing the
+/// header to be patched after the fact.
+pub const VERSION_MINOR_META: u16 = 4;
 pub const HEADER_BYTES: usize = 24;
 pub const FOOTER_BYTES: usize = 72;
 pub const BLOCK_HEADER_BYTES: usize = 32;
@@ -56,6 +71,17 @@ pub mod kinds {
     /// A metadata entry, front-coded against its predecessor (1.3). Replaces
     /// [`ENTRY`] in new archives; both are accepted on read.
     pub const ENTRY_COMPACT: u8 = 5;
+    /// The whole metadata region, packed (1.4). Body: `[codec u8][uvar raw_len]
+    /// [payload]`, and the payload decodes to exactly `raw_len` bytes of the
+    /// ordinary records. The `META_END` digest inside covers those bytes.
+    pub const META_PACK: u8 = 6;
+    /// 1.5: the chunk map - the layout of the unique chunk stream and the id of the
+    /// chunk behind every stretch of the logical stream.
+    pub const CDC_MAP: u8 = 7;
+    /// A redundant copy of the whole metadata region, unpacked (`--meta-copy`).
+    /// Skippable on purpose: a reader that does not know it ignores it, and one
+    /// that does can list an archive whose primary region is damaged.
+    pub const META_COPY: u8 = 0x82;
 }
 
 pub const ENTRY_FILE: u8 = 0;
@@ -68,6 +94,15 @@ pub const ENTRY_FLAG_DEDUP: u8 = 1 << 0;
 /// history dictionary, so decoding it needs that block's raw bytes first. The
 /// archive then declares [`features::HISTORY`].
 pub const BLOCK_FLAG_HISTORY: u16 = 1 << 0;
+/// The block's history is the archive's *first* block, not its predecessor.
+///
+/// Always set together with [`BLOCK_FLAG_HISTORY`]. It exists because a chain of
+/// predecessor-primed blocks decodes serially - block `k` needs block `k-1`'s bytes - while
+/// several blocks primed from one anchor are independent once the anchor is decoded: one
+/// serial step, then a wave. Measured on 2 MiB blocks with the model held fixed, an anchor
+/// six megabytes away keeps 99 % of the predecessor's gain on enwik8 (+5.35 % against
+/// +5.42 %) and 75 % on a source tree (+2.35 % against +3.14 %).
+pub const BLOCK_FLAG_DICT_ANCHOR: u16 = 1 << 1;
 
 /// Maximum sizes a v1.0 reader will accept, so a corrupted header cannot make it
 /// allocate the address space.
@@ -237,6 +272,9 @@ impl BlockHeader {
         };
         if h.raw_len > MAX_BLOCK_RAW || h.stored_len > MAX_BLOCK_STORED {
             return Err(Error::Corrupt("block length out of range"));
+        }
+        if h.codec > crate::codec::CODEC_MAX || h.filter > crate::codec::FILTER_MAX {
+            return Err(Error::Corrupt("unknown codec or filter id in block header"));
         }
         Ok(h)
     }

@@ -12,7 +12,8 @@ use crate::archive::pathsafe;
 use crate::codec;
 use crate::error::{Error, Result};
 use crate::xxh64::Xxh64;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -40,7 +41,6 @@ impl Default for DecodeBudget {
     }
 }
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 use std::time::Instant;
 
 pub struct Archive {
@@ -55,6 +55,66 @@ pub struct Archive {
     entries: Vec<Entry>,
     /// Prefix sums of raw block lengths.
     starts: Vec<u64>,
+    /// The chunk map, when the archive was written with `--dedupe-chunks`. The stored
+    /// blocks then hold the unique chunks, and every entry's byte range indexes the
+    /// *logical* stream that this map rebuilds.
+    cdc: Option<CdcMap>,
+    /// Where each member starts in the stored stream when a chunk map is present;
+    /// empty otherwise, where the entry carries its own span.
+    logical: Vec<u64>,
+}
+
+/// The chunk map of a 1.5 archive: how to rebuild the logical stream from the stored
+/// unique chunks.
+#[derive(Debug, Clone, Default)]
+pub struct CdcMap {
+    /// Length of the logical stream every entry indexes.
+    pub logical_len: u64,
+    /// Where each unique chunk lives inside the unique stream.
+    pub table: Vec<crate::cdc::ChunkRef>,
+    /// The chunk behind each stretch of the logical stream, in order.
+    pub ids: Vec<u32>,
+    /// Where each id starts in the logical stream; one longer than `ids`.
+    starts: Vec<u64>,
+}
+
+impl CdcMap {
+    fn new(logical_len: u64, table: Vec<crate::cdc::ChunkRef>, ids: Vec<u32>) -> Self {
+        let mut starts = Vec::with_capacity(ids.len() + 1);
+        let mut at = 0u64;
+        starts.push(0);
+        for &id in &ids {
+            at += table[id as usize].len as u64;
+            starts.push(at);
+        }
+        Self {
+            logical_len,
+            table,
+            ids,
+            starts,
+        }
+    }
+
+    /// Split `[start, end)` of the logical stream into runs of the unique stream:
+    /// `(unique_offset, len)`, in order, covering exactly the requested range.
+    fn runs(&self, start: u64, end: u64, out: &mut Vec<(u64, u64)>) {
+        out.clear();
+        if start >= end || self.ids.is_empty() {
+            return;
+        }
+        let mut i = self.starts.partition_point(|&s| s <= start).saturating_sub(1);
+        while i < self.ids.len() && self.starts[i] < end {
+            let cs = self.starts[i];
+            let ce = self.starts[i + 1];
+            let a = start.max(cs);
+            let z = end.min(ce);
+            if a < z {
+                let c = self.table[self.ids[i] as usize];
+                out.push((c.offset + (a - cs), z - a));
+            }
+            i += 1;
+        }
+    }
 }
 
 /// What [`Archive::verify_stored`] checked. Deliberately reports no entries or
@@ -76,6 +136,193 @@ pub struct RecoveryGroup {
     pub count: u32,
     /// XOR of their stored payloads, zero-padded to the longest.
     pub parity: Vec<u8>,
+}
+
+/// Find the redundant directory record (`--meta-copy`), if the archive has one.
+///
+/// It lives inside the metadata region as a *skippable* record, so a reader that
+/// does not know it walks past it; a reader that wants it gets the plain records of
+/// the whole region in one body.
+fn find_meta_copy(region: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    while pos < region.len() {
+        let (kind, len, start) = format::record_at(region, &mut pos).ok()?;
+        if kind == format::kinds::META_COPY {
+            return region.get(start..start + len).map(|b| b.to_vec());
+        }
+    }
+    None
+}
+
+/// One run of a member's bytes as they sit inside one decoded block.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    block: usize,
+    block_off: u64,
+    len: u64,
+    /// Offset within the member where this run starts.
+    file_off: u64,
+}
+
+/// Decoded blocks kept for reuse while extracting an archive with a chunk map.
+/// Bounded by the decoder budget; a block that no longer fits is dropped and decoded
+/// again if a later member needs it.
+#[derive(Default)]
+struct BlockCache {
+    map: HashMap<usize, Arc<Vec<u8>>>,
+    order: VecDeque<usize>,
+    bytes: usize,
+    budget: usize,
+    /// Blocks actually decoded, and how many of those were stored verbatim.
+    decodes: usize,
+    stored: usize,
+    /// One lock per block, so two workers that want the same block decode it once
+    /// instead of racing - while two workers that want *different* blocks still
+    /// decode in parallel.
+    slots: HashMap<usize, Arc<Mutex<()>>>,
+}
+
+impl BlockCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget: budget.max(1 << 22),
+            ..Default::default()
+        }
+    }
+
+    /// The lock that serializes this block's decode.
+    fn slot(&mut self, block: usize) -> Arc<Mutex<()>> {
+        self.slots.entry(block).or_default().clone()
+    }
+
+    fn get(&self, block: usize) -> Option<Arc<Vec<u8>>> {
+        self.map.get(&block).cloned()
+    }
+
+    fn put(&mut self, block: usize, bytes: Arc<Vec<u8>>, stored: bool) {
+        self.decodes += 1;
+        if stored {
+            self.stored += 1;
+        }
+        while self.bytes + bytes.len() > self.budget {
+            match self.order.pop_front() {
+                Some(old) => {
+                    if let Some(v) = self.map.remove(&old) {
+                        self.bytes -= v.len();
+                    }
+                }
+                None => break,
+            }
+        }
+        if self.map.insert(block, bytes.clone()).is_none() {
+            self.order.push_back(block);
+            self.bytes += bytes.len();
+        }
+    }
+}
+
+/// The chunk map, when the metadata region carries one (format 1.5).
+fn find_cdc_map(region: &[u8]) -> Result<Option<CdcMap>> {
+    let mut pos = 0usize;
+    while pos < region.len() {
+        let (kind, len, start) = format::record_at(region, &mut pos)?;
+        if kind == format::kinds::CDC_MAP {
+            let body = region
+                .get(start..start + len)
+                .ok_or(Error::Corrupt("chunk map record"))?;
+            let (logical_len, table, ids) = crate::cdc::decode_map(body)?;
+            let map = CdcMap::new(logical_len, table, ids);
+            if map.starts.last().copied().unwrap_or(0) != logical_len {
+                return Err(Error::Corrupt("chunk map does not add up to its length"));
+            }
+            return Ok(Some(map));
+        }
+    }
+    Ok(None)
+}
+
+/// Unpack a `META_PACK` region (format 1.4); anything else is returned as-is.
+fn unpack_meta_pack(mb: Vec<u8>) -> Result<Vec<u8>> {
+    if mb.first() != Some(&format::kinds::META_PACK) {
+        return Ok(mb);
+    }
+    let mut q = 0usize;
+    let (kind, len, start) = format::record_at(&mb, &mut q)?;
+    if kind != format::kinds::META_PACK {
+        return Err(Error::Corrupt("packed metadata record"));
+    }
+    let body = mb
+        .get(start..start + len)
+        .ok_or(Error::Corrupt("packed metadata length"))?;
+    let codec_id = *body.first().ok_or(Error::Truncated)?;
+    let mut bp = 1usize;
+    let raw_len = crate::varint::read_varint(body, &mut bp)?;
+    if raw_len > format::MAX_META_BYTES || raw_len > (1 << 30) {
+        return Err(Error::Corrupt("packed metadata declares too much"));
+    }
+    let mut inner = Vec::with_capacity(raw_len as usize);
+    crate::codec::decode(
+        codec_id,
+        crate::codec::FILTER_NONE,
+        &body[bp..],
+        &mut inner,
+        raw_len as usize,
+    )?;
+    Ok(inner)
+}
+
+/// Walk a metadata region into entries, verifying the region digest at `META_END`.
+fn walk_metadata(mb: &[u8], entry_count: u64) -> Result<Vec<Entry>> {
+    let mut entries: Vec<Entry> = Vec::new();
+    // 1.3 entries are coded against their predecessor, so the walk carries it.
+    let mut prev_path = String::new();
+    let mut prev_mtime = 0i64;
+    let mut pos = 0usize;
+    let mut saw_end = false;
+    while pos < mb.len() {
+        let meta_record_start = pos;
+        let (kind, len, start) = format::record_at(mb, &mut pos)?;
+        match kind {
+            kinds::ENTRY => {
+                let e = Entry::decode(&mb[start..start + len])?;
+                prev_path.clear();
+                prev_path.push_str(&e.path);
+                prev_mtime = e.mtime;
+                entries.push(e);
+            }
+            kinds::ENTRY_COMPACT => {
+                let e = Entry::decode_compact(&mb[start..start + len], &prev_path, prev_mtime)?;
+                prev_path.clear();
+                prev_path.push_str(&e.path);
+                prev_mtime = e.mtime;
+                entries.push(e);
+            }
+            kinds::META_END => {
+                let mut q = start;
+                let count = crate::varint::read_varint(mb, &mut q)?;
+                if count != entry_count {
+                    return Err(Error::Corrupt("metadata end count mismatch"));
+                }
+                let want = u64::from_le_bytes(
+                    mb.get(q..q + 8).ok_or(Error::Truncated)?.try_into().unwrap(),
+                );
+                if crate::xxh64::xxh64(&mb[..meta_record_start]) != want {
+                    return Err(Error::Corrupt("metadata checksum mismatch"));
+                }
+                saw_end = true;
+                break;
+            }
+            // The chunk map is read separately, by `find_cdc_map`; it has to be
+            // inside the region the end-digest covers, so it is not skippable.
+            kinds::CDC_MAP => {}
+            k if k >= 0x80 => { /* skippable */ }
+            _ => return Err(Error::Unsupported("unknown required metadata record")),
+        }
+    }
+    if !saw_end {
+        return Err(Error::Corrupt("metadata has no end record"));
+    }
+    Ok(entries)
 }
 
 /// What [`Archive::repair`] found and did.
@@ -192,52 +439,15 @@ impl Archive {
             .map_err(|e| Error::Io(format!("seek: {e}")))?;
         let mut mb = vec![0u8; footer.meta_len as usize];
         f.read_exact(&mut mb).map_err(|_| Error::Truncated)?;
-        let mut entries: Vec<Entry> = Vec::new();
-        // 1.3 entries are coded against their predecessor, so the walk carries it.
-        let mut prev_path = String::new();
-        let mut prev_mtime = 0i64;
-        let mut pos = 0usize;
-        let mut saw_end = false;
-        while pos < mb.len() {
-            let meta_record_start = pos;
-            let (kind, len, start) = format::record_at(&mb, &mut pos)?;
-            match kind {
-                kinds::ENTRY => {
-                    let e = Entry::decode(&mb[start..start + len])?;
-                    prev_path.clear();
-                    prev_path.push_str(&e.path);
-                    prev_mtime = e.mtime;
-                    entries.push(e);
-                }
-                kinds::ENTRY_COMPACT => {
-                    let e = Entry::decode_compact(&mb[start..start + len], &prev_path, prev_mtime)?;
-                    prev_path.clear();
-                    prev_path.push_str(&e.path);
-                    prev_mtime = e.mtime;
-                    entries.push(e);
-                }
-                kinds::META_END => {
-                    let mut q = start;
-                    let count = crate::varint::read_varint(&mb, &mut q)?;
-                    if count != footer.entry_count {
-                        return Err(Error::Corrupt("metadata end count mismatch"));
-                    }
-                    let want = u64::from_le_bytes(
-                        mb.get(q..q + 8).ok_or(Error::Truncated)?.try_into().unwrap(),
-                    );
-                    if crate::xxh64::xxh64(&mb[..meta_record_start]) != want {
-                        return Err(Error::Corrupt("metadata checksum mismatch"));
-                    }
-                    saw_end = true;
-                    break;
-                }
-                k if k >= 0x80 => { /* skippable */ }
-                _ => return Err(Error::Unsupported("unknown required metadata record")),
-            }
-        }
-        if !saw_end {
-            return Err(Error::Corrupt("metadata has no end record"));
-        }
+        let copy = find_meta_copy(&mb);
+        let primary = unpack_meta_pack(mb)?;
+        let mut entries: Vec<Entry> = match walk_metadata(&primary, footer.entry_count) {
+            Ok(e) => e,
+            Err(primary_err) => match copy {
+                Some(c) => walk_metadata(&c, footer.entry_count)?,
+                None => return Err(primary_err),
+            },
+        };
         if entries.len() as u64 != footer.entry_count {
             return Err(Error::Corrupt("metadata entry count does not match footer"));
         }
@@ -245,29 +455,77 @@ impl Archive {
             return Err(Error::Corrupt("too many entries"));
         }
         let starts = index.block_starts();
+        let total_raw = *starts.last().unwrap_or(&0);
         for (i, e) in entries.iter_mut().enumerate() {
             pathsafe::validate_for_extract(&e.path)?;
             e.digest = index.digests[i];
-            if e.kind == EntryKind::File && e.size > 0 {
-                if e.first_block >= index.blocks.len() as u64 {
-                    return Err(Error::Corrupt("entry points past the last block"));
-                }
-                let start = starts
-                    .get(e.first_block as usize)
-                    .copied()
-                    .ok_or(Error::Corrupt("entry block out of range"))?;
-                start
-                    .checked_add(e.first_offset)
-                    .and_then(|s| s.checked_add(e.size))
-                    .ok_or(Error::Corrupt("entry span overflow"))?;
-            }
         }
-        let total_raw = *starts.last().unwrap_or(&0);
-        for e in &entries {
-            if e.kind == EntryKind::File && e.size > 0 {
-                let s = starts[e.first_block as usize] + e.first_offset;
-                if s + e.size > total_raw {
-                    return Err(Error::Corrupt("entry extends past the data area"));
+
+        // A 1.5 archive stores the unique chunks and keeps every entry offset in the
+        // logical stream, so the map has to be there whenever the feature is on.
+        let cdc = find_cdc_map(&primary)?;
+        if header.required_features & format::features::CDC != 0 && cdc.is_none() {
+            return Err(Error::Corrupt("archive declares chunk dedupe without a map"));
+        }
+
+        // Where each member starts in the *stored* stream.
+        //
+        // Without a map an entry carries that itself: `(first_block, first_offset)`
+        // indexes the decoded block concatenation. A map changes what the blocks
+        // hold - the unique chunks, not the members - so those fields then index the
+        // logical stream, which the writer produced by concatenating the members in
+        // entry order. Recovering each start is therefore a running sum, and a
+        // `dedup` member reuses the start of the identical member before it, exactly
+        // as the writer laid them out.
+        let mut logical: Vec<u64> = Vec::new();
+        match &cdc {
+            None => {
+                for e in &entries {
+                    if e.kind == EntryKind::File && e.size > 0 {
+                        if e.first_block >= index.blocks.len() as u64 {
+                            return Err(Error::Corrupt("entry points past the last block"));
+                        }
+                        let start = starts
+                            .get(e.first_block as usize)
+                            .copied()
+                            .ok_or(Error::Corrupt("entry block out of range"))?;
+                        let s = start
+                            .checked_add(e.first_offset)
+                            .and_then(|s| s.checked_add(e.size))
+                            .ok_or(Error::Corrupt("entry span overflow"))?;
+                        if s > total_raw {
+                            return Err(Error::Corrupt("entry extends past the data area"));
+                        }
+                    }
+                }
+            }
+            Some(map) => {
+                logical = Vec::with_capacity(entries.len());
+                let mut cur = 0u64;
+                let mut by_content: HashMap<(u64, u64), u64> = HashMap::new();
+                for (i, e) in entries.iter().enumerate() {
+                    if e.kind != EntryKind::File || e.size == 0 {
+                        logical.push(cur);
+                        continue;
+                    }
+                    if e.dedup {
+                        let s = by_content
+                            .get(&(e.size, index.digests[i]))
+                            .copied()
+                            .ok_or(Error::Corrupt("duplicate member without its original"))?;
+                        logical.push(s);
+                        continue;
+                    }
+                    by_content.insert((e.size, index.digests[i]), cur);
+                    logical.push(cur);
+                    cur = cur
+                        .checked_add(e.size)
+                        .ok_or(Error::Corrupt("member span overflow"))?;
+                }
+                if cur != map.logical_len {
+                    return Err(Error::Corrupt(
+                        "chunk map length does not match the member sizes",
+                    ));
                 }
             }
         }
@@ -280,6 +538,8 @@ impl Archive {
             index,
             entries,
             starts,
+            cdc,
+            logical,
         })
     }
 
@@ -308,6 +568,15 @@ impl Archive {
 
     /// Does this block decode against its predecessor as history? Reads the block
     /// header, so it costs one seek per call and is meant for `info` and tests.
+    /// Does this block prime from the archive's anchor (its first block) rather than
+    /// from its predecessor? One seek, meant for `info` and tests.
+    pub fn block_uses_dict_anchor(&self, block: usize) -> Result<bool> {
+        let mut f = File::open(&self.path)
+            .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
+        let h = self.block_header_at(&mut f, block)?;
+        Ok(h.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0)
+    }
+
     pub fn block_uses_history(&self, block: usize) -> Result<bool> {
         let mut f = File::open(&self.path)
             .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
@@ -367,6 +636,16 @@ impl Archive {
         Ok(h)
     }
 
+    /// Parse a block header and keep where it came from, so a later read can skip
+    /// straight to the payload. `read_blocks_parallel` used to walk the headers of a
+    /// whole window and then re-read each one per block inside the workers, i.e. two
+    /// seeks and two CRC checks per block for the same 32 bytes.
+    fn header_and_offset(&self, f: &mut File, block: usize) -> Result<(u64, format::BlockHeader)> {
+        let h = self.block_header_at(f, block)?;
+        let off = self.index.blocks[block].record_offset;
+        Ok((off, h))
+    }
+
     /// Read and decode the payload of `h`, which must follow `h` in the file.
     fn decode_payload(
         &self,
@@ -384,12 +663,121 @@ impl Archive {
         Ok(out)
     }
 
-    /// Read and decode one independent block. A block that carries a history
-    /// prefix is an error here; only [`Self::read_blocks_parallel`] knows how to
-    /// resolve the predecessor.
-    fn read_block(&self, f: &mut File, block: usize) -> Result<Vec<u8>> {
-        let h = self.block_header_at(f, block)?;
-        self.decode_payload(f, &h, None)
+    /// Decode blocks primed from the archive's anchor instead of a chain.
+    ///
+    /// The anchor is block 0. It is decoded first, unconditionally, because every anchored
+    /// block in the wave needs its bytes; then the requested blocks are decoded against it
+    /// in parallel - one serial step and a wave, which is the entire reason the flag exists.
+    fn decode_anchor_wave(
+        &self,
+        f: &mut File,
+        wanted: &[usize],
+        threads: usize,
+        budget: u64,
+    ) -> Result<Vec<Vec<u8>>> {
+        let n = wanted.len();
+        let mut headers = Vec::with_capacity(n);
+        let mut worst_mem: u64 = 0;
+        for &b in wanted {
+            let (off, h) = self.header_and_offset(f, b)?;
+            if h.codec == crate::codec::CODEC_CM || h.codec == crate::codec::CODEC_PQ {
+                let mut prefix = [0u8; 12];
+                f.seek(SeekFrom::Start(off + format::BLOCK_HEADER_BYTES as u64))
+                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                let got = f.read(&mut prefix).map_err(|_| Error::Truncated)?;
+                let declared = if h.codec == crate::codec::CODEC_PQ {
+                    crate::pq::declared_memory(&prefix[..got])
+                } else {
+                    crate::cm::declared_memory(&prefix[..got])
+                };
+                worst_mem = worst_mem.max(declared);
+            }
+            headers.push((off, h));
+        }
+        let budget_slots = (budget / worst_mem.max(1)) as usize;
+        let threads = threads.max(1).min(n).min(budget_slots.max(1));
+        // Block 0 always, and always cold: it is both the anchor and a block the caller may
+        // have asked for, so decoding it once here is what makes the wave sound.
+        let (a_off, a_h) = self.header_and_offset(f, 0)?;
+        f.seek(SeekFrom::Start(a_off + format::BLOCK_HEADER_BYTES as u64))
+            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+        let anchor: Vec<u8> = self.decode_payload(f, &a_h, None)?;
+        let mut out: Vec<Option<Vec<u8>>> = (0..n).map(|_| None).collect();
+        // The anchor's own slot, if it was requested, is already in hand.
+        if let Some(pos) = wanted.iter().position(|&b| b == 0) {
+            out[pos] = Some(anchor.clone());
+        }
+        if threads == 1 {
+            for (i, (off, h)) in headers.iter().enumerate() {
+                if out[i].is_some() {
+                    continue;
+                }
+                f.seek(SeekFrom::Start(*off + format::BLOCK_HEADER_BYTES as u64))
+                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                let dict = if h.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0 {
+                    Some(anchor.as_slice())
+                } else {
+                    None
+                };
+                out[i] = Some(self.decode_payload(f, h, dict)?);
+            }
+        } else {
+            let next = AtomicUsize::new(0);
+            let slots: Mutex<Vec<Option<Vec<u8>>>> = Mutex::new(out);
+            let err: Mutex<Option<Error>> = Mutex::new(None);
+            let anchor_ref = Some(anchor.as_slice());
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    let slots = &slots;
+                    let err = &err;
+                    let next = &next;
+                    let headers = &headers;
+                    s.spawn(move || {
+                        let mut f = match File::open(&self.path) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                *err.lock().unwrap() = Some(Error::Io(format!("open: {e}")));
+                                return;
+                            }
+                        };
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= n {
+                                break;
+                            }
+                            // The anchor's own slot is already decoded.
+                            if slots.lock().unwrap()[i].is_some() {
+                                continue;
+                            }
+                            let (off, h) = &headers[i];
+                            let dict = if h.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0 {
+                                anchor_ref
+                            } else {
+                                None
+                            };
+                            let res = f
+                                .seek(SeekFrom::Start(*off + format::BLOCK_HEADER_BYTES as u64))
+                                .map_err(|e| Error::Io(format!("seek: {e}")))
+                                .and_then(|_| self.decode_payload(&mut f, h, dict));
+                            match res {
+                                Ok(raw) => slots.lock().unwrap()[i] = Some(raw),
+                                Err(e) => {
+                                    *err.lock().unwrap() = Some(e);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = err.into_inner().unwrap() {
+                return Err(e);
+            }
+            out = slots.into_inner().unwrap();
+        }
+        out.into_iter()
+            .map(|o| o.ok_or(Error::Corrupt("block not decoded")))
+            .collect()
     }
 
     /// Decode a sorted run of blocks in one forward pass.
@@ -422,20 +810,37 @@ impl Archive {
         }
         let last = wanted[wanted.len() - 1];
         let mut prev: Option<Vec<u8>> = None;
+        // The anchor a `BLOCK_FLAG_DICT_ANCHOR` block primes from: the run's first block,
+        // which is block 0 of the archive. Kept separately from `prev` because it must
+        // survive the blocks decoded after it.
+        let mut anchor_raw: Option<Vec<u8>> = None;
         for cur in first..=last {
             let h = self.block_header_at(f, cur)?;
+            let anchored = h.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0;
             let dict = if h.flags & format::BLOCK_FLAG_HISTORY != 0 {
                 if cur == 0 {
                     return Err(Error::Corrupt("first block cannot use history"));
                 }
-                match prev.as_deref() {
-                    Some(d) => Some(d),
-                    None => return Err(Error::Corrupt("missing history block")),
+                if anchored {
+                    // The anchor is the run's first block, already decoded.
+                    match anchor_raw.as_deref() {
+                        Some(d) => Some(d),
+                        None => return Err(Error::Corrupt("missing anchor block")),
+                    }
+                } else {
+                    match prev.as_deref() {
+                        Some(d) => Some(d),
+                        None => return Err(Error::Corrupt("missing history block")),
+                    }
                 }
             } else {
                 None
             };
             let raw = self.decode_payload(f, &h, dict)?;
+            if anchor_raw.is_none() {
+                // The first block of the run is its own anchor.
+                anchor_raw = Some(raw.clone());
+            }
             if wanted.binary_search(&cur).is_ok() {
                 decoded.insert(cur, raw.clone());
             }
@@ -459,20 +864,31 @@ impl Archive {
         let mut f = File::open(&self.path)
             .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
         let mut chained = false;
+        // A block primed from the archive's anchor is *not* a chain link: once the anchor
+        // is decoded, every such block is independent, which is the whole point of the
+        // flag. Only a predecessor-primed block serialises its neighbours.
+        let mut needs_anchor = false;
         for &b in wanted {
             let h = self.block_header_at(&mut f, b)?;
-            if h.flags & format::BLOCK_FLAG_HISTORY != 0 {
+            if h.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0 {
+                needs_anchor = true;
+            } else if h.flags & format::BLOCK_FLAG_HISTORY != 0 {
                 chained = true;
                 break;
             }
+        }
+        if needs_anchor && !chained {
+            return self.decode_anchor_wave(&mut f, wanted, threads, budget);
         }
         // How many blocks may be decoded at once: the thread count, capped by what
         // their declared decoder memory fits into the budget. A CM payload carries
         // its own table size, and the ceiling is 256 MiB, so the thread count alone
         // would let a crafted archive ask for gigabytes.
         let mut worst_mem: u64 = 0;
+        let mut headers: Vec<(u64, format::BlockHeader)> = Vec::with_capacity(n);
         for &b in wanted {
-            let h = self.block_header_at(&mut f, b)?;
+            let (off, h) = self.header_and_offset(&mut f, b)?;
+            headers.push((off, h));
             if h.codec == crate::codec::CODEC_CM || h.codec == crate::codec::CODEC_PQ {
                 let mut prefix = [0u8; 12];
                 let n = f.read(&mut prefix).map_err(|_| Error::Truncated)?;
@@ -505,8 +921,10 @@ impl Archive {
         let mut out: Vec<Option<Vec<u8>>> = (0..n).map(|_| None).collect();
         let threads = threads.max(1).min(n).min(words);
         if threads == 1 {
-            for (i, &b) in wanted.iter().enumerate() {
-                out[i] = Some(self.read_block(&mut f, b)?);
+            for (i, (off, h)) in headers.iter().enumerate() {
+                f.seek(SeekFrom::Start(off + format::BLOCK_HEADER_BYTES as u64))
+                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                out[i] = Some(self.decode_payload(&mut f, h, None)?);
             }
         } else {
             let next = AtomicUsize::new(0);
@@ -527,7 +945,12 @@ impl Archive {
                             if i >= n {
                                 break;
                             }
-                            match self.read_block(&mut f, wanted[i]) {
+                            let (off, h) = &headers[i];
+                            let res = f
+                                .seek(SeekFrom::Start(*off + format::BLOCK_HEADER_BYTES as u64))
+                                .map_err(|e| Error::Io(format!("seek: {e}")))
+                                .and_then(|_| self.decode_payload(&mut f, h, None));
+                            match res {
                                 Ok(v) => slots.lock().unwrap()[i] = Some(v),
                                 Err(e) => {
                                     *err.lock().unwrap() = Some(e);
@@ -712,7 +1135,20 @@ impl Archive {
             }
             let mut body = vec![0u8; len];
             r.read_exact(&mut body).map_err(|_| Error::Truncated)?;
-            if let Some(group) = parse_recovery(&body)? {
+            if let Some(mut group) = parse_recovery(&body)? {
+                // A recovery record is a declared range of blocks, and every use of it
+                // indexes `intact`, `payloads` and `self.index.blocks` by that range.
+                // Clamp it here, once, so a crafted group cannot index past the end of
+                // the archive (`repair` used to panic rather than report).
+                let nblocks = self.index.blocks.len();
+                let first = group.first_block as usize;
+                if first >= nblocks || group.count == 0 {
+                    continue;
+                }
+                let want = first.checked_add(group.count as usize).unwrap_or(usize::MAX);
+                if want > nblocks {
+                    group.count = (nblocks - first) as u32;
+                }
                 groups.push(group);
             }
         }
@@ -900,6 +1336,58 @@ impl Archive {
         Ok(report)
     }
 
+    /// The block runs that hold one member's bytes, in member order.
+    ///
+    /// Without a chunk map this is the member's own span, split at block
+    /// boundaries. With one, the member's span indexes the logical stream, so it is
+    /// first mapped back through the chunk table to the runs of the stored unique
+    /// stream - a member that repeats a stretch of another file simply points at the
+    /// same unique chunk twice, and both files still read contiguously.
+    fn spans(&self, i: usize) -> Vec<Span> {
+        let mut out = Vec::new();
+        let e = &self.entries[i];
+        if e.kind != EntryKind::File || e.size == 0 {
+            return out;
+        }
+        let start = match self.cdc {
+            Some(_) => self.logical[i],
+            None => self.starts[e.first_block as usize] + e.first_offset,
+        };
+        // (stored offset, len, member offset) - one run without a map.
+        let mut placed: Vec<(u64, u64, u64)> = Vec::new();
+        match &self.cdc {
+            None => placed.push((start, e.size, 0)),
+            Some(m) => {
+                let mut runs = Vec::new();
+                m.runs(start, start + e.size, &mut runs);
+                let mut done = 0u64;
+                for &(off, len) in &runs {
+                    placed.push((off, len, done));
+                    done += len;
+                }
+            }
+        }
+        for (soff, len, foff) in placed {
+            let end = soff + len;
+            let mut b = self.starts.partition_point(|&s| s <= soff).saturating_sub(1);
+            while b + 1 < self.starts.len() && self.starts[b] < end {
+                let bstart = self.starts[b];
+                let a = soff.max(bstart);
+                let z = end.min(self.starts[b + 1]);
+                if a < z {
+                    out.push(Span {
+                        block: b,
+                        block_off: a - bstart,
+                        len: z - a,
+                        file_off: foff + (a - soff),
+                    });
+                }
+                b += 1;
+            }
+        }
+        out
+    }
+
     /// Extract (or, with `verify_only`, only verify) the selected entries.
     pub fn extract(
         &self,
@@ -958,6 +1446,14 @@ impl Archive {
             report.symlinks += 1;
         }
 
+        // An archive with a chunk map stores its blocks as the *unique* stream, so a
+        // member's runs jump around it in first-appearance order, not content order.
+        // The block-major path below would then feed a member's hasher out of order;
+        // it walks members instead, on decoded blocks pulled from a cache.
+        if self.cdc.is_some() {
+            return self.extract_chunked(outdir, &selected, threads, verify_only, report);
+        }
+
         // Files: compute their slices into blocks.
         struct Slice {
             entry: usize,
@@ -981,23 +1477,38 @@ impl Archive {
             if e.size == 0 {
                 continue;
             }
-            let start = self.starts[e.first_block as usize] + e.first_offset;
-            let end = start + e.size;
-            let mut b = e.first_block as usize;
-            while b < self.starts.len() - 1 && self.starts[b] < end {
-                let bstart = self.starts[b];
-                let bend = self.starts[b + 1];
-                let a = start.max(bstart);
-                let z = end.min(bend);
-                if a < z {
-                    per_block.entry(b).or_default().push(Slice {
-                        entry: i,
-                        file_off: a - start,
-                        block_off: a - bstart,
-                        len: z - a,
-                    });
+            match &self.cdc {
+                // The common case: the entry carries its own span, so walk it here
+                // rather than build a span list for it.
+                None => {
+                    let start = self.starts[e.first_block as usize] + e.first_offset;
+                    let end = start + e.size;
+                    let mut b = e.first_block as usize;
+                    while b + 1 < self.starts.len() && self.starts[b] < end {
+                        let bstart = self.starts[b];
+                        let a = start.max(bstart);
+                        let z = end.min(self.starts[b + 1]);
+                        if a < z {
+                            per_block.entry(b).or_default().push(Slice {
+                                entry: i,
+                                file_off: a - start,
+                                block_off: a - bstart,
+                                len: z - a,
+                            });
+                        }
+                        b += 1;
+                    }
                 }
-                b += 1;
+                Some(_) => {
+                    for sp in self.spans(i) {
+                        per_block.entry(sp.block).or_default().push(Slice {
+                            entry: i,
+                            file_off: sp.file_off,
+                            block_off: sp.block_off,
+                            len: sp.len,
+                        });
+                    }
+                }
             }
         }
 
@@ -1014,6 +1525,12 @@ impl Archive {
         struct Shard {
             hashers: HashMap<usize, Xxh64>,
             cached: HashMap<usize, (File, u64)>,
+            /// Parents this worker has already created. The directory loop above
+            /// fills the shared cache for the entries that carry a directory of their
+            /// own, but a file whose parent never appears as an entry still called
+            /// `create_dir_all` for every file in it: 1,554 calls on the smallfiles
+            /// corpus for 169 directories.
+            parents: std::collections::HashSet<PathBuf>,
         }
         let nshards = threads.max(1).min(files.len().max(1));
         // Open handles per worker. Bounded so 24 workers cannot hold 100k files open;
@@ -1023,6 +1540,7 @@ impl Archive {
             .map(|_| Shard {
                 hashers: HashMap::new(),
                 cached: HashMap::new(),
+                parents: std::collections::HashSet::new(),
             })
             .collect();
         for &i in &files {
@@ -1046,13 +1564,20 @@ impl Archive {
                             }
                             let dest = pathsafe::destination(outdir, &e.path)?;
                             if let Some(parent) = dest.parent() {
-                                fs::create_dir_all(parent)
-                                    .map_err(|err| Error::Io(format!("mkdir: {err}")))?;
+                                // Only the first member of a directory pays for it.
+                                if shard.parents.insert(parent.to_path_buf()) {
+                                    fs::create_dir_all(parent)
+                                        .map_err(|err| Error::Io(format!("mkdir: {err}")))?;
+                                }
                             }
                             let fh = File::create(&dest)
                                 .map_err(|err| Error::Io(format!("create: {err}")))?;
-                            fh.set_len(e.size)
-                                .map_err(|err| Error::Io(format!("set_len: {err}")))?;
+                            // Deliberately *not* `set_len(e.size)`: the size is a
+                            // declared field of an untrusted archive, and pre-sizing
+                            // meant a crafted directory could ask for terabytes of
+                            // sparse files before a single block was verified. The
+                            // writes below extend the file to its real length, and the
+                            // entry digest is checked afterwards.
                             // Keep the handle: a 1554-file tree otherwise pays two
                             // opens per file (one to create, one to write), which made
                             // single-threaded extraction 42 % slower than the serial
@@ -1182,6 +1707,139 @@ impl Archive {
         Ok(report)
     }
 
+    /// Member-major extraction for an archive with a chunk map.
+    ///
+    /// Every member is walked in content order, so its digest is checked over the
+    /// bytes in the order they belong to it, and every block it needs comes from a
+    /// cache bounded by the decoder budget - one decode serves every member that
+    /// shares a chunk, which is what the map was written for. Members are spread
+    /// across workers by index, so two workers may decode the same block at the same
+    /// time; that is a duplicate of work, never of output.
+    fn extract_chunked(
+        &self,
+        outdir: &Path,
+        selected: &[usize],
+        threads: usize,
+        verify_only: bool,
+        mut report: ExtractReport,
+    ) -> Result<ExtractReport> {
+        let t0 = Instant::now();
+        let files: Vec<usize> = selected
+            .iter()
+            .copied()
+            .filter(|&i| self.entries[i].kind == EntryKind::File)
+            .collect();
+        for &i in &files {
+            report.files += 1;
+            report.bytes += self.entries[i].size;
+        }
+        let nshards = threads.max(1).min(files.len().max(1));
+        let cache = Mutex::new(BlockCache::new(self.budget.0 as usize));
+        std::thread::scope(|s| -> Result<()> {
+            let mut hs = Vec::new();
+            for w in 0..nshards {
+                let files = &files;
+                let cache = &cache;
+                hs.push(s.spawn(move || -> Result<()> {
+                    let mut parents: std::collections::HashSet<PathBuf> =
+                        std::collections::HashSet::new();
+                    for (n, &i) in files.iter().enumerate() {
+                        if n % nshards != w {
+                            continue;
+                        }
+                        let e = &self.entries[i];
+                        let dest = pathsafe::destination(outdir, &e.path)?;
+                        if !verify_only {
+                            if let Some(parent) = dest.parent() {
+                                if parents.insert(parent.to_path_buf()) {
+                                    fs::create_dir_all(parent)
+                                        .map_err(|err| Error::Io(format!("mkdir: {err}")))?;
+                                }
+                            }
+                        }
+                        let mut h = Xxh64::new();
+                        let spans = self.spans(i);
+                        if spans.is_empty() {
+                            // A zero-length member still has to exist on disk; its
+                            // digest is the digest of nothing.
+                            if !verify_only {
+                                File::create(&dest)
+                                    .map_err(|err| Error::Io(format!("create: {err}")))?;
+                            }
+                        } else {
+                            let mut f = if verify_only {
+                                None
+                            } else {
+                                Some(
+                                    File::create(&dest)
+                                        .map_err(|err| Error::Io(format!("create: {err}")))?,
+                                )
+                            };
+                            // Spans arrive in content order, so a handle only ever
+                            // moves forward; the seek is for the runs that skip.
+                            let mut at = 0u64;
+                            for sp in spans {
+                                let block = self.cached_block(cache, sp.block)?;
+                                let a = sp.block_off as usize;
+                                let z = a + sp.len as usize;
+                                if z > block.len() {
+                                    return Err(Error::Corrupt("span outside decoded block"));
+                                }
+                                h.update(&block[a..z]);
+                                if let Some(f) = f.as_mut() {
+                                    if sp.file_off != at {
+                                        f.seek(SeekFrom::Start(sp.file_off))
+                                            .map_err(|err| Error::Io(format!("seek: {err}")))?;
+                                    }
+                                    f.write_all(&block[a..z])
+                                        .map_err(|err| Error::Io(format!("write: {err}")))?;
+                                    at = sp.file_off + sp.len;
+                                }
+                            }
+                        }
+                        if h.digest() != e.digest {
+                            return Err(Error::Corrupt("entry content digest mismatch"));
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in hs {
+                h.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+        {
+            let c = cache.lock().unwrap();
+            report.blocks_decoded = c.decodes;
+            report.stored_blocks = c.stored;
+        }
+        report.verified = true;
+        report.seconds = t0.elapsed().as_secs_f64();
+        Ok(report)
+    }
+
+    /// One decoded block, from the cache when another member already asked for it.
+    fn cached_block(&self, cache: &Mutex<BlockCache>, block: usize) -> Result<Arc<Vec<u8>>> {
+        if let Some(b) = cache.lock().unwrap().get(block) {
+            return Ok(b);
+        }
+        let slot = cache.lock().unwrap().slot(block);
+        let _decoding = slot.lock().unwrap();
+        // Another worker may have finished this block while we waited for its lock.
+        if let Some(b) = cache.lock().unwrap().get(block) {
+            return Ok(b);
+        }
+        let mut got = self.read_blocks_parallel(&[block], 1, self.budget.0)?;
+        let bytes = Arc::new(
+            got.pop()
+                .ok_or(Error::Corrupt("a block that was asked for did not decode"))?,
+        );
+        let stored = self.index.blocks[block].codec == codec::CODEC_STORE;
+        cache.lock().unwrap().put(block, bytes.clone(), stored);
+        Ok(bytes)
+    }
+
     /// Write one member's bytes to `sink` (stdout), decoding only its blocks.
     pub fn extract_to<W: Write>(&self, selector: &str, sink: &mut W) -> Result<u64> {
         let sel = vec![selector.to_string()];
@@ -1194,33 +1852,29 @@ impl Archive {
         if e.size == 0 {
             return Ok(0);
         }
-        let start = self.starts[e.first_block as usize] + e.first_offset;
-        let end = start + e.size;
-        let mut b = e.first_block as usize;
-        let mut need = Vec::new();
-        while b < self.starts.len() - 1 && self.starts[b] < end {
-            need.push(b);
-            b += 1;
-        }
+        let spans = self.spans(idx);
+        let mut need: Vec<usize> = spans.iter().map(|s| s.block).collect();
+        need.dedup();
         let mut written = 0u64;
         let mut h = Xxh64::new();
-        for (k, raw) in need
-            .iter()
-            .copied()
-            .zip(self.read_blocks_parallel(&need, 1, DECODE_BUDGET)?.into_iter())
-        {
-            let bstart = self.starts[k];
-            let bend = self.starts[k + 1];
-            let a = start.max(bstart);
-            let z = end.min(bend);
-            if a < z {
-                let s = (a - bstart) as usize;
-                let l = (z - a) as usize;
-                sink.write_all(&raw[s..s + l])
-                    .map_err(|err| Error::Io(format!("write: {err}")))?;
-                h.update(&raw[s..s + l]);
-                written += l as u64;
+        let decoded = self.read_blocks_parallel(&need, 1, DECODE_BUDGET)?;
+        for sp in &spans {
+            let Some(raw) = need
+                .iter()
+                .position(|&k| k == sp.block)
+                .and_then(|j| decoded.get(j))
+            else {
+                return Err(Error::Corrupt("span block was not decoded"));
+            };
+            let s = sp.block_off as usize;
+            let l = sp.len as usize;
+            if s + l > raw.len() {
+                return Err(Error::Corrupt("span outside decoded block"));
             }
+            sink.write_all(&raw[s..s + l])
+                .map_err(|err| Error::Io(format!("write: {err}")))?;
+            h.update(&raw[s..s + l]);
+            written += l as u64;
         }
         if h.digest() != e.digest {
             return Err(Error::Corrupt("member digest mismatch"));

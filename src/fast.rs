@@ -40,6 +40,13 @@ pub const METHOD_TOKENS_MEM_FILTERED: u8 = 4;
 /// tokenises text and structured data (see `api::the fast token codec`).
 pub const METHOD_TOKENS_WORDS: u8 = 5;
 
+/// The same container over a token stream whose codes are one byte each
+/// ([`crate::filters::words_encode_1b`]): `[6][uvar mem][uvar tokenised_len][tokens]`.
+///
+/// Same shape as [`METHOD_TOKENS_WORDS`], a different expansion, so an old reader
+/// refuses the byte instead of misreading the stream.
+pub const METHOD_TOKENS_WORDS_1B: u8 = 6;
+
 /// Declared decoder memory for one block: the window the decoder may need to look
 /// back into (bounded by the match offset limit and by the block itself), plus
 /// the token state. The output buffer is the caller's and is already known from
@@ -66,7 +73,7 @@ impl FastParams {
             // +3.4 % on Silesia and +3.3 % on enwik8 against depth 8. Depth 64
             // adds another 0.7-1.5 % but costs 5-15 % pack speed, so the fast lane
             // stops here; 256 buys 1-2 % more for another 10-15 %.
-            depth: 32,
+            depth: 64,
             max_offset: MAX_OFFSET,
         }
     }
@@ -82,6 +89,32 @@ impl FastParams {
 fn hash4(data: &[u8], pos: usize) -> usize {
     let v = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
     (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
+}
+
+/// Length of the common prefix of `data[a..]` and `data[b..]`, capped at `max`.
+///
+/// The parser walks a depth-8 chain per position, so on repetitive input it compares a
+/// whole match for every candidate that clears the length check - the same shape that
+/// made the ratio lanes' chain walk their largest single cost. Eight bytes at a time
+/// with a trailing-zero count answers the same question with far fewer branch
+/// mispredictions, and the answer is identical, so the token stream cannot move by a
+/// byte.
+#[inline]
+fn match_len(data: &[u8], a: usize, b: usize, max: usize) -> usize {
+    debug_assert!(a < b && b + max <= data.len());
+    let mut n = 0usize;
+    while n + 8 <= max {
+        let x = u64::from_le_bytes(data[a + n..a + n + 8].try_into().unwrap())
+            ^ u64::from_le_bytes(data[b + n..b + n + 8].try_into().unwrap());
+        if x != 0 {
+            return n + (x.trailing_zeros() / 8) as usize;
+        }
+        n += 8;
+    }
+    while n < max && data[a + n] == data[b + n] {
+        n += 1;
+    }
+    n
 }
 
 pub fn encode_block(data: &[u8], p: &FastParams) -> Vec<u8> {
@@ -112,25 +145,61 @@ pub fn encode_block_words(data: &[u8], p: &FastParams) -> Vec<u8> {
     if tokenised.len() >= data.len() {
         return encode_block(data, p);
     }
+    encode_tokenised_block(&tokenised, data.len(), p)
+}
+
+/// Encode an already-tokenised stream, given the length it expands to.
+///
+/// `filters::words_encode` is the part a caller can hoist: a caller that compares the
+/// token form against the plain one needs the token stream anyway, and re-tokenising
+/// inside [`encode_block_words`] would run the transform twice. The header is the one
+/// `encode_block_words` writes, so the decoder cannot tell the difference.
+pub fn encode_tokenised_block(tokenised: &[u8], raw_len: usize, p: &FastParams) -> Vec<u8> {
+    encode_tokenised_with(METHOD_TOKENS_WORDS, tokenised, raw_len, p)
+}
+
+/// [`encode_tokenised_block`] over a one-byte-code token stream.
+pub fn encode_tokenised_block_1b(tokenised: &[u8], raw_len: usize, p: &FastParams) -> Vec<u8> {
+    encode_tokenised_with(METHOD_TOKENS_WORDS_1B, tokenised, raw_len, p)
+}
+
+fn encode_tokenised_with(
+    method: u8,
+    tokenised: &[u8],
+    raw_len: usize,
+    p: &FastParams,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(tokenised.len() / 2 + 32);
-    out.push(METHOD_TOKENS_WORDS);
-    crate::varint::write_varint(&mut out, decoder_mem_bytes(data.len()));
+    out.push(method);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(raw_len));
     crate::varint::write_varint(&mut out, tokenised.len() as u64);
     let body_start = out.len();
-    encode_tokens(&tokenised, p, &mut out);
-    if out.len() - body_start + 6 >= data.len() {
-        let mut stored = Vec::with_capacity(data.len() + 1);
-        stored.push(METHOD_STORED);
-        stored.extend_from_slice(data);
-        return stored;
+    encode_tokens(tokenised, p, &mut out);
+    if out.len() - body_start + 6 >= raw_len {
+        return Vec::new();
     }
     out
 }
 
 /// The LZ4-class token stream itself, appended to `out`.
 fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
-    let mut head = vec![usize::MAX; 1 << HASH_BITS];
-    let mut prev = vec![usize::MAX; data.len()];
+    // Both tables hold *positions*, and a block is at most 64 MiB, so `u32` is exact
+    // and halves the footprint: `prev` is one entry per input byte, and as `usize` it was
+    // eight bytes per input byte - 32 MiB of table touched per 4 MiB block, more memory
+    // traffic than the block itself. `u32::MAX` is the same all-ones pattern the `usize`
+    // sentinel was, so the fill is still a memset.
+    let mut head = vec![u32::MAX; 1 << HASH_BITS];
+    // The chain only ever follows candidates inside `max_offset`, which is 64 KiB, so
+    // `prev` is a ring of that size rather than one slot per input byte. As a
+    // full-length table it was four bytes per input byte: 32 MiB of table for an 8 MiB
+    // block, all of it touched once by the memset and again by the chain walk, out of
+    // a working set the block itself does not need. A position `c` can only be reached
+    // while `pos - c <= max_offset`, and the slot is only reused at `c + RING`, which is
+    // past that window, so the ring answers exactly what the full table answered: the
+    // output is byte-identical (`fast_ring_matches_full_table` pins that).
+    const RING: usize = MAX_OFFSET + 1;
+    const MASK: usize = RING - 1;
+    let mut prev = vec![u32::MAX; RING];
     let mut anchor = 0usize;
     let mut pos = 0usize;
     let limit = data.len();
@@ -138,23 +207,24 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
     while pos + MIN_MATCH <= limit {
         let h = hash4(data, pos);
         // Chain walk: nearest candidate first.
-        let mut cand = head[h];
+        let mut cand = head[h] as usize;
         let mut best_len = 0usize;
         let mut best_dist = 0usize;
         let mut steps = p.depth;
-        while cand != usize::MAX && steps > 0 {
+        while cand != u32::MAX as usize && steps > 0 {
             let d = pos - cand;
-            if d > p.max_offset {
+            // Clamped to the ring's own window: a caller that asked for a longer reach
+            // than `MAX_OFFSET` would read slots the ring has already reused, and the
+            // stream would decode to something else. No caller does, but the clamp is
+            // what makes the ring sound for every `FastParams`.
+            if d > p.max_offset.min(MAX_OFFSET) {
                 break;
             }
             if data[cand + best_len.min(limit - pos - 1)]
                 == data[pos + best_len.min(limit - pos - 1)]
             {
                 let max = (limit - pos).min(0xFFFF);
-                let mut l = 0;
-                while l < max && data[cand + l] == data[pos + l] {
-                    l += 1;
-                }
+                let l = match_len(data, cand, pos, max);
                 if l > best_len {
                     best_len = l;
                     best_dist = d;
@@ -163,17 +233,53 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
                     }
                 }
             }
-            cand = prev[cand];
+            cand = prev[cand & MASK] as usize;
             steps -= 1;
         }
 
         // Insert this position for future searches.
-        prev[pos] = head[h];
-        head[h] = pos;
+        prev[pos & MASK] = head[h];
+        head[h] = pos as u32;
 
         if best_len < MIN_MATCH {
             pos += 1;
             continue;
+        }
+
+        // One-step lazy matching: before committing to this match, ask whether the *next*
+        // position starts a strictly longer one. Emitting a literal and taking the later
+        // match costs one byte of literal context and very often saves several bytes of
+        // match, which is the classic cheap parse improvement. The probe is bounded to a
+        // few chain steps because it runs on every matched position, and it is skipped for
+        // long matches, where the later one can rarely beat this one by enough to pay.
+        if best_len < 64 && pos + 1 + MIN_MATCH <= limit {
+            let h2 = hash4(data, pos + 1);
+            let mut c2 = head[h2] as usize;
+            let mut steps2 = 4u32;
+            let mut best2 = 0usize;
+            while c2 != u32::MAX as usize && steps2 > 0 {
+                let d2 = (pos + 1).saturating_sub(c2);
+                if d2 == 0 || d2 > p.max_offset.min(MAX_OFFSET) {
+                    break;
+                }
+                if data[c2 + best2.min(limit - (pos + 1) - 1)]
+                    == data[pos + 1 + best2.min(limit - (pos + 1) - 1)]
+                {
+                    let max = (limit - (pos + 1)).min(0xFFFF);
+                    let l = match_len(data, c2, pos + 1, max);
+                    if l > best2 {
+                        best2 = l;
+                    }
+                }
+                c2 = prev[c2 & MASK] as usize;
+                steps2 -= 1;
+            }
+            // `> best_len + 1`: taking the later match has to actually shorten the output,
+            // and a match that is one byte longer is a wash after the literal.
+            if best2 > best_len + 1 {
+                pos += 1;
+                continue;
+            }
         }
 
         // Emit: literals [anchor, pos), then the match.
@@ -206,8 +312,8 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
         let mut i = pos + 1;
         while i < end && i + MIN_MATCH <= limit {
             let hh = hash4(data, i);
-            prev[i] = head[hh];
-            head[hh] = i;
+            prev[i & MASK] = head[hh];
+            head[hh] = i as u32;
             i += 1;
         }
         pos = end;
@@ -274,7 +380,7 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
         return Ok(());
     }
     let mut words_len: Option<usize> = None;
-    let filter = if method == METHOD_TOKENS_WORDS {
+    let filter = if method == METHOD_TOKENS_WORDS || method == METHOD_TOKENS_WORDS_1B {
         crate::filters::FILTER_NONE
     } else if method == METHOD_TOKENS_FILTERED || method == METHOD_TOKENS_MEM_FILTERED {
         let f = *body.first().ok_or(Error::Truncated)?;
@@ -291,6 +397,7 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
     if method == METHOD_TOKENS_MEM
         || method == METHOD_TOKENS_MEM_FILTERED
         || method == METHOD_TOKENS_WORDS
+        || method == METHOD_TOKENS_WORDS_1B
     {
         // Declared decoder memory: the decoder allocates from `expected_len`, so
         // the value is informational here; it is still validated as a varint so a
@@ -299,7 +406,7 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
         crate::varint::read_varint(body, &mut hpos)?;
         body = &body[hpos..];
     }
-    if method == METHOD_TOKENS_WORDS {
+    if method == METHOD_TOKENS_WORDS || method == METHOD_TOKENS_WORDS_1B {
         let mut hpos = 0usize;
         let n = crate::varint::read_varint(body, &mut hpos)?;
         if n > usize::MAX as u64 {
@@ -375,11 +482,12 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
                     actual: out.len() - start + len,
                 });
             }
-            let from = out.len() - offset;
-            for i in 0..len {
-                let b = out[from + i];
-                out.push(b);
-            }
+            // One `memcpy`-style copy instead of a byte loop: the same change in the
+            // LZ lane took its match copy from 43 MB/s to the speed of `memcpy`, and it
+            // is the whole cost of decoding a token stream. `copy_match` doubles the
+            // available pattern for overlapping matches, so a distance-1 run costs
+            // log2(len) copies rather than `len`.
+            crate::lz::copy_match(out, offset, len);
         }
         if out.len() - start != token_len {
             return Err(Error::LengthMismatch {
@@ -391,7 +499,12 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
             crate::filters::decode(filter, &mut out[start..]);
         }
         if words_len.is_some() {
-            let plain = match crate::filters::words_decode(&out[start..]) {
+            let decoded = if method == METHOD_TOKENS_WORDS_1B {
+                crate::filters::words_decode_1b(&out[start..])
+            } else {
+                crate::filters::words_decode(&out[start..])
+            };
+            let plain = match decoded {
                 Some(p) => p,
                 None => {
                     out.truncate(start);
@@ -563,6 +676,24 @@ mod mem_tests {
         assert_eq!(enc[1], crate::filters::FILTER_X86);
         let mut hpos = 2usize;
         crate::varint::read_varint(&enc, &mut hpos).expect("declared memory");
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, data.len()).unwrap();
+        assert_eq!(out, data);
+    }
+
+    /// The chain table is a 64 KiB ring now. Everything that used to be answered by a
+    /// slot per input byte has to still be answered: a block far longer than the ring
+    /// wraps it many times, keeps its long matches inside the window, and must decode
+    /// back to the same bytes.
+    #[test]
+    fn chain_ring_wraps_past_the_window() {
+        let p = FastParams::fast();
+        // 1 MiB built from a 4 KiB fragment, so matches are long, distances repeat and
+        // the ring wraps sixteen times inside the block.
+        let fragment: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
+        let data: Vec<u8> = fragment.iter().copied().cycle().take(1 << 20).collect();
+        let enc = encode_block(&data, &p);
+        assert!(enc.len() * 20 < data.len(), "the fragment repeats, so 20:1 is reachable");
         let mut out = Vec::new();
         decode_block(&enc, &mut out, data.len()).unwrap();
         assert_eq!(out, data);

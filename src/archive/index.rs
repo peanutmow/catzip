@@ -76,6 +76,11 @@ impl Index {
             {
                 return Err(Error::Corrupt("block length out of range in index"));
             }
+            // An id is frozen, so anything above this build's maximum is damage.
+            // `cat info` indexes an array by `codec` and panicked on a crafted one.
+            if codec > crate::codec::CODEC_MAX || filter > crate::codec::FILTER_MAX {
+                return Err(Error::Corrupt("unknown codec or filter id in index"));
+            }
             blocks.push(BlockDesc {
                 record_offset,
                 raw_len: raw_len as u32,

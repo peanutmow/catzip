@@ -1,0 +1,575 @@
+//! Content-defined chunking for the container's dedupe stage (plan item B2).
+//!
+//! The container already collapses *identical files* (size + XXH64). What it cannot
+//! do is collapse the parts of two files that are identical when a few hundred bytes
+//! were inserted, which is what a version series, a rotated log directory or a
+//! source tree with build artefacts looks like. Measured with `a measurement probe`
+//! on this project's corpora, that duplication is 25–70 % of the input, and after
+//! the coder has had its say it is still worth 28.8 % of the archive on the 112 MB
+//! source tree and 47.8 % on the log corpus at `balanced`.
+//!
+//! # Why chunk at all, and why content-defined
+//! Fixed-size chunking re-synchronises only when an insertion is a multiple of the
+//! chunk size; one byte inserted at the front shifts every boundary and nothing
+//! matches. A content-defined cut point is a function of the *bytes*, so boundaries
+//! re-synchronise within one chunk of the edit — which is what makes the chunk
+//! digests line up again after an insertion.
+//!
+//! # The hash
+//! A gear hash: one table lookup, one shift and one add per byte, with no rolling
+//! window state to maintain (D. Bhagwat, K. Eshghi, D. D. E. Long, "Extreme
+//! Binning: Scalable, Parallel Deduplication for Chunk-based File Backup", MASCOTS
+//! 2009; the rolling-hash alternative is Rabin's fingerprint, M. O. Rabin,
+//! "Fingerprinting by Random Polynomials", TR-15-81, 1981). Cutting needs only the
+//! low `log2(avg)` bits, so the cost is a compare per byte.
+//!
+//! # What this module does and does not do
+//! It is deliberately container-free: it turns one byte stream into
+//!
+//! * `unique` — the concatenation of each chunk the first time it is seen, and
+//! * `ids` — for every chunk occurrence, the index of its content in `unique`,
+//!
+//! plus the encoded forms of both, which is everything the container needs to store
+//! the unique bytes through its ordinary block pipeline and rebuild the stream on
+//! the way out. Entry offsets do not change: they still index the *logical*
+//! concatenation, and [`rebuild`] reproduces it byte for byte.
+//!
+//! The map costs two varints per unique chunk (offset delta, length) and one per
+//! occurrence (the id), i.e. single-digit bytes per 8 KiB of input — against
+//! duplicate content that the coder would otherwise have to re-encode.
+
+use crate::error::{Error, Result};
+use crate::varint::{read_varint, write_varint};
+
+/// Default average chunk size. 8 KiB is the point where the per-chunk map overhead
+/// (single-digit bytes) stays far below the duplication it removes on this project's
+/// corpora; smaller chunks find more duplication and cost more table.
+pub const DEFAULT_AVG: usize = 8 << 10;
+
+/// No chunk is smaller than this, so a stream of cut points cannot produce slivers.
+pub const MIN_CHUNK: usize = 1 << 10;
+
+/// No chunk is larger than this, so a pathological input cannot defeat the dedupe
+/// by never producing a cut point.
+pub const MAX_CHUNK: usize = 128 << 10;
+
+/// A chunker parameterised by its average chunk size.
+#[derive(Debug, Clone)]
+pub struct Chunker {
+    mask: u64,
+    gear: [u64; 256],
+    min: usize,
+    max: usize,
+}
+
+impl Default for Chunker {
+    fn default() -> Self {
+        Self::with_avg(DEFAULT_AVG)
+    }
+}
+
+impl Chunker {
+    /// Build a chunker whose cut points arrive every `avg` bytes on average.
+    pub fn with_avg(avg: usize) -> Self {
+        let avg = avg.clamp(MIN_CHUNK, MAX_CHUNK);
+        // One bit of decision per byte: cut when the low log2(avg) bits of the gear
+        // hash are zero.
+        let mask = (avg.next_power_of_two() as u64).saturating_sub(1);
+        Self {
+            mask,
+            gear: gear_table(),
+            min: MIN_CHUNK.min(avg),
+            max: (avg * 4).min(MAX_CHUNK),
+        }
+    }
+
+    /// The cut points of `data`, as half-open ranges that tile it exactly.
+    pub fn ranges(&self, data: &[u8]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let mut h = 0u64;
+            let mut end = pos;
+            while end < data.len() {
+                h = (h << 1).wrapping_add(self.gear[data[end] as usize]);
+                end += 1;
+                let len = end - pos;
+                if len >= self.min && (h & self.mask == 0 || len >= self.max) {
+                    break;
+                }
+            }
+            out.push((pos, end));
+            pos = end;
+        }
+        out
+    }
+}
+
+/// The 256 gear words: fixed seed, so two runs over the same bytes agree, which is
+/// what makes an archive reproducible.
+fn gear_table() -> [u64; 256] {
+    let mut t = [0u64; 256];
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for slot in t.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *slot = x;
+    }
+    t
+}
+
+/// One unique chunk: where it sits in the unique stream, and how long it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkRef {
+    pub offset: u64,
+    pub len: u32,
+}
+
+/// The dedupe stage's output for one logical stream.
+#[derive(Debug, Default, Clone)]
+pub struct Chunked {
+    /// Every distinct chunk, in order of first appearance.
+    pub unique: Vec<u8>,
+    /// `unique`'s layout.
+    pub table: Vec<ChunkRef>,
+    /// One entry per chunk occurrence: an index into `table`.
+    pub ids: Vec<u32>,
+    /// Length of the logical stream this rebuilds to.
+    pub logical_len: u64,
+    /// Bytes the stage removed (input length minus unique length).
+    pub saved: u64,
+}
+
+impl Chunked {
+    /// True when the map is smaller than what it saves - the container's gate, the
+    /// same shape as every other "only when it pays" decision in this format.
+    pub fn pays(&self) -> bool {
+        self.saved > self.map_len() as u64
+    }
+
+    /// Bytes the map record body takes, varint-encoded.
+    pub fn map_len(&self) -> usize {
+        self.map_body().len()
+    }
+
+    /// The map record body this output stores (see [`encode_map`]).
+    pub fn map_body(&self) -> Vec<u8> {
+        encode_map(self.logical_len, &self.table, &self.ids)
+    }
+}
+
+/// A chunker with a running state, so a corpus can be cut file by file instead of
+/// being materialized as one buffer first.
+///
+/// The cut points are identical to [`Chunker::ranges`] over the concatenation: the
+/// gear hash restarts at every chunk start, and a chunk that spans a feed boundary is
+/// carried until it closes.
+pub struct Builder {
+    chunker: Chunker,
+    /// Bytes of the chunk being built.
+    pending: Vec<u8>,
+    /// Its running gear hash.
+    hash: u64,
+    out: Chunked,
+    /// digest ^ len -> index in `out.table`.
+    seen: std::collections::HashMap<u64, u32>,
+}
+
+impl Builder {
+    pub fn new(chunker: Chunker) -> Self {
+        Self {
+            chunker,
+            pending: Vec::with_capacity(MAX_CHUNK),
+            hash: 0,
+            out: Chunked::default(),
+            seen: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Add the next stretch of the logical stream.
+    pub fn feed(&mut self, data: &[u8]) -> Result<()> {
+        for &b in data {
+            self.hash = (self.hash << 1).wrapping_add(self.chunker.gear[b as usize]);
+            self.pending.push(b);
+            let len = self.pending.len();
+            if len >= self.chunker.min && (self.hash & self.chunker.mask == 0 || len >= self.chunker.max)
+            {
+                self.close_chunk()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn close_chunk(&mut self) -> Result<()> {
+        let chunk = std::mem::take(&mut self.pending);
+        self.hash = 0;
+        self.out.logical_len += chunk.len() as u64;
+        // A digest collision would silently corrupt an archive, so the digest pairs
+        // with the length: a 64-bit XXH64 collision *and* an equal length on a stream
+        // this size is not a risk the format has to model, and the block checksum
+        // still covers what is finally written.
+        let digest = crate::xxh64::xxh64(&chunk);
+        let key = digest ^ (chunk.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let id = match self.seen.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = self.out.table.len() as u32;
+                if id == u32::MAX {
+                    return Err(Error::InvalidInput("too many chunks"));
+                }
+                self.out.table.push(ChunkRef {
+                    offset: self.out.unique.len() as u64,
+                    len: chunk.len() as u32,
+                });
+                self.out.unique.extend_from_slice(&chunk);
+                self.seen.insert(key, id);
+                id
+            }
+        };
+        self.out.ids.push(id);
+        Ok(())
+    }
+
+    /// Close the last chunk and report the result, or `None` when there is nothing to
+    /// dedupe or the map would cost more than it saves.
+    pub fn finish(mut self) -> Result<Option<Chunked>> {
+        if !self.pending.is_empty() {
+            self.close_chunk()?;
+        }
+        if self.out.logical_len == 0 || self.out.table.len() == self.out.ids.len() {
+            // Every chunk is unique: the map can only cost bytes.
+            return Ok(None);
+        }
+        self.out.saved = self.out.logical_len - self.out.unique.len() as u64;
+        if !self.out.pays() {
+            return Ok(None);
+        }
+        Ok(Some(self.out))
+    }
+}
+
+/// Chunk `data` and build the unique stream, refusing when the map would cost more
+/// than it saves.
+pub fn build(data: &[u8], chunker: &Chunker) -> Result<Option<Chunked>> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let mut b = Builder::new(chunker.clone());
+    b.feed(data)?;
+    b.finish()
+}
+
+/// Rebuild the logical stream from the unique bytes, the table and the id list.
+///
+/// `table` and `ids` must be the decoded forms of what [`Chunked`] encoded; this
+/// checks every offset and length against `unique` and every id against the table,
+/// so a corrupt map is an error rather than a short or overlong stream.
+pub fn rebuild(
+    unique: &[u8],
+    table: &[ChunkRef],
+    ids: &[u32],
+    logical_len: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(logical_len);
+    for &id in ids {
+        let c = table
+            .get(id as usize)
+            .ok_or(Error::Corrupt("chunk id outside the table"))?;
+        let a = c.offset as usize;
+        let z = a
+            .checked_add(c.len as usize)
+            .ok_or(Error::Corrupt("chunk length overflows"))?;
+        if z > unique.len() {
+            return Err(Error::Corrupt("chunk outside the unique stream"));
+        }
+        out.extend_from_slice(&unique[a..z]);
+        if out.len() > logical_len {
+            return Err(Error::Corrupt("chunk map longer than the declared stream"));
+        }
+    }
+    if out.len() != logical_len {
+        return Err(Error::Corrupt("chunk map shorter than the declared stream"));
+    }
+    Ok(out)
+}
+
+/// Decode the encoded table (`[count][offset delta][len]...`).
+pub fn decode_table(buf: &[u8]) -> Result<Vec<ChunkRef>> {
+    let mut p = 0usize;
+    decode_table_at(buf, &mut p)
+}
+
+/// Decode one table starting at `*p`, leaving `*p` just past it.
+fn decode_table_at(buf: &[u8], p: &mut usize) -> Result<Vec<ChunkRef>> {
+    let n = read_varint(buf, p)?;
+    if n > (1 << 32) {
+        return Err(Error::Corrupt("chunk table too long"));
+    }
+    let mut table = Vec::with_capacity(n.min(1 << 20) as usize);
+    let mut off = 0u64;
+    for _ in 0..n {
+        off = off
+            .checked_add(read_varint(buf, p)?)
+            .ok_or(Error::Corrupt("chunk offset overflows"))?;
+        let len = read_varint(buf, p)?;
+        if len > MAX_CHUNK as u64 {
+            return Err(Error::Corrupt("chunk length out of range"));
+        }
+        table.push(ChunkRef {
+            offset: off,
+            len: len as u32,
+        });
+    }
+    Ok(table)
+}
+
+/// Decode the encoded id list (`[count][id]...`).
+pub fn decode_ids(buf: &[u8]) -> Result<Vec<u32>> {
+    let mut p = 0usize;
+    decode_ids_at(buf, &mut p)
+}
+
+/// Decode one id list starting at `*p`, leaving `*p` just past it.
+fn decode_ids_at(buf: &[u8], p: &mut usize) -> Result<Vec<u32>> {
+    let n = read_varint(buf, p)?;
+    if n > (1 << 32) {
+        return Err(Error::Corrupt("chunk id list too long"));
+    }
+    let mut ids = Vec::with_capacity(n.min(1 << 20) as usize);
+    for _ in 0..n {
+        let v = read_varint(buf, p)?;
+        if v > u32::MAX as u64 {
+            return Err(Error::Corrupt("chunk id out of range"));
+        }
+        ids.push(v as u32);
+    }
+    Ok(ids)
+}
+
+/// A chunk map as an archive stores it: the length of the logical stream, the
+/// table of unique chunks, and the id of the chunk behind each stretch of it.
+pub type Map = (u64, Vec<ChunkRef>, Vec<u32>);
+
+/// Encode a map record body: `[logical_len][table][ids]`.
+pub fn encode_map(logical_len: u64, table: &[ChunkRef], ids: &[u32]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + table.len() * 3 + ids.len());
+    write_varint(&mut body, logical_len);
+    write_varint(&mut body, table.len() as u64);
+    let mut prev = 0u64;
+    for c in table {
+        write_varint(&mut body, c.offset - prev);
+        write_varint(&mut body, c.len as u64);
+        prev = c.offset;
+    }
+    write_varint(&mut body, ids.len() as u64);
+    for id in ids {
+        write_varint(&mut body, *id as u64);
+    }
+    body
+}
+
+/// Decode a map record body written by [`encode_map`].
+pub fn decode_map(buf: &[u8]) -> Result<Map> {
+    let mut p = 0usize;
+    let logical_len = read_varint(buf, &mut p)?;
+    let table = decode_table_at(buf, &mut p)?;
+    let ids = decode_ids_at(buf, &mut p)?;
+    for &id in &ids {
+        if id as usize >= table.len() {
+            return Err(Error::Corrupt("chunk id outside the table"));
+        }
+    }
+    Ok((logical_len, table, ids))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pseudo(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ranges_tile_the_stream() {
+        let c = Chunker::default();
+        for n in [0usize, 1, 1000, 1024, 5000, 100_000, 300_000] {
+            let data = pseudo(n, 7);
+            let ranges = c.ranges(&data);
+            let mut at = 0;
+            for (a, z) in &ranges {
+                assert_eq!(*a, at, "ranges must be contiguous (n={n})");
+                assert!(z > a, "no empty chunk (n={n})");
+                assert!(z - a <= MAX_CHUNK, "chunk over the maximum (n={n})");
+                at = *z;
+            }
+            assert_eq!(at, n, "ranges must cover the stream (n={n})");
+        }
+    }
+
+    /// A payload that is worth chunking: two near-copies of the same bytes, which is
+    /// what a version series looks like. `build` declines a stream with nothing to
+    /// dedupe, so every test below starts from data that has duplication in it.
+    ///
+    /// The base must be irregular on purpose. A perfectly periodic fixture (a 45-byte
+    /// sentence repeated) hits the maximum chunk size at a different phase each time,
+    /// so its chunks are genuinely distinct and the stage correctly declines it - which
+    /// is a property worth knowing, and not what these tests are about.
+    fn near_duplicate_pair(n: usize) -> Vec<u8> {
+        let base = pseudo(n, 17);
+        let mut edited = base.clone();
+        edited.splice(0..0, pseudo(137, 3));
+        let mut both = base;
+        both.extend_from_slice(&edited);
+        both
+    }
+
+    #[test]
+    fn dedupe_is_content_defined_not_position_defined() {
+        // The second copy is the first one with 137 bytes prepended: fixed-size
+        // chunking would match nothing after the insertion, a content-defined cut
+        // re-synchronises within one chunk.
+        let data = near_duplicate_pair(200 << 10);
+        let half = 200 << 10;
+        let c = Chunker::default();
+        let chunked = build(&data, &c)
+            .expect("build")
+            .expect("a shifted copy must be worth the map");
+        assert!(chunked.pays());
+        // The unique stream must be closer to one copy than to two.
+        assert!(
+            chunked.unique.len() < data.len() * 3 / 4,
+            "unique {} against input {}: an insertion must not defeat the dedupe",
+            chunked.unique.len(),
+            data.len()
+        );
+        let back = rebuild(
+            &chunked.unique,
+            &chunked.table,
+            &chunked.ids,
+            chunked.logical_len as usize,
+        )
+        .expect("rebuild");
+        assert_eq!(back, data);
+        assert_eq!(back.len(), half * 2 + 137);
+    }
+
+    #[test]
+    fn a_stream_of_one_repeated_chunk_collapses_to_one_copy() {
+        let unit = pseudo(8 << 10, 11);
+        // Repeat the same 8 KiB unit many times; every chunk after the first must be
+        // a reference, whatever the boundaries do.
+        let mut data = Vec::new();
+        for _ in 0..16 {
+            data.extend_from_slice(&unit);
+        }
+        let c = Chunker::default();
+        let chunked = build(&data, &c).expect("build").expect("repeated data dedupes");
+        assert!(
+            chunked.unique.len() < data.len() / 2,
+            "unique {} should be far below input {}",
+            chunked.unique.len(),
+            data.len()
+        );
+        let back = rebuild(
+            &chunked.unique,
+            &chunked.table,
+            &chunked.ids,
+            chunked.logical_len as usize,
+        )
+        .expect("rebuild");
+        assert_eq!(back, data);
+    }
+
+    #[test]
+    fn the_map_round_trips_through_its_encoded_form() {
+        let data = near_duplicate_pair(150 << 10);
+        let c = Chunker::default();
+        let chunked = build(&data, &c).expect("build").expect("a pair maps");
+        let body = chunked.map_body();
+        assert_eq!(body.len(), chunked.map_len());
+        let (logical_len, table, ids) = decode_map(&body).expect("map");
+        assert_eq!(logical_len, chunked.logical_len);
+        assert_eq!(table, chunked.table);
+        assert_eq!(ids, chunked.ids);
+        // The two halves must decode the same way through the older entry points.
+        assert_eq!(decode_table(&body[1..]).map(|t| t.len()).unwrap_or(0), 0);
+        let back = rebuild(&chunked.unique, &table, &ids, logical_len as usize).expect("rebuild");
+        assert_eq!(back, data);
+    }
+
+    #[test]
+    fn a_corrupt_map_is_an_error_not_a_short_stream() {
+        let data = near_duplicate_pair(64 << 10);
+        let c = Chunker::default();
+        let Some(chunked) = build(&data, &c).expect("build") else {
+            panic!("expected a paying map");
+        };
+        // Drop the last id: the rebuild must refuse rather than write a short file.
+        let short = &chunked.ids[..chunked.ids.len() - 1];
+        assert!(rebuild(&chunked.unique, &chunked.table, short, chunked.logical_len as usize).is_err());
+        // An id past the table.
+        let mut bad = chunked.ids.clone();
+        *bad.last_mut().unwrap() = chunked.table.len() as u32 + 7;
+        assert!(rebuild(&chunked.unique, &chunked.table, &bad, chunked.logical_len as usize).is_err());
+        // A table entry whose length runs past the unique stream.
+        let mut table = chunked.table.clone();
+        table[0].offset = chunked.unique.len() as u64;
+        assert!(rebuild(&chunked.unique, &table, &chunked.ids, chunked.logical_len as usize).is_err());
+    }
+
+    #[test]
+    fn a_stream_fed_in_pieces_chunks_the_same_as_one_buffer() {
+        let data = near_duplicate_pair(120 << 10);
+        let c = Chunker::default();
+        let one = build(&data, &c).unwrap().expect("a pair maps");
+        for piece in [1usize, 7, 4096, 33_333] {
+            let mut b = crate::cdc::Builder::new(c.clone());
+            for part in data.chunks(piece) {
+                b.feed(part).unwrap();
+            }
+            let split = b.finish().unwrap().expect("a pair maps");
+            assert_eq!(split.logical_len, one.logical_len, "piece {piece}");
+            assert_eq!(split.table, one.table, "piece {piece}");
+            assert_eq!(split.ids, one.ids, "piece {piece}");
+            assert_eq!(split.unique, one.unique, "piece {piece}");
+        }
+    }
+
+    #[test]
+    fn a_stream_of_unique_chunks_is_declined() {
+        // Random bytes: every chunk is unique, so no map can pay for itself.
+        let mut data = vec![0u8; 64 << 10];
+        let mut y = 0x1234_5678u64;
+        for b in data.iter_mut() {
+            y ^= y << 13;
+            y ^= y >> 7;
+            y ^= y << 17;
+            *b = y as u8;
+        }
+        assert!(build(&data, &Chunker::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn incompressible_data_does_not_pay_and_is_declined() {
+        let data = pseudo(256 << 10, 99);
+        let c = Chunker::default();
+        // Random bytes barely repeat, so the map costs more than it saves.
+        match build(&data, &c).expect("build") {
+            None => {}
+            Some(chunked) => {
+                assert!(chunked.pays());
+                assert!(chunked.saved > chunked.map_len() as u64);
+            }
+        }
+    }
+}

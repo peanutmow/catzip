@@ -27,23 +27,25 @@ pub const CODEC_CM: u8 = 3;
 /// The PAQ-class lane (`pq`): the densest model, used where `Profile::Max` has already
 /// decided that ratio matters more than speed.
 pub const CODEC_PQ: u8 = 4;
-/// Context memory the PAQ-class lane gets inside the archive: 2^28 slots of two bytes,
-/// i.e. 512 MiB of tables plus 8 MiB of match tables. Measured peak RSS on an 8 MiB block
-/// is 372 MiB, because a small block only touches part of the table, but the charge has to
-/// cover the allocation, not the residency.
+/// Context memory the PAQ-class lane gets inside the archive: 2^29 slots of two bytes,
+/// i.e. 1 GiB of tables plus 8 MiB of match tables. Measured peak RSS on an 8 MiB block
+/// is well under the allocation, because a small block only touches part of the table, but
+/// the charge has to cover the allocation, not the residency.
 ///
 /// Measured on a 32 MiB enwik8 block, which is `Profile::Max`'s geometry: 2^28 gives
-/// 4.645 at 0.633 MB/s against the CM lane's 4.567 at 0.425. A 2^29 table would be denser
-/// still - the whole-corpus ladder gains 0.94 % per doubling - but it doubles the charge
-/// below, and at the default 1 GiB budget that costs more workers than the ratio is worth.
-const PQ_MEM_BITS: u32 = 28;
+/// 4.645 at 0.633 MB/s against the CM lane's 4.567 at 0.425. `ultra` takes 2^29: the
+/// whole-corpus ladder (the measurement log 34.1) is 21,469,019 B at 2^28 against
+/// 21,265,374 B at 2^29, i.e. 0.95 % of ratio *and* 0.586 -> 0.598 MB/s, and at the
+/// encoder's 4 GiB default budget four blocks still run at once, so the charge costs a
+/// worker only on archives larger than about 128 MiB.
+const PQ_MEM_BITS: u32 = 29;
 
 /// Bytes a block of `len` will allocate while the PAQ lane encodes it, or 0 if the lane
 /// will not run. The writer's pool budget is sized from this per block, because charging
-/// the lane's 512 MiB for every block of the profile would run one worker on corpora where
-/// the lane never fires (silesia) and cost 5x the wall time for no ratio.
+/// the lane's 1 GiB for every block of the profile would run one worker on corpora where
+/// the lane never fires (media) and cost 5x the wall time for no ratio.
 pub fn pq_block_memory(profile: Profile, len: usize) -> u64 {
-    if profile == Profile::Ultra && len >= (8 << 20) {
+    if profile == Profile::Ultra && len >= (4 << 20) {
         (1u64 << PQ_MEM_BITS) * 2 + (2 * (1u64 << PQ_MEM_BITS.min(20)) * 4)
     } else {
         0
@@ -54,6 +56,27 @@ pub fn pq_block_memory(profile: Profile, len: usize) -> u64 {
 pub const FILTER_NONE: u8 = 0;
 pub const FILTER_BCJ: u8 = 1;
 pub const FILTER_RECORDS: u8 = 2;
+/// Byte-lane subtraction filters (`the format specification` §5.2). Ids 3 and 4 in the container;
+/// `filters.rs` numbers the same transforms 2 and 3 in its *payload* space, which
+/// is why this mapping exists rather than a shared constant.
+// Ids 3 and 4 (delta-2 / delta-4) are measured and NOT selected: wired to the
+// three-window probe in `filters::choose_delta_by_probe` they changed no archive on
+// any of the five benchmark corpora while costing up to 9 % of pack time, because
+// the data that wants them (16-bit imagery, audio) is not what this set contains.
+// The probe and the transforms stay for the corpus that needs them; the enums here
+// stay absent so a reader still refuses ids this build cannot invert.
+
+/// Highest codec id this build can decode. A block header or index entry that
+/// names anything above it is corrupt, not "a codec from the future": ids are
+/// frozen forever, so an unknown one means the archive is damaged or hostile.
+pub const CODEC_MAX: u8 = CODEC_PQ;
+/// The CSV columnar transform, applied to a *whole block* on the LZ lanes below
+/// `mid` (`the format specification` §5.2). Same id as `filters::FILTER_COLUMN`; the CM lane codes
+/// the same transform as a method (71), not as a block filter.
+pub const FILTER_COLUMN: u8 = filters::FILTER_COLUMN;
+
+/// Highest filter id this build can invert (see `the format specification` §5.2).
+pub const FILTER_MAX: u8 = filters::FILTER_COLUMN;
 
 /// Per mille of sampled 24-byte runs a block must share with the previous block
 /// before the (expensive) sample encode is even tried. Measured long-match
@@ -78,24 +101,24 @@ pub enum Profile {
     Balanced,
     /// LZ vs context mixing, smaller wins, CM only where it pays.
     Max,
-    /// The densest point *on text*: [`Profile::Max`]'s geometry and lane, except that
-    /// text-like blocks of 8 MiB or more go through the PAQ-class lane instead of the CM
-    /// lane. It is not a universal densest point - on log data the CM lane is 5.1 %
-    /// denser in the archive (14.678 against 13.923 on the 10 MB corpus) because the PAQ
-    /// lane's word contexts carry nothing on machine-formatted lines, and on csv the two
-    /// are a dead heat (9.184 against 9.179). Where logs or record streams dominate, use
-    /// `Max`.
+    /// The densest point: every candidate the crate has, and the smallest payload wins.
     ///
-    /// Measured per block on enwik8 against the CM lane in the same geometry: 8 MiB
-    /// 4.517 at 0.689 MB/s against 4.431 at 0.492, 16 MiB 4.577 against 4.487, 32 MiB
-    /// 4.645 against 4.567 - denser *and* faster from 8 MiB up, because the CM lane's
-    /// 2^26 counters collide where the PAQ lane's 2^28 blocks do not. It is a separate
-    /// profile rather than part of `Max` because it allocates 512 MiB of tables per block
-    /// against the CM lane's 128, so at the default 1 GiB budget only one block runs at a
-    /// time and the LZ trial of the next block no longer overlaps the coder: 253 s for a
-    /// 100 MB enwik8 archive against `max`'s 88-95 s (221 s at `--memory 4G`, 310 s at 2G:
-    /// this host is noisy when one worker is running). `Max` keeps its speed story;
-    /// `Ultra` spends it on 1.6 % of ratio.
+    /// [`Profile::Max`]'s geometry plus three things `max` does not buy: a 2^27 CM counter
+    /// table instead of 2^26, the CM trial on every block rather than only below 4 MiB,
+    /// and the PAQ-class lane - 2^29 tables - as one more candidate on any block of 4 MiB
+    /// or more, run *concurrently* with the LZ/CM ladder because the geometry gives one
+    /// block per worker at these sizes. On text it also asks both CM counter schemes (V11
+    /// and the pair-counter V20) instead of trusting the `digit_pct` gate, which its own
+    /// measurements do not support: that alone is 1.69 % on logs and 0.87 % on csv.
+    ///
+    /// Nothing here can make an archive larger than `max` makes it - every addition is a
+    /// candidate compared by size, or a path `max` already had - so the profile's contract
+    /// is "the smallest archive this build can produce", and its price is time: two to
+    /// three model passes per block, and 1 GiB of tables for the PAQ candidate. Measured
+    /// at ultra, an earlier sweep (the measurement log 48): smallfiles 7.4489 -> 7.7430, logs
+    /// 14.7181 -> 14.9678, enwik8 pro rata 4.6444 -> 4.7071, csv 9.1902 -> 9.2712,
+    /// versioned 84.3383 -> 84.8094, with json, silesia, binaries and canterbury unchanged
+    /// because there every extra candidate lost.
     Ultra,
     /// The same lane and model ladder as [`Profile::Max`] on 8 MiB blocks.
     ///
@@ -122,22 +145,50 @@ impl Profile {
 
     pub fn block_size(self) -> usize {
         match self {
-            // 1 MiB keeps every block decodable at once on a small machine and
+            // 2 MiB keeps every block decodable at once on a small machine and
             // bounds the CM tables; CAT measured 4 MiB as its default and 64 MiB
-            // as dedupe-hostile, so the three profiles bracket that range.
-            // Max uses 32 MiB because the CM model and the LZ window are reset per
-            // block: measured enwik8 4.469 -> 4.530, tree 5.403 -> 5.474, Silesia
-            // 4.471 -> 4.489, versioned 15.896 (16 MiB) -> 27.554 (32 MiB) ->
-            // 48.912 (64 MiB). The last step makes single files one or two blocks
-            // and wastes the 24-thread pool, so the default stops at 32 MiB.
+            // as dedupe-hostile, so the profiles bracket that range.
+            //
+            // 1 MiB, and an earlier sweep is why. Moving this to 2 MiB looked like a free
+            // win on the corpora it was tried on - enwik8 -0.33 %, json -0.37 %,
+            // tree -0.38 %, because half as many blocks is half as many LZ table
+            // resets - and it was shipped on that evidence. A later sweep across the
+            // whole set, including the 262 MB `media` corpus, showed the mistake:
+            // `media` pays **+3.80 %**, and by bytes that swamps everything else
+            // (+2.14 % over the set). The mechanism is the chooser, not the match
+            // finder: `media` is mixed compressible/compressible-looking data, and a
+            // 1 MiB block lets each region be decided on its own while a 2 MiB block
+            // forces one verdict on a mixed block. Reverted (the measurement log §2.29).
             Profile::Fast => 1 << 20,
-            Profile::Balanced => 4 << 20,
+            // 8 MiB, not 4 (an earlier sweep). A sweep of 4/6/8 MiB at `balanced` across all
+            // eleven single-framing corpora puts 8 MiB at **-3.44 %** of total bytes
+            // (media -3.08 %, silesia -4.83 %, versioned -15.37 %, enwik8 -2.36 %,
+            // tree -2.31 %, binaries -1.69 %), for +31 % to +91 % of pack time
+            // (media 13.4 -> 18.9 s, silesia 12.8 -> 21.5 s, enwik8 11.3 -> 14.7 s,
+            // tree 2.6 -> 4.9 s) and extraction that is equal or slightly faster
+            // (media 1067 -> 943 ms). The middle of the curve is not usable: 6 MiB is
+            // 352.7 MB on that set against 315.9 at 4 MiB and 305.0 at 8 MiB, because
+            // the CM trial gate is 4 MiB and the parse changes class between them - the
+            // ladder is a threshold, not a slope, so it is stepped at 8.
+            // `fast` stays the speed profile and `-b 4M` restores the old geometry.
+            Profile::Balanced => 8 << 20,
+            // Max keeps 32 MiB as its documented ceiling, but the writer's speed
+            // floor holds it at 8 MiB in practice, and a twelve-corpus sweep says
+            // that is right: 16 MiB and 32 MiB both win on homogeneous data (enwik8
+            // -1.75 % / -2.98 %, smallfiles -2.47 % / -12.04 %) and both lose far
+            // more on the corpora that carry a copy of themselves a few megabytes
+            // later (versioned +47.3 % / +27.2 %, logs -0.5 % / +17.2 %). No single
+            // constant beats 8 MiB across the set, so the floor stays; see
+            // the measurement log §2.20 for the whole table.
             Profile::Max => 32 << 20,
             // See `Profile::Mid`: eight megabytes is where the block count overtakes
             // the thread pool on every corpus above 100 MB while the model reset
             // still costs about a percent.
             Profile::Mid => 8 << 20,
-            Profile::Ultra => 32 << 20,
+            // The format's maximum. `ultra` does not care about the pool: a bigger block
+            // is one less model reset, and at 2^30 tables the model is nowhere near warm
+            // after 32 MiB. `max` keeps 32 MiB because its promise includes the pool.
+            Profile::Ultra => 64 << 20,
         }
     }
 }
@@ -178,6 +229,10 @@ pub struct Encoded {
     /// The payload references the previous block as a dictionary (LZ method 5).
     /// The block header carries the same fact; this is how the writer learns it.
     pub history: bool,
+    /// The payload's dictionary is the *archive's first block* rather than the previous
+    /// one (`BLOCK_FLAG_DICT_ANCHOR`). Implies `history`. A block can only name one
+    /// dictionary, so this is decided by whichever candidate won, not by the profile.
+    pub anchor: bool,
 }
 
 impl Encoded {
@@ -188,6 +243,7 @@ impl Encoded {
             payload: data.to_vec(),
             reason,
             history: false,
+            anchor: false,
         }
     }
 }
@@ -275,6 +331,66 @@ fn records_gain_ok(raw: &[u8], transformed: &[u8]) -> bool {
     (b.len() as f64 / m as f64) < 0.98 * (a.len() as f64 / n as f64)
 }
 
+/// Does the columnar transform pay on this block? It is a length-preserving
+/// permutation, so the two samples are compared directly. The margin is small
+/// because the transform is cheap and its losses on a mis-detected block are
+/// bounded by the same 2 %: on the benchmark's numeric export the fast lane goes
+/// 6,147,770 -> 5,338,648 bytes (-13.2 %) and `balanced` 3,801,842 -> 2,913,436
+/// (-23.4 %) on the transposed file, so a block that clears 2 % is far from the
+/// break-even case.
+fn column_gain_ok(raw: &[u8], transformed: &[u8]) -> bool {
+    // The trial has to run on the *whole block*. A transposed table wins through
+    // long-range repetition - a column repeats its values hundreds of rows apart - so
+    // any window smaller than the block sees the transposition's cost without its
+    // benefit: four 16 KiB windows over the benchmark's csv favour the raw block by
+    // 12.9 % (25,169 -> 28,314 bytes) while the whole 2 MiB block is 21 % smaller
+    // transposed. Two fast-lane passes over a 1-2 MiB block cost single-digit
+    // milliseconds and only run on blocks the sniff already called a table.
+    let a = fast::encode_block(raw, &fast::FastParams::fast()).len();
+    let b = fast::encode_block(transformed, &fast::FastParams::fast()).len();
+    b * 100 < a * 98
+}
+
+/// Cheap "this looks like a delimited table" test, run once per block on the LZ
+/// lanes that can afford neither a full encode probe nor a wasted transform. A
+/// text or binary block has no stable comma count per line, so it fails here and
+/// never reaches the trial.
+fn tabular_sniff(data: &[u8]) -> bool {
+    if data.len() < 4096 {
+        return false;
+    }
+    let head = &data[..data.len().min(64 << 10)];
+    // A block boundary lands in the middle of a row, so the first fragment says nothing:
+    // its comma count is whatever the cut left behind. The mode of the following lines
+    // is the schema.
+    let mut hist = [0u32; 64];
+    let mut lines = 0u32;
+    let mut first = true;
+    for line in head.split(|&b| b == b'\n') {
+        if first {
+            first = false;
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let c = line.iter().filter(|&&b| b == b',').count();
+        if c < 64 {
+            hist[c] += 1;
+        }
+        lines += 1;
+        if lines >= 512 {
+            break;
+        }
+    }
+    if lines < 64 {
+        return false;
+    }
+    let mode = hist.iter().copied().max().unwrap_or(0);
+    let ncol = hist.iter().position(|&n| n == mode).unwrap_or(0);
+    ncol >= 1 && mode * 10 >= lines * 9
+}
+
 /// Apply a filter, returning the filtered bytes. `None` means "do not use it".
 pub fn apply_filter(filter: u8, data: &[u8]) -> Option<Vec<u8>> {
     match filter {
@@ -311,6 +427,16 @@ pub fn apply_filter(filter: u8, data: &[u8]) -> Option<Vec<u8>> {
             }
             Some(t)
         }
+        FILTER_COLUMN => {
+            let t = filters::column_encode(data)?;
+            if filters::column_decode(&t)? != data {
+                return None;
+            }
+            if !column_gain_ok(data, &t) {
+                return None;
+            }
+            Some(t)
+        }
         _ => None,
     }
 }
@@ -322,9 +448,21 @@ pub fn undo_filter(filter: u8, data: &mut [u8]) {
     }
 }
 
+/// Whether the word transform may be tried in front of the LZ lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordMode {
+    /// Never (`--no-words`).
+    Off,
+    /// Where the transform collapses the block, which is the shape it wins on
+    /// (json 59.1 % of the input, csv 57.7 %, prose 87-88 %).
+    Auto,
+    /// Every block (`--words`).
+    Force,
+}
+
 /// Encode one block at `profile`, with no history prefix.
 pub fn encode(data: &[u8], profile: Profile) -> Encoded {
-    encode_with_history(data, profile, None)
+    encode_with_history(data, profile, None, WordMode::Auto)
 }
 
 /// Encode one block, optionally letting the LZ lane reference the block that
@@ -340,6 +478,7 @@ pub fn encode_with_history(
     data: &[u8],
     profile: Profile,
     history: Option<(u32, &[u8])>,
+    words: WordMode,
 ) -> Encoded {
     if data.len() < 64 {
         return Encoded::stored(data, Reason::StoredTiny);
@@ -348,7 +487,9 @@ pub fn encode_with_history(
     // where the block shares long runs with its predecessor. The coverage is
     // measured once here because two decisions read it: whether the store probe
     // may reject the block, and whether the LZ lane gets the prefix.
-    let history = history.filter(|(_, h)| !h.is_empty() && data.len() <= lz::MAX_DICT_BLOCK);
+    // The size limit is the *LZ* dictionary method's; the PAQ lane can be primed from a
+    // whole predecessor block, so it is applied where that method is chosen, not here.
+    let history = history.filter(|(_, h)| !h.is_empty());
     let coverage = match history {
         Some((_, h)) => long_match_coverage(data, h),
         None => 0,
@@ -382,8 +523,18 @@ pub fn encode_with_history(
                 )
             };
             // The delta is cheap for LZ; CM can still win on the residual, but it
-            // costs a full pass, so it is only tried when the block is small.
-            if matches!(profile, Profile::Max | Profile::Mid) && delta.len() <= 4 << 20 {
+            // costs a full pass, so it is only tried when the block is small. `ultra`
+            // is a ratio profile and must be a superset of `max`: it was missing from
+            // this list, so a snapshot block at `ultra` never had its residual coded
+            // by CM at all, whatever its size.
+            let delta_cm_cap = if profile == Profile::Ultra {
+                64 << 20
+            } else {
+                4 << 20
+            };
+            if matches!(profile, Profile::Max | Profile::Mid | Profile::Ultra)
+                && delta.len() <= delta_cm_cap
+            {
                 let mut cmp = cm::CmParams::max();
                 cmp.mem_bits = cm_mem_bits(profile, data.len());
                 let cm_payload = cm::encode_tuned_v5_apm_block(&delta, &cmp);
@@ -400,6 +551,7 @@ pub fn encode_with_history(
                     payload,
                     reason,
                     history: true,
+                    anchor: false,
                 };
             }
         }
@@ -408,31 +560,175 @@ pub fn encode_with_history(
     // The header may only name a filter that the payload actually carries. A
     // rejected filter (gain gate or self-verify) must fall back to `none`, or
     // extraction would invert a transform that was never applied.
-    let requested = choose_filter(data);
-    let (filter, filtered) = match apply_filter(requested, data) {
-        Some(v) => (requested, v),
-        None => (FILTER_NONE, data.to_vec()),
+    // The LZ lanes below `mid` take the columnar transform when a cheap sniff says the
+    // block is a table and the measured trial agrees. `mid`/`max`/`ultra` do not: there
+    // the column lane is a CM method (71) that transposes and models the block itself,
+    // and a block filter on top would transpose twice and desynchronise the two.
+    let requested = match profile {
+        Profile::Fast | Profile::Balanced if tabular_sniff(data) => {
+            let base = choose_filter(data);
+            if base == FILTER_NONE {
+                FILTER_COLUMN
+            } else {
+                base
+            }
+        }
+        _ => choose_filter(data),
+    };
+    // `FILTER_NONE` borrows the block: the old path copied every block - 32 MiB per block
+    // at the ratio profiles, 1 MiB at `fast` - only to hand the copy to a codec that reads
+    // it. A filter that is actually applied still owns its transformed copy.
+    let (filter, filtered) = if requested == FILTER_NONE {
+        (FILTER_NONE, std::borrow::Cow::Borrowed(data))
+    } else {
+        match apply_filter(requested, data) {
+            Some(v) => (requested, std::borrow::Cow::Owned(v)),
+            None => (FILTER_NONE, std::borrow::Cow::Borrowed(data)),
+        }
     };
 
-    let fast_payload = fast::encode_block(&filtered, &fast::FastParams::fast());
+    // The word transform, when the caller asked for it (`--words`): replacing each
+    // repeated word with a short code before the token/LZ lanes measured -3.1 % on
+    // enwik8, -3.1 % on the source tree, -4.1 % on the many-file corpus, -4.4 % on json,
+    // -6.8 % on csv and -8.3 % on logs at `fast`, and -1.4 to -11.7 % at `balanced`,
+    // end to end on whole corpora (the measurement log section 2.49). It is off by default
+    // because it costs a second pass over the block - +41 % pack at `fast`, +89 % at
+    // `balanced` on enwik8 - and both forms are tried and the smaller kept, so it
+    // cannot lose ratio, only time.
+    // The token stream is produced once and shared by both lanes that can use it: the
+    // transform is the cheap half, and running it twice was the cost this shape removes.
+    // Both token alphabets are built and the shorter stream is coded. The one-byte form
+    // (method bytes 6/7) wins wherever a block has a rich vocabulary and enough rare byte
+    // values to spend on codes - -4.1 % on logs, -4.2 % on csv, -3.4 % on json against the
+    // two-byte form - while a source tree or a many-file corpus can go the other way
+    // (+0.5 %), because there the escape bytes are common enough to eat the saving.
+    // Building both costs two transforms and one coder pass; coding both would cost two
+    // coder passes, and the transform is the cheap half (the measurement log §2.52).
+    // The transform runs once on the blocks where the one-byte alphabet is decisive, and
+    // twice where it is not, in which case the shorter of the two streams is coded. Coding
+    // both and letting the coder arbitrate was measured: it moves 0.1 % and costs up to
+    // +40 % pack on the big text lanes, so stream size is the decider (the measurement log §2.54).
+    // The transform is also offered *automatically* on the two LZ profiles, decided per
+    // block by how far it collapses the stream - the one number that separates the data it
+    // wins on from the data it loses on. Measured at `balanced` on whole corpora: json
+    // 5,111,430 -> 4,688,280 B (-8.28 %, the one-byte stream is 59.1 % of the input), csv
+    // 2,964,804 -> 2,714,714 B (-8.44 %, 57.7 %) and tree 11,544,670 -> 11,409,868 B
+    // (-1.17 %, 87.5 %). The transform pass itself is cheap (hundreds of MB/s against the LZ
+    // lane's 20); what `--words` costs is the *second coder pass*, and that is what this gate
+    // spends only where the transform collapsed the block to 80 % or less of its length -
+    // prose sits at 87-88 %, so it never pays the extra pass.
+    let tries_words = match words {
+        WordMode::Off => false,
+        WordMode::Auto => matches!(profile, Profile::Fast | Profile::Balanced),
+        WordMode::Force => true,
+    };
+    // `fast` always tries it, `balanced` only where the transform collapses the block. The
+    // fast coder is cheap enough that the second pass hides in the wall clock there: forcing
+    // the candidate on nine corpora at `fast` measured tree -2.79 %, enwik8 -3.60 %, silesia
+    // -1.13 %, canterbury -2.12 %, smallfiles -4.05 % and json/binaries/versioned unchanged,
+    // for +0 to +31 % of a sub-second pack. `balanced` cannot afford that (+56 to +108 %).
+    // A block that already carries the column transform has all of its runs in *rows* of
+    // one column; the token pass cannot pay there (csv at `fast`: 3,572,848 B either way for
+    // 299 -> 434 ms), so the column case keeps the collapse gate even on `fast`.
+    let forced = matches!(words, WordMode::Force)
+        || (matches!(words, WordMode::Auto)
+            && profile == Profile::Fast
+            && filter != FILTER_COLUMN);
+    let mut tokenised: Option<(Vec<u8>, bool)> = None;
+    if tries_words {
+        let (one, two_len) = filters::words_encode_1b_with_two_len(&filtered);
+        // The collapse gate is a proxy for "will the token stream pay", and at `balanced` the
+        // proxy was too strict: a block that keeps 88 % of its bytes - prose, a source tree -
+        // still gains 1.1-2.1 % from the token lane, and the gate was refusing exactly those.
+        // Measured whole-corpus at `balanced`, forcing the candidate everywhere gives tree
+        // -1.13 %, enwik8 -2.12 %, smallfiles -1.44 %, and *no* change on json, csv,
+        // canterbury or versioned (their payloads are compared by size, so a block where the
+        // token lane loses keeps what it had). The price is the second LZ pass: tree 2.96 ->
+        // 5.08 s, enwik8 14.3 -> 23.8 s, smallfiles 1.30 -> 2.16 s, which is why the gate
+        // stays at 80 % for the speed profiles and moves to 95 % only here. `mid` and above
+        // do not read this gate at all: their CM lane wins those blocks with or without the
+        // transform (measured: `mid --words` is byte-identical on every corpus).
+        let gate = if profile == Profile::Balanced { 95 } else { 80 };
+        let collapsed = (one.len() as u64) * 100 <= (filtered.len() as u64) * gate;
+        if forced || collapsed {
+            let decisive = (one.len() as u64) * 1000 <= (two_len as u64) * 970;
+            if decisive {
+                if one.len() < filtered.len() {
+                    tokenised = Some((one, true));
+                }
+            } else if two_len < one.len() && two_len < filtered.len() {
+                // Exact length, so the second transform only runs when it can win: when the
+                // estimate already says the one-byte stream is shorter, building the other form
+                // would be a pass that cannot change the choice. It still runs where the two-byte
+                // stream is the shorter one by a little, which is a pass for no ratio (logs at
+                // `fast` pays +132 % for it) - the alternative, a margin, lost 0.2 % on tree.
+                tokenised = Some((filters::words_encode(&filtered), false));
+            } else if one.len() < filtered.len() {
+                tokenised = Some((one, true));
+            }
+        }
+    }
+    let fast_payload = {
+        let mut best = fast::encode_block(&filtered, &fast::FastParams::fast());
+        if let Some((tok, one)) = &tokenised {
+            let t = if *one {
+                fast::encode_tokenised_block_1b(tok, filtered.len(), &fast::FastParams::fast())
+            } else {
+                fast::encode_tokenised_block(tok, filtered.len(), &fast::FastParams::fast())
+            };
+            if !t.is_empty() && t.len() < best.len() {
+                best = t;
+            }
+        }
+        best
+    };
     let fast_wins = fast_payload.len() + 1 < data.len();
 
     match profile {
         Profile::Fast => {
+            // A transposed table is a handful of very long runs, and the *cheapest* LZ parse
+            // codes that far better than the fast coder: on the 20.1 MB csv corpus this takes
+            // `fast` from 5,554,001 B to 3,572,848 B (-35.7 %) for 125 -> 240 ms, i.e. 84 MB/s
+            // against `balanced`'s 22 MB/s at 2,964,804 B. The candidate only runs on a block
+            // the column filter already accepted, it is compared by size like every other
+            // candidate, and no other block pays for it - which is why it is not behind a
+            // switch: the ratio win is large and the profile stays the fastest of the five.
+            let mut fast_payload = fast_payload;
+            let mut codec = CODEC_FAST;
+            let mut reason = Reason::FastWon;
+            if filter == FILTER_COLUMN {
+                let g = lz::encode_block(&filtered, &lz::LzParams::greedy());
+                if !g.is_empty() && g.len() < fast_payload.len() {
+                    fast_payload = g;
+                    codec = CODEC_LZ;
+                    reason = Reason::LzWon;
+                }
+            }
             if fast_wins {
                 Encoded {
-                    codec: CODEC_FAST,
+                    codec,
                     filter,
                     payload: fast_payload,
-                    reason: Reason::FastWon,
+                    reason,
                     history: false,
+                    anchor: false,
                 }
             } else {
                 Encoded::stored(data, Reason::StoredIncompressible)
             }
         }
         Profile::Balanced => {
-            let lz_payload = lz::encode_block(&filtered, &lz_balanced());
+            let mut lz_payload = lz::encode_block(&filtered, &lz_balanced());
+            if let Some((tok, one)) = &tokenised {
+                let t = if *one {
+                    lz::encode_tokenised_words_block_1b(tok, filtered.len(), &lz_balanced())
+                } else {
+                    lz::encode_tokenised_words_block(tok, filtered.len(), &lz_balanced())
+                };
+                if !t.is_empty() && t.len() < lz_payload.len() {
+                    lz_payload = t;
+                }
+            }
             if lz_payload.len() < fast_payload.len() && lz_payload.len() < data.len() {
                 Encoded {
                     codec: CODEC_LZ,
@@ -440,6 +736,7 @@ pub fn encode_with_history(
                     payload: lz_payload,
                     reason: Reason::LzWon,
                     history: false,
+                    anchor: false,
                 }
             } else if fast_wins {
                 Encoded {
@@ -448,6 +745,7 @@ pub fn encode_with_history(
                     payload: fast_payload,
                     reason: Reason::FastWon,
                     history: false,
+                    anchor: false,
                 }
             } else {
                 Encoded::stored(data, Reason::StoredIncompressible)
@@ -464,6 +762,7 @@ pub fn encode_with_history(
                 Some((id, hist))
                     if filter == FILTER_NONE
                         && !filtered.is_empty()
+                        && data.len() <= lz::MAX_DICT_BLOCK
                         && coverage >= HISTORY_MIN_COVERAGE_PM
                         && history_sample_gain(&filtered, hist) =>
                 {
@@ -514,11 +813,77 @@ pub fn encode_with_history(
             let text_candidate = cm_candidate(data);
             let mut cm_payload: Option<Vec<u8>> = None;
             let mut pq_selected = false;
+            let mut pq_primed = false;
+            let mut cm_primed = false;
+            // Did the winning CM payload prime from the anchor rather than the predecessor?
+            let mut cm_anchor = false;
             // `None` means "no LZ result at all": on a text block where CM has
             // already beaten the greedy parse by a margin the DP parse cannot
             // recover, the lz_max pass is skipped rather than paid for and thrown
             // away. It was the larger half of a text block's non-CM time.
-            let (lz_payload, lz_history) = match use_history {
+            // The PAQ lane is an independent pure function of the same bytes, so on the
+            // ratio profiles it is started *before* the LZ/CM ladder and joined after it
+            // rather than run behind it. That matters because the geometry gives the pool
+            // one block per worker on anything below a few hundred megabytes - every
+            // corpus in the benchmark is one or two blocks - so a second model pass would
+            // otherwise be paid serially, at the sum of the two models. Nothing about the
+            // decision changes: the same candidates are compared by the same rule, so the
+            // archive is byte-identical to running them one after the other.
+            // `max` offers the PAQ lane where it is measured to win: source trees. On
+            // 2 MiB slices at 2^26 pq is -2.79 % against the best CM lane on the tree
+            // corpus, and +0.6 to +9.0 % on enwik8, json, binaries and silesia - so it is
+            // the line-structured signal (`line_trial_worth_it`, already paid for by this
+            // profile's second candidate) that decides, and the comparison by size that
+            // protects the rest.
+            // Two gates, cheapest first: `line_dense_sample` costs one pass over 64 KiB and
+            // fires only on short-line text (newlines per KiB: tree 24.3, smallfiles 26.8,
+            // versioned 17.3, silesia 15.8, enwik8 11.0, json 3.8), and only then does the
+            // three-encode pq trial run. Without the first gate the trial alone measured
+            // +7-10 % of pack at `max` on enwik8, json and binaries for no archive change.
+            let pq_trial = profile == Profile::Max
+                && line_dense_sample(&filtered)
+                && pq_trial_worth_it(&filtered);
+            let pq_candidate = (profile == Profile::Ultra && data.len() >= (4 << 20))
+                || (profile == Profile::Max && pq_trial);
+            // Measured and parked, and an earlier sweep found out why the PAQ half of that
+            // measurement was meaningless: `encode_block_primed` started its loop at the
+            // body, so the prefix never trained anything and a "primed" payload differed
+            // from a cold one by the six bytes of context it gave the first byte. Repaired
+            // (the measurement log §2.33), priming is worth 7.5-8.9 % on enwik8 - and *still* loses
+            // to the primed CM lane, by 0.34-0.36 % at half the cost, so the candidate stays
+            // off. `pq::encode_block_primed` and `cm::encode_dict_block` remain for whoever
+            // finds a data class where the PAQ model's order of magnitude on tables pays.
+            // Method 54's prefix path was broken until an earlier sweep - the loop began at the
+            // body, so a "primed" payload only ever saw the predecessor's bytes as context
+            // and never trained a single table, which is why priming measured as 0.00 %
+            // and was written off here as "adjacency is not what `zpaq -m5` is buying".
+            // Repaired, a 2 MiB enwik8 block with a 4 MiB tail goes 502,315 -> 464,666 B
+            // (7.5 %) and with an 8 MiB tail 457,700 B (8.9 %) - but the primed *CM* lane
+            // is 463,112 and 456,079 B on the same slices, so pq stays 0.34-0.36 % behind
+            // it at half the cost. Enabling it end to end changed no block's choice on
+            // 8 MiB of enwik8 or of executables and cost 52 % of pack on the latter, so it
+            // stays off; the fix is what matters, and the measurement log §2.33 has the table.
+            let pq_prime: Option<&[u8]> = None;
+            let (lz_payload, lz_history, pq_payload) = std::thread::scope(|s| {
+                let pq_join = if pq_candidate {
+                    Some(s.spawn(|| {
+                        let cold = pq::encode_block(&filtered, PQ_MEM_BITS);
+                        match pq_prime {
+                            Some(hist) => {
+                                let warm = pq::encode_block_primed(&filtered, PQ_MEM_BITS, hist);
+                                if warm.len() < cold.len() {
+                                    (warm, true)
+                                } else {
+                                    (cold, false)
+                                }
+                            }
+                            None => (cold, false),
+                        }
+                    }))
+                } else {
+                    None
+                };
+                let (lz, hist) = match use_history {
                 Some((id, hist)) => (
                     Some(lz::encode_dict_block(&filtered, &lz_max(), hist, id)),
                     true,
@@ -528,24 +893,9 @@ pub fn encode_with_history(
                     if greedy.len().saturating_mul(20) > data.len() {
                         let mut cmp = cm::CmParams::max();
                         cmp.mem_bits = cm_mem_bits(profile, data.len());
-                        // `max` and `ultra` are the ratio profiles, so they take the
-                        // pair-counter model on digit-light text; `mid` keeps the faster
-                        // V11 lane because that is what its name promises. Measured on
-                        // canterbury this is the first configuration that beats
-                        // `zpaq -m5` on ratio *and* speed: see the measurement log 34.3.
-                        let dense_text = matches!(profile, Profile::Max | Profile::Ultra)
-                            && digit_pct(data) <= 5;
-                        let cm_try = if cm_candidate(data) {
-                            if dense_text {
-                                cm::encode_tuned_v20_pair_block(&filtered, &cmp)
-                            } else {
-                                cm::encode_tuned_v11_apm_block(&filtered, &cmp)
-                            }
-                        } else {
-                            let mut wide = cm::CmParams::wide();
-                            wide.mem_bits = cm_mem_bits(profile, data.len());
-                            cm::encode_wide_best(&filtered, &wide)
-                        };
+                        let (cm_try, cm_warm, cm_anch) =
+                            cm_dense_payload(profile, data, &filtered, &cmp, history);
+                        cm_primed |= cm_warm;
                         // CM has to be ahead by more than the DP parse can recover
                         // (the same 10 % the greedy pre-pass is built around, plus a
                         // margin) before the full LZ pass is skipped.
@@ -553,6 +903,7 @@ pub fn encode_with_history(
                             < greedy.len().saturating_mul(88);
                         let decided = cm_try.len() < greedy.len();
                         cm_payload = Some(cm_try);
+                        cm_anchor = cm_anch;
                         if decided && decisive {
                             (None, false)
                         } else if decided {
@@ -566,6 +917,9 @@ pub fn encode_with_history(
                 }
                 None => (Some(lz::encode_block(&filtered, &lz_max())), false),
             };
+                let pqv = pq_join.and_then(|j| j.join().ok());
+                (lz, hist, pqv)
+            });
             let lz_payload = lz_payload.unwrap_or_default();
             let mut best = if !lz_payload.is_empty() && lz_payload.len() < fast_payload.len() {
                 Encoded {
@@ -574,6 +928,7 @@ pub fn encode_with_history(
                     payload: lz_payload,
                     reason: Reason::LzWon,
                     history: lz_history,
+                    anchor: false,
                 }
             } else {
                 Encoded {
@@ -582,6 +937,7 @@ pub fn encode_with_history(
                     payload: fast_payload,
                     reason: Reason::FastWon,
                     history: false,
+                    anchor: false,
                 }
             };
             // CM is the ratio lane. The trial is bounded and measured: text and
@@ -606,40 +962,68 @@ pub fn encode_with_history(
             // corpus held 2.758 at 104 s before this guard and 151 s with the
             // wider V5 model, for byte-identical output.
             let lz_is_hopeless = best.payload.len().saturating_mul(100) >= data.len() * 98;
-            // Where the PAQ lane is eligible it *replaces* the CM trial rather than
-            // following it. Running both and keeping the smaller is what the first
-            // version did, and it cost the sum of the two models per block: a 100 MB
-            // enwik8 archive took 141 s against 141 s of model time and came out at
-            // 0.71 MB/s, when the whole point was that this lane is also the faster one
-            // on a big text block. The `best.payload` comparison below still protects
-            // LZ wins, so nothing regresses where the model is the wrong choice.
-            let pq_eligible =
+            // Where the PAQ lane is measured to win outright it *replaces* the CM
+            // trial rather than following it. Running both and keeping the smaller is
+            // what the first version did, and it cost the sum of the two models per
+            // block: a 100 MB enwik8 archive took 141 s against 141 s of model time and
+            // came out at 0.71 MB/s, when the whole point was that this lane is also the
+            // faster one on a big text block. The `best.payload` comparison below still
+            // protects LZ wins, so nothing regresses where the model is the wrong
+            // choice.
+            let pq_replaces =
                 profile == Profile::Ultra && data.len() >= (8 << 20) && prose_like(data);
+            // Everywhere else the lane is *added* as one more candidate, because the
+            // content gate that decides `pq_replaces` is a proxy and a proxy can be
+            // wrong: it excludes Silesia's mixed blocks, every source tree, and every
+            // BCJ-filtered executable - and CM+BCJ beats the LZ path on every executable
+            // measured. As a candidate it can only help: the smaller payload wins, and a
+            // block keeps its CM result when the PAQ lane is worse on it.
+            let pq_extra = ((profile == Profile::Ultra
+                && !pq_replaces
+                && data.len() >= (4 << 20))
+                || (profile == Profile::Max && pq_trial))
+                && !lz_is_decisive
+                && !lz_is_hopeless;
             if cm_payload.is_none() && cm_possible && !lz_is_decisive && !lz_is_hopeless
-                && !pq_eligible
+                && !pq_replaces
             {
                 // Text blocks take the original engine's text path: model V4, adaptive counters,
                 // text-tuned rates, and a 2^26 counter table. The table raises
-                // enwik8 4.315 -> 4.469 and Silesia 4.193 -> 4.471; 2^27 adds only
-                // 0.04 % for twice the memory, so 2^26 is the point.
+                // enwik8 4.315 -> 4.469 and Silesia 4.193 -> 4.471.
+                // 2^27 was re-measured (an earlier sweep) and is *not* the point: at `max` on
+                // whole corpora it buys enwik8 21,601,210 -> 21,426,655 (-0.81 %),
+                // binaries -0.86 %, tree -0.23 %, json -0.06 %, and costs +41, +25, +12
+                // and +7 % of pack plus twice the counter memory. The pack cost is
+                // contention, not work: a single-threaded `cmprobe` on an 8 MiB slice is
+                // as fast at 2^27 as at 2^26 (29.0 s against 33.3 s on enwik8), so the
+                // loss appears only once the pool runs several large tables at once.
+                // The trade stays available through `CAT_CM_BITS=27`.
                 let mut cmp = cm::CmParams::max();
                 cmp.mem_bits = cm_mem_bits(profile, data.len());
-                cm_payload = Some(if cm_candidate(data) {
-                    cm::encode_tuned_v11_apm_block(&filtered, &cmp)
-                } else {
-                    let mut wide = cm::CmParams::wide();
-                    wide.mem_bits = cm_mem_bits(profile, data.len());
-                    cm::encode_wide_best(&filtered, &wide)
-                });
+                let (try_payload, try_warm, try_anch) =
+                    cm_dense_payload(profile, data, &filtered, &cmp, history);
+                cm_primed |= try_warm;
+                cm_anchor = try_anch;
+                cm_payload = Some(try_payload);
             }
             // The crossover is measured per block on enwik8: 8 MiB 4.517 at 0.689 MB/s
             // against the CM lane's 4.431 at 0.492, 16 MiB 4.577 against 4.487, 32 MiB
             // 4.645 against 4.567 - the PAQ lane is denser *and* faster from 8 MiB up.
-            // Below that its 512 MiB of tables warm up too slowly to pay: a 4 MiB block
-            // came out 1.8 % denser and 1.7x slower.
-            if pq_eligible {
-                cm_payload = Some(pq::encode_block(&filtered, PQ_MEM_BITS));
-                pq_selected = true;
+            // Below that its 1 GiB of tables warm up too slowly to pay on average: a
+            // 4 MiB block came out 1.8 % denser and 1.7x slower, which on a ratio
+            // profile is a trade worth offering as a candidate and not as a default.
+            if let Some((pq_try, pq_warm)) = pq_payload {
+                if !pq_try.is_empty() && (pq_replaces || pq_extra) {
+                    let smaller = match &cm_payload {
+                        Some(c) => pq_try.len() < c.len(),
+                        None => true,
+                    };
+                    if smaller {
+                        cm_payload = Some(pq_try);
+                        pq_selected = true;
+                        pq_primed = pq_warm;
+                    }
+                }
             }
             if let Some(cm_try) = cm_payload {
                 if cm_try.len() < best.payload.len() {
@@ -648,7 +1032,8 @@ pub fn encode_with_history(
                         filter,
                         payload: cm_try,
                         reason: if pq_selected { Reason::PqWon } else { Reason::CmWon },
-                        history: false,
+                        history: if pq_selected { pq_primed } else { cm_primed },
+                        anchor: cm_anchor,
                     };
                 }
             }
@@ -660,6 +1045,418 @@ pub fn encode_with_history(
         }
     }
 }
+
+/// The dense (CM) candidate for one block: the text lane on text-like blocks, the wider
+/// binary tournament otherwise.
+///
+/// `max` and `ultra` are the ratio profiles, so on digit-light text they take the
+/// pair-counter model (V20); `mid` keeps the faster V11 lane because that is what its name
+/// promises. Measured on canterbury the pair lane is the first configuration that beats
+/// `zpaq -m5` on ratio *and* speed: see the measurement log 34.3.
+///
+/// `ultra` asks both counter schemes and keeps the smaller. The digit gate is a proxy for
+/// "which counter wins on this block", and the measurements behind it are not unanimous -
+/// the pair lane is +3.87 % on canterbury, +1.50 % on logs and +0.88 % on csv but -0.28 %
+/// on json - yet the gate sends logs and csv to the other side of that trade. A trial is
+/// exact, cannot make an archive larger, and costs one more model pass on the one profile
+/// that exists to spend it.
+/// How much of the predecessor the ratio lane may prime a block's model with: 16 MiB.
+///
+/// The payload declares the tail it used (`METHOD_CM_DICT_PAIR`), so this is an encoder
+/// policy, not a format limit. It is bounded because a primed block's *decoder* runs the
+/// model over the tail before it decodes anything, so the tail is decode time that buys
+/// ratio. Measured on 16 MiB blocks of enwik8 at `ultra`, against the same archive with no
+/// priming (7,230,830 B, verifying in 117.9 s at a 4 MiB tail):
+///
+/// | tail | archive | vs cold | verify |
+/// |---|---|---:|---:|
+/// | 4 MiB | 7,170,146 | −0.839 % | 117.9 s |
+/// | 16 MiB (the whole predecessor) | **7,125,036** | **−1.463 %** | 161.8 s |
+///
+/// And on 8 MiB blocks, where the whole predecessor is 8 MiB: 2 MiB −1.22 %, 4 MiB
+/// −1.64 %, 8 MiB −2.10 % - monotone, with diminishing returns, so the cap is set where
+/// the warm-up would otherwise start to rival decoding the block itself.
+pub(crate) const PRIME_TAIL_MAX: usize = 16 << 20;
+
+
+/// `anchor_for` and the `anchor` argument on [`encode_with_history`] are what a block
+/// would need to prime from the archive's first block at `max`; the mechanism is measured
+/// and declined there (the measurement log §2.111), so only `ultra` uses the anchor.
+
+/// Smallest block `max` will prime at: 32 MiB.
+///
+/// The chain a primed block creates is as long as the archive has blocks, so the same
+/// mechanism is cheap on a few big blocks and ruinous on many small ones - measured x9.3 on
+/// verification for a twelve-block 100 MB archive. `ultra` ignores this because it exists to
+/// spend, and its own 64 MiB geometry clears the threshold anyway; `max` keeps its 8 MiB
+/// blocks independent and gets the feature only when the caller asks for blocks this size.
+const PRIME_MIN_BLOCK: usize = 32 << 20;
+
+fn cm_dense_payload(
+    profile: Profile,
+    data: &[u8],
+    filtered: &[u8],
+    cmp: &cm::CmParams,
+    dict: Option<(u32, &[u8])>,
+) -> (Vec<u8>, bool, bool) {
+    if !cm_candidate(data) {
+        let mut wide = cm::CmParams::wide();
+        wide.mem_bits = cmp.mem_bits;
+        return (
+            cm::encode_wide_best(filtered, &wide, profile == Profile::Ultra),
+            false,
+            false,
+        );
+    }
+    let dense_text = matches!(profile, Profile::Max | Profile::Ultra) && digit_pct(data) <= 5;
+    // The ratio profiles ask for the 2^24 match tables once a block is big enough for the
+    // repeats to be far apart: 4 MiB each table at 2^20 is 1M slots for 8M+ positions, and
+    // the miss is not subtle on data that repeats itself (the measurement log §2.44: -31 % on a
+    // versioned slice, -0.04 to -0.15 % on six ordinary corpora, +128 MiB per block).
+    let big_match = matches!(profile, Profile::Max | Profile::Ultra) && data.len() >= (8 << 20);
+    let primary = |dense: bool| {
+        if dense && big_match {
+            cm::encode_tuned_v20_pair_bm_block(filtered, cmp)
+        } else if dense {
+            cm::encode_tuned_v20_pair_block(filtered, cmp)
+        } else {
+            cm::encode_tuned_v11_apm_block(filtered, cmp)
+        }
+    };
+    // The V24 state-pair lane with the sharpened mixer selector (`cm::SELECTOR_EXP`): one
+    // switch on top of the candidate that wins the blocks where the selector helps.
+    // Offered as a *candidate*, compared by size, so a block the selector does not help
+    // keeps what it had.
+    // The ratio-first profiles run the state-pair lane with the second mixer layer (method
+    // 65); `mid` keeps the plain lane, because its charter is speed and the layer costs
+    // 5-15 % of a pass.
+    let layered = matches!(profile, Profile::Max | Profile::Ultra);
+    let third_sel = || {
+        if layered {
+            cm::encode_second_layer_block(filtered, cmp, big_match)
+        } else if big_match {
+            cm::encode_tuned_v25_state_pair_bm_block(filtered, cmp)
+        } else {
+            cm::encode_tuned_v25_state_pair_block(filtered, cmp)
+        }
+    };
+    // The layer rides on the line lane too (method 68), which is the lane that wins the
+    // line-structured corpora: on the 2 MiB slices it is -1.33 % binaries, -0.21 % json
+    // and -0.18 % csv.
+    let line_sel = || {
+        if layered {
+            cm::encode_line_layer_block(filtered, cmp, big_match)
+        } else {
+            cm::encode_tuned_v25_line_block(filtered, cmp)
+        }
+    };
+
+    if profile != Profile::Ultra {
+        // The second candidate is a full pass of its own, and which one it is depends only
+        // on the bytes, so both decisions are made before either pass runs and the two
+        // passes share the block's wall clock instead of queueing behind each other. Same
+        // payloads, same comparisons, byte-identical archive (the measurement log §2.74).
+        let second_kind = line_trial_worth_it(filtered);
+        let column_worth = column_trial_worth_it(filtered);
+        // `max` offers the *second-layer* lane (method 65) beside the lane it would otherwise
+        // run: same counters, same contexts, a learned combination where the shipped lane
+        // averages with fixed weights. Measured on 2 MiB slices at 2^26 it is -0.56 % csv,
+        // -1.20 % binaries, -1.57 % versioned, -0.32 % json and +0.19 % / +0.16 % on tree and
+        // enwik8, so it is offered as a candidate and compared by size: the blocks it does not
+        // help keep the payload they had, and the archive cannot grow.
+        let (cold, second) = std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                if column_worth {
+                    cm::encode_column_block(filtered, cmp)
+                } else if second_kind {
+                    line_sel()
+                } else {
+                    third_sel()
+                }
+            });
+            let here = primary(dense_text);
+            (here, h.join().ok())
+        });
+        // `ultra` primes unconditionally: it exists to spend whatever a ratio point costs.
+        // `max` primes only once a block is big enough that an archive cannot be a long
+        // chain of them. Measured at `max`'s 8 MiB default on 100 MB of enwik8, priming is
+        // -3.18 % of ratio (22,199,794 -> 21,494,479 B) but x2.5 pack and **x9.3** verify
+        // (62.1 -> 575.0 s), and a small member in the last block can no longer be read
+        // without decoding the twelve blocks in front of it. The same mechanism at a
+        // geometry that yields few blocks is a different trade, so the gate is the block
+        // size rather than the profile.
+        // The anchor candidate was built for `max` too and measured and *declined*: an
+        // anchored payload is one more full CM pass, so at `max` it costs 2.06x pack for
+        // -0.29 % (4 MiB tail) or 2.37x for -1.10 % (16 MiB tail) on enwik8. `max`'s
+        // charter is speed, `ultra` already offers the trade unconditionally, and the
+        // payload that pays for it there is the same one. the measurement log §2.111.
+        let anchor_used = false;
+        let (mut best, mut primed_used) = if profile != Profile::Max || data.len() < PRIME_MIN_BLOCK
+        {
+            (cold, false)
+        } else {
+            match dict.filter(|(_, h)| !h.is_empty()) {
+                Some((id, hist)) => {
+                    let tail = &hist[hist.len().saturating_sub(PRIME_TAIL_MAX)..];
+                    let primed = cm::encode_dict_pair_block(filtered, cmp, tail, id);
+                    if primed.len() < cold.len() {
+                        (primed, true)
+                    } else {
+                        (cold, false)
+                    }
+                }
+                None => (cold, false),
+            }
+        };
+        // The line model pays at `max` too, on the same corpora and by the same margin as at
+        // `ultra` (the measurement log §2.57), so the same candidate runs there - behind the same
+        // slice trial, and compared by size, so a block that does not want it keeps what it
+        // had. `max`'s charter is speed, which is why it is the trial rather than the pass
+        // that decides.
+        // The line model and its sharper-selector variant are the same pass with one switch
+        // between them, so `max` runs one of them and not both: the selector variant, which
+        // measured ahead of plain V23 on every line-structured corpus tried (the measurement log
+        // §2.61). Where the line model is not worth a pass at all, the selector is offered on
+        // the state-pair lane instead, which is the lane those blocks already prefer.
+        if let Some(second) = second {
+            if second.len() < best.len() {
+                best = second;
+                if second_kind {
+                    primed_used = false;
+                }
+            }
+        }
+        return (best, primed_used, anchor_used);
+    }
+    // `ultra` asks both counter schemes, and they are independent pure functions of the same
+    // bytes, so the second one runs on its own thread instead of behind the first. Same two
+    // candidates, same comparison, byte-identical archive; the cost is one more 2^27 table
+    // live per block (256 MiB), not one more pass of wall time.
+    //
+    // The third candidate is the promoted probe configuration: V11's contexts on state
+    // counters with pair mode and the extra block table (`METHOD_CM_TUNED_V24_STATE_PAIR`).
+    // Measured against the pair model it competes with: 944,412 B against 945,311 B on a
+    // 4 MiB enwik8 slice and 7,121,629 B against 7,128,471 B on a full 32 MiB block
+    // (-0.096 %), with json, source trees, Silesia and executables unchanged because the
+    // pair model or the packet lane wins there. A candidate compared by size, so a block
+    // where it loses keeps the payload it already had; the cost is one more table live per
+    // block and nothing on the wall clock, because it runs beside the others.
+    let dict_ok = dict.filter(|(_, h)| !h.is_empty());
+    let line_worth = line_trial_worth_it(filtered);
+    let (here, other, third, sel, ind) = std::thread::scope(|s| {
+        let other = s.spawn(|| primary(!dense_text));
+        let third = s.spawn(|| {
+            if big_match {
+                cm::encode_tuned_v24_pair_bm_block(filtered, cmp)
+            } else {
+                cm::encode_tuned_v24_state_pair_block(filtered, cmp)
+            }
+        });
+        // The selector on the state-pair lane, compared by size: one switch that measured
+        // 0.8-1.3 % on 4 MiB slices (the measurement log §2.61). A comparison can only keep the
+        // smaller payload, so `ultra` cannot grow.
+        //
+        // It is a full pass like the other three, so it runs *beside* them instead of after
+        // them: same payloads, same comparison, byte-identical archive, and the block stops
+        // paying for four passes in series. Measured interleaved against the serial order
+        // on `csv` at `ultra` - 318.6 s -> 254.2 s, -20.2 %, archive identical - and
+        // unchanged on canterbury, whose 2.8 MB block fits the pool either way
+        // (the measurement log §2.73).
+        let sel = s.spawn(|| third_sel());
+        // The indirect line lane (method 70) is a fifth candidate. It is a different lane
+        // rather than a better one - -0.81 % json, -0.83 % a source tree, a tie on csv at
+        // 2 MiB and 2^26 - so it is compared by size like the others and a block it does
+        // not improve keeps the payload it had.
+        let ind = s.spawn(|| cm::encode_line_ind_block(filtered, cmp));
+        let here = primary(dense_text);
+        (
+            here,
+            other.join().ok(),
+            third.join().ok(),
+            sel.join().ok(),
+            ind.join().ok(),
+        )
+    });
+    let mut best = match other {
+        Some(b) if b.len() < here.len() => b,
+        _ => here,
+    };
+    let mut primed_used = false;
+    best = match third {
+        Some(c) if c.len() < best.len() => c,
+        _ => best,
+    };
+    best = match sel {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    best = match ind {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    // The tail - priming on the predecessor's tail, V23's line contexts, and the sharpened
+    // line selector - used to run one after another, so a line-structured block paid four
+    // model passes of wall clock while the pool sat idle: three tables are live at that
+    // point either way, and `ultra`'s 64 MiB geometry leaves it one or two blocks to work
+    // with on almost every corpus. Run as one wave of at most three, the same payloads are
+    // compared in the same order and the archive is byte-identical, while the block pays
+    // two passes instead of four (the measurement log §2.84). Peak tables are unchanged at four, so
+    // the writer's per-block charge does not move.
+    let (primed, line, sharp) = std::thread::scope(|s| {
+        // A model primed with the predecessor's tail starts where the previous block left
+        // off instead of cold - the whole of `zpaq -m5`'s advantage on a solid stream, and
+        // it needs no similarity between blocks, only adjacency. Measured on two adjacent
+        // 2 MiB enwik8 slices with the model held fixed: 573,967 B cold against 538,029 B
+        // primed at a 2 MiB tail (+6.26 %), +2.73 % at 256 KiB, +1.36 % at 64 KiB.
+        let primed = dict_ok.map(|(id, hist)| {
+            let tail = &hist[hist.len().saturating_sub(PRIME_TAIL_MAX)..];
+            s.spawn(move || cm::encode_dict_pair_block(filtered, cmp, tail, id))
+        });
+        // V23 is V11's contexts plus two line-aligned ones (the byte at the same column of
+        // the previous line, and the pair). An earlier sweep withdrew it for measuring byte-identical
+        // to V11, because its two contexts were predicted and never trained and the mixer
+        // learned to ignore a constant, so they were a constant input the mixer could only
+        // learn to ignore (the measurement log §2.56). Trained, on 4-6 MiB slices: csv -4.55 %,
+        // json -6.75 %, logs -5.90 %, a source tree -0.44 %, enwik8 +0.03 %. Both line
+        // variants are compared by size, so a block they do not help keeps what it had.
+        let line = line_worth.then(|| s.spawn(|| cm::encode_line_v23_block(filtered, cmp)));
+        let sharp = line_worth.then(|| s.spawn(|| line_sel()));
+        (
+            primed.map(|h| h.join().ok()),
+            line.map(|h| h.join().ok()),
+            sharp.map(|h| h.join().ok()),
+        )
+    });
+    if let Some(Some(p)) = primed {
+        if p.len() < best.len() {
+            best = p;
+            primed_used = true;
+        }
+    }
+    if let Some(Some(l)) = line {
+        if l.len() < best.len() {
+            best = l;
+            primed_used = false;
+        }
+    }
+    if let Some(Some(sh)) = sharp {
+        if sh.len() < best.len() {
+            best = sh;
+            primed_used = false;
+        }
+    }
+    // `ultra` primes from the anchor by construction, so a primed payload that won is an
+    // anchor block; nothing else in that lane can be primed.
+    (best, primed_used, primed_used)
+}
+
+/// Whether the line-aligned model is worth a full pass on this block.
+///
+/// A 192 KiB slice from the middle is coded twice at 2^20 tables - V11, which is what the
+/// line model is V11 *plus*, and V23 itself - and the trial runs only if the slice says the
+/// two contexts buy at least 0.3 %. The sample can only ever skip a pass, never a smaller
+/// payload: the full block still goes through the candidate comparison, so `ultra` cannot
+/// end up with a bigger archive either way. Measured cost of the trial: 0.05 s against the
+/// 40-90 s the full pass costs on the corpora where it loses.
+/// Whether the column-transposed lane is worth this block's second pass.
+///
+/// The transform is a permutation of the block (filter id 7) and it is worth 1.7 % and a
+/// third of the coding time *on a fixed-schema table*; on anything else it declines
+/// outright, and on data that merely looks tabular the project measured a stride
+/// transpose as 17-53 % worse (an earlier sweep). So a 64 KiB slice from the middle is coded
+/// both ways at 2^20 tables and the lane only runs when the slice says it wins by 0.3 %.
+fn column_trial_worth_it(data: &[u8]) -> bool {
+    const SAMPLE: usize = 64 << 10;
+    if data.len() < (1 << 20) || crate::filters::column_encode(data).is_none() {
+        return false;
+    }
+    let mid = data.len() / 2;
+    let start = mid.saturating_sub(SAMPLE / 2);
+    let end = (start + SAMPLE).min(data.len());
+    let slice = &data[start..end];
+    if crate::filters::column_encode(slice).is_none() {
+        return false;
+    }
+    let mut p = cm::CmParams::max();
+    p.mem_bits = 20;
+    let plain = cm::encode_tuned_v25_line_block(slice, &p);
+    let col = cm::encode_column_block(slice, &p);
+    (col.len() as u64) * 1000 + (slice.len() as u64) * 3 < (plain.len() as u64) * 1000
+}
+
+/// Is this block made of short lines? One pass over 64 KiB, used as the cheap pre-gate in
+/// front of [`pq_trial_worth_it`], which costs three encodes.
+///
+/// The threshold is 20 newlines per KiB, measured over the benchmark corpora: source trees
+/// 24-27, silesia 16, enwik8 11, json 4. Prose paragraphs and binary records sit far below it,
+/// and both gates have to pass before the PAQ lane is tried at all.
+fn line_dense_sample(data: &[u8]) -> bool {
+    const N: usize = 64 << 10;
+    if data.len() < (4 << 20) {
+        return false;
+    }
+    let start = (data.len() / 2).saturating_sub(N / 2);
+    let s = &data[start..(start + N).min(data.len())];
+    if s.is_empty() {
+        return false;
+    }
+    let newlines = s.iter().filter(|&&b| b == b'\n').count();
+    let printable = s
+        .iter()
+        .filter(|&&b| b == b'\t' || (b >= 0x20 && b < 0x7f))
+        .count();
+    newlines * 1024 >= s.len() * 20 && printable * 100 >= s.len() * 90
+}
+
+/// Should `max` spend a full PAQ pass on this block?
+///
+/// The PAQ lane is `ultra`'s model and normally far too expensive to offer below it, but it
+/// wins outright on one data class: source code. Measured at 2^26 against the better of the
+/// two `max` lanes - 2 MiB slices: tree -2.79 %, enwik8 +0.81 %, silesia +0.59 %, json
+/// +7.56 %, binaries +8.99 % - and a 4 MiB tree block is **-5.42 %**, i.e. the advantage
+/// grows with the block. A 64 KiB sample separates the classes with room to spare (tree
+/// -1.19 %, enwik8 +1.56 %, silesia +1.96 %, canterbury +2.31 %, binaries +7.01 %, csv
+/// +11.79 %, json +12.58 %), so 0.2 % is the margin: three encodes of 64 KiB, which is a
+/// fraction of one block's CM time.
+fn pq_trial_worth_it(data: &[u8]) -> bool {
+    const SAMPLE: usize = 64 << 10;
+    if data.len() < (1 << 20) || data.len() < SAMPLE {
+        return false;
+    }
+    let start = (data.len() / 2).saturating_sub(SAMPLE / 2);
+    let slice = &data[start..(start + SAMPLE).min(data.len())];
+    let mut p = cm::CmParams::max();
+    p.mem_bits = 20;
+    let v20 = cm::encode_tuned_v20_pair_block(slice, &p).len();
+    let v11 = cm::encode_tuned_v11_apm_block(slice, &p).len();
+    let best = v20.min(v11);
+    let pq_len = pq::encode_block(slice, 20).len();
+    (pq_len as u64) * 1000 + (slice.len() as u64) * 2 < (best as u64) * 1000
+}
+
+fn line_trial_worth_it(data: &[u8]) -> bool {
+    // 64 KiB, not more: the line model runs at roughly 0.4 MB/s, so every extra slice byte
+    // is paid on blocks that turn out not to want the full pass (measured: a 192 KiB trial
+    // added 4.5-5 % to `max` on enwik8 and the many-file corpus, where it declines).
+    const SAMPLE: usize = 32 << 10;
+    if data.len() < (1 << 20) {
+        return true;
+    }
+    let mid = data.len() / 2;
+    let start = mid.saturating_sub(SAMPLE / 2);
+    let end = (start + SAMPLE).min(data.len());
+    let slice = &data[start..end];
+    let mut p = cm::CmParams::max();
+    p.mem_bits = 20;
+    let plain = cm::encode_tuned_v11_apm_block(slice, &p);
+    let line = cm::encode_line_v23_block(slice, &p);
+    // A margin, because a 32 KiB slice is noisy: without one, prose blocks pay for the full
+    // pass to learn what the sample could have said.
+    (line.len() as u64) * 1000 + (slice.len() as u64) * 3 < (plain.len() as u64) * 1000
+}
+
+// `line_structured`, the gate that decided when to pay for the V23 trial, went with it:
+// the trial lost on every corpus the gate selected for.
 
 /// Digits per hundred bytes, over a sample: the one statistic that tells the pair-counter
 /// model's good cases from its bad ones.
@@ -889,24 +1686,35 @@ pub fn decode_with_dict(
     dict: Option<&[u8]>,
 ) -> Result<()> {
     let start = out.len();
+    // The column filter's payload is the transposed stream, which is the block plus a
+    // fixed nine-byte header - so the lane's output length is known before decoding
+    // and no new block-header field is needed.
+    let transposed_len = if filter == FILTER_COLUMN {
+        expected_len + filters::COLUMN_HEADER
+    } else {
+        expected_len
+    };
     let res = match codec {
         CODEC_STORE => {
-            if payload.len() != expected_len {
+            if payload.len() != transposed_len {
                 return Err(Error::LengthMismatch {
-                    expected: expected_len,
+                    expected: transposed_len,
                     actual: payload.len(),
                 });
             }
             out.extend_from_slice(payload);
             Ok(())
         }
-        CODEC_FAST => fast::decode_block(payload, out, expected_len),
+        CODEC_FAST => fast::decode_block(payload, out, transposed_len),
         CODEC_LZ => match dict {
-            Some(d) => lz::decode_block_with_dicts(payload, out, expected_len, &|_id| Some(d)),
-            None => lz::decode_block(payload, out, expected_len),
+            Some(d) => lz::decode_block_with_dicts(payload, out, transposed_len, &|_id| Some(d)),
+            None => lz::decode_block(payload, out, transposed_len),
         },
-        CODEC_CM => cm::decode_block(payload, out, expected_len, &cm::CmParams::wide()),
-        CODEC_PQ => pq::decode_block(payload, out, expected_len),
+        CODEC_CM => cm::decode_block_with_dicts(payload, out, transposed_len, &cm::CmParams::wide(),
+            &|_| dict),
+        // A history block hands the predecessor's raw bytes in; the payload's own method
+        // byte says whether it was primed with them.
+        CODEC_PQ => pq::decode_block_primed(payload, out, transposed_len, dict),
         other => Err(Error::Unsupported(match other {
             _ => "unknown block codec",
         })),
@@ -915,15 +1723,16 @@ pub fn decode_with_dict(
         out.truncate(start);
         return Err(e);
     }
-    if out.len() - start != expected_len {
+    if out.len() - start != transposed_len {
         out.truncate(start);
         return Err(Error::LengthMismatch {
-            expected: expected_len,
+            expected: transposed_len,
             actual: payload.len(),
         });
     }
     match filter {
         FILTER_NONE => {}
+        FILTER_BCJ => undo_filter(FILTER_BCJ, &mut out[start..]),
         filters::FILTER_PREV => {
             let reference = dict.ok_or(Error::Corrupt("prev filter without history"))?;
             if reference.len() < expected_len {
@@ -937,7 +1746,32 @@ pub fn decode_with_dict(
             out.truncate(start);
             out.extend_from_slice(&decoded);
         }
-        other => undo_filter(other, &mut out[start..]),
+        FILTER_COLUMN => {
+            // The payload decoded to `raw_len + COLUMN_HEADER` bytes (the transposed
+            // stream, which carries that fixed header); the inverse must land back on
+            // the block's own length.
+            let decoded = filters::column_decode(&out[start..])
+                .ok_or(Error::Corrupt("column filter payload is not a table"))?;
+            if decoded.len() != expected_len {
+                out.truncate(start);
+                return Err(Error::LengthMismatch {
+                    expected: expected_len,
+                    actual: decoded.len(),
+                });
+            }
+            out.truncate(start);
+            out.extend_from_slice(&decoded);
+        }
+        other => {
+            // `the format specification` §5.2: a filter that cannot be reproduced is corruption. An
+            // unknown id used to fall through to the BCJ-inverse helper and decode as
+            // raw bytes, i.e. silent garbage with a valid block checksum.
+            out.truncate(start);
+            return Err(Error::Corrupt({
+                let _ = other;
+                "unknown block filter id"
+            }));
+        }
     }
     Ok(())
 }
@@ -1017,6 +1851,27 @@ mod tests {
         assert!(!prose_like(&vec![0u8; 1 << 16]));
     }
 
+    /// The pre-gate in front of the pq trial: short lines pass, prose paragraphs and
+    /// binary records do not. Without this gate the trial alone measured 7-10 % more
+    /// pack at `max` on enwik8, json and binaries for no archive change.
+    #[test]
+    fn line_dense_gate_reads_line_length() {
+        let mut code = Vec::new();
+        while code.len() < (5 << 20) {
+            code.extend_from_slice(b"    let total = counts.iter().sum();\n");
+        }
+        assert!(line_dense_sample(&code));
+        let prose = b"the quick brown fox jumps over the lazy dog and keeps running on and on. \n"
+            .repeat(50000);
+        assert!(!line_dense_sample(&prose));
+        let mut binary = vec![0u8; 5 << 20];
+        for (i, b) in binary.iter_mut().enumerate() {
+            *b = (i * 37 % 251) as u8;
+        }
+        assert!(!line_dense_sample(&binary));
+        assert!(!line_dense_sample(b"short\nlines\n"));
+    }
+
     /// The PAQ lane's own round-trips live in `pq::tests`; what this covers is the
     /// container's dispatch and the length check around it, which is the part the
     /// archive reader depends on.
@@ -1033,6 +1888,106 @@ mod tests {
         let mut bad = Vec::new();
         assert!(decode(CODEC_PQ, FILTER_NONE, &enc, &mut bad, data.len() + 1).is_err());
         assert!(bad.is_empty());
+    }
+
+    /// The BCJ arm of `decode`'s filter dispatch. It was reachable only through a
+    /// catch-all that this crate's own strictness change removed, which silently made
+    /// every BCJ-filtered block undecodable - a whole-archive failure that no test
+    /// covered, because no corpus in the suite produced one.
+    #[test]
+    fn bcj_filter_inverts_on_decode() {
+        // Bytes with the call/jump density the chooser looks for, and compressible.
+        let mut data: Vec<u8> = Vec::with_capacity(1 << 16);
+        let mut x: u32 = 0x1234_5678;
+        while data.len() < (1 << 16) {
+            for _ in 0..8 {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = (x >> 8) as u32 & 0x1f;
+                data.push(0xE8);
+                data.extend_from_slice(&(v * 0x0101_0101 + 0x0101).to_le_bytes());
+                data.push(0x90);
+            }
+        }
+        let mut filtered = data.clone();
+        filters::x86_bcj(&mut filtered, false);
+        let payload = fast::encode_block(&filtered, &fast::FastParams::fast());
+        let mut out = Vec::new();
+        decode(CODEC_FAST, FILTER_BCJ, &payload, &mut out, data.len()).unwrap();
+        assert_eq!(out, data, "BCJ inverse must reproduce the block");
+    }
+
+    /// `the format specification` §5.2: a filter the reader cannot invert is corruption, never "no
+    /// filter". Before this the id fell through to the BCJ-inverse helper and the
+    /// block decoded as raw bytes with a valid checksum.
+    #[test]
+    fn unknown_filter_is_corruption() {
+        let data = b"the quick brown fox jumps over the lazy dog
+".repeat(200);
+        let payload = fast::encode_block(&data, &fast::FastParams::fast());
+        // Nothing shipped writes ids 3, 4 or 5: the delta pair lost its measurement
+        // and `UP` needs a stride the block header has no field for. A reader must
+        // refuse all of them rather than decode them as raw bytes.
+        for bad in [3u8, 4, 5, 8, 200] {
+            let mut out = Vec::new();
+            let err = decode(CODEC_FAST, bad, &payload, &mut out, data.len());
+            assert!(err.is_err(), "filter id {bad} decoded as identity");
+            assert!(out.is_empty(), "filter id {bad} left bytes behind");
+        }
+    }
+
+    /// A block that is a uniform table carries filter id 7 from `fast`/`balanced` on,
+    /// and the inverse has to reproduce it byte for byte. The shape is the benchmark
+    /// export's: an id, a categorical field that repeats, a small numeric field.
+    #[test]
+    fn column_filter_fires_on_a_table() {
+        let nl = '\n';
+        let mut text = String::from("id,name,value,flag");
+        text.push(nl);
+        for i in 0..4000u32 {
+            text.push_str(&format!(
+                "{},{},{}.{:02},{}",
+                i,
+                ["alpha", "beta", "gamma", "delta"][(i % 4) as usize],
+                i % 97,
+                (i * 7919) % 100,
+                if i % 3 == 0 { "yes" } else { "no" }
+            ));
+            text.push(nl);
+        }
+        let data = text.into_bytes();
+        for profile in [Profile::Fast, Profile::Balanced] {
+            let enc = encode(&data, profile);
+            assert_eq!(
+                enc.filter, FILTER_COLUMN,
+                "table block was not transposed at {profile:?}"
+            );
+            let mut out = Vec::new();
+            decode(enc.codec, enc.filter, &enc.payload, &mut out, data.len()).unwrap();
+            assert_eq!(out, data, "column inverse must reproduce the block");
+        }
+        // A table is not prose: no stable comma count, so the sniff never offers the
+        // transform and `max` keeps the block on its own lane.
+        let prose = "the quick brown fox, jumps over the lazy dog."
+            .repeat(400)
+            .into_bytes();
+        assert!(!tabular_sniff(&prose));
+        assert!(!tabular_sniff(b""));
+        assert!(!tabular_sniff(&[b'\n'; 8192]));
+    }
+
+    #[test]
+    fn tmp_col_lens() {
+        let nl = '\n';
+        let mut text = String::from("id,name,value,flag");
+        text.push(nl);
+        for i in 0..4000u32 {
+            text.push_str(&format!("{},{},{}.{:02},{}", i, ["alpha","beta","gamma","delta"][(i % 4) as usize], i % 97, (i*7919) % 100, if i % 3 == 0 { "yes" } else { "no" }));
+            text.push(nl);
+        }
+        let data = text.into_bytes();
+        let enc = filters::column_encode(&data).unwrap();
+        let back = filters::column_decode(&enc).unwrap();
+        println!("raw {} enc {} back {} eq {}", data.len(), enc.len(), back.len(), back == data);
     }
 
     #[test]

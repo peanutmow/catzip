@@ -36,6 +36,27 @@ use crate::rc::{RangeDecoder, RangeEncoder};
 /// Frozen once written: a decoder that meets 50 decodes it exactly this way, so
 /// any model change needs a new byte, as with every method in `cm`.
 pub const METHOD_PQ: u8 = 50;
+/// PAQ-class payload **primed with the previous block's raw bytes** (method 54).
+///
+/// `[54][uvar mem_bits][uvar raw_len][stream]`. Before coding its first byte the model is
+/// fed the predecessor's bytes exactly as if they had been coded - the same tables, the
+/// same state maps, the same match models - and the coder is not touched, so the prefix
+/// costs decode time and not one bit of payload. This is the one thing `zpaq -m5` gets for
+/// free and CAT does not: a single model over the whole input instead of a reset every
+/// block. It is the counterpart of `crate::cm`'s `METHOD_CM_DICT`, carried in the block
+/// flag the container already has, so the decoder walks the same history chain the LZ
+/// dictionary method does.
+///
+/// A reader that does not know 54 refuses the payload instead of decoding it unprimed.
+pub const METHOD_PQ_PRIMED: u8 = 54;
+
+/// The most history a primed payload trains on, taken from the end of the predecessor.
+///
+/// The gain keeps growing with the tail (`enwik8`, 2 MiB block: cold 502,315 B, 4 MiB
+/// tail 464,666 B, 8 MiB tail 457,700 B) and so does the cost, which is one full model
+/// pass over the tail at decode time. Sixteen MiB is where the CM lane's own prime tail
+/// already sits, so both candidates look at the same history.
+pub const PQ_PRIME_TAIL_MAX: usize = 16 << 20;
 
 /// Byte orders the model keeps, `zpaq -m4`'s text set.
 const ORDERS: [usize; 5] = [1, 2, 3, 4, 6];
@@ -533,6 +554,40 @@ pub fn declared_memory(payload: &[u8]) -> u64 {
 }
 
 /// Encode `data` with the PAQ-class model at `mem_bits` of context memory.
+/// Encode `data` with the model primed on `dict` (method 54).
+///
+/// The prefix trains every table exactly as if its bytes had been coded, and the coder is
+/// not called for them, so it costs decode time and not one bit of payload.
+pub fn encode_block_primed(data: &[u8], mem_bits: u32, dict: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 3 + 64);
+    if data.len() < 32 || dict.is_empty() {
+        return encode_block(data, mem_bits);
+    }
+    // The caller hands in whatever history it has; the payload records how much of it was
+    // used, exactly as the CM dictionary method does, so the decoder can take the same
+    // suffix of the history *it* has instead of having to be handed an identical slice.
+    let dict = &dict[dict.len().saturating_sub(PQ_PRIME_TAIL_MAX)..];
+    out.push(METHOD_PQ_PRIMED);
+    crate::varint::write_varint(&mut out, mem_bits as u64);
+    crate::varint::write_varint(&mut out, data.len() as u64);
+    crate::varint::write_varint(&mut out, dict.len() as u64);
+    let mut body: Vec<u8> = Vec::with_capacity(data.len());
+    let mut rc = RangeEncoder::new(&mut out);
+    {
+        let mut c = Enc { rc: &mut rc };
+        let _ = code_into(
+            data.len(),
+            mem_bits,
+            &mut c,
+            &mut body,
+            Some(data),
+            Some(dict),
+        );
+    }
+    rc.finish();
+    out
+}
+
 pub fn encode_block(data: &[u8], mem_bits: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / 3 + 64);
     if data.len() < 32 {
@@ -551,7 +606,7 @@ pub fn encode_block(data: &[u8], mem_bits: u32) -> Vec<u8> {
     let mut rc = RangeEncoder::new(&mut out);
     {
         let mut c = Enc { rc: &mut rc };
-        let _ = code_into(data.len(), mem_bits, &mut c, &mut body, Some(data));
+        let _ = code_into(data.len(), mem_bits, &mut c, &mut body, Some(data), None);
     }
     rc.finish();
     out
@@ -559,9 +614,26 @@ pub fn encode_block(data: &[u8], mem_bits: u32) -> Vec<u8> {
 
 /// Decode a PAQ-class payload into `out`, which must grow by exactly `expected`.
 pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected: usize) -> Result<()> {
+    decode_block_primed(payload, out, expected, None)
+}
+
+/// Decode a payload that may be primed by `dict` (method 54). Without a dictionary a
+/// primed payload is a hard error: decoding it cold would produce different bytes.
+pub fn decode_block_primed(
+    payload: &[u8],
+    out: &mut Vec<u8>,
+    expected: usize,
+    dict: Option<&[u8]>,
+) -> Result<()> {
     let mut hpos = 0usize;
     match payload.first() {
         Some(&METHOD_PQ) => hpos += 1,
+        Some(&METHOD_PQ_PRIMED) => {
+            if dict.is_none() {
+                return Err(Error::Corrupt("primed pq payload without its history"));
+            }
+            hpos += 1;
+        }
         Some(&crate::lz::METHOD_STORED) => {
             let body = &payload[1..];
             if body.len() != expected {
@@ -588,13 +660,32 @@ pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected: usize) -> Resul
             actual: declared,
         });
     }
+    // Only a primed payload may see the history: the same block flag carries both, and a
+    // cold payload that was handed a dictionary would be decoded against it. How much of
+    // the history the encoder used travels in the payload, so the decoder takes that many
+    // bytes off the *end* of what the container gave it - the same rule the CM dictionary
+    // method uses, which is what lets both take the previous block whole.
+    let dict = match payload.first() {
+        Some(&METHOD_PQ_PRIMED) => {
+            let used = crate::varint::read_varint(payload, &mut hpos)? as usize;
+            let d = match dict {
+                Some(d) => d,
+                None => return Err(Error::Corrupt("primed pq payload without its history")),
+            };
+            if d.len() < used {
+                return Err(Error::Corrupt("primed pq history shorter than the payload says"));
+            }
+            Some(&d[d.len() - used..])
+        }
+        _ => None,
+    };
     let start = out.len();
     let res = (|| -> Result<()> {
         let mut rc = RangeDecoder::new(&payload[hpos..])?;
         let mut decoded: Vec<u8> = Vec::with_capacity(expected.min(1 << 20));
         {
             let mut c = Dec { rc: &mut rc };
-            code_into(expected, mem_bits, &mut c, &mut decoded, None)?;
+            code_into(expected, mem_bits, &mut c, &mut decoded, None, dict)?;
         }
         if decoded.len() != expected {
             return Err(Error::Corrupt("pq length mismatch"));
@@ -621,11 +712,27 @@ fn code_into(
     c: &mut dyn Coder,
     out: &mut Vec<u8>,
     src: Option<&[u8]>,
+    dict: Option<&[u8]>,
 ) -> Result<()> {
     let mut m = Pq::new(mem_bits);
-    let mut acc: Vec<u8> = Vec::with_capacity(len.min(1 << 24));
-    while acc.len() < len {
-        let pos = acc.len();
+    let base = dict.map_or(0, |d| d.len());
+    let mut acc: Vec<u8> = Vec::with_capacity(base + len.min(1 << 24));
+    if let Some(d) = dict {
+        // The prefix is history for every context the model has, so it enters the same
+        // buffer the contexts read from.
+        acc.extend_from_slice(d);
+    }
+    // The prefix is coded for the *model* and not for the coder: every prefix byte goes
+    // through the same predict/update path the body does, so the tables, the state maps,
+    // the ISSE weights and both match models are warm before the first body bit. Its
+    // bytes are already in `acc`, so the position counter has to start at zero - starting
+    // it at `base` (as this did) meant the prefix only ever supplied *context bytes* to
+    // the first body byte and never trained anything, which is why priming measured as
+    // 0.00 % and was written off as "the model is already warm enough".
+    let total = base + len;
+    let mut pos = 0usize;
+    while pos < total {
+        let body = pos >= base;
         m.new_byte(&acc, pos);
         let mut byte = 0u32;
         for i in 0..8u32 {
@@ -637,15 +744,25 @@ fn code_into(
                 m.new_nibble((m.c0 - 14) as u64);
             }
             let p = predict(&mut m);
-            let want = src.map(|s| ((s[pos] >> (7 - i)) & 1) as u32);
-            let bit = c.bit(p, want)?;
+            // Inside the dictionary the bit is known and only trains the model; the coder
+            // is not called, so the prefix is free in the payload and identical on both
+            // sides.
+            let bit = if !body {
+                ((acc[pos] >> (7 - i)) & 1) as u32
+            } else {
+                let want = src.map(|s| ((s[pos - base] >> (7 - i)) & 1) as u32);
+                c.bit(p, want)?
+            };
             update(&mut m, bit);
             byte = (byte << 1) | bit;
             m.c0 = (m.c0 << 1) | bit;
         }
-        acc.push(byte as u8);
+        if body {
+            acc.push(byte as u8);
+        }
+        pos += 1;
     }
-    out.extend_from_slice(&acc);
+    out.extend_from_slice(&acc[base..]);
     Ok(())
 }
 
@@ -715,6 +832,47 @@ fn update(m: &mut Pq, bit: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Priming has to *train* the model, not merely hand the first body byte a few context
+    /// bytes. It did the latter for four rounds (the loop started at the body, so the
+    /// prefix was never coded into the tables) and the symptom was easy to misread: a
+    /// payload primed on its own bytes came out the same size as a cold one. With the loop
+    /// fixed, the same payload is a fraction of the cold size, because both match models
+    /// are live and every context has been visited.
+    #[test]
+    fn priming_trains_the_model() {
+        let mut data = Vec::new();
+        let mut x = 0x51ed_2abcu32;
+        while data.len() < 96 << 10 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            data.extend_from_slice(format!("line {} of a file that repeats
+", x % 977).as_bytes());
+        }
+        data.truncate(96 << 10);
+
+        let cold = encode_block(&data, 16);
+        let warm = encode_block_primed(&data, 16, &data);
+        assert_eq!(warm[0], METHOD_PQ_PRIMED);
+        assert!(
+            warm.len() * 2 < cold.len(),
+            "a payload primed on its own bytes should collapse: {} vs {}",
+            warm.len(),
+            cold.len()
+        );
+
+        let mut out = Vec::new();
+        decode_block_primed(&warm, &mut out, data.len(), Some(&data)).unwrap();
+        assert_eq!(out, data);
+
+        // The payload says how much history it used; a caller that has less than that has
+        // an archive that cannot be decoded, and has to be told so.
+        let short = &data[..data.len() / 2];
+        assert!(decode_block_primed(&warm, &mut out, data.len(), Some(short)).is_err());
+        // A cold payload handed a dictionary is not decoded against it.
+        out.clear();
+        decode_block_primed(&cold, &mut out, data.len(), Some(&data)).unwrap();
+        assert_eq!(out, data);
+    }
 
     #[test]
     fn roundtrip_text() {
