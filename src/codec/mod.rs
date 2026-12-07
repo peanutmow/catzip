@@ -231,7 +231,8 @@ pub struct Encoded {
     pub history: bool,
     /// The payload's dictionary is the *archive's first block* rather than the previous
     /// one (`BLOCK_FLAG_DICT_ANCHOR`). Implies `history`. A block can only name one
-    /// dictionary, so this is decided by whichever candidate won, not by the profile.
+    /// dictionary, so this follows whichever candidate won - except that `ultra` is only
+    /// ever handed the anchor, so there the profile decides it for every lane.
     pub anchor: bool,
 }
 
@@ -490,6 +491,14 @@ pub fn encode_with_history(
     // The size limit is the *LZ* dictionary method's; the PAQ lane can be primed from a
     // whole predecessor block, so it is applied where that method is chosen, not here.
     let history = history.filter(|(_, h)| !h.is_empty());
+    // `ultra` primes every block from one anchor and never from its predecessor (see
+    // `writer::encode_window`), so at that profile any history handed in *is* the anchor:
+    // which block a primed payload names is decided by the profile, not by the lane that
+    // won. This is what made a version series at `ultra` fail its own verification - the
+    // XOR-delta and dictionary lanes report a history prefix without naming the anchor,
+    // so the writer wrote a predecessor chain and the reader primed from the wrong block
+    // (the measurement log §2.118).
+    let anchored = profile == Profile::Ultra;
     let coverage = match history {
         Some((_, h)) => long_match_coverage(data, h),
         None => 0,
@@ -551,7 +560,7 @@ pub fn encode_with_history(
                     payload,
                     reason,
                     history: true,
-                    anchor: false,
+                    anchor: anchored,
                 };
             }
         }
@@ -928,7 +937,7 @@ pub fn encode_with_history(
                     payload: lz_payload,
                     reason: Reason::LzWon,
                     history: lz_history,
-                    anchor: false,
+                    anchor: anchored && lz_history,
                 }
             } else {
                 Encoded {

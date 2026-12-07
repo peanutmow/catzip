@@ -663,6 +663,19 @@ impl Archive {
         Ok(out)
     }
 
+    /// The bytes an anchored block decodes against: the anchor's last
+    /// [`codec::PRIME_TAIL_MAX`] bytes.
+    ///
+    /// The writer keeps only that tail of block 0 (`Writer::anchor_tail`), so the history
+    /// the codec primed from is the tail and not the whole block. A predecessor chain
+    /// hands over a whole block instead, which is why the slice belongs here and not in
+    /// the codec: a decoder has to present exactly the window the encoder was given, or a
+    /// lane that references the window's *start* - the XOR delta (`filters::FILTER_PREV`)
+    /// - begins at a different byte and the block decodes to garbage.
+    fn anchor_window(anchor: &[u8]) -> &[u8] {
+        &anchor[anchor.len().saturating_sub(codec::PRIME_TAIL_MAX)..]
+    }
+
     /// Decode blocks primed from the archive's anchor instead of a chain.
     ///
     /// The anchor is block 0. It is decoded first, unconditionally, because every anchored
@@ -715,7 +728,7 @@ impl Archive {
                 f.seek(SeekFrom::Start(*off + format::BLOCK_HEADER_BYTES as u64))
                     .map_err(|e| Error::Io(format!("seek: {e}")))?;
                 let dict = if h.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0 {
-                    Some(anchor.as_slice())
+                    Some(Self::anchor_window(&anchor))
                 } else {
                     None
                 };
@@ -725,7 +738,7 @@ impl Archive {
             let next = AtomicUsize::new(0);
             let slots: Mutex<Vec<Option<Vec<u8>>>> = Mutex::new(out);
             let err: Mutex<Option<Error>> = Mutex::new(None);
-            let anchor_ref = Some(anchor.as_slice());
+            let anchor_ref = Some(Self::anchor_window(&anchor));
             std::thread::scope(|s| {
                 for _ in 0..threads {
                     let slots = &slots;
@@ -824,7 +837,7 @@ impl Archive {
                 if anchored {
                     // The anchor is the run's first block, already decoded.
                     match anchor_raw.as_deref() {
-                        Some(d) => Some(d),
+                        Some(d) => Some(Self::anchor_window(d)),
                         None => return Err(Error::Corrupt("missing anchor block")),
                     }
                 } else {
