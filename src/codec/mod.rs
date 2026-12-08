@@ -1192,13 +1192,13 @@ fn cm_dense_payload(
     // the miss is not subtle on data that repeats itself (the measurement log §2.44: -31 % on a
     // versioned slice, -0.04 to -0.15 % on six ordinary corpora, +128 MiB per block).
     let big_match = matches!(profile, Profile::Max | Profile::Ultra) && data.len() >= (8 << 20);
-    let primary = |dense: bool| {
+    let primary = |d: &[u8], dense: bool| {
         if dense && big_match {
-            cm::encode_tuned_v20_pair_bm_block(filtered, cmp)
+            cm::encode_tuned_v20_pair_bm_block(d, cmp)
         } else if dense {
-            cm::encode_tuned_v20_pair_block(filtered, cmp)
+            cm::encode_tuned_v20_pair_block(d, cmp)
         } else {
-            cm::encode_tuned_v11_apm_block(filtered, cmp)
+            cm::encode_tuned_v11_apm_block(d, cmp)
         }
     };
     // The V24 state-pair lane with the sharpened mixer selector (`cm::SELECTOR_EXP`): one
@@ -1209,23 +1209,23 @@ fn cm_dense_payload(
     // 65); `mid` keeps the plain lane, because its charter is speed and the layer costs
     // 5-15 % of a pass.
     let layered = matches!(profile, Profile::Max | Profile::Ultra);
-    let third_sel = || {
+    let third_sel = |d: &[u8]| {
         if layered {
-            cm::encode_second_layer_block(filtered, cmp, big_match)
+            cm::encode_second_layer_block(d, cmp, big_match)
         } else if big_match {
-            cm::encode_tuned_v25_state_pair_bm_block(filtered, cmp)
+            cm::encode_tuned_v25_state_pair_bm_block(d, cmp)
         } else {
-            cm::encode_tuned_v25_state_pair_block(filtered, cmp)
+            cm::encode_tuned_v25_state_pair_block(d, cmp)
         }
     };
     // The layer rides on the line lane too (method 68), which is the lane that wins the
     // line-structured corpora: on the 2 MiB slices it is -1.33 % binaries, -0.21 % json
     // and -0.18 % csv.
-    let line_sel = || {
+    let line_sel = |d: &[u8]| {
         if layered {
-            cm::encode_line_layer_block(filtered, cmp, big_match)
+            cm::encode_line_layer_block(d, cmp, big_match)
         } else {
-            cm::encode_tuned_v25_line_block(filtered, cmp)
+            cm::encode_tuned_v25_line_block(d, cmp)
         }
     };
 
@@ -1243,19 +1243,33 @@ fn cm_dense_payload(
         // enwik8, so it is offered as a candidate and compared by size: the blocks it does not
         // help keep the payload they had, and the archive cannot grow.
         let effort = cm_effort(level);
+        let alt = |d: &[u8]| {
+            if column_worth {
+                cm::encode_column_block(d, cmp)
+            } else if second_kind {
+                line_sel(d)
+            } else {
+                third_sel(d)
+            }
+        };
+        // Sample-based selection (both candidates encode a 512 KiB slice, then only the
+        // winner encodes the block) was built and measured here, and it does not work:
+        // 42.39 s against 41.23 s on json+csv+canterbury at 24 threads, for an identical
+        // pooled ratio of 10.635.
+        //
+        // The reason is that the sample serialised work which had been parallel: two
+        // candidates already run on two threads, and these corpora yield few enough
+        // blocks (13 for json) that the pool had free cores for them, so a pass on a
+        // separate thread was close to free. Encoding the sample on the block's own
+        // thread paid 0.25 of a pass in series to save a pass that cost nothing.
+        //
+        // A CM pass is *not* dominated by setup - measured 0.3 MB/s on a 512 KiB slice
+        // and the same 0.3 MB/s on a 4 MiB one, i.e. linear in bytes - so a cheaper
+        // sample would not rescue the idea either. What does pay is not running the
+        // second candidate at all, which is `cm_effort` (the level knob): 41.2 -> 26.4 s.
         let (cold, second) = std::thread::scope(|s| {
-            let h = (effort >= 2).then(|| {
-                s.spawn(|| {
-                    if column_worth {
-                        cm::encode_column_block(filtered, cmp)
-                    } else if second_kind {
-                        line_sel()
-                    } else {
-                        third_sel()
-                    }
-                })
-            });
-            let here = primary(dense_text);
+            let h = (effort >= 2).then(|| s.spawn(|| alt(filtered)));
+            let here = primary(filtered, dense_text);
             (here, h.map(|h| h.join().ok()).flatten())
         });
         // `ultra` primes unconditionally: it exists to spend whatever a ratio point costs.
@@ -1328,7 +1342,7 @@ fn cm_dense_payload(
     let line_worth = line_trial_worth_it(filtered);
     let effort = cm_effort(level);
     let (here, other, third, sel, ind) = std::thread::scope(|s| {
-        let other = (effort >= 2).then(|| s.spawn(|| primary(!dense_text)));
+        let other = (effort >= 2).then(|| s.spawn(|| primary(filtered, !dense_text)));
         let third = (effort >= 2).then(|| {
             s.spawn(|| {
                 if big_match {
@@ -1348,13 +1362,13 @@ fn cm_dense_payload(
         // on `csv` at `ultra` - 318.6 s -> 254.2 s, -20.2 %, archive identical - and
         // unchanged on canterbury, whose 2.8 MB block fits the pool either way
         // (the measurement log §2.73).
-        let sel = (effort >= 3).then(|| s.spawn(|| third_sel()));
+        let sel = (effort >= 3).then(|| s.spawn(|| third_sel(filtered)));
         // The indirect line lane (method 70) is a fifth candidate. It is a different lane
         // rather than a better one - -0.81 % json, -0.83 % a source tree, a tie on csv at
         // 2 MiB and 2^26 - so it is compared by size like the others and a block it does
         // not improve keeps the payload it had.
         let ind = (effort >= 3).then(|| s.spawn(|| cm::encode_line_ind_block(filtered, cmp)));
-        let here = primary(dense_text);
+        let here = primary(filtered, dense_text);
         (
             here,
             other.map(|h| h.join().ok()).flatten(),
@@ -1407,7 +1421,7 @@ fn cm_dense_payload(
         // variants are compared by size, so a block they do not help keeps what it had.
         let line = (line_worth && effort >= 3)
             .then(|| s.spawn(|| cm::encode_line_v23_block(filtered, cmp)));
-        let sharp = (line_worth && effort >= 3).then(|| s.spawn(|| line_sel()));
+        let sharp = (line_worth && effort >= 3).then(|| s.spawn(|| line_sel(filtered)));
         (
             primed.map(|h| h.join().ok()),
             line.map(|h| h.join().ok()),
