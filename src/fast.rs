@@ -57,10 +57,11 @@ pub const METHOD_TOKENS_HUFF: u8 = 8;
 pub const METHOD_TOKENS_WIDE_MEM: u8 = 9;
 
 /// The token stream behind the four-state interleaved rANS stage. Same model, same
-/// ratio, four independent decode chains instead of one: measured on enwik8 at 24
-/// threads this decodes 2.1x faster than [`METHOD_TOKENS_RANS`], which is a single
-/// serial dependency chain per symbol. A reader that does not know it refuses the
-/// payload rather than misreading it, and method 7 keeps decoding old archives.
+/// ratio, four independent chains instead of the one serial chain per symbol that
+/// [`METHOD_TOKENS_RANS`] has. Measured on enwik8 at 24 threads: pack 118 -> 210 MB/s
+/// and in-memory decode 1020 -> 1226 MB/s, for 2,257 bytes on 37.9 MB. A reader that
+/// does not know it refuses the payload rather than misreading it, and method 7 keeps
+/// decoding old archives.
 pub const METHOD_TOKENS_RANS4: u8 = 10;
 
 /// Longest match distance the wide escape names: just under 1 MiB, so the chain
