@@ -23,7 +23,6 @@ pub mod fast;
 pub mod filters;
 pub mod lz;
 pub mod huff;
-pub mod lzseq;
 pub mod pq;
 pub mod rans;
 pub mod rc;
