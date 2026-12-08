@@ -121,10 +121,9 @@ impl FastParams {
             // Depth 32 measured +3.8 % on the source tree, +5.4 % on small files,
             // +3.4 % on Silesia and +3.3 % on enwik8 against depth 8. Depth 64 was
             // measured again with the lazy parse in place and the trade does not hold for
-            // this lane: 64 against 32 costs 4-12 % of pack at 24 threads (logs 46.5 ->
-            // 40.8 ms, tree 305 -> 290, smallfiles 146 -> 140) and 9-12 % at one thread,
-            // for 0.5-0.9 % of archive. `fast` is the speed lane, so it stops at 32;
-            // the measurement log §2.119.
+            // this lane: 64 against 32 buys 0.55 % (logs 1,484,060 -> 1,492,186 B), 0.32 %
+            // (tree) and 0.40 % (smallfiles), and costs a clear share of pack speed.
+            // `fast` is the speed lane, so it stops at 32; the measurement log §2.119.
             depth: 32,
             max_offset: MAX_OFFSET,
             // Off by default: the stage is worth +12 to +17 % of ratio, but
