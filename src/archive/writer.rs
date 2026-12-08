@@ -62,6 +62,13 @@ pub struct Options {
     /// Put the fast lane's token stream through the order-1 rANS stage (CLI
     /// `--rans`), for measuring the ratio the tree can reach at all.
     pub rans: bool,
+    /// Keep the version-series block alignment even though `block_size` is set.
+    ///
+    /// Only the profile's own geometry decision settles on "one block per version" through
+    /// `block_size.is_none()`, and `ultra`'s dual-geometry pass has to name its candidate
+    /// sizes - which silently turned the alignment off and left `ultra` *behind* `max` on a
+    /// version series (78.026 against 92.803). This carries the intent through instead.
+    pub series_align: bool,
     /// Turn the balanced-profile default off (`--no-dedupe-chunks`). The default is on
     /// because that is the profile people pack backups with and the stage costs nothing
     /// measurable there; `fast` keeps it off because the extra read doubles the pack, and
@@ -147,6 +154,7 @@ impl Default for Options {
             depth: None,
             rans: false,
             no_dedupe_chunks: false,
+            series_align: false,
             group_by_type: false,
             words: false,
             no_words: false,
@@ -1205,12 +1213,26 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
     // the same number that pass would have reported.
     let first = temp_for(ULTRA_GEOMETRIES[0]);
     let small_block = ULTRA_GEOMETRIES[ULTRA_GEOMETRIES.len() - 1] as u64;
-    let total: u64 = walk_parallel(inputs, &first, opts.threads)?
-        .iter()
-        .map(|s| s.size)
-        .sum();
-    let want_second = total > small_block && total <= ULTRA_TRIAL_MAX;
-    let sizes: Vec<usize> = if want_second {
+    let scanned = walk_parallel(inputs, &first, opts.threads)?;
+    let total: u64 = scanned.iter().map(|s| s.size).sum();
+    // A version series is the one shape where the two candidates cannot differ: `large_align`
+    // cuts one block per version, which is the same cut for any geometry at or above a
+    // version, so the second pass would repeat the first byte for byte. It also needs the
+    // alignment *carried through* - naming a block size turns it off - and `ultra`'s own
+    // series geometry is 16 MiB (the measurement log §2.91), not the 64 MiB candidate. Detected from
+    // metadata alone here: two or more large members of exactly the same size. The full test
+    // in `write_archive` still has to agree before a block is cut on a version boundary.
+    let mut same_size: HashMap<u64, u32> = HashMap::new();
+    for s in &scanned {
+        if s.kind == EntryKind::File && s.size >= 4 << 20 {
+            *same_size.entry(s.size).or_insert(0) += 1;
+        }
+    }
+    let series_like = same_size.values().copied().max().unwrap_or(0) >= 2;
+    let want_second = !series_like && total > small_block && total <= ULTRA_TRIAL_MAX;
+    let sizes: Vec<usize> = if series_like {
+        vec![16 << 20]
+    } else if want_second {
         ULTRA_GEOMETRIES.to_vec()
     } else {
         vec![ULTRA_GEOMETRIES[0]]
@@ -1223,6 +1245,7 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
                 let tmp = temp_for(size);
                 let mut o = opts.clone();
                 o.block_size = Some(size);
+                o.series_align = series_like;
                 o.memory = share;
                 s.spawn(move || {
                     let attempt = File::create(&tmp)
@@ -1342,7 +1365,11 @@ fn write_archive(
     // plan used to do per file, so the test costs no extra I/O. The probe looks at
     // up to 32 MiB of the input, enough for the first versions of a series and
     // small next to a max-profile pack.
-    let want_probe = opts.block_size.is_none()
+    // `series_align` says the geometry came from the dual pass but the *shape* decision is
+    // still wanted: the probe is what recognises a version series, and skipping it because a
+    // block size was named is what left `ultra` behind `max` on `versioned` (73.785 against
+    // 92.803) - no probe, no `version_series`, no one-block-per-version cut.
+    let want_probe = (opts.block_size.is_none() || opts.series_align)
         && opts.blocks.is_none()
         && opts.level.is_none()
         && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra);
@@ -1685,13 +1712,17 @@ fn write_archive(
         sizes.sort_unstable();
         sizes.get(sizes.len() / 2).copied().unwrap_or(0)
     };
-    let per_file = mixed_content && scanned.len() <= 64 && median_member >= (1 << 20)
-        && opts.block_size.is_none()
+    let per_file = mixed_content
+        && scanned.len() <= 64
+        && median_member >= (1 << 20)
+        && (opts.block_size.is_none() || opts.series_align)
         && opts.blocks.is_none()
         && opts.level.is_none()
         && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra);
-    let large_align =
-        version_series && opts.block_size.is_none() && opts.blocks.is_none() && opts.level.is_none();
+    let large_align = version_series
+        && (opts.block_size.is_none() || opts.series_align)
+        && opts.blocks.is_none()
+        && opts.level.is_none();
     // `ultra`'s pinned 64 MiB is the wrong shape for a series: six near-identical versions
     // inside one block leave the matcher and the model far less than one version at a time.
     // Measured on `versioned`: 64 MiB 2,276,680 B, 16 MiB 914,316 B, 8 MiB 941,387 B, so the
