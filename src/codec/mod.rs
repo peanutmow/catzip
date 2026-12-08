@@ -484,6 +484,8 @@ pub struct Knobs {
     pub rans: bool,
     /// Hash buckets for the fast chain, as a power of two (`--hash-bits`).
     pub hash_bits: Option<u32>,
+    /// Chain steps per position in the fast lane's parser (`--depth`). Encoder-only.
+    pub depth: Option<u32>,
 }
 
 /// came before it as a dictionary.
@@ -706,14 +708,22 @@ pub fn encode_with_history(
         // decode, while the extract path moves 170.4 -> 171.5 MB/s because it is I/O
         // bound. Other profiles keep it off so no other lane's ratio or decode moves.
         let rans = knobs.rans || profile == Profile::Fast;
+        // Both stages on for `fast` was measured and is not worth it: with
+        // `wrap_stage_best` the pooled ratio moves 3.474 -> 3.475 (+0.03 %) and pack
+        // 191.5 -> 163 MB/s (-15 %). Huffman only wins the blocks where rANS declines
+        // to code at all, and there are too few of them. So rANS stays the `fast`
+        // default and `--huff` keeps asking for the other one (or for both, which then
+        // keeps the smaller per block).
+        let huff = knobs.huff;
         let fp = fast::FastParams {
-            huff: knobs.huff,
+            huff,
             wide: knobs.wide,
             rans,
             hash_bits: knobs
                 .hash_bits
                 .unwrap_or(fast::DEFAULT_HASH_BITS)
                 .clamp(12, 24),
+            depth: knobs.depth.unwrap_or(fast::FastParams::fast().depth).clamp(1, 4096),
             ..fast::FastParams::fast()
         };
         let mut best = fast::encode_block(&filtered, &fp);

@@ -273,6 +273,29 @@ fn wrap_huff(inner: Vec<u8>) -> Vec<u8> {
 }
 
 /// The entropy stage the profile asked for, if any.
+/// Both stages are built and the smaller one is kept.
+///
+/// `wrap_stage` used to pick by flag: Huffman or rANS, never both. They are good at
+/// different data - canonical Huffman pays no model cost and wins on small blocks,
+/// rANS wins wherever the stream's context structure is real - so which one wins is a
+/// property of the block, not of the format. Building both costs pack time (an extra
+/// entropy pass) and nothing at decode time: the method byte says which one a reader
+/// has to expand, so archives stay self-describing.
+fn wrap_stage_best(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
+    if !p.huff || !p.rans {
+        return wrap_stage(inner, p);
+    }
+    // Two candidates from one token stream. `inner` is cloned rather than consumed
+    // because both stages need the same bytes, and a 4 MiB memcpy is a fraction of
+    // either entropy pass.
+    let mut best = wrap_huff(inner.clone());
+    let rans = wrap_rans(inner);
+    if rans.len() < best.len() {
+        best = rans;
+    }
+    best
+}
+
 fn wrap_stage(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
     if p.huff {
         wrap_huff(inner)
@@ -286,7 +309,7 @@ fn wrap_stage(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
 pub fn encode_block(data: &[u8], p: &FastParams) -> Vec<u8> {
     let inner = encode_block_raw(data, p);
     if inner.first() != Some(&METHOD_STORED) {
-        return wrap_stage(inner, p);
+        return wrap_stage_best(inner, p);
     }
     inner
 }
@@ -338,7 +361,7 @@ fn encode_tokenised_with(
     if out.len() - body_start + 6 >= raw_len {
         return Vec::new();
     }
-    wrap_stage(out, p)
+    wrap_stage_best(out, p)
 }
 
 /// The LZ4-class token stream itself, appended to `out`.
@@ -543,7 +566,7 @@ pub fn encode_filtered_block(data: &[u8], p: &FastParams, filter: u8) -> Vec<u8>
     // memory stays right behind it.
     out[0] = METHOD_TOKENS_MEM_FILTERED;
     out.insert(1, filter);
-    wrap_stage(out, p)
+    wrap_stage_best(out, p)
 }
 
 pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Result<()> {

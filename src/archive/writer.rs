@@ -57,6 +57,8 @@ pub struct Options {
     pub wide: bool,
     /// Hash buckets for the fast chain as a power of two (CLI `--hash-bits`).
     pub hash_bits: Option<u32>,
+    /// Chain steps per position in the fast lane's parser (CLI `--depth`).
+    pub depth: Option<u32>,
     /// Put the fast lane's token stream through the order-1 rANS stage (CLI
     /// `--rans`), for measuring the ratio the tree can reach at all.
     pub rans: bool,
@@ -117,6 +119,7 @@ impl Options {
             wide: self.wide,
             rans: self.rans,
             hash_bits: self.hash_bits,
+            depth: self.depth,
         }
     }
 }
@@ -140,6 +143,7 @@ impl Default for Options {
             huff: false,
             wide: false,
             hash_bits: None,
+            depth: None,
             rans: false,
             no_dedupe_chunks: false,
             group_by_type: false,
