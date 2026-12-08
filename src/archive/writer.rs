@@ -1671,8 +1671,6 @@ fn write_archive(
             }),
     }
     .clamp(64 << 10, format::MAX_BLOCK_RAW as usize);
-
-
     // ---- plan -------------------------------------------------------------
     let mut entries: Vec<Entry> = Vec::with_capacity(scanned.len());
     let mut digests: Vec<u64> = Vec::with_capacity(scanned.len());
@@ -1719,16 +1717,39 @@ fn write_archive(
         && opts.blocks.is_none()
         && opts.level.is_none()
         && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra);
+    // `balanced` is excluded on purpose: the per-version cut is what the ratio lanes want
+    // (their payloads delta against a whole version and prime from it), but the LZ lane
+    // starts every block cold, so cutting at a version boundary throws away the model and
+    // the match window that the *next* version was about to reuse. Measured on `versioned`
+    // at `-T 24`: aligned blocks 4,163,025 B (13.33:1), one 32 MiB block 924,547 B
+    // (60.01:1), 64 MiB 899,193 B (61.70:1) - a 4.5x smaller archive for the same decoding
+    // work. the measurement log §2.123.
     let large_align = version_series
         && (opts.block_size.is_none() || opts.series_align)
         && opts.blocks.is_none()
-        && opts.level.is_none();
+        && opts.level.is_none()
+        && !matches!(opts.profile, Profile::Balanced | Profile::Fast);
     // `ultra`'s pinned 64 MiB is the wrong shape for a series: six near-identical versions
     // inside one block leave the matcher and the model far less than one version at a time.
     // Measured on `versioned`: 64 MiB 2,276,680 B, 16 MiB 914,316 B, 8 MiB 941,387 B, so the
     // rule sets 16 MiB rather than scaling the block. The alignment above then cuts at the
     // version boundaries anyway, which is where the remaining gain comes from.
     let mut block_size = block_size;
+    // A version series at `balanced` is one long, self-similar stream: the gain comes from
+    // every version sharing one window and one model, so the block is raised to 32 MiB
+    // rather than cut per version. The gate is the detected series *length*, not
+    // `version_series`: that one also demands `most_copied_pm >= 250`, which the sampled
+    // windows of `versioned` do not reach (it measures 0), so it would never fire on the
+    // corpus this is for. 32 MiB rather than 64 because the ratio difference is 1.7 % and
+    // the encoder holds a 64 MiB window per block.
+    if series_len >= 2
+        && opts.profile == Profile::Balanced
+        && opts.block_size.is_none()
+        && opts.blocks.is_none()
+        && opts.level.is_none()
+    {
+        block_size = (32 << 20).min(format::MAX_BLOCK_RAW as usize);
+    }
     if series_guard
         && opts.profile == Profile::Ultra
         && opts.block_size.is_none()
