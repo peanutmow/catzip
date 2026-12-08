@@ -276,6 +276,15 @@ impl BlockHeader {
         if h.codec > crate::codec::CODEC_MAX || h.filter > crate::codec::FILTER_MAX {
             return Err(Error::Corrupt("unknown codec or filter id in block header"));
         }
+        // The four reserved bytes sit *after* the checksum (which covers 0..24), so
+        // they are the one part of the fixed header no checksum protects. The spec
+        // says they MUST be zero, and that is the only thing left that can catch a
+        // writer from a later version putting meaning in them: without this check a
+        // reader that does not implement that meaning reads the block as if they
+        // were still reserved.
+        if b[28..32] != [0, 0, 0, 0] {
+            return Err(Error::Corrupt("block header reserved bytes are not zero"));
+        }
         Ok(h)
     }
 }
@@ -324,6 +333,32 @@ mod tests {
         let mut bad = b.clone();
         bad[16] ^= 1;
         assert!(Header::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn block_header_rejects_nonzero_reserved_bytes() {
+        let h = BlockHeader {
+            block_index: 3,
+            raw_len: 4096,
+            stored_len: 1000,
+            codec: 1,
+            filter: 0,
+            flags: 0,
+            stored_digest: 0xDEAD_BEEF_CAFE_1234,
+        };
+        let b = h.encode();
+        let back = BlockHeader::parse(&b).unwrap();
+        assert_eq!(back.block_index, 3);
+        assert_eq!(back.stored_digest, 0xDEAD_BEEF_CAFE_1234);
+        // The reserved word is outside the checksum's range, which is exactly why it
+        // has to be checked: flipping it does not move the CRC at all.
+        let mut bad = b;
+        bad[29] = 7;
+        assert!(BlockHeader::parse(&bad).is_err(), "reserved bytes must be zero");
+        // A genuine header error still reports a checksum mismatch.
+        let mut bad_crc = b;
+        bad_crc[5] ^= 1;
+        assert!(BlockHeader::parse(&bad_crc).is_err());
     }
 
     #[test]

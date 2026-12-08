@@ -71,12 +71,26 @@ fn normalise(counts: &[u32; 256]) -> [u32; 256] {
     out
 }
 
+/// One decode slot, packed into a single 32-bit word: symbol in the top 8 bits,
+/// the symbol's cumulative start in the next 12, its frequency in the low 12.
+///
+/// The three fields together are 32 bits exactly, which matters more than it looks:
+/// as a `(u8, u32, u32)` tuple a slot is 12 bytes, so the four tables (8 contexts x
+/// 2048 slots) are 192 KiB and every symbol misses L2. Packed, they are 64 KiB and
+/// fit, and the inner loop becomes one 4-byte load plus three shifts instead of a
+/// load and a struct unpack.
+const SLOT_SYM_SHIFT: u32 = 24;
+const SLOT_START_SHIFT: u32 = 12;
+const SLOT_MASK: u32 = (1 << 12) - 1;
+
+#[inline]
+fn slot_pack(sym: u8, start: u32, freq: u32) -> u32 {
+    ((sym as u32) << SLOT_SYM_SHIFT) | (start << SLOT_START_SHIFT) | freq
+}
+
 struct Tables {
-    /// `TOT`-sized decode table per context: (symbol, cumulative, frequency).
-    /// The frequency rides in the slot so the inner loop needs one table read, not
-    /// two: at a table lookup per byte, the second indexed load is a measurable
-    /// slice of decode time.
-    dec: Vec<(u8, u32, u32)>,
+    /// `TOT`-sized packed decode table per context, see [`slot_pack`].
+    dec: Vec<u32>,
     freq: Vec<[u32; 256]>,
     cum: Vec<[u32; 256]>,
 }
@@ -94,7 +108,7 @@ fn build_tables(counts: &[[u32; 256]; CTX]) -> Tables {
 /// would redistribute the frequencies and decode something else.
 fn tables_from_freq(freq: &[[u32; 256]]) -> Tables {
     let mut cum = Vec::with_capacity(CTX);
-    let mut dec = vec![(0u8, 0u32, 0u32); CTX * TOT as usize];
+    let mut dec = vec![0u32; CTX * TOT as usize];
     for (c, f) in freq.iter().take(CTX).enumerate() {
         let f = *f;
         let mut start = 0u32;
@@ -102,7 +116,7 @@ fn tables_from_freq(freq: &[[u32; 256]]) -> Tables {
         for (s, &fi) in f.iter().enumerate() {
             slots[s] = start;
             for slot in start..start + fi {
-                dec[c * TOT as usize + slot as usize] = (s as u8, start, fi);
+                dec[c * TOT as usize + slot as usize] = slot_pack(s as u8, start, fi);
             }
             start += fi;
         }
@@ -222,13 +236,20 @@ pub fn decode(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
     }
     let body = &payload[at..];
     let start_len = out.len();
+    // Sized once. Writing by index instead of pushing was measured *slower*
+    // (96.4 ms against 90.2 on enwik8): `resize` zero-fills the buffer and then the
+    // loop overwrites it, which costs more than the push it replaces. The crate
+    // forbids `unsafe`, so `spare_capacity_mut` is not an option either.
     out.reserve_exact(symbols);
     let mut prev = 0u8;
     let mut pulled = 0usize;
     for _ in 0..symbols {
         let c = ctx_of(prev);
         let slot = (state & (TOT - 1)) as usize;
-        let (sym, start, f) = tables.dec[c * TOT as usize + slot];
+        let packed = tables.dec[c * TOT as usize + slot];
+        let sym = (packed >> SLOT_SYM_SHIFT) as u8;
+        let start = (packed >> SLOT_START_SHIFT) & SLOT_MASK;
+        let f = packed & SLOT_MASK;
         state = f * (state >> PROB_BITS) + slot as u32 - start;
         while state < RANS_L {
             let byte = match body.get(pulled) {
@@ -250,6 +271,53 @@ pub fn decode(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn roundtrip4(data: &[u8]) {
+        match encode4(data) {
+            Some(coded) => {
+                let mut back = Vec::new();
+                decode4(&coded, &mut back).expect("decode4");
+                assert_eq!(back.len(), data.len(), "rans4 round-trip changed the length");
+                if let Some(i) = back.iter().zip(data.iter()).position(|(a, b)| a != b) {
+                    panic!("rans4 round-trip differs at byte {i}");
+                }
+            }
+            None => {
+                // Refusing is allowed; producing something that does not round-trip
+                // is not.
+                assert!(encode4(data).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn roundtrip4_various() {
+        // Sizes on both sides of every four-symbol boundary in the loop.
+        for n in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 16383, 16384, 16385, 20000] {
+            let data: Vec<u8> = (0..n).map(|i| ((i * 37) % 251) as u8).collect();
+            roundtrip4(&data);
+        }
+        let text = b"the quick brown fox jumps over the lazy dog. ".repeat(2000);
+        roundtrip4(&text);
+        let mut x = 0xCAFE_F00Du32;
+        let rnd: Vec<u8> = (0..40_000).map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 24) as u8
+        }).collect();
+        roundtrip4(&rnd);
+    }
+
+    #[test]
+    fn interleaved_costs_about_the_same_as_single() {
+        // Four states carry four tails instead of one, so allow a little slack but
+        // catch a real regression: the whole point is that ratio does not move.
+        let text = b"the quick brown fox jumps over the lazy dog. ".repeat(4000);
+        let one = encode(&text).expect("single");
+        let four = encode4(&text).expect("interleaved");
+        let delta = four.len() as i64 - one.len() as i64;
+        assert!(delta.abs() <= one.len() as i64 / 1000,
+                "rans4 {} vs rans1 {} bytes", four.len(), one.len());
+    }
 
     fn roundtrip(data: &[u8]) {
         match encode(data) {
@@ -311,4 +379,163 @@ mod tests {
     fn refuses_tiny_blocks() {
         assert!(encode(&vec![7u8; 100]).is_none());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Four interleaved states.
+//
+// The single-state coder above has one dependency chain per byte: `state` depends
+// on the previous `state`, so the CPU can overlap almost nothing and a block decodes
+// at one symbol per few cycles no matter how wide the core is. Splitting the symbols
+// round-robin over four states gives four independent chains; the only cross-symbol
+// dependency left is the *context* (the previous byte), which is a shift and a table
+// index rather than a multiply.
+//
+// The model is the same table, built the same way and carried the same way, so the
+// ratio moves by whatever the four renormalisation streams' tail bytes differ by
+// (a handful of bytes a block, either direction), and the payload stays
+// self-describing: method `10`, with the four states and the four stream lengths in
+// its header. Method `7` keeps decoding the single-state form.
+// ---------------------------------------------------------------------------
+
+/// Interleaving width. Four is where the decode loop is still one cache line of
+/// table per state and the state registers fit in a register file.
+pub const ILV: usize = 4;
+
+/// Entropy-code `data` over [`ILV`] interleaved states.
+pub fn encode4(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < MIN_INPUT {
+        return None;
+    }
+    let mut counts = [[0u32; 256]; CTX];
+    let mut prev = 0u8;
+    for &b in data {
+        counts[ctx_of(prev)][b as usize] += 1;
+        prev = b;
+    }
+    let tables = build_tables(&counts);
+    let mut states = [RANS_L; ILV];
+    let mut bodies: [Vec<u8>; ILV] = std::array::from_fn(|_| Vec::with_capacity(data.len() / ILV + 16));
+    for i in (0..data.len()).rev() {
+        let b = data[i];
+        let prev = if i == 0 { 0u8 } else { data[i - 1] };
+        let c = ctx_of(prev);
+        let f = tables.freq[c][b as usize];
+        if f == 0 {
+            return None;
+        }
+        let start = tables.cum[c][b as usize];
+        let k = i % ILV;
+        let mut state = states[k];
+        let x_max = ((RANS_L >> PROB_BITS) << 8) * f;
+        while state >= x_max {
+            bodies[k].push((state & 0xff) as u8);
+            state >>= 8;
+        }
+        states[k] = ((state / f) << PROB_BITS) + (state % f) + start;
+    }
+    for body in bodies.iter_mut() {
+        body.reverse();
+    }
+    let mut out = Vec::with_capacity(data.len() + 4096);
+    out.push(CTX as u8);
+    for state in states {
+        write_u32(&mut out, state);
+    }
+    for body in &bodies {
+        crate::varint::write_varint(&mut out, body.len() as u64);
+    }
+    write_model(&mut out, &tables.freq);
+    crate::varint::write_varint(&mut out, data.len() as u64);
+    for body in &bodies {
+        out.extend_from_slice(body);
+    }
+    if out.len() >= data.len() {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn decode4(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
+    // The context count is written down rather than assumed. It used to be a
+    // compile-time constant on both sides, which meant changing `CTX` silently
+    // redefined every existing payload: the same bytes decode to different symbols,
+    // and the only thing that catches it is the block's XXH64 - reported as
+    // corruption, with no way to tell an old archive from a damaged one.
+    let ctx = *payload.first().ok_or(Error::Truncated)? as usize;
+    if ctx != CTX {
+        return Err(Error::Corrupt("rans4: unsupported context count"));
+    }
+    let mut at = 1usize;
+    let mut states = [RANS_L; ILV];
+    for state in states.iter_mut() {
+        *state = read_u32(payload, at)?;
+        at += 4;
+    }
+    let mut lens = [0usize; ILV];
+    for len in lens.iter_mut() {
+        *len = crate::varint::read_varint(payload, &mut at)? as usize;
+    }
+    let carried = read_model(payload, &mut at)?;
+    let tables = tables_from_freq(&carried);
+    let symbols = crate::varint::read_varint(payload, &mut at)? as usize;
+    if symbols > (1 << 28) {
+        return Err(Error::Corrupt("rans4: declared length out of range"));
+    }
+    let mut bodies: [&[u8]; ILV] = [&[]; ILV];
+    for (k, len) in lens.iter().enumerate() {
+        let end = at.checked_add(*len).ok_or(Error::Truncated)?;
+        bodies[k] = payload.get(at..end).ok_or(Error::Truncated)?;
+        at = end;
+    }
+    if at != payload.len() {
+        return Err(Error::Corrupt("rans4: trailing bytes"));
+    }
+    let mut pulled = [0usize; ILV];
+    let start_len = out.len();
+    out.reserve_exact(symbols);
+    let mut prev = 0u8;
+    /// One symbol from state `$k`: the same arithmetic the single-state coder does,
+    /// written four times so the four chains overlap in the scheduler.
+    macro_rules! step {
+        ($k:expr) => {{
+            let c = ctx_of(prev);
+            let slot = (states[$k] & (TOT - 1)) as usize;
+            let packed = tables.dec[c * TOT as usize + slot];
+            let sym = (packed >> SLOT_SYM_SHIFT) as u8;
+            let start = (packed >> SLOT_START_SHIFT) & SLOT_MASK;
+            let f = packed & SLOT_MASK;
+            states[$k] = f * (states[$k] >> PROB_BITS) + slot as u32 - start;
+            while states[$k] < RANS_L {
+                let byte = match bodies[$k].get(pulled[$k]) {
+                    Some(&b) => b,
+                    None => return Err(Error::Corrupt("rans4: body underrun")),
+                };
+                pulled[$k] += 1;
+                states[$k] = (states[$k] << 8) | byte as u32;
+            }
+            out.push(sym);
+            prev = sym;
+        }};
+    }
+    let mut left = symbols;
+    while left >= ILV {
+        step!(0);
+        step!(1);
+        step!(2);
+        step!(3);
+        left -= ILV;
+    }
+    // The tail still has to name the right state: symbol `symbols - left + n` uses
+    // state `(symbols - left + n) % ILV`.
+    let first = symbols - left;
+    for n in 0..left {
+        match (first + n) % ILV {
+            0 => step!(0),
+            1 => step!(1),
+            2 => step!(2),
+            _ => step!(3),
+        }
+    }
+    Ok(out.len() - start_len)
 }

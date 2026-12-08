@@ -463,10 +463,29 @@ pub enum WordMode {
 
 /// Encode one block at `profile`, with no history prefix.
 pub fn encode(data: &[u8], profile: Profile) -> Encoded {
-    encode_with_history(data, profile, None, WordMode::Auto, false, false, false)
+    encode_with_history(data, profile, None, WordMode::Auto, Knobs::default())
 }
 
 /// Encode one block, optionally letting the LZ lane reference the block that
+/// The encoder's experiment knobs, in one place.
+///
+/// These started life as three positional `bool`s in this signature and two more in
+/// the writer, which meant every added knob touched four call sites and every call
+/// site read `false, false, false` with no idea which was which. They are
+/// encoder-only: a payload says in its method byte what a reader has to do, so
+/// nothing here can change how an archive decodes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Knobs {
+    /// Huffman stage on the fast token stream (`--huff`).
+    pub huff: bool,
+    /// Distance escape past 64 KiB in the fast token stream (`--wide`).
+    pub wide: bool,
+    /// rANS stage, on for `fast` unless the profile says otherwise (`--rans`).
+    pub rans: bool,
+    /// Hash buckets for the fast chain, as a power of two (`--hash-bits`).
+    pub hash_bits: Option<u32>,
+}
+
 /// came before it as a dictionary.
 ///
 /// `history` is the raw content of the previous block and its block index. The
@@ -480,9 +499,7 @@ pub fn encode_with_history(
     profile: Profile,
     history: Option<(u32, &[u8])>,
     words: WordMode,
-    huff: bool,
-    wide: bool,
-    rans: bool,
+    knobs: Knobs,
 ) -> Encoded {
     if data.len() < 64 {
         return Encoded::stored(data, Reason::StoredTiny);
@@ -688,8 +705,17 @@ pub fn encode_with_history(
         // ratio (3.088 -> 3.475, 24 threads, medians of 3) for 21-31 % of in-memory
         // decode, while the extract path moves 170.4 -> 171.5 MB/s because it is I/O
         // bound. Other profiles keep it off so no other lane's ratio or decode moves.
-        let rans = rans || profile == Profile::Fast;
-        let fp = fast::FastParams { huff, wide, rans, ..fast::FastParams::fast() };
+        let rans = knobs.rans || profile == Profile::Fast;
+        let fp = fast::FastParams {
+            huff: knobs.huff,
+            wide: knobs.wide,
+            rans,
+            hash_bits: knobs
+                .hash_bits
+                .unwrap_or(fast::DEFAULT_HASH_BITS)
+                .clamp(12, 24),
+            ..fast::FastParams::fast()
+        };
         let mut best = fast::encode_block(&filtered, &fp);
         if let Some((tok, one)) = &tokenised {
             let t = if *one {

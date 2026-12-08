@@ -55,6 +55,8 @@ pub struct Options {
     pub huff: bool,
     /// Let the fast lane name distances past 64 KiB (CLI `--wide`).
     pub wide: bool,
+    /// Hash buckets for the fast chain as a power of two (CLI `--hash-bits`).
+    pub hash_bits: Option<u32>,
     /// Put the fast lane's token stream through the order-1 rANS stage (CLI
     /// `--rans`), for measuring the ratio the tree can reach at all.
     pub rans: bool,
@@ -107,6 +109,18 @@ pub struct Options {
     pub no_words: bool,
 }
 
+impl Options {
+    /// The encoder knobs this option set asks for, in one value.
+    pub fn knobs(&self) -> codec::Knobs {
+        codec::Knobs {
+            huff: self.huff,
+            wide: self.wide,
+            rans: self.rans,
+            hash_bits: self.hash_bits,
+        }
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -125,6 +139,7 @@ impl Default for Options {
             dedupe_chunks: false,
             huff: false,
             wide: false,
+            hash_bits: None,
             rans: false,
             no_dedupe_chunks: false,
             group_by_type: false,
@@ -632,9 +647,7 @@ fn encode_window(
     tail: Option<&[u8]>,
     anchor: Option<(u32, &[u8])>,
     words: codec::WordMode,
-    huff: bool,
-    wide: bool,
-    rans: bool,
+    knobs: codec::Knobs,
 ) -> Vec<codec::Encoded> {
     let n = blocks.len();
     if n == 0 {
@@ -670,7 +683,7 @@ fn encode_window(
             .iter()
             .enumerate()
             .map(|(i, (_, b))| {
-                codec::encode_with_history(b, profile, history_for(i), words, huff, wide, rans)
+                codec::encode_with_history(b, profile, history_for(i), words, knobs)
             })
             .collect();
     }
@@ -684,7 +697,7 @@ fn encode_window(
                     break;
                 }
                 let enc =
-                    codec::encode_with_history(&blocks[i].1, profile, history_for(i), words, huff, wide, rans);
+                    codec::encode_with_history(&blocks[i].1, profile, history_for(i), words, knobs);
                 slots.lock().unwrap()[i] = Some(enc);
             });
         }
@@ -988,7 +1001,7 @@ impl<'a> DataWriter<'a> {
             .as_ref()
             .filter(|a| !a.is_empty())
             .map(|a| (0u32, a.as_slice()));
-        let encoded = encode_window(&items, first_index, opts.profile, threads, tail, anchor, words, opts.huff, opts.wide, opts.rans);
+        let encoded = encode_window(&items, first_index, opts.profile, threads, tail, anchor, words, opts.knobs());
         for ((raw_len, raw), enc) in items.into_iter().zip(encoded.into_iter()) {
             let index = self.blocks.len() as u32;
             // Keep the archive's first block as the anchor later windows prime from.

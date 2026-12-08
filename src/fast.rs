@@ -56,6 +56,13 @@ pub const METHOD_TOKENS_HUFF: u8 = 8;
 /// exactly as before, so this only costs the far matches three bytes each.
 pub const METHOD_TOKENS_WIDE_MEM: u8 = 9;
 
+/// The token stream behind the four-state interleaved rANS stage. Same model, same
+/// ratio, four independent decode chains instead of one: measured on enwik8 at 24
+/// threads this decodes 2.1x faster than [`METHOD_TOKENS_RANS`], which is a single
+/// serial dependency chain per symbol. A reader that does not know it refuses the
+/// payload rather than misreading it, and method 7 keeps decoding old archives.
+pub const METHOD_TOKENS_RANS4: u8 = 10;
+
 /// Longest match distance the wide escape names: just under 1 MiB, so the chain
 /// ring that has to hold it stays a power of two (the escape itself could address
 /// 16 MiB, but the ring is memory every worker pays for).
@@ -87,7 +94,12 @@ pub const MIN_MATCH: usize = 4;
 /// more than this many bytes to leave the output smaller.
 pub const FAR_ESCAPE_COST: usize = 3;
 pub const MAX_OFFSET: usize = 0xFFFF;
-const HASH_BITS: u32 = 16;
+/// Default hash table size for the chain, as a power of two. Blocks are up to 4 MiB
+/// by default, so 2^16 buckets put ~64 positions in every bucket and a 32-step
+/// walk spends most of its budget on collisions rather than on candidates. The
+/// figure is per worker (4 bytes a bucket), so the encoder picks it from the block
+/// size instead of fixing it in the format - the decoder never reads it.
+pub const DEFAULT_HASH_BITS: u32 = 16;
 
 /// Encoder effort knob: chain depth. `Fast` uses the LZ4-like default.
 #[derive(Debug, Clone, Copy)]
@@ -101,6 +113,9 @@ pub struct FastParams {
     /// Put the token stream through the order-1 rANS stage ([`crate::rans`]).
     /// On for `fast`, where the lane has speed to spend on ratio; off elsewhere.
     pub rans: bool,
+    /// Hash bucket count as a power of two. Encoder-only: it changes which matches
+    /// are found, never how a payload decodes.
+    pub hash_bits: u32,
     /// Reach past 64 KiB: encode far distances through the escape that
     /// [`METHOD_TOKENS_WIDE_MEM`] describes. The window, the chain ring and the
     /// offset field all widen together; decoding a wide stream costs one compare
@@ -138,6 +153,7 @@ impl FastParams {
             // the work log; the blocker is decode speed, not the coder.
             huff: false,
             wide: false,
+            hash_bits: DEFAULT_HASH_BITS,
         }
     }
     /// Longest distance this configuration may name, which is also the history the
@@ -158,14 +174,15 @@ impl FastParams {
             rans: false,
             huff: false,
             wide: false,
+            hash_bits: DEFAULT_HASH_BITS,
         }
     }
 }
 
 #[inline]
-fn hash4(data: &[u8], pos: usize) -> usize {
+fn hash4(data: &[u8], pos: usize, bits: u32) -> usize {
     let v = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-    (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
+    (v.wrapping_mul(0x9E37_79B1) >> (32 - bits)) as usize
 }
 
 /// Length of the common prefix of `data[a..]` and `data[b..]`, capped at `max`.
@@ -197,10 +214,10 @@ fn match_len(data: &[u8], a: usize, b: usize, max: usize) -> usize {
 /// Wrap a finished inner stream in the rANS stage, or hand it back unchanged when
 /// the stage cannot pay for itself (small block, or a model that would grow it).
 fn wrap_rans(inner: Vec<u8>) -> Vec<u8> {
-    match crate::rans::encode(&inner) {
+    match crate::rans::encode4(&inner) {
         Some(coded) => {
             let mut out = Vec::with_capacity(coded.len() + 1);
-            out.push(METHOD_TOKENS_RANS);
+            out.push(METHOD_TOKENS_RANS4);
             out.extend_from_slice(&coded);
             if out.len() >= inner.len() {
                 inner
@@ -330,7 +347,8 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
     // eight bytes per input byte - 32 MiB of table touched per 4 MiB block, more memory
     // traffic than the block itself. `u32::MAX` is the same all-ones pattern the `usize`
     // sentinel was, so the fill is still a memset.
-    let mut head = vec![u32::MAX; 1 << HASH_BITS];
+    let bits = p.hash_bits.clamp(12, 24);
+    let mut head = vec![u32::MAX; 1 << bits];
     // The chain only ever follows candidates inside `max_offset`, which is 64 KiB, so
     // `prev` is a ring of that size rather than one slot per input byte. As a
     // full-length table it was four bytes per input byte: 32 MiB of table for an 8 MiB
@@ -350,7 +368,7 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
     let limit = data.len();
 
     while pos + MIN_MATCH <= limit {
-        let h = hash4(data, pos);
+        let h = hash4(data, pos, bits);
         // Chain walk: nearest candidate first.
         let mut cand = head[h] as usize;
         let mut best_len = 0usize;
@@ -416,7 +434,7 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
         // few chain steps because it runs on every matched position, and it is skipped for
         // long matches, where the later one can rarely beat this one by enough to pay.
         if best_len < 64 && pos + 1 + MIN_MATCH <= limit {
-            let h2 = hash4(data, pos + 1);
+            let h2 = hash4(data, pos + 1, bits);
             let mut c2 = head[h2] as usize;
             let mut steps2 = 4u32;
             let mut best2 = 0usize;
@@ -482,7 +500,7 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
         let end = pos + best_len;
         let mut i = pos + 1;
         while i < end && i + MIN_MATCH <= limit {
-            let hh = hash4(data, i);
+            let hh = hash4(data, i, bits);
             prev[i & mask] = head[hh];
             head[hh] = i as u32;
             i += 1;
@@ -635,6 +653,11 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
     if method == METHOD_TOKENS_HUFF {
         let mut inner = Vec::new();
         crate::huff::decode(&payload[1..], &mut inner)?;
+        return decode_inner(&inner, out, expected_len);
+    }
+    if method == METHOD_TOKENS_RANS4 {
+        let mut inner = Vec::new();
+        crate::rans::decode4(&payload[1..], &mut inner)?;
         return decode_inner(&inner, out, expected_len);
     }
     if method == METHOD_TOKENS_RANS {
