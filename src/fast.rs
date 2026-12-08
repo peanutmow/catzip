@@ -70,10 +70,13 @@ impl FastParams {
     pub fn fast() -> Self {
         Self {
             // Depth 32 measured +3.8 % on the source tree, +5.4 % on small files,
-            // +3.4 % on Silesia and +3.3 % on enwik8 against depth 8. Depth 64
-            // adds another 0.7-1.5 % but costs 5-15 % pack speed, so the fast lane
-            // stops here; 256 buys 1-2 % more for another 10-15 %.
-            depth: 64,
+            // +3.4 % on Silesia and +3.3 % on enwik8 against depth 8. Depth 64 was
+            // measured again with the lazy parse in place and the trade does not hold for
+            // this lane: 64 against 32 costs 4-12 % of pack at 24 threads (logs 46.5 ->
+            // 40.8 ms, tree 305 -> 290, smallfiles 146 -> 140) and 9-12 % at one thread,
+            // for 0.5-0.9 % of archive. `fast` is the speed lane, so it stops at 32;
+            // the measurement log §2.119.
+            depth: 32,
             max_offset: MAX_OFFSET,
         }
     }

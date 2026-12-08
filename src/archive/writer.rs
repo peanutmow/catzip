@@ -1557,7 +1557,16 @@ fn write_archive(
         // (the measurement log §2.91). 2 MiB is the floor that fills a 24-thread pool on a 20-40 MB
         // corpus - csv 32 MiB 70.5 s, 8 MiB 60.7 s, 4 MiB 34.6 s, 2 MiB 21.5 s for +1.26 %
         // of archive - and a version series keeps 8 MiB.
-        Profile::Mid | Profile::Max if !copies_itself => 2 << 20,
+        Profile::Mid if !copies_itself => 2 << 20,
+        // `max` is the ratio profile, and 2 MiB was measured to leave it *behind* `zpaq -m4`
+        // on both axes on the many-small-file corpus: 2 MiB 7.312 in 12.6 s against 8 MiB
+        // 7.695 in 31.2 s, with `zpaq -m4` at 7.543. A point that no competitor has to beat
+        // is not a trade, it is a loss, so `max` takes the 8 MiB floor the version-series
+        // case already uses. Cost on the corpora measured at 24 threads: smallfiles
+        // +5.2 % ratio for 2.5x pack, csv +0.5 % for 2.8x, logs +0.8 % for 2.9x, tree
+        // +2.9 % for 1.35x; corpora above ~96 MiB are untouched (their thread-sized block
+        // is already larger).
+        Profile::Max if !copies_itself => 8 << 20,
         Profile::Mid | Profile::Max => 8 << 20,
         _ => usize::MAX,
     };
@@ -1565,7 +1574,18 @@ fn write_archive(
     // each and the run is dominated by fixed cost, which measured *slower* (canterbury at
     // `-T 24`: 399,704 B in 9.0 s before, 372,567 B in 10.4 s after), so a small corpus
     // keeps one block.
-    let thread_sized = if auto_block && speed_floor != usize::MAX && total_bytes >= (8 << 20) {
+    // A version series is the exception, and it is why this arm reads `!version_series`: the
+    // `large_align` rule below cuts one block per version anyway, so the *version* is the
+    // unit of parallelism there, not the block size. Shrinking the block under a version
+    // does not add a worker, it splits every version across two blocks and throws the
+    // alignment away - measured on `versioned` at `max` with 24 threads: 16 blocks,
+    // 4,244,311 B, 12.466:1 against 8 blocks, 600,xxx B, 92.803:1 for the same corpus and
+    // profile at one thread. The pool still fills: eight versions are eight blocks.
+    let thread_sized = if auto_block
+        && !version_series
+        && speed_floor != usize::MAX
+        && total_bytes >= (8 << 20)
+    {
         // Blocks wanted: one per *lane*, not one per thread, because a `mid`/`max` block
         // runs its own two candidate passes concurrently.
         let lanes: u64 = match opts.profile {
