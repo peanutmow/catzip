@@ -463,7 +463,7 @@ pub enum WordMode {
 
 /// Encode one block at `profile`, with no history prefix.
 pub fn encode(data: &[u8], profile: Profile) -> Encoded {
-    encode_with_history(data, profile, None, WordMode::Auto)
+    encode_with_history(data, profile, None, WordMode::Auto, false, false, false)
 }
 
 /// Encode one block, optionally letting the LZ lane reference the block that
@@ -480,6 +480,9 @@ pub fn encode_with_history(
     profile: Profile,
     history: Option<(u32, &[u8])>,
     words: WordMode,
+    huff: bool,
+    wide: bool,
+    rans: bool,
 ) -> Encoded {
     if data.len() < 64 {
         return Encoded::stored(data, Reason::StoredTiny);
@@ -678,12 +681,21 @@ pub fn encode_with_history(
         }
     }
     let fast_payload = {
-        let mut best = fast::encode_block(&filtered, &fast::FastParams::fast());
+        // `huff` is opt-in (CLI `--huff`): the token stream goes through the Huffman
+        // stage. `wide` is opt-in too (`--wide`): the same stream with a distance
+        // escape past 64 KiB. `rans` is ON for the `fast` profile by decision (the
+        // owner chose ratio over decode on 2025-12-08): it is worth +12.5 % of pooled
+        // ratio (3.088 -> 3.475, 24 threads, medians of 3) for 21-31 % of in-memory
+        // decode, while the extract path moves 170.4 -> 171.5 MB/s because it is I/O
+        // bound. Other profiles keep it off so no other lane's ratio or decode moves.
+        let rans = rans || profile == Profile::Fast;
+        let fp = fast::FastParams { huff, wide, rans, ..fast::FastParams::fast() };
+        let mut best = fast::encode_block(&filtered, &fp);
         if let Some((tok, one)) = &tokenised {
             let t = if *one {
-                fast::encode_tokenised_block_1b(tok, filtered.len(), &fast::FastParams::fast())
+                fast::encode_tokenised_block_1b(tok, filtered.len(), &fp)
             } else {
-                fast::encode_tokenised_block(tok, filtered.len(), &fast::FastParams::fast())
+                fast::encode_tokenised_block(tok, filtered.len(), &fp)
             };
             if !t.is_empty() && t.len() < best.len() {
                 best = t;

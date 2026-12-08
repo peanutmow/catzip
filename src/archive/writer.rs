@@ -51,6 +51,13 @@ pub struct Options {
     /// logical stream), and because the map costs bytes when there is nothing to
     /// dedupe - the writer declines those archives by itself.
     pub dedupe_chunks: bool,
+    /// Put the fast lane's token stream through the Huffman stage (CLI `--huff`).
+    pub huff: bool,
+    /// Let the fast lane name distances past 64 KiB (CLI `--wide`).
+    pub wide: bool,
+    /// Put the fast lane's token stream through the order-1 rANS stage (CLI
+    /// `--rans`), for measuring the ratio the tree can reach at all.
+    pub rans: bool,
     /// Turn the balanced-profile default off (`--no-dedupe-chunks`). The default is on
     /// because that is the profile people pack backups with and the stage costs nothing
     /// measurable there; `fast` keeps it off because the extra read doubles the pack, and
@@ -116,6 +123,9 @@ impl Default for Options {
             recovery: None,
             meta_copy: false,
             dedupe_chunks: false,
+            huff: false,
+            wide: false,
+            rans: false,
             no_dedupe_chunks: false,
             group_by_type: false,
             words: false,
@@ -622,6 +632,9 @@ fn encode_window(
     tail: Option<&[u8]>,
     anchor: Option<(u32, &[u8])>,
     words: codec::WordMode,
+    huff: bool,
+    wide: bool,
+    rans: bool,
 ) -> Vec<codec::Encoded> {
     let n = blocks.len();
     if n == 0 {
@@ -657,7 +670,7 @@ fn encode_window(
             .iter()
             .enumerate()
             .map(|(i, (_, b))| {
-                codec::encode_with_history(b, profile, history_for(i), words)
+                codec::encode_with_history(b, profile, history_for(i), words, huff, wide, rans)
             })
             .collect();
     }
@@ -671,7 +684,7 @@ fn encode_window(
                     break;
                 }
                 let enc =
-                    codec::encode_with_history(&blocks[i].1, profile, history_for(i), words);
+                    codec::encode_with_history(&blocks[i].1, profile, history_for(i), words, huff, wide, rans);
                 slots.lock().unwrap()[i] = Some(enc);
             });
         }
@@ -975,7 +988,7 @@ impl<'a> DataWriter<'a> {
             .as_ref()
             .filter(|a| !a.is_empty())
             .map(|a| (0u32, a.as_slice()));
-        let encoded = encode_window(&items, first_index, opts.profile, threads, tail, anchor, words);
+        let encoded = encode_window(&items, first_index, opts.profile, threads, tail, anchor, words, opts.huff, opts.wide, opts.rans);
         for ((raw_len, raw), enc) in items.into_iter().zip(encoded.into_iter()) {
             let index = self.blocks.len() as u32;
             // Keep the archive's first block as the anchor later windows prime from.
@@ -1740,14 +1753,24 @@ fn write_archive(
     // bytes that the 4 MiB window could not reach. The profile gate is what keeps the
     // trade honest: the same flag at `max` *grows* that archive 769,253 -> 1,001,576 B
     // (+30.2 %), since the CM lane reaches the duplication itself and the re-cut blocks
-    // cost more than the map saves; at `fast` it doubles the pack (0.08 -> 0.16 s) for
-    // the same read. The size gate keeps the unique stream - which is held in memory -
-    // inside a quarter of the budget.
+    // cost more than the map saves; at `fast` it costs 36 % of pack speed and buys
+    // 3.088 -> 3.256 pooled ratio, almost all of it on the versioned corpus
+    // (4.086 -> 6.697), and `cat test` decodes it no slower than without. The size
+    // gate keeps the unique stream - which is held in memory - inside a quarter of
+    // the budget.
     let input_bytes: u64 = scanned
         .iter()
         .filter(|s| s.kind == EntryKind::File && s.size > 0)
         .map(|s| s.size)
         .sum();
+    // `fast` stays out of this arm. It is worth +5.4 % of pooled ratio there (4.086 ->
+    // 6.697 on `versioned`) for 36 % of pack speed, and decode is at parity on the
+    // tuning corpora, but on the held-out `media` folder the same stage rewrites the
+    // layout for +8 % of ratio and 71 % of decode throughput - which the objective
+    // forbids. Gating it on `version_series` does not rescue it either: that
+    // heuristic fires on copied-file trees, not on a version series (it left
+    // `versioned` at 4.086 while costing `tree` 35 % of pack). the work log has the
+    // table; `--dedupe-chunks` remains the way to ask for it by hand.
     let cdc_default = matches!(opts.profile, Profile::Balanced)
         && input_bytes > 0
         && input_bytes <= opts.memory / 4;

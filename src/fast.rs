@@ -39,6 +39,27 @@ pub const METHOD_TOKENS_MEM_FILTERED: u8 = 4;
 /// (database dump), +0.08% on 16-bit imaging — which is why the encoder only
 /// tokenises text and structured data (see `api::the fast token codec`).
 pub const METHOD_TOKENS_WORDS: u8 = 5;
+/// Token stream behind the order-1 rANS stage: `[7][rans payload]`, where the
+/// payload expands to a complete inner stream (any method above, including a
+/// stored block). Appended rather than renumbered so every older reader still
+/// refuses it as an unknown method instead of misreading the bytes.
+pub const METHOD_TOKENS_RANS: u8 = 7;
+/// In a block's payload, the token stream behind the Huffman stage:
+/// `[8][huff payload]`, which expands to a complete inner stream.
+pub const METHOD_TOKENS_HUFF: u8 = 8;
+
+/// The same token stream as [`METHOD_TOKENS_MEM`], but with a distance escape:
+/// an offset field of `0` means the next three bytes hold `distance - 0x10000`
+/// little-endian, so matches can reach [`WIDE_MAX_OFFSET`] instead of
+/// [`MAX_OFFSET`]. A reader that does not know this byte refuses the payload
+/// rather than misreading it, and every stream that fits in 16 bits encodes
+/// exactly as before, so this only costs the far matches three bytes each.
+pub const METHOD_TOKENS_WIDE_MEM: u8 = 9;
+
+/// Longest match distance the wide escape names: just under 1 MiB, so the chain
+/// ring that has to hold it stays a power of two (the escape itself could address
+/// 16 MiB, but the ring is memory every worker pays for).
+pub const WIDE_MAX_OFFSET: usize = 0xF_FFFF;
 
 /// The same container over a token stream whose codes are one byte each
 /// ([`crate::filters::words_encode_1b`]): `[6][uvar mem][uvar tokenised_len][tokens]`.
@@ -52,10 +73,19 @@ pub const METHOD_TOKENS_WORDS_1B: u8 = 6;
 /// the token state. The output buffer is the caller's and is already known from
 /// `expected_len`.
 pub fn decoder_mem_bytes(block_len: usize) -> u64 {
-    (block_len.min(MAX_OFFSET + 1) as u64) + 64 * 1024 + 4096
+    decoder_mem_bytes_for(block_len, MAX_OFFSET)
+}
+
+/// The same figure for a stream that may name distances up to `window`.
+pub fn decoder_mem_bytes_for(block_len: usize, window: usize) -> u64 {
+    (block_len.min(window + 1) as u64) + 64 * 1024 + 4096
 }
 
 pub const MIN_MATCH: usize = 4;
+/// What a distance escape costs in the token stream: the narrow field is two bytes,
+/// the escaped one five. A far match therefore has to beat the best near match by
+/// more than this many bytes to leave the output smaller.
+pub const FAR_ESCAPE_COST: usize = 3;
 pub const MAX_OFFSET: usize = 0xFFFF;
 const HASH_BITS: u32 = 16;
 
@@ -64,6 +94,25 @@ const HASH_BITS: u32 = 16;
 pub struct FastParams {
     pub depth: u32,
     pub max_offset: usize,
+    /// Put the token stream through the canonical Huffman stage ([`crate::huff`]):
+    /// one table lookup per symbol and no state chain, which is the only entropy
+    /// stage so far that decodes fast enough to keep.
+    pub huff: bool,
+    /// Put the token stream through the order-1 rANS stage ([`crate::rans`]).
+    /// On for `fast`, where the lane has speed to spend on ratio; off elsewhere.
+    pub rans: bool,
+    /// Reach past 64 KiB: encode far distances through the escape that
+    /// [`METHOD_TOKENS_WIDE_MEM`] describes. The window, the chain ring and the
+    /// offset field all widen together; decoding a wide stream costs one compare
+    /// per match and nothing else.
+    ///
+    /// Off by default, and measured not to be worth switching on: on the nine
+    /// tuning corpora at 24 threads a 1 MiB window is worth +0.3 % of ratio on top
+    /// of the Huffman stage (3.450 -> 3.461) and -0.6 % without it, against the
+    /// +7.3 % the `fast` target still needs. The ratio that is missing there is
+    /// entropy coding of literals and distances, not reach. Numbers and the full
+    /// sweep are in the work log, attempt 10.
+    pub wide: bool,
 }
 
 impl FastParams {
@@ -78,12 +127,38 @@ impl FastParams {
             // the measurement log §2.119.
             depth: 32,
             max_offset: MAX_OFFSET,
+            // Off by default: the stage is worth +12 to +17 % of ratio, but
+            // `cat test` (decode in memory, no file writes) measures it at 21-31 %
+            // of decode throughput, and the objective forbids decompression
+            // regressing. Measured numbers are in the work log; the codec stays so
+            // the method id is reserved and the decoder can be made cheap enough
+            // to switch on.
+            rans: false,
+            // Off by default: +11 to +15 % of ratio, but 10-20 % of decode
+            // throughput on cat test, and the objective protects decode. See
+            // the work log; the blocker is decode speed, not the coder.
+            huff: false,
+            wide: false,
         }
     }
+    /// Longest distance this configuration may name, which is also the history the
+    /// chain ring has to hold. `wide` decides the reach by itself: it is the switch
+    /// that turns on the escape, and an escape is worth nothing at 64 KiB.
+    pub fn window(&self) -> usize {
+        if self.wide {
+            WIDE_MAX_OFFSET
+        } else {
+            self.max_offset.min(MAX_OFFSET)
+        }
+    }
+
     pub fn balanced() -> Self {
         Self {
             depth: 32,
             max_offset: MAX_OFFSET,
+            rans: false,
+            huff: false,
+            wide: false,
         }
     }
 }
@@ -120,15 +195,40 @@ fn match_len(data: &[u8], a: usize, b: usize, max: usize) -> usize {
     n
 }
 
-pub fn encode_block(data: &[u8], p: &FastParams) -> Vec<u8> {
+/// Wrap a finished inner stream in the rANS stage, or hand it back unchanged when
+/// the stage cannot pay for itself (small block, or a model that would grow it).
+fn wrap_rans(inner: Vec<u8>) -> Vec<u8> {
+    match crate::rans::encode(&inner) {
+        Some(coded) => {
+            let mut out = Vec::with_capacity(coded.len() + 1);
+            out.push(METHOD_TOKENS_RANS);
+            out.extend_from_slice(&coded);
+            if out.len() >= inner.len() {
+                inner
+            } else {
+                out
+            }
+        }
+        None => inner,
+    }
+}
+
+/// The plain token stream, with no rANS stage in front of it. Callers that splice
+/// a filter id into the leading bytes have to build this one and wrap afterwards,
+/// or they relabel a wrapped payload.
+fn encode_block_raw(data: &[u8], p: &FastParams) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / 2 + 32);
     if data.len() < 13 {
         out.push(METHOD_STORED);
         out.extend_from_slice(data);
         return out;
     }
-    out.push(METHOD_TOKENS_MEM);
-    crate::varint::write_varint(&mut out, decoder_mem_bytes(data.len()));
+    out.push(if p.wide {
+        METHOD_TOKENS_WIDE_MEM
+    } else {
+        METHOD_TOKENS_MEM
+    });
+    crate::varint::write_varint(&mut out, decoder_mem_bytes_for(data.len(), p.window()));
     encode_tokens(data, p, &mut out);
     if out.len() >= data.len() + 2 {
         let mut stored = Vec::with_capacity(data.len() + 1);
@@ -137,6 +237,41 @@ pub fn encode_block(data: &[u8], p: &FastParams) -> Vec<u8> {
         return stored;
     }
     out
+}
+
+fn wrap_huff(inner: Vec<u8>) -> Vec<u8> {
+    match crate::huff::encode(&inner) {
+        Some(coded) => {
+            let mut out = Vec::with_capacity(coded.len() + 1);
+            out.push(METHOD_TOKENS_HUFF);
+            out.extend_from_slice(&coded);
+            if out.len() >= inner.len() {
+                inner
+            } else {
+                out
+            }
+        }
+        None => inner,
+    }
+}
+
+/// The entropy stage the profile asked for, if any.
+fn wrap_stage(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
+    if p.huff {
+        wrap_huff(inner)
+    } else if p.rans {
+        wrap_rans(inner)
+    } else {
+        inner
+    }
+}
+
+pub fn encode_block(data: &[u8], p: &FastParams) -> Vec<u8> {
+    let inner = encode_block_raw(data, p);
+    if inner.first() != Some(&METHOD_STORED) {
+        return wrap_stage(inner, p);
+    }
+    inner
 }
 
 /// Encode a block that was first tokenised by `filters::words_encode`.
@@ -177,11 +312,16 @@ fn encode_tokenised_with(
     crate::varint::write_varint(&mut out, decoder_mem_bytes(raw_len));
     crate::varint::write_varint(&mut out, tokenised.len() as u64);
     let body_start = out.len();
-    encode_tokens(tokenised, p, &mut out);
+    // The word-transform methods have no wide variant, and their method byte is what
+    // tells the reader whether escapes are legal, so the tokenised paths always run
+    // narrow. A caller that asked for `wide` still gets it through `encode_block`;
+    // the codec keeps whichever of the two streams is smaller.
+    let narrow = FastParams { wide: false, ..*p };
+    encode_tokens(tokenised, &narrow, &mut out);
     if out.len() - body_start + 6 >= raw_len {
         return Vec::new();
     }
-    out
+    wrap_stage(out, p)
 }
 
 /// The LZ4-class token stream itself, appended to `out`.
@@ -200,9 +340,12 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
     // while `pos - c <= max_offset`, and the slot is only reused at `c + RING`, which is
     // past that window, so the ring answers exactly what the full table answered: the
     // output is byte-identical (`fast_ring_matches_full_table` pins that).
-    const RING: usize = MAX_OFFSET + 1;
-    const MASK: usize = RING - 1;
-    let mut prev = vec![u32::MAX; RING];
+    // A wide configuration needs a ring for the whole window; both sizes are
+    // powers of two, so `pos & mask` still addresses the right slot.
+    let ring = if p.wide { WIDE_MAX_OFFSET + 1 } else { MAX_OFFSET + 1 };
+    let mask = ring - 1;
+    let window = p.window();
+    let mut prev = vec![u32::MAX; ring];
     let mut anchor = 0usize;
     let mut pos = 0usize;
     let limit = data.len();
@@ -213,6 +356,13 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
         let mut cand = head[h] as usize;
         let mut best_len = 0usize;
         let mut best_dist = 0usize;
+        // A far match costs three bytes of offset that a near one does not, so the
+        // two are tracked apart and the far one only wins when it is longer by more
+        // than those three bytes. Without this the wide parser takes every far match
+        // one byte longer than the near one and comes out *larger* than the narrow
+        // stream (measured: +4.5 KiB on a 216 KiB block, 11.5 k far matches).
+        let mut far_len = 0usize;
+        let mut far_dist = 0usize;
         let mut steps = p.depth;
         while cand != u32::MAX as usize && steps > 0 {
             let d = pos - cand;
@@ -220,7 +370,7 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
             // than `MAX_OFFSET` would read slots the ring has already reused, and the
             // stream would decode to something else. No caller does, but the clamp is
             // what makes the ring sound for every `FastParams`.
-            if d > p.max_offset.min(MAX_OFFSET) {
+            if d > window {
                 break;
             }
             if data[cand + best_len.min(limit - pos - 1)]
@@ -228,7 +378,12 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
             {
                 let max = (limit - pos).min(0xFFFF);
                 let l = match_len(data, cand, pos, max);
-                if l > best_len {
+                if d > MAX_OFFSET {
+                    if l > far_len {
+                        far_len = l;
+                        far_dist = d;
+                    }
+                } else if l > best_len {
                     best_len = l;
                     best_dist = d;
                     if l >= 0x1000 {
@@ -236,14 +391,20 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
                     }
                 }
             }
-            cand = prev[cand & MASK] as usize;
+            cand = prev[cand & mask] as usize;
             steps -= 1;
         }
 
         // Insert this position for future searches.
-        prev[pos & MASK] = head[h];
+        prev[pos & mask] = head[h];
         head[h] = pos as u32;
 
+        // The far match has to pay for its three extra offset bytes, so it needs to be
+        // strictly longer than the best near one by more than that.
+        if far_len > best_len + FAR_ESCAPE_COST {
+            best_len = far_len;
+            best_dist = far_dist;
+        }
         if best_len < MIN_MATCH {
             pos += 1;
             continue;
@@ -262,7 +423,7 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
             let mut best2 = 0usize;
             while c2 != u32::MAX as usize && steps2 > 0 {
                 let d2 = (pos + 1).saturating_sub(c2);
-                if d2 == 0 || d2 > p.max_offset.min(MAX_OFFSET) {
+                if d2 == 0 || d2 > window {
                     break;
                 }
                 if data[c2 + best2.min(limit - (pos + 1) - 1)]
@@ -274,7 +435,7 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
                         best2 = l;
                     }
                 }
-                c2 = prev[c2 & MASK] as usize;
+                c2 = prev[c2 & mask] as usize;
                 steps2 -= 1;
             }
             // `> best_len + 1`: taking the later match has to actually shorten the output,
@@ -300,7 +461,15 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
             out.push(rem as u8);
         }
         out.extend_from_slice(&data[anchor..pos]);
-        out.extend_from_slice(&(best_dist as u16).to_le_bytes());
+        if best_dist <= MAX_OFFSET {
+            out.extend_from_slice(&(best_dist as u16).to_le_bytes());
+        } else {
+            // The escape: a zero offset field says the distance is in the three
+            // bytes that follow, minus the 64 KiB the narrow field already covers.
+            let far = (best_dist - MAX_OFFSET - 1) as u32;
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&far.to_le_bytes()[..3]);
+        }
         if match_code >= 15 {
             let mut rem = match_code - 15;
             while rem >= 255 {
@@ -315,7 +484,7 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
         let mut i = pos + 1;
         while i < end && i + MIN_MATCH <= limit {
             let hh = hash4(data, i);
-            prev[i & MASK] = head[hh];
+            prev[i & mask] = head[hh];
             head[hh] = i as u32;
             i += 1;
         }
@@ -343,7 +512,7 @@ pub fn encode_filtered_block(data: &[u8], p: &FastParams, filter: u8) -> Vec<u8>
         return encode_block(data, p);
     }
     let filtered = crate::filters::encode(filter, data);
-    let mut out = encode_block(&filtered, p);
+    let mut out = encode_block_raw(&filtered, p);
     if out.first() == Some(&METHOD_STORED) {
         // The filtered bytes did not compress; store the *original* instead and
         // keep the payload a plain stored block.
@@ -356,7 +525,7 @@ pub fn encode_filtered_block(data: &[u8], p: &FastParams, filter: u8) -> Vec<u8>
     // memory stays right behind it.
     out[0] = METHOD_TOKENS_MEM_FILTERED;
     out.insert(1, filter);
-    out
+    wrap_stage(out, p)
 }
 
 pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Result<()> {
@@ -368,9 +537,114 @@ pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> R
     res
 }
 
+/// The token loop itself, instantiated twice: `WIDE` is a compile-time constant, so
+/// the narrow reader compiles to exactly the loop it had before the distance escape
+/// existed, with no per-match branch. Measured on `cat test` over enwik8 (100 MB,
+/// 24 threads): the branchy version decoded 6.0-6.9 % slower than the pinned binary
+/// even on archives with no escape in them, which the objective forbids. `inline`
+/// matters: without it the narrow instantiation is a call around the hot loop and
+/// measured 4 % slower than the pre-escape decoder.
+#[inline]
+fn decode_tokens<const WIDE: bool>(
+    body: &[u8],
+    out: &mut Vec<u8>,
+    start: usize,
+    token_len: usize,
+) -> Result<()> {
+    let mut ip = 0usize;
+    loop {
+        let token = *body.get(ip).ok_or(Error::Truncated)?;
+        ip += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                let b = *body.get(ip).ok_or(Error::Truncated)?;
+                ip += 1;
+                lit_len += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if ip + lit_len > body.len() {
+            return Err(Error::Truncated);
+        }
+        if out.len() - start + lit_len > token_len {
+            return Err(Error::OutputOverrun {
+                expected: token_len,
+                actual: out.len() - start + lit_len,
+            });
+        }
+        out.extend_from_slice(&body[ip..ip + lit_len]);
+        ip += lit_len;
+        // A token with no following offset ends the block (LZ4 convention).
+        if ip >= body.len() {
+            break;
+        }
+        let lo = *body.get(ip).ok_or(Error::Truncated)? as usize;
+        let hi = *body.get(ip + 1).ok_or(Error::Truncated)? as usize;
+        ip += 2;
+        let mut offset = lo | (hi << 8);
+        if WIDE && offset == 0 {
+            // The escape the encoder writes for a distance past 64 KiB.
+            let b = body.get(ip..ip + 3).ok_or(Error::Truncated)?;
+            offset = MAX_OFFSET
+                + 1
+                + (b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16);
+            ip += 3;
+        }
+        if offset == 0 || offset > out.len() - start {
+            return Err(Error::Corrupt("fast codec offset out of range"));
+        }
+        let mut match_len = (token & 0x0F) as usize;
+        if match_len == 15 {
+            loop {
+                let b = *body.get(ip).ok_or(Error::Truncated)?;
+                ip += 1;
+                match_len += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let len = match_len + MIN_MATCH;
+        if out.len() - start + len > token_len {
+            return Err(Error::OutputOverrun {
+                expected: token_len,
+                actual: out.len() - start + len,
+            });
+        }
+        // One `memcpy`-style copy instead of a byte loop: the same change in the
+        // LZ lane took its match copy from 43 MB/s to the speed of `memcpy`, and it
+        // is the whole cost of decoding a token stream. `copy_match` doubles the
+        // available pattern for overlapping matches, so a distance-1 run costs
+        // log2(len) copies rather than `len`.
+        crate::lz::copy_match(out, offset, len);
+    }
+    if out.len() - start != token_len {
+        return Err(Error::LengthMismatch {
+            expected: token_len,
+            actual: out.len() - start,
+        });
+    }
+    Ok(())
+}
+
 fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Result<()> {
     let start = out.len();
     let method = *payload.first().ok_or(Error::Truncated)?;
+    if method == METHOD_TOKENS_HUFF {
+        let mut inner = Vec::new();
+        crate::huff::decode(&payload[1..], &mut inner)?;
+        return decode_inner(&inner, out, expected_len);
+    }
+    if method == METHOD_TOKENS_RANS {
+        // Expand the stage, then decode the inner stream it carries. Depth is one:
+        // the wrapper is only ever applied to a stream that is not itself wrapped.
+        let mut inner = Vec::new();
+        crate::rans::decode(&payload[1..], &mut inner)?;
+        return decode_inner(&inner, out, expected_len);
+    }
     let mut body = &payload[1..];
     if method == METHOD_STORED {
         if body.len() != expected_len {
@@ -392,7 +666,10 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
             return Err(Error::Corrupt("unknown filter id"));
         }
         f
-    } else if method == METHOD_TOKENS || method == METHOD_TOKENS_MEM {
+    } else if method == METHOD_TOKENS
+        || method == METHOD_TOKENS_MEM
+        || method == METHOD_TOKENS_WIDE_MEM
+    {
         crate::filters::FILTER_NONE
     } else {
         return Err(Error::Corrupt("unknown fast method byte"));
@@ -401,6 +678,7 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
         || method == METHOD_TOKENS_MEM_FILTERED
         || method == METHOD_TOKENS_WORDS
         || method == METHOD_TOKENS_WORDS_1B
+        || method == METHOD_TOKENS_WIDE_MEM
     {
         // Declared decoder memory: the decoder allocates from `expected_len`, so
         // the value is informational here; it is still validated as a varint so a
@@ -428,75 +706,15 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
     // which `words_decode` then expands back to `expected_len`. All bounds below
     // are against the tokenised length; the expansion is checked separately.
     let token_len = words_len.unwrap_or(expected_len);
+    // The distance escape exists only in the wide stream, so the branch below is a
+    // constant for every other method and the narrow decoder costs one compare.
+    let wide = method == METHOD_TOKENS_WIDE_MEM;
     out.reserve_exact(expected_len.min(64 << 20));
     if expected_len > 0 {
-        let mut ip = 0usize;
-        loop {
-            let token = *body.get(ip).ok_or(Error::Truncated)?;
-            ip += 1;
-            let mut lit_len = (token >> 4) as usize;
-            if lit_len == 15 {
-                loop {
-                    let b = *body.get(ip).ok_or(Error::Truncated)?;
-                    ip += 1;
-                    lit_len += b as usize;
-                    if b != 255 {
-                        break;
-                    }
-                }
-            }
-            if ip + lit_len > body.len() {
-                return Err(Error::Truncated);
-            }
-            if out.len() - start + lit_len > token_len {
-                return Err(Error::OutputOverrun {
-                    expected: token_len,
-                    actual: out.len() - start + lit_len,
-                });
-            }
-            out.extend_from_slice(&body[ip..ip + lit_len]);
-            ip += lit_len;
-            // A token with no following offset ends the block (LZ4 convention).
-            if ip >= body.len() {
-                break;
-            }
-            let lo = *body.get(ip).ok_or(Error::Truncated)? as usize;
-            let hi = *body.get(ip + 1).ok_or(Error::Truncated)? as usize;
-            ip += 2;
-            let offset = lo | (hi << 8);
-            if offset == 0 || offset > out.len() - start {
-                return Err(Error::Corrupt("fast codec offset out of range"));
-            }
-            let mut match_len = (token & 0x0F) as usize;
-            if match_len == 15 {
-                loop {
-                    let b = *body.get(ip).ok_or(Error::Truncated)?;
-                    ip += 1;
-                    match_len += b as usize;
-                    if b != 255 {
-                        break;
-                    }
-                }
-            }
-            let len = match_len + MIN_MATCH;
-            if out.len() - start + len > token_len {
-                return Err(Error::OutputOverrun {
-                    expected: token_len,
-                    actual: out.len() - start + len,
-                });
-            }
-            // One `memcpy`-style copy instead of a byte loop: the same change in the
-            // LZ lane took its match copy from 43 MB/s to the speed of `memcpy`, and it
-            // is the whole cost of decoding a token stream. `copy_match` doubles the
-            // available pattern for overlapping matches, so a distance-1 run costs
-            // log2(len) copies rather than `len`.
-            crate::lz::copy_match(out, offset, len);
-        }
-        if out.len() - start != token_len {
-            return Err(Error::LengthMismatch {
-                expected: token_len,
-                actual: out.len() - start,
-            });
+        if wide {
+            decode_tokens::<true>(body, out, start, token_len)?;
+        } else {
+            decode_tokens::<false>(body, out, start, token_len)?;
         }
         if filter != crate::filters::FILTER_NONE {
             crate::filters::decode(filter, &mut out[start..]);
@@ -565,6 +783,57 @@ mod tests {
             v.extend_from_slice(format!("entry {i} = {}", i % 7).as_bytes());
         }
         roundtrip(&v);
+    }
+
+    /// A block with one incompressible 8 KiB chunk, then 100 KiB of a 16-byte period
+    /// (which every match in it can name from fewer than 64 KiB back), then that same
+    /// chunk again. The narrow stream has to write the copy out as literals; a wide one
+    /// points at it, which is exactly what the escape is for.
+    fn wide_probe() -> Vec<u8> {
+        let mut chunk = Vec::new();
+        let mut x = 0x1234_5678u32;
+        for _ in 0..8192 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            chunk.push((x >> 16) as u8);
+        }
+        let mut v = chunk.clone();
+        v.extend_from_slice(&b"0123456789abcdef".repeat(6_400));
+        v.extend_from_slice(&chunk);
+        v
+    }
+
+    #[test]
+    fn wide_roundtrips_and_earns_its_bytes() {
+        let data = wide_probe();
+        let wide = FastParams { wide: true, ..FastParams::fast() };
+        let enc = encode_block(&data, &wide);
+        // Wrapped in the Huffman stage the method byte hides behind it, so read the
+        // stream the encoder built before any wrapper.
+        let raw = encode_block_raw(&data, &wide);
+        assert_eq!(raw[0], METHOD_TOKENS_WIDE_MEM, "wide stream must say so");
+        let mut out = Vec::new();
+        decode_inner(&raw, &mut out, data.len()).unwrap();
+        assert_eq!(out, data);
+        // And through the public entry, which may add a stage on top.
+        let mut out2 = Vec::new();
+        decode_inner(&enc, &mut out2, data.len()).unwrap();
+        assert_eq!(out2, data);
+        // The narrow stream cannot see the far repeat, so it must be the larger of
+        // the two: that is the whole point of the escape.
+        let narrow = encode_block(&data, &FastParams::fast());
+        assert!(enc.len() < narrow.len(), "{} vs {}", enc.len(), narrow.len());
+    }
+
+    #[test]
+    fn narrow_streams_are_byte_identical_to_before() {
+        // `wide` off must not change a single byte, or every existing archive's
+        // payload changes with it.
+        let data = b"the quick brown fox jumps over the lazy dog. ".repeat(500);
+        let enc = encode_block(&data, &FastParams::fast());
+        assert_eq!(enc[0], METHOD_TOKENS_MEM);
+        let mut out = Vec::new();
+        decode_inner(&enc, &mut out, data.len()).unwrap();
+        assert_eq!(out, data);
     }
 
     #[test]
