@@ -120,6 +120,7 @@ impl Options {
             rans: self.rans,
             hash_bits: self.hash_bits,
             depth: self.depth,
+            level: self.level,
         }
     }
 }

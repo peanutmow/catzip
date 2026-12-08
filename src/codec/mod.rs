@@ -486,6 +486,12 @@ pub struct Knobs {
     pub hash_bits: Option<u32>,
     /// Chain steps per position in the fast lane's parser (`--depth`). Encoder-only.
     pub depth: Option<u32>,
+    /// `-l/--level`, when the caller set one. The level picks a profile and a block
+    /// geometry, and inside the ratio lanes it now also picks how many CM model
+    /// candidates are worth a pass: before this, `-p mid -l 1` cost exactly the wall
+    /// clock of `-p mid -l 9` and only compressed worse, because the candidate set was
+    /// unconditional.
+    pub level: Option<u32>,
 }
 
 /// came before it as a dictionary.
@@ -951,7 +957,7 @@ pub fn encode_with_history(
                         let mut cmp = cm::CmParams::max();
                         cmp.mem_bits = cm_mem_bits(profile, data.len());
                         let (cm_try, cm_warm, cm_anch) =
-                            cm_dense_payload(profile, data, &filtered, &cmp, history);
+                            cm_dense_payload(profile, data, &filtered, &cmp, history, knobs.level);
                         cm_primed |= cm_warm;
                         // CM has to be ahead by more than the DP parse can recover
                         // (the same 10 % the greedy pre-pass is built around, plus a
@@ -1058,7 +1064,7 @@ pub fn encode_with_history(
                 let mut cmp = cm::CmParams::max();
                 cmp.mem_bits = cm_mem_bits(profile, data.len());
                 let (try_payload, try_warm, try_anch) =
-                    cm_dense_payload(profile, data, &filtered, &cmp, history);
+                    cm_dense_payload(profile, data, &filtered, &cmp, history, knobs.level);
                 cm_primed |= try_warm;
                 cm_anchor = try_anch;
                 cm_payload = Some(try_payload);
@@ -1149,12 +1155,27 @@ pub(crate) const PRIME_TAIL_MAX: usize = 16 << 20;
 /// blocks independent and gets the feature only when the caller asks for blocks this size.
 const PRIME_MIN_BLOCK: usize = 32 << 20;
 
+/// How much of the CM candidate set a level asks for.
+///
+/// The ratio lanes used to run the whole set on every block whatever the level said, so
+/// the only way to spend less time was to drop to a cheaper profile entirely. Level 0-4
+/// now runs the primary lane alone, 5-7 adds the one alternative lane the block's own
+/// shape calls for, and 8-9 (and no level at all) runs everything.
+fn cm_effort(level: Option<u32>) -> u8 {
+    match level {
+        Some(l) if l <= 4 => 1,
+        Some(l) if l <= 7 => 2,
+        _ => 3,
+    }
+}
+
 fn cm_dense_payload(
     profile: Profile,
     data: &[u8],
     filtered: &[u8],
     cmp: &cm::CmParams,
     dict: Option<(u32, &[u8])>,
+    level: Option<u32>,
 ) -> (Vec<u8>, bool, bool) {
     if !cm_candidate(data) {
         let mut wide = cm::CmParams::wide();
@@ -1221,18 +1242,21 @@ fn cm_dense_payload(
         // -1.20 % binaries, -1.57 % versioned, -0.32 % json and +0.19 % / +0.16 % on tree and
         // enwik8, so it is offered as a candidate and compared by size: the blocks it does not
         // help keep the payload they had, and the archive cannot grow.
+        let effort = cm_effort(level);
         let (cold, second) = std::thread::scope(|s| {
-            let h = s.spawn(|| {
-                if column_worth {
-                    cm::encode_column_block(filtered, cmp)
-                } else if second_kind {
-                    line_sel()
-                } else {
-                    third_sel()
-                }
+            let h = (effort >= 2).then(|| {
+                s.spawn(|| {
+                    if column_worth {
+                        cm::encode_column_block(filtered, cmp)
+                    } else if second_kind {
+                        line_sel()
+                    } else {
+                        third_sel()
+                    }
+                })
             });
             let here = primary(dense_text);
-            (here, h.join().ok())
+            (here, h.map(|h| h.join().ok()).flatten())
         });
         // `ultra` primes unconditionally: it exists to spend whatever a ratio point costs.
         // `max` primes only once a block is big enough that an archive cannot be a long
@@ -1248,7 +1272,9 @@ fn cm_dense_payload(
         // charter is speed, `ultra` already offers the trade unconditionally, and the
         // payload that pays for it there is the same one. the measurement log §2.111.
         let anchor_used = false;
-        let (mut best, mut primed_used) = if profile != Profile::Max || data.len() < PRIME_MIN_BLOCK
+        let (mut best, mut primed_used) = if profile != Profile::Max
+            || data.len() < PRIME_MIN_BLOCK
+            || cm_effort(level) < 3
         {
             (cold, false)
         } else {
@@ -1300,14 +1326,17 @@ fn cm_dense_payload(
     // block and nothing on the wall clock, because it runs beside the others.
     let dict_ok = dict.filter(|(_, h)| !h.is_empty());
     let line_worth = line_trial_worth_it(filtered);
+    let effort = cm_effort(level);
     let (here, other, third, sel, ind) = std::thread::scope(|s| {
-        let other = s.spawn(|| primary(!dense_text));
-        let third = s.spawn(|| {
-            if big_match {
-                cm::encode_tuned_v24_pair_bm_block(filtered, cmp)
-            } else {
-                cm::encode_tuned_v24_state_pair_block(filtered, cmp)
-            }
+        let other = (effort >= 2).then(|| s.spawn(|| primary(!dense_text)));
+        let third = (effort >= 2).then(|| {
+            s.spawn(|| {
+                if big_match {
+                    cm::encode_tuned_v24_pair_bm_block(filtered, cmp)
+                } else {
+                    cm::encode_tuned_v24_state_pair_block(filtered, cmp)
+                }
+            })
         });
         // The selector on the state-pair lane, compared by size: one switch that measured
         // 0.8-1.3 % on 4 MiB slices (the measurement log §2.61). A comparison can only keep the
@@ -1319,19 +1348,19 @@ fn cm_dense_payload(
         // on `csv` at `ultra` - 318.6 s -> 254.2 s, -20.2 %, archive identical - and
         // unchanged on canterbury, whose 2.8 MB block fits the pool either way
         // (the measurement log §2.73).
-        let sel = s.spawn(|| third_sel());
+        let sel = (effort >= 3).then(|| s.spawn(|| third_sel()));
         // The indirect line lane (method 70) is a fifth candidate. It is a different lane
         // rather than a better one - -0.81 % json, -0.83 % a source tree, a tie on csv at
         // 2 MiB and 2^26 - so it is compared by size like the others and a block it does
         // not improve keeps the payload it had.
-        let ind = s.spawn(|| cm::encode_line_ind_block(filtered, cmp));
+        let ind = (effort >= 3).then(|| s.spawn(|| cm::encode_line_ind_block(filtered, cmp)));
         let here = primary(dense_text);
         (
             here,
-            other.join().ok(),
-            third.join().ok(),
-            sel.join().ok(),
-            ind.join().ok(),
+            other.map(|h| h.join().ok()).flatten(),
+            third.map(|h| h.join().ok()).flatten(),
+            sel.map(|h| h.join().ok()).flatten(),
+            ind.map(|h| h.join().ok()).flatten(),
         )
     });
     let mut best = match other {
@@ -1376,8 +1405,9 @@ fn cm_dense_payload(
         // learn to ignore (the measurement log §2.56). Trained, on 4-6 MiB slices: csv -4.55 %,
         // json -6.75 %, logs -5.90 %, a source tree -0.44 %, enwik8 +0.03 %. Both line
         // variants are compared by size, so a block they do not help keeps what it had.
-        let line = line_worth.then(|| s.spawn(|| cm::encode_line_v23_block(filtered, cmp)));
-        let sharp = line_worth.then(|| s.spawn(|| line_sel()));
+        let line = (line_worth && effort >= 3)
+            .then(|| s.spawn(|| cm::encode_line_v23_block(filtered, cmp)));
+        let sharp = (line_worth && effort >= 3).then(|| s.spawn(|| line_sel()));
         (
             primed.map(|h| h.join().ok()),
             line.map(|h| h.join().ok()),
