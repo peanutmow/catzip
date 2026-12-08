@@ -95,8 +95,8 @@ struct Tables {
     cum: Vec<[u32; 256]>,
 }
 
-fn build_tables(counts: &[[u32; 256]; CTX]) -> Tables {
-    let mut freq = Vec::with_capacity(CTX);
+fn build_tables<const C: usize>(counts: &[[u32; 256]; C]) -> Tables {
+    let mut freq = Vec::with_capacity(C);
     for count in counts.iter() {
         freq.push(normalise(count));
     }
@@ -107,9 +107,9 @@ fn build_tables(counts: &[[u32; 256]; CTX]) -> Tables {
 /// table exactly as it was carried, so normalising a second time is a bug: it
 /// would redistribute the frequencies and decode something else.
 fn tables_from_freq(freq: &[[u32; 256]]) -> Tables {
-    let mut cum = Vec::with_capacity(CTX);
-    let mut dec = vec![0u32; CTX * TOT as usize];
-    for (c, f) in freq.iter().take(CTX).enumerate() {
+    let mut cum = Vec::with_capacity(freq.len());
+    let mut dec = vec![0u32; freq.len() * TOT as usize];
+    for (c, f) in freq.iter().enumerate() {
         let f = *f;
         let mut start = 0u32;
         let mut slots = [0u32; 256];
@@ -122,7 +122,7 @@ fn tables_from_freq(freq: &[[u32; 256]]) -> Tables {
         }
         cum.push(slots);
     }
-    Tables { dec, freq: freq.iter().take(CTX).cloned().collect(), cum }
+    Tables { dec, freq: freq.to_vec(), cum }
 }
 
 fn write_u32(out: &mut Vec<u8>, v: u32) {
@@ -139,7 +139,7 @@ fn read_u32(data: &[u8], at: usize) -> Result<u32> {
 /// Serialise the model sparsely: per context, how many symbols, then (symbol,
 /// frequency) pairs as varints.
 fn write_model(out: &mut Vec<u8>, freq: &[[u32; 256]]) {
-    for table in freq.iter().take(CTX) {
+    for table in freq.iter() {
         let used: Vec<(usize, u32)> = table.iter().enumerate().filter(|(_, &f)| f > 0)
             .map(|(s, &f)| (s, f)).collect();
         crate::varint::write_varint(out, used.len() as u64);
@@ -150,9 +150,9 @@ fn write_model(out: &mut Vec<u8>, freq: &[[u32; 256]]) {
     }
 }
 
-fn read_model(data: &[u8], at: &mut usize) -> Result<[[u32; 256]; CTX]> {
-    let mut counts = [[0u32; 256]; CTX];
-    for c in 0..CTX {
+fn read_model<const C: usize>(data: &[u8], at: &mut usize) -> Result<[[u32; 256]; C]> {
+    let mut counts = [[0u32; 256]; C];
+    for c in 0..C {
         let n = crate::varint::read_varint(data, at)? as usize;
         if n > 256 {
             return Err(Error::Corrupt("rans: model too wide"));
@@ -228,7 +228,7 @@ pub fn encode(data: &[u8]) -> Option<Vec<u8>> {
 pub fn decode(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
     let mut state = read_u32(payload, 0)?;
     let mut at = 4;
-    let carried = read_model(payload, &mut at)?;
+    let carried = read_model::<CTX>(payload, &mut at)?;
     let tables = tables_from_freq(&carried);
     let symbols = crate::varint::read_varint(payload, &mut at)? as usize;
     if symbols > (1 << 28) {
@@ -476,7 +476,7 @@ pub fn decode4(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
     for len in lens.iter_mut() {
         *len = crate::varint::read_varint(payload, &mut at)? as usize;
     }
-    let carried = read_model(payload, &mut at)?;
+    let carried = read_model::<CTX>(payload, &mut at)?;
     let tables = tables_from_freq(&carried);
     let symbols = crate::varint::read_varint(payload, &mut at)? as usize;
     if symbols > (1 << 28) {
@@ -538,4 +538,165 @@ pub fn decode4(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
         }
     }
     Ok(out.len() - start_len)
+}
+
+/// Context count for the paired coder: eight for each of the two streams.
+pub const CTX_PAIR: usize = 16;
+
+/// Two streams, one model: context `(stream << 3) | (previous byte >> 5)`.
+///
+/// A token stream carries two alphabets at once - literal bytes, and the structure
+/// bytes (token nibbles, length extensions, offsets) - and an order-1 model over the
+/// interleaved sequence learns both in the same eight tables, so each pollutes the
+/// other's statistics. Measured on the nine tuning corpora, a *finer* context on the
+/// interleaved stream is worth 0.066 % (the work log item 6); separating the alphabets
+/// is the part that matters, and it needs no second model header: one table set, split
+/// by the class bit, so a 1 MiB block pays what it paid before.
+///
+/// The encoder walks the concatenation `a ++ b` backwards (rANS is a stack), and the
+/// decoder walks it forwards, switching class at `a.len()`, which the header states.
+pub fn encode4_pair(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    let split = a.len();
+    let n = split + b.len();
+    if n < MIN_INPUT {
+        return None;
+    }
+    let byte = |i: usize| -> u8 {
+        if i < split {
+            a[i]
+        } else {
+            b[i - split]
+        }
+    };
+    let ctx = |i: usize| -> usize {
+        let prev = if i == 0 { 0 } else { byte(i - 1) };
+        (if i >= split { 8 } else { 0 }) | (prev >> 5) as usize
+    };
+    let mut counts = [[0u32; 256]; CTX_PAIR];
+    for i in 0..n {
+        counts[ctx(i)][byte(i) as usize] += 1;
+    }
+    let tables = build_tables(&counts);
+    let mut states = [RANS_L; ILV];
+    let mut bodies: [Vec<u8>; ILV] = std::array::from_fn(|_| Vec::with_capacity(n / ILV + 16));
+    for i in (0..n).rev() {
+        let sym = byte(i);
+        let c = ctx(i);
+        let f = tables.freq[c][sym as usize];
+        if f == 0 {
+            return None;
+        }
+        let start = tables.cum[c][sym as usize];
+        let k = i % ILV;
+        let mut state = states[k];
+        let x_max = ((RANS_L >> PROB_BITS) << 8) * f;
+        while state >= x_max {
+            bodies[k].push((state & 0xff) as u8);
+            state >>= 8;
+        }
+        states[k] = ((state / f) << PROB_BITS) + (state % f) + start;
+    }
+    for body in bodies.iter_mut() {
+        body.reverse();
+    }
+    let mut out = Vec::with_capacity(n + 8192);
+    out.push(CTX_PAIR as u8);
+    for state in states {
+        write_u32(&mut out, state);
+    }
+    for body in &bodies {
+        crate::varint::write_varint(&mut out, body.len() as u64);
+    }
+    write_model(&mut out, &tables.freq);
+    crate::varint::write_varint(&mut out, split as u64);
+    crate::varint::write_varint(&mut out, n as u64);
+    for body in &bodies {
+        out.extend_from_slice(body);
+    }
+    if out.len() >= n {
+        return None;
+    }
+    Some(out)
+}
+
+/// Decoder counterpart of [`encode4_pair`]: fills `a` with the first `split` symbols
+/// and `b` with the rest.
+pub fn decode4_pair(payload: &[u8], a: &mut Vec<u8>, b: &mut Vec<u8>) -> Result<()> {
+    let ctx = *payload.first().ok_or(Error::Truncated)? as usize;
+    if ctx != CTX_PAIR {
+        return Err(Error::Corrupt("rans4_pair: unsupported context count"));
+    }
+    let mut at = 1usize;
+    let mut states = [RANS_L; ILV];
+    for state in states.iter_mut() {
+        *state = read_u32(payload, at)?;
+        at += 4;
+    }
+    let mut lens = [0usize; ILV];
+    for len in lens.iter_mut() {
+        *len = crate::varint::read_varint(payload, &mut at)? as usize;
+    }
+    let carried = read_model::<CTX_PAIR>(payload, &mut at)?;
+    let tables = tables_from_freq(&carried);
+    let split = crate::varint::read_varint(payload, &mut at)? as usize;
+    let n = crate::varint::read_varint(payload, &mut at)? as usize;
+    if n > (1 << 28) || split > n {
+        return Err(Error::Corrupt("rans4_pair: declared length out of range"));
+    }
+    let mut bodies: [&[u8]; ILV] = [&[]; ILV];
+    for (k, len) in lens.iter().enumerate() {
+        let end = at.checked_add(*len).ok_or(Error::Truncated)?;
+        bodies[k] = payload.get(at..end).ok_or(Error::Truncated)?;
+        at = end;
+    }
+    if at != payload.len() {
+        return Err(Error::Corrupt("rans4_pair: trailing bytes"));
+    }
+    let mut pulled = [0usize; ILV];
+    a.reserve_exact(split);
+    b.reserve_exact(n - split);
+    let mut prev = 0u8;
+    macro_rules! step {
+        ($k:expr, $i:expr) => {{
+            let c = (if $i >= split { 8 } else { 0 }) | (prev >> 5) as usize;
+            let slot = (states[$k] & (TOT - 1)) as usize;
+            let packed = tables.dec[c * TOT as usize + slot];
+            let sym = (packed >> SLOT_SYM_SHIFT) as u8;
+            let start = (packed >> SLOT_START_SHIFT) & SLOT_MASK;
+            let f = packed & SLOT_MASK;
+            states[$k] = f * (states[$k] >> PROB_BITS) + slot as u32 - start;
+            while states[$k] < RANS_L {
+                let byte = match bodies[$k].get(pulled[$k]) {
+                    Some(&b) => b,
+                    None => return Err(Error::Corrupt("rans4_pair: body underrun")),
+                };
+                pulled[$k] += 1;
+                states[$k] = (states[$k] << 8) | byte as u32;
+            }
+            if $i < split {
+                a.push(sym);
+            } else {
+                b.push(sym);
+            }
+            prev = sym;
+        }};
+    }
+    let mut i = 0usize;
+    while i + ILV <= n {
+        step!(0, i);
+        step!(1, i + 1);
+        step!(2, i + 2);
+        step!(3, i + 3);
+        i += ILV;
+    }
+    while i < n {
+        match i % ILV {
+            0 => step!(0, i),
+            1 => step!(1, i),
+            2 => step!(2, i),
+            _ => step!(3, i),
+        }
+        i += 1;
+    }
+    Ok(())
 }

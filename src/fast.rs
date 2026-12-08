@@ -64,6 +64,16 @@ pub const METHOD_TOKENS_WIDE_MEM: u8 = 9;
 /// decoding old archives.
 pub const METHOD_TOKENS_RANS4: u8 = 10;
 
+/// The token stream with its two alphabets separated - one stream of structure bytes
+/// (token nibbles, length extensions, offsets) and one of literal bytes - packed by the
+/// paired rANS coder ([`crate::rans::encode4_pair`]) under one model with a class bit.
+///
+/// An order-1 model over the interleaved sequence learns literals and structure in the
+/// same eight tables, so each pollutes the other's statistics; separating them keeps the
+/// literal statistics clean at no extra model cost. The payload keeps the inner method's
+/// prefix verbatim and states its length.
+pub const METHOD_TOKENS_SPLIT_RANS4: u8 = 12;
+
 /// Longest match distance the wide escape names: just under 1 MiB, so the chain
 /// ring that has to hold it stays a power of two (the escape itself could address
 /// 16 MiB, but the ring is memory every worker pays for).
@@ -129,6 +139,9 @@ pub struct FastParams {
     /// entropy coding of literals and distances, not reach. Numbers and the full
     /// sweep are in the work log, attempt 10.
     pub wide: bool,
+    /// Separate the token stream's two alphabets and pack the pair with one model
+    /// (`METHOD_TOKENS_SPLIT_RANS4`). Encoder-side choice: a reader follows the id.
+    pub split: bool,
 }
 
 impl FastParams {
@@ -154,6 +167,10 @@ impl FastParams {
             // the work log; the blocker is decode speed, not the coder.
             huff: false,
             wide: false,
+            // On by default: the two alphabets pollute each other in one order-1 model,
+            // and separating them is worth 3.04 % of pooled bytes for 9 % of pack time
+            // and nothing measurable on decode (the measurement log §2.124).
+            split: true,
             hash_bits: DEFAULT_HASH_BITS,
         }
     }
@@ -175,6 +192,10 @@ impl FastParams {
             rans: false,
             huff: false,
             wide: false,
+            // On by default: the two alphabets pollute each other in one order-1 model,
+            // and separating them is worth 3.04 % of pooled bytes for 9 % of pack time
+            // and nothing measurable on decode (the measurement log §2.124).
+            split: true,
             hash_bits: DEFAULT_HASH_BITS,
         }
     }
@@ -214,6 +235,45 @@ fn match_len(data: &[u8], a: usize, b: usize, max: usize) -> usize {
 
 /// Wrap a finished inner stream in the rANS stage, or hand it back unchanged when
 /// the stage cannot pay for itself (small block, or a model that would grow it).
+/// Offset of the token body inside an inner payload, i.e. past the method byte and the
+/// varints in front of the stream: one (declared decoder memory) for the plain token
+/// payloads, two (memory, then the tokenised length) for the word-transform ones.
+///
+/// Anything else returns `None` and keeps the interleaved coder, which is always correct:
+/// the split is an encoder-side choice and the payload's id says which was used.
+fn plain_token_body(inner: &[u8]) -> Option<usize> {
+    let method = *inner.first()?;
+    let varints = match method {
+        METHOD_TOKENS_MEM => 1,
+        METHOD_TOKENS_WORDS | METHOD_TOKENS_WORDS_1B => 2,
+        _ => return None,
+    };
+    let mut at = 1usize;
+    for _ in 0..varints {
+        crate::varint::read_varint(inner, &mut at).ok()?;
+    }
+    Some(at)
+}
+
+/// Pack the token stream's two alphabets separately, behind the paired coder.
+///
+/// The prefix (method byte and declared memory) stays verbatim: it is a handful of
+/// bytes and parsing it out of the token stream would need a per-method grammar.
+fn wrap_rans_split(inner: Vec<u8>) -> Option<Vec<u8>> {
+    let at = plain_token_body(&inner)?;
+    let (st, lit) = split_token_stream(&inner[at..]);
+    let coded = crate::rans::encode4_pair(&st, &lit)?;
+    let mut out = Vec::with_capacity(coded.len() + at + 4);
+    out.push(METHOD_TOKENS_SPLIT_RANS4);
+    crate::varint::write_varint(&mut out, at as u64);
+    out.extend_from_slice(&inner[..at]);
+    out.extend_from_slice(&coded);
+    if out.len() >= inner.len() {
+        return None;
+    }
+    Some(out)
+}
+
 fn wrap_rans(inner: Vec<u8>) -> Vec<u8> {
     match crate::rans::encode4(&inner) {
         Some(coded) => {
@@ -228,6 +288,111 @@ fn wrap_rans(inner: Vec<u8>) -> Vec<u8> {
         }
         None => inner,
     }
+}
+
+/// Split an interleaved token stream into its structure bytes and its literal bytes.
+///
+/// The grammar is [`decode_tokens`]'s, walked forwards: a token byte (and its length
+/// extension), a literal run, then an offset (and its extension) when a match follows.
+/// The splitter exists so the *coding* can change without touching the writer or the
+/// reader of the token stream itself - the pair of streams is a view of the same bytes,
+/// and [`merge_token_stream`] rebuilds them exactly.
+fn split_token_stream(body: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut st = Vec::with_capacity(body.len() / 3 + 16);
+    let mut lit = Vec::with_capacity(body.len());
+    let mut ip = 0usize;
+    while ip < body.len() {
+        let token = body[ip];
+        ip += 1;
+        st.push(token);
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                let Some(&b) = body.get(ip) else { return (st, lit) };
+                ip += 1;
+                st.push(b);
+                lit_len += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let end = (ip + lit_len).min(body.len());
+        lit.extend_from_slice(&body[ip..end]);
+        ip = end;
+        if ip >= body.len() {
+            break;
+        }
+        let end = (ip + 2).min(body.len());
+        st.extend_from_slice(&body[ip..end]);
+        ip = end;
+        if ip >= body.len() {
+            break;
+        }
+        // A zero offset is not an escape here: `fast` keeps `wide` off, and the split
+        // path is only taken when it is off, so every offset is the two bytes above.
+        if token & 0x0F == 15 {
+            loop {
+                let Some(&b) = body.get(ip) else { return (st, lit) };
+                ip += 1;
+                st.push(b);
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+    }
+    (st, lit)
+}
+
+/// Rebuild the interleaved token stream from its two halves. Returns `None` when the
+/// halves do not describe the same stream.
+fn merge_token_stream(st: &[u8], lit: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(st.len() + lit.len());
+    let (mut sp, mut lp) = (0usize, 0usize);
+    while sp < st.len() {
+        let token = st[sp];
+        sp += 1;
+        out.push(token);
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                let &b = st.get(sp)?;
+                sp += 1;
+                out.push(b);
+                lit_len += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let end = lp.checked_add(lit_len)?;
+        out.extend_from_slice(lit.get(lp..end)?);
+        lp = end;
+        if sp >= st.len() {
+            break;
+        }
+        let end = sp.checked_add(2)?;
+        out.extend_from_slice(st.get(sp..end)?);
+        sp = end;
+        if sp >= st.len() {
+            break;
+        }
+        if token & 0x0F == 15 {
+            loop {
+                let &b = st.get(sp)?;
+                sp += 1;
+                out.push(b);
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+    }
+    if lp != lit.len() {
+        return None;
+    }
+    Some(out)
 }
 
 /// The plain token stream, with no rANS stage in front of it. Callers that splice
@@ -282,6 +447,17 @@ fn wrap_huff(inner: Vec<u8>) -> Vec<u8> {
 /// entropy pass) and nothing at decode time: the method byte says which one a reader
 /// has to expand, so archives stay self-describing.
 fn wrap_stage_best(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
+    if p.split {
+        if let Some(split) = wrap_rans_split(inner.clone()) {
+            // The split payload is final: it is not an entropy stage over the whole
+            // stream, so nothing below may wrap it again.
+            if !p.huff {
+                return split;
+            }
+            let huff = wrap_huff(inner);
+            return if split.len() <= huff.len() { split } else { huff };
+        }
+    }
     if !p.huff || !p.rans {
         return wrap_stage(inner, p);
     }
@@ -297,6 +473,11 @@ fn wrap_stage_best(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
 }
 
 fn wrap_stage(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
+    if p.split {
+        if let Some(split) = wrap_rans_split(inner.clone()) {
+            return split;
+        }
+    }
     if p.huff {
         wrap_huff(inner)
     } else if p.rans {
@@ -679,6 +860,21 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
         crate::huff::decode(&payload[1..], &mut inner)?;
         return decode_inner(&inner, out, expected_len);
     }
+    if method == METHOD_TOKENS_SPLIT_RANS4 {
+        let mut at = 1usize;
+        let prefix_len = crate::varint::read_varint(payload, &mut at)? as usize;
+        let prefix_end = at.checked_add(prefix_len).ok_or(Error::Truncated)?;
+        let prefix = payload.get(at..prefix_end).ok_or(Error::Truncated)?;
+        let mut st = Vec::new();
+        let mut lit = Vec::new();
+        crate::rans::decode4_pair(&payload[prefix_end..], &mut st, &mut lit)?;
+        let merged =
+            merge_token_stream(&st, &lit).ok_or(Error::Corrupt("fast split stream malformed"))?;
+        let mut inner = Vec::with_capacity(prefix.len() + merged.len());
+        inner.extend_from_slice(prefix);
+        inner.extend_from_slice(&merged);
+        return decode_inner(&inner, out, expected_len);
+    }
     if method == METHOD_TOKENS_RANS4 {
         let mut inner = Vec::new();
         crate::rans::decode4(&payload[1..], &mut inner)?;
@@ -880,6 +1076,92 @@ mod tests {
         let mut out = Vec::new();
         decode_inner(&enc, &mut out, data.len()).unwrap();
         assert_eq!(out, data);
+    }
+
+    /// The splitter and the merger must be exact inverses on every token stream the
+    /// lane can produce, including the trailing-literal token and length extensions.
+    #[test]
+    fn split_and_merge_token_streams_are_inverses() {
+        let p = FastParams::fast();
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        let text = b"the quick brown fox jumps over the lazy dog, and then some more. ".repeat(400);
+        cases.push(text);
+        cases.push(vec![0u8; 40 << 10]);
+        cases.push(b"abcabcabcabc".repeat(500));
+        // Long literals force the 15+255 extension path on both ends.
+        let mut sparse = Vec::new();
+        for i in 0..600 {
+            sparse.extend_from_slice(&(i as u32).to_le_bytes());
+            for k in 0..200 {
+                sparse.push((i as u8).wrapping_mul(k as u8));
+            }
+        }
+        cases.push(sparse);
+        for data in cases {
+            let mut tok = Vec::new();
+            encode_tokens(&data, &p, &mut tok);
+            let (st, lit) = split_token_stream(&tok);
+            assert_eq!(
+                st.len() + lit.len(),
+                tok.len(),
+                "the split must account for every byte"
+            );
+            let merged = merge_token_stream(&st, &lit).expect("merge");
+            assert_eq!(merged, tok, "the split must be invertible");
+        }
+    }
+
+    /// The paired coder and the split payload round-trip end to end, and the split
+    /// payload is smaller than the interleaved one on text.
+    #[test]
+    fn split_payload_round_trips_and_beats_the_interleaved_coder() {
+        // Varied words, so the token stream is mostly literals and clears the coder's
+        // minimum input; a repeated sentence compresses to almost nothing but matches
+        // and never reaches the stage at all.
+        let mut text = Vec::new();
+        let mut x = 0x1234_5678u32;
+        while text.len() < 300 << 10 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            text.extend_from_slice(format!("word{x:x} the quick brown fox {x:04x} ").as_bytes());
+        }
+        let mut on = FastParams::fast();
+        on.split = true;
+        let mut off = on;
+        off.split = false;
+        let a = encode_block(&text, &on);
+        let b = encode_block(&text, &off);
+        assert_eq!(a[0], METHOD_TOKENS_SPLIT_RANS4, "the split id must be written");
+        assert!(
+            a.len() < b.len(),
+            "split {} should beat interleaved {}",
+            a.len(),
+            b.len()
+        );
+        let mut out = Vec::new();
+        decode_block(&a, &mut out, text.len()).expect("decode");
+        assert_eq!(out, text);
+
+        // Incompressible input must still come back stored, not expanded.
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let random: Vec<u8> = (0..32 << 10)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng >> 24) as u8
+            })
+            .collect();
+        let enc = encode_block(&random, &on);
+        assert_eq!(enc[0], METHOD_STORED);
+        assert_eq!(enc.len(), random.len() + 1);
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, random.len()).expect("decode");
+        assert_eq!(out, random);
+
+        // A truncated or corrupt split payload is an error, never a panic.
+        let mut bad = a.clone();
+        bad.truncate(bad.len() - 3);
+        assert!(decode_block(&bad, &mut Vec::new(), text.len()).is_err());
     }
 
     #[test]
