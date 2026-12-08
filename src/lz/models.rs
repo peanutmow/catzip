@@ -661,6 +661,88 @@ pub fn decode_literal_mixed(
 }
 
 /// Literal coder whose three models are blended by [`ProbMix`].
+/// Interpolation points per APM row, over 12-bit probability (128 apart).
+const APM_BUCKETS: usize = 33;
+
+/// Secondary symbol estimation over the literal mixture's output.
+///
+/// The mixture ([`ProbMix`]) and the trees under it are shift-5 counters: they
+/// follow the last few bits so closely that their probability is always a
+/// little noisy, and one rate cannot be both fast enough to track and slow
+/// enough to be calibrated. An APM adds the second timescale. It maps the
+/// mixture's 12-bit probability through a row of `33` cells that are linear in
+/// probability, interpolating between the two neighbours, and learns those
+/// cells at `1/64` — twice as slow as the counters, so it converges on the
+/// *bias* of the mixture rather than on the bits.
+///
+/// The row is the tree node, four nodes to a row: the sharpen-only-along-the-
+/// path structure of the primary model is kept, and adjacent nodes share cells
+/// so a row still sees enough bits to learn. Initialised to the identity, so a
+/// cold row predicts exactly what the mixture said and can only improve on it.
+///
+/// Costs per coded bit: one multiply-add pair to interpolate, two to update.
+/// At 8 bits per literal that is nothing against the match search, and it is
+/// paid on the decode path too — measured cost is in `the measurement log`.
+pub struct Apm {
+    c: Vec<u16>,
+}
+
+/// Adaptation shift of an APM cell: a full-weight update moves the cell by
+/// `1/64` of its error, twice as slow as the shift-5 trees under it.
+const APM_SHIFT: u32 = 13;
+
+/// Tree-node bits dropped from the row index: four nodes share a row.
+const APM_ROW_SHIFT: u32 = 2;
+
+impl Apm {
+    pub fn new() -> Self {
+        let rows = 256usize >> APM_ROW_SHIFT;
+        let mut c = vec![0u16; rows * APM_BUCKETS];
+        for row in 0..rows {
+            for i in 0..APM_BUCKETS {
+                // The identity map over 12-bit probability: cell `i` is `p = i * 128`.
+                let v = ((i as u32) * 4096 / (APM_BUCKETS as u32 - 1)).min(4095) as u16;
+                c[row * APM_BUCKETS + i] = v;
+            }
+        }
+        Self { c }
+    }
+
+    /// Refined probability for the tree node `symbol`'s bit, 12-bit like the
+    /// mixture's output. `p` is what the primary model said.
+    #[inline]
+    pub fn predict(&self, symbol: usize, p: u32) -> u32 {
+        let s = p.min(4095);
+        let i = (symbol >> APM_ROW_SHIFT) * APM_BUCKETS + (s >> 7) as usize;
+        let w = s & 127;
+        let a = self.c[i] as u32;
+        let d = self.c[i + 1] as u32;
+        (((a * (128 - w) + d * w) >> 7).clamp(1, 4095)) as u32
+    }
+
+    /// Learn both cells the prediction interpolated, each by its share of the
+    /// interpolation weight, so the pair moves toward the bit as a unit.
+    #[inline]
+    pub fn update(&mut self, symbol: usize, p: u32, bit: u32) {
+        let s = p.min(4095);
+        let i = (symbol >> APM_ROW_SHIFT) * APM_BUCKETS + (s >> 7) as usize;
+        let w = (s & 127) as i32;
+        let target = if bit == 0 { 4095 } else { 0 };
+        let a = self.c[i] as i32;
+        let d = self.c[i + 1] as i32;
+        let na = a + (((target - a) * (128 - w)) >> APM_SHIFT);
+        let nd = d + (((target - d) * w) >> APM_SHIFT);
+        self.c[i] = na.clamp(0, 4095) as u16;
+        self.c[i + 1] = nd.clamp(0, 4095) as u16;
+    }
+}
+
+impl Default for Apm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// One literal through the probability-domain mixture, with the input count a
 /// compile-time constant.
 ///
@@ -669,12 +751,13 @@ pub fn decode_literal_mixed(
 /// literal in the stream. The three models are `&mut [Prob; LIT_SIZE]` rather than
 /// slices so the per-bit index (`symbol < 0x100`) is provably in range and the
 /// bounds check leaves the loop as well.
-pub(crate) fn encode_literal_pmix<const N: usize>(
+pub(crate) fn encode_literal_pmix<const N: usize, const SSE: bool>(
     rc: &mut RangeEncoder<'_>,
     m1: &mut [Prob; LIT_SIZE],
     m2: &mut [Prob; LIT_SIZE],
     m3: &mut [Prob; LIT_SIZE],
     mx: &mut ProbMix,
+    apm: &mut Apm,
     byte: u8,
 ) {
     let mut symbol: usize = 1;
@@ -685,12 +768,20 @@ pub(crate) fn encode_literal_pmix<const N: usize>(
         if N == 3 {
             let p3 = m3[symbol] as u32;
             let p = mx.blend3(symbol, p1, p2, p3);
-            rc.encode_bit_prob(p, bit);
+            let q = if SSE { apm.predict(symbol, p) } else { p };
+            rc.encode_bit_prob(q, bit);
+            if SSE {
+                apm.update(symbol, p, bit);
+            }
             update_prob(&mut m3[symbol], bit);
             mx.learn3(symbol, bit, p, p1, p2, p3);
         } else {
             let p = mx.blend2(symbol, p1, p2);
-            rc.encode_bit_prob(p, bit);
+            let q = if SSE { apm.predict(symbol, p) } else { p };
+            rc.encode_bit_prob(q, bit);
+            if SSE {
+                apm.update(symbol, p, bit);
+            }
             mx.learn2(symbol, bit, p, p1, p2);
         }
         update_prob(&mut m1[symbol], bit);
@@ -701,12 +792,13 @@ pub(crate) fn encode_literal_pmix<const N: usize>(
 
 /// Decoder counterpart of [`encode_literal_pmix`].
 /// Decoder counterpart of [`encode_literal_pmix`], specialized the same way.
-pub(crate) fn decode_literal_pmix<const N: usize>(
+pub(crate) fn decode_literal_pmix<const N: usize, const SSE: bool>(
     rc: &mut RangeDecoder<'_>,
     m1: &mut [Prob; LIT_SIZE],
     m2: &mut [Prob; LIT_SIZE],
     m3: &mut [Prob; LIT_SIZE],
     mx: &mut ProbMix,
+    apm: &mut Apm,
 ) -> u8 {
     let mut symbol: usize = 1;
     while symbol < 0x100 {
@@ -716,12 +808,20 @@ pub(crate) fn decode_literal_pmix<const N: usize>(
         if N == 3 {
             let p3 = m3[symbol] as u32;
             let p = mx.blend3(symbol, p1, p2, p3);
-            bit = rc.decode_bit_prob(p);
+            let q = if SSE { apm.predict(symbol, p) } else { p };
+            bit = rc.decode_bit_prob(q);
+            if SSE {
+                apm.update(symbol, p, bit);
+            }
             update_prob(&mut m3[symbol], bit);
             mx.learn3(symbol, bit, p, p1, p2, p3);
         } else {
             let p = mx.blend2(symbol, p1, p2);
-            bit = rc.decode_bit_prob(p);
+            let q = if SSE { apm.predict(symbol, p) } else { p };
+            bit = rc.decode_bit_prob(q);
+            if SSE {
+                apm.update(symbol, p, bit);
+            }
             mx.learn2(symbol, bit, p, p1, p2);
         }
         update_prob(&mut m1[symbol], bit);
@@ -866,6 +966,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn apm_is_the_identity_until_it_learns() {
+        let mut apm = Apm::new();
+        // A cold row must reproduce the mixture exactly: the stage can only improve on
+        // the primary model, never shift it.
+        for p in [1u32, 37, 512, 2047, 2048, 3000, 4095] {
+            for symbol in [1usize, 3, 127, 255] {
+                let q = apm.predict(symbol, p);
+                // Exact, except at the very top: the last cell is clamped to 4095, so
+                // the interpolation there loses one unit and nothing else.
+                assert!(
+                    q == p.min(4095) || q + 1 == p.min(4095),
+                    "identity at {p}: {q}"
+                );
+            }
+        }
+        // Learned cells move toward the coded bit and stay inside the 12-bit range.
+        let symbol = 5usize;
+        let p = 2048u32;
+        for _ in 0..2000 {
+            let q = apm.predict(symbol, p);
+            assert!(q >= 1 && q <= 4095, "prediction out of range: {q}");
+            apm.update(symbol, p, 0);
+        }
+        assert!(
+            apm.predict(symbol, p) > 3900,
+            "a row that only sees zero bits must approach certainty: {}",
+            apm.predict(symbol, p)
+        );
+        for _ in 0..2000 {
+            apm.update(symbol, p, 1);
+        }
+        assert!(
+            apm.predict(symbol, p) < 200,
+            "and move back when the bit flips: {}",
+            apm.predict(symbol, p)
+        );
+        // Rows are independent: learning one must not touch another.
+        assert_eq!(apm.predict(symbol + 4, 2048), 2048);
     }
 
     #[test]

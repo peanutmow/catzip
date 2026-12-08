@@ -111,6 +111,20 @@ pub const METHOD_LZ_MIX: u8 = 27;
 /// takes it to 8,127,982 B for **none**. `max` writes 27 and `balanced` writes 28.
 pub const METHOD_LZ_MIX2: u8 = 28;
 
+/// v1.1, three-input mixture followed by secondary symbol estimation: same
+/// wrapper and parameters byte as [`METHOD_LZ_MIX`], plus the APM stage on the
+/// mixture's output (see [`crate::lz::models::Apm`]).
+///
+/// Another id rather than another parameters bit - every bit of that byte is
+/// already spoken for - and the same rule as the mixture's own ids: a decoder
+/// that does not know the stage refuses the payload instead of decoding it with
+/// a coder that is off by the APM's correction.
+pub const METHOD_LZ_MIX_SSE: u8 = 29;
+
+/// v1.1, two-input flavour of [`METHOD_LZ_MIX_SSE`], i.e.
+/// [`METHOD_LZ_MIX2`] plus the estimation stage.
+pub const METHOD_LZ_MIX2_SSE: u8 = 30;
+
 /// Payload parameters bit: literals are coded by the mixed order-1/order-2
 /// model ([`super::lz::models::encode_literal_mixed`]) instead of the plain
 /// matched-literal tree. Payloads that leave it clear keep their exact coding.
@@ -160,7 +174,12 @@ pub fn params_byte(lc: u32, lp: u32, mixed_literals: bool, lit_mix: bool) -> u8 
 /// model was used.
 #[inline]
 fn parse_params(method: u8, byte: u8) -> Result<(u32, u32, bool, bool)> {
-    if byte & PARAMS_LITERAL_MIX != 0 && method != METHOD_LZ_MIX && method != METHOD_LZ_MIX2 {
+    if byte & PARAMS_LITERAL_MIX != 0
+        && !matches!(
+            method,
+            METHOD_LZ_MIX | METHOD_LZ_MIX2 | METHOD_LZ_MIX_SSE | METHOD_LZ_MIX2_SSE
+        )
+    {
         return Err(Error::Corrupt("reserved bits set in LZ parameters byte"));
     }
     // The mixture reads the order-2 (`lit2`) and joint (`lit3`) tables, which are
@@ -311,6 +330,11 @@ pub struct LzParams {
     /// Inputs of that mixture: 2 (order-1 + order-2, method 28) or 3 (plus the
     /// joint context, method 27). Ignored when `lit_mix` is false.
     pub lit_mix_inputs: u8,
+    /// Run the mixture's output through the secondary estimation stage
+    /// ([`crate::lz::models::Apm`]). Rides on the mixture: it refines a blended
+    /// probability, so it is only meaningful with `lit_mix` set, and the writer
+    /// normalises it away otherwise.
+    pub lit_sse: bool,
     /// Percent multiplier on the literal price the optimal parse uses, in
     /// hundredths of the model's own price.
     ///
@@ -402,6 +426,7 @@ impl LzParams {
             mixed_literals: true,
             lit_mix: false,
             lit_mix_inputs: 2,
+            lit_sse: false,
             literal_price_percent: 120,
             // One DP slot. The ladder measured on this box with the rest of
             // `balanced` fixed: three slots against six is 0.83x time for +0.17%
@@ -418,6 +443,7 @@ impl LzParams {
             dp_slots: 1,
         }
     }
+
     pub fn max() -> Self {
         Self {
             lit_pos_bits: 0,
@@ -452,6 +478,7 @@ impl LzParams {
             // trade, so `max` takes it and `balanced` does not.
             lit_mix: true,
             lit_mix_inputs: 3,
+            lit_sse: false,
             literal_price_percent: 120,
             dp_slots: 6,
         }
@@ -473,6 +500,7 @@ impl LzParams {
             mixed_literals: true,
             lit_mix: false,
             lit_mix_inputs: 3,
+            lit_sse: false,
             literal_price_percent: 120,
             dp_slots: 1,
         }
@@ -531,7 +559,10 @@ struct Enc<'a> {
     /// [`PARAMS_MIXED_LITERALS`]); `false` keeps the historical coding.
     mixed_literals: bool,
     lit_mix: bool,
+    /// Secondary estimation on the mixture's output (`lit_sse`).
+    lit_sse: bool,
     pmix: crate::lz::models::ProbMix,
+    apm: crate::lz::models::Apm,
 }
 
 impl<'a> Enc<'a> {
@@ -542,6 +573,7 @@ impl<'a> Enc<'a> {
         mixed_literals: bool,
         lit_mix: bool,
         lit_mix_inputs: u8,
+        lit_sse: bool,
     ) -> Self {
         Self {
             rc: RangeEncoder::new(out),
@@ -554,10 +586,12 @@ impl<'a> Enc<'a> {
             state: 0,
             mixed_literals,
             lit_mix,
+            lit_sse: lit_mix && lit_sse,
             pmix: crate::lz::models::ProbMix::new(
                 crate::lz::models::JOINT_CTXS,
                 lit_mix_inputs as usize,
             ),
+            apm: crate::lz::models::Apm::new(),
         }
     }
 
@@ -591,10 +625,19 @@ impl<'a> Enc<'a> {
                 [jbase..jbase + LIT_SIZE])
                 .try_into()
                 .unwrap();
-            if self.pmix.n == 3 {
-                encode_literal_pmix::<3>(&mut self.rc, a1, a2, a3, &mut self.pmix, byte);
-            } else {
-                encode_literal_pmix::<2>(&mut self.rc, a1, a2, a3, &mut self.pmix, byte);
+            match (self.pmix.n, self.lit_sse) {
+                (3, true) => encode_literal_pmix::<3, true>(
+                    &mut self.rc, a1, a2, a3, &mut self.pmix, &mut self.apm, byte,
+                ),
+                (3, false) => encode_literal_pmix::<3, false>(
+                    &mut self.rc, a1, a2, a3, &mut self.pmix, &mut self.apm, byte,
+                ),
+                (_, true) => encode_literal_pmix::<2, true>(
+                    &mut self.rc, a1, a2, a3, &mut self.pmix, &mut self.apm, byte,
+                ),
+                (_, false) => encode_literal_pmix::<2, false>(
+                    &mut self.rc, a1, a2, a3, &mut self.pmix, &mut self.apm, byte,
+                ),
             }
         } else if self.mixed_literals && match_byte.is_none() {
             let prev2 = if pos > 1 { data[pos - 2] } else { 0 };
@@ -671,6 +714,24 @@ impl<'a> Enc<'a> {
     }
 }
 
+/// The wrapper method id that states which literal coder a stream uses.
+///
+/// The three choices are not independent bits of one byte: every bit of the
+/// parameters byte is spoken for, so the id carries both the input count of the
+/// mixture and whether the estimation stage follows it. `lit_sse` without
+/// `lit_mix` is normalised away here because the stage refines a blended
+/// probability - with no blend there is nothing to refine.
+#[inline]
+fn lz_method(p: &LzParams) -> u8 {
+    match (p.lit_mix, p.lit_sse, p.lit_mix_inputs) {
+        (false, _, _) => METHOD_LZ_SELF,
+        (true, false, 0..=2) => METHOD_LZ_MIX2,
+        (true, false, _) => METHOD_LZ_MIX,
+        (true, true, 0..=2) => METHOD_LZ_MIX2_SSE,
+        (true, true, _) => METHOD_LZ_MIX_SSE,
+    }
+}
+
 /// Encode one block. Tiny or incompressible inputs come back as stored blocks.
 pub fn encode_block(data: &[u8], p: &LzParams) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / 3 + 32);
@@ -679,13 +740,7 @@ pub fn encode_block(data: &[u8], p: &LzParams) -> Vec<u8> {
         out.extend_from_slice(data);
         return out;
     }
-    out.push(if !p.lit_mix {
-        METHOD_LZ_SELF
-    } else if p.lit_mix_inputs <= 2 {
-        METHOD_LZ_MIX2
-    } else {
-        METHOD_LZ_MIX
-    });
+    out.push(lz_method(p));
     let mixed = wants_mixed_literals(p);
     out.push(params_byte(
         p.lit_ctx_bits,
@@ -711,6 +766,7 @@ pub fn encode_block(data: &[u8], p: &LzParams) -> Vec<u8> {
             mixed,
             p.lit_mix,
             p.lit_mix_inputs,
+            p.lit_sse,
         );
         if p.optimal {
             encode_optimal(&mut e, data, p, 0, None, None);
@@ -803,13 +859,7 @@ pub fn encode_strided_block(data: &[u8], p: &LzParams, filter: u8, stride: u16) 
     // was right for the *filtered* stream rather than the raw bytes.
     let lc = p.lit_ctx_bits;
     let mut out = Vec::with_capacity(filtered.len() / 3 + 32);
-    out.push(if !p.lit_mix {
-        METHOD_LZ_SELF
-    } else if p.lit_mix_inputs <= 2 {
-        METHOD_LZ_MIX2
-    } else {
-        METHOD_LZ_MIX
-    });
+    out.push(lz_method(p));
     let mixed = wants_mixed_literals(p);
     out.push(params_byte(lc, p.lit_pos_bits, mixed, p.lit_mix));
     out.push(METHOD_LZ_FILTERED);
@@ -834,6 +884,7 @@ pub fn encode_strided_block(data: &[u8], p: &LzParams, filter: u8, stride: u16) 
             mixed,
             p.lit_mix,
             p.lit_mix_inputs,
+            p.lit_sse,
         );
         if p.optimal {
             encode_optimal(&mut e, &filtered, p, 0, None, None);
@@ -955,7 +1006,15 @@ fn encode_dict_window(
     );
     let body_start = out.len();
     {
-        let mut e = Enc::new(&mut out, p.lit_ctx_bits, p.lit_pos_bits, false, false, 3);
+        let mut e = Enc::new(
+            &mut out,
+            p.lit_ctx_bits,
+            p.lit_pos_bits,
+            false,
+            false,
+            3,
+            false,
+        );
         if p.optimal {
             encode_optimal(&mut e, window, p, base, Some(index), None);
         } else {
@@ -2042,6 +2101,7 @@ pub fn parse_ops(data: &[u8], p: &LzParams) -> Vec<(usize, usize, u32)> {
         mixed,
         p.lit_mix,
         p.lit_mix_inputs,
+        p.lit_sse,
     );
     encode_optimal(&mut e, data, p, 0, None, Some(&mut rec));
     rec
@@ -2170,13 +2230,23 @@ fn decode_inner(
     let mut lit_pos_bits = 0u32;
     let mut mixed_literals = false;
     let mut lit_mix = false;
+    let mut lit_sse = false;
     let mut wrapper_mix2 = false;
-    if method == METHOD_LZ_SELF || method == METHOD_LZ_MIX || method == METHOD_LZ_MIX2 {
+    if matches!(
+        method,
+        METHOD_LZ_SELF | METHOD_LZ_MIX | METHOD_LZ_MIX2 | METHOD_LZ_MIX_SSE | METHOD_LZ_MIX2_SSE
+    ) {
         let wrapper = method;
-        wrapper_mix2 = wrapper == METHOD_LZ_MIX2;
+        wrapper_mix2 = wrapper == METHOD_LZ_MIX2 || wrapper == METHOD_LZ_MIX2_SSE;
         let params = *payload.get(hpos).ok_or(Error::Truncated)?;
         hpos += 1;
         (lit_ctx_bits, lit_pos_bits, mixed_literals, lit_mix) = parse_params(wrapper, params)?;
+        lit_sse = wrapper == METHOD_LZ_MIX_SSE || wrapper == METHOD_LZ_MIX2_SSE;
+        if lit_sse && !lit_mix {
+            return Err(Error::Corrupt(
+                "LZ payload selects the estimation stage without the literal mixture",
+            ));
+        }
         if lit_pos_bits > crate::lz::models::MAX_LIT_POS_BITS {
             return Err(Error::Corrupt("literal position bits out of range"));
         }
@@ -2279,6 +2349,7 @@ fn decode_inner(
     let mut state = 0usize;
     let mix_inputs = if wrapper_mix2 { 2usize } else { 3 };
     let mut pmix = crate::lz::models::ProbMix::new(crate::lz::models::JOINT_CTXS, mix_inputs);
+    let mut apm = crate::lz::models::Apm::new();
     let mut rc = RangeDecoder::new(body)?;
 
     while out.len() - start < expected_len {
@@ -2322,10 +2393,19 @@ fn decode_inner(
                         [jbase..jbase + LIT_SIZE])
                         .try_into()
                         .unwrap();
-                    if pmix.n == 3 {
-                        decode_literal_pmix::<3>(&mut rc, a1, a2, a3, &mut pmix)
-                    } else {
-                        decode_literal_pmix::<2>(&mut rc, a1, a2, a3, &mut pmix)
+                    match (pmix.n, lit_sse) {
+                        (3, true) => {
+                            decode_literal_pmix::<3, true>(&mut rc, a1, a2, a3, &mut pmix, &mut apm)
+                        }
+                        (3, false) => {
+                            decode_literal_pmix::<3, false>(&mut rc, a1, a2, a3, &mut pmix, &mut apm)
+                        }
+                        (_, true) => {
+                            decode_literal_pmix::<2, true>(&mut rc, a1, a2, a3, &mut pmix, &mut apm)
+                        }
+                        (_, false) => {
+                            decode_literal_pmix::<2, false>(&mut rc, a1, a2, a3, &mut pmix, &mut apm)
+                        }
                     }
                 }
             } else if mixed_literals && match_byte.is_none() {
@@ -2586,7 +2666,7 @@ mod tests {
             decoder_mem_bytes_for_block(p.dict_size, text.len(), p.lit_pos_bits),
         );
         {
-            let mut e = Enc::new(&mut legacy, LEGACY_LIT_CTX_BITS, 0, false, false, 3);
+            let mut e = Enc::new(&mut legacy, LEGACY_LIT_CTX_BITS, 0, false, false, 3, false);
             encode_optimal(&mut e, &text, &p, 0, None, None);
             e.rc.finish();
         }
@@ -2738,6 +2818,80 @@ mod tests {
         assert!(
             decoder_mem_bytes_for_block(1 << 20, 1 << 20, 3)
                 > decoder_mem_bytes_for_block(1 << 20, 1 << 20, 0)
+        );
+    }
+
+    #[test]
+    fn estimation_stage_round_trips_declares_itself_and_never_expands() {
+        let text = b"the estimation stage refines the mixture, and the decoder mirrors it.
+"
+            .repeat(300);
+        let mut base = LzParams::balanced();
+        base.lit_mix = true;
+        base.lit_mix_inputs = 2;
+        let plain = encode_block(&text, &base);
+        assert_eq!(plain[0], METHOD_LZ_MIX2);
+
+        let mut two = base.clone();
+        two.lit_sse = true;
+        let with_two = encode_block(&text, &two);
+        assert_eq!(with_two[0], METHOD_LZ_MIX2_SSE, "two-input SSE id");
+        assert_eq!(
+            parse_params(with_two[0], with_two[1]).unwrap(),
+            (SHIPPED_LIT_CTX_BITS, 0, true, true),
+            "the stage rides on the mixture and the parameters byte still states it"
+        );
+        let mut out = Vec::new();
+        decode_block(&with_two, &mut out, text.len()).expect("decode");
+        assert_eq!(out, text, "two-input SSE must round-trip");
+
+        let mut three = two.clone();
+        three.lit_mix_inputs = 3;
+        let with_three = encode_block(&text, &three);
+        assert_eq!(with_three[0], METHOD_LZ_MIX_SSE, "three-input SSE id");
+        let mut out = Vec::new();
+        decode_block(&with_three, &mut out, text.len()).expect("decode");
+        assert_eq!(out, text, "three-input SSE must round-trip");
+
+        // The stage is a correction on the mixture, not a different coder: on text it
+        // has to make the payload smaller, or the extra decode work buys nothing.
+        assert!(
+            with_three.len() < plain.len(),
+            "SSE {} vs plain {}",
+            with_three.len(),
+            plain.len()
+        );
+
+        // `lit_sse` without `lit_mix` is normalised away: there is no blend to refine.
+        let mut mixed = LzParams::balanced();
+        mixed.lit_sse = true;
+        assert_eq!(encode_block(&text, &mixed)[0], METHOD_LZ_SELF);
+
+        // Incompressible input must never expand, whatever the coder: the stored
+        // fallback is the contract, and a coder that adds a stage must not break it.
+        let mut rng = 0x243f_6a88_85a3_08d3u64;
+        let random: Vec<u8> = (0..64 * 1024)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng >> 24) as u8
+            })
+            .collect();
+        let stored = encode_block(&random, &three);
+        assert_eq!(stored[0], METHOD_STORED, "random must be stored");
+        assert_eq!(stored.len(), random.len() + 1);
+        let mut out = Vec::new();
+        decode_block(&stored, &mut out, random.len()).expect("decode");
+        assert_eq!(out, random);
+
+        // A payload claiming the stage without the mixture bit cannot be decoded: the
+        // stage refines a probability that no model produces.
+        let mut broken = with_two.clone();
+        broken[1] &= !PARAMS_LITERAL_MIX;
+        assert!(
+            decode_block(&broken, &mut Vec::new(), text.len()).is_err(),
+            "stage without the mixture must be refused"
         );
     }
 

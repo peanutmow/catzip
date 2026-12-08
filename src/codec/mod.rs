@@ -1896,10 +1896,26 @@ pub fn lz_balanced() -> lz::LzParams {
     p.parse_alts = [None, None];
     p.long_depth = Some(64);
     p.use_bt = false;
-    p.fast_lengths = true;
-    p.lit_mix = false;
-    p.lit_mix_inputs = 2;
-    p.dp_slots = 1;
+    // The coder changes of an earlier sweep, measured one at a time on canterbury+json+
+    // tree+enwik8+smallfiles at 24 threads (pooled ratio, then pack and extract
+    // MB/s; the base is the operating point this replaced - the measurement log §2.121):
+    //
+    // | step | ratio | pack | extract |
+    // |---|---|---:|---:|---:|
+    // | base (LZMA point: shift-5 rates, plain literal tree, `fast_lengths`) | 4.4016 | 7.16 | 98.7 |
+    // | + length model over the full position-state set | 4.4321 | 7.30 | 97.6 |
+    // | + three-input literal mixture | 4.4485 | 7.61 | 93.6 |
+    // | + secondary estimation (SSE/APM) | 4.4547 | 7.08 | 86.4 |
+    // | + two distance-price slots in the parser | 4.4612 | 6.80 | 90.0 |
+    //
+    // -1.35 % of bytes for -5 % of pack and -9 % of extract. The length model and
+    // the mixture are free in time, the APM is the whole extract cost and buys
+    // 0.14 % of it, and the second price slot only sharpens the parse.
+    p.fast_lengths = false;
+    p.lit_mix = true;
+    p.lit_mix_inputs = 3;
+    p.lit_sse = true;
+    p.dp_slots = 2;
     p
 }
 
@@ -1924,6 +1940,7 @@ pub fn lz_max() -> lz::LzParams {
     p.lit_ctx_bits = 6;
     p.lit_mix = true;
     p.lit_mix_inputs = 3;
+    p.lit_sse = true;
     p.dp_slots = 3;
     p
 }
