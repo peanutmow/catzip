@@ -726,9 +726,7 @@ pub fn encode_with_history(
     // runs. The trial is a fast-coder sample on both forms, so a block that is not
     // a near-duplicate keeps the normal path.
     if let Some((_id, hist)) = history {
-        if prev_delta_wins(data, hist) {
-            let mut delta = data.to_vec();
-            debug_assert!(filters::prev_xor(hist, &mut delta), "history too short");
+        if let Some(delta) = prev_delta(data, hist) {
             // The delta is a transform, not a coder choice: it follows the same
             // profile ladder as an ordinary block, so a fast run stays fast.
             let (mut payload, mut codec, mut reason) = if profile == Profile::Fast {
@@ -2044,13 +2042,32 @@ fn prev_delta_wins(data: &[u8], history: &[u8]) -> bool {
     let start = (data.len() - n) / 2;
     let raw = &data[start..start + n];
     let mut delta = raw.to_vec();
-    debug_assert!(
-        filters::prev_xor(&history[start..], &mut delta),
-        "history slice shorter than the sample"
-    );
+    // The XOR is the operation, not a check. It used to sit inside `debug_assert!`, which
+    // does not even evaluate its argument in a release build: `delta` came back equal to
+    // `raw`, the trial compared the sample with itself and never fired, so `FILTER_PREV` was
+    // unreachable in every release build (and a release reader could not invert a block a
+    // debug build had written - the assert there was a no-op too).
+    if !filters::prev_xor(&history[start..], &mut delta) {
+        return false;
+    }
     let plain = fast::encode_block(raw, &fast::FastParams::fast());
     let with = fast::encode_block(&delta, &fast::FastParams::fast());
     with.len().saturating_mul(2) < plain.len()
+}
+
+/// The block XORed against its predecessor - what `FILTER_PREV` carries - or `None` when the
+/// trial says the delta does not pay.
+///
+/// The XOR is an operation and not a check (see `prev_delta_wins`): the encoder and the
+/// decoder both used to hold it inside `debug_assert!`, so a release build neither produced a
+/// filter-6 block nor inverted one, and a release reader reported a correct such archive as
+/// `entry content digest mismatch`.
+fn prev_delta(data: &[u8], history: &[u8]) -> Option<Vec<u8>> {
+    if !prev_delta_wins(data, history) {
+        return None;
+    }
+    let mut delta = data.to_vec();
+    filters::prev_xor(history, &mut delta).then_some(delta)
 }
 
 fn history_sample_gain(data: &[u8], history: &[u8]) -> bool {
@@ -2366,12 +2383,14 @@ pub fn decode_with_dict(
                 return Err(Error::Corrupt("prev filter reference too short"));
             }
             out.truncate(start + expected_len);
-            // The length was checked above, so this cannot fail; the assert is what
-            // keeps that true if the check ever moves.
-            debug_assert!(
-                filters::prev_xor(reference, &mut out[start..]),
-                "reference longer than the block"
-            );
+            // The inverse is the XOR itself. It was written as a `debug_assert!`, which a
+            // release build does not evaluate: a block a debug build had written came back
+            // as the *delta* - right length, wrong bytes - and only the entry digest noticed,
+            // far from the block. The length is already checked above, so a `false` can only
+            // mean a caller broke that check; refuse rather than return filtered bytes.
+            if !filters::prev_xor(reference, &mut out[start..]) {
+                return Err(Error::Corrupt("prev filter reference too short"));
+            }
         }
         FILTER_RECORDS => {
             let decoded = records::decode(&out[start..], expected_len)?;
