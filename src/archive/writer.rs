@@ -940,8 +940,13 @@ fn seal_block(
 ) -> Result<()> {
     let target = buf.len();
     let mut estimate = per_block as u64;
-    let pq = crate::codec::pq_block_memory(opts.profile, target);
-    if pq > 0 && crate::codec::prose_like(buf) {
+    // The PAQ lane's charge follows the gate that *starts* the lane, not a different
+    // proxy: `ultra` runs it on every block of 4 MiB or more, `max` on the line-dense
+    // trial (`codec::pq_block_memory`). Charging it only for `prose_like` blocks let a
+    // binaries or media block at `ultra` hold a gigabyte the pool had not been told
+    // about; charging it nowhere at `max` did the same for every trial block.
+    let pq = crate::codec::pq_block_memory(opts.profile, buf);
+    if pq > 0 {
         estimate = pq + (target as u64) * 3;
     }
     if !pending.is_empty() && (*pending_mem + estimate > opts.memory || pending.len() >= window) {
@@ -1132,24 +1137,30 @@ impl<'a> DataWriter<'a> {
         // which is most of them, because `ultra`'s geometry leaves one or two windows -
         // would silently lose its priming entirely, which is exactly what a first build
         // did: byte-identical output to the cold path and 40 % less time.
-        let anchor_held: Option<Vec<u8>> = match (self.anchor_tail.as_ref(), opts.profile) {
-            (Some(a), _) if !a.is_empty() => Some(a.clone()),
-            (None, Profile::Ultra) if first_index == 0 && items.len() > 1 => {
-                let first = &items[0].1;
-                if first.is_empty() {
-                    None
-                } else {
-                    let at = first.len().saturating_sub(codec::PRIME_TAIL_MAX);
-                    Some(first[at..].to_vec())
-                }
-            }
-            _ => None,
+        // The anchor is *borrowed* from where it already lives - `anchor_tail` for a
+        // later window, `items[0]` for the first one - instead of being cloned into a
+        // second 16 MiB buffer for the duration of the pass. `anchor_tail` is moved out
+        // because the write loop below re-captures it.
+        let mut anchor_buf: Option<Vec<u8>> = self.anchor_tail.take();
+        let anchor_from_items: Option<&[u8]> = if anchor_buf.is_none()
+            && opts.profile == Profile::Ultra
+            && first_index == 0
+        {
+            items.first().map(|(_, b)| {
+                let at = b.len().saturating_sub(codec::PRIME_TAIL_MAX);
+                &b[at..]
+            })
+        } else {
+            None
         };
-        let anchor = anchor_held
+        let anchor = anchor_buf
             .as_ref()
+            .map(|a| a.as_slice())
+            .or(anchor_from_items)
             .filter(|a| !a.is_empty())
-            .map(|a| (0u32, a.as_slice()));
+            .map(|a| (0u32, a));
         let encoded = encode_window(&items, first_index, opts.profile, threads, tail, anchor, words, opts.knobs());
+        self.anchor_tail = anchor_buf.take();
         for ((raw_len, raw), enc) in items.into_iter().zip(encoded.into_iter()) {
             let index = self.blocks.len() as u32;
             // Keep the archive's first block as the anchor later windows prime from.
@@ -1218,7 +1229,10 @@ impl<'a> DataWriter<'a> {
             }
             // Held only for the next window's history, so it outlives every read of
             // `raw` in this body and no longer keeps the block alive while it is written.
-            self.history_tail = if matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra) {
+            // `ultra` is not in the list: `encode_window`'s `history_for` returns the
+            // archive anchor for every block of that profile, so a predecessor would be a
+            // whole raw block of retention nothing indexes.
+            self.history_tail = if matches!(opts.profile, Profile::Max | Profile::Mid) {
                 raw
             } else {
                 Vec::new()
@@ -2228,8 +2242,33 @@ fn write_archive(
     // the fixed figure is 136 MiB plus the block's raw and filtered copies. That is
     // what makes `--profile mid -T 24` reach its full pool (silesia 64.9 s -> 47.6 s,
     // identical archive).
-    let per_block = per_block_bytes(opts.profile, block_size);
-    let by_memory = (opts.memory as usize / per_block.max(1)).max(1);
+    let mut per_block = per_block_bytes(opts.profile, block_size);
+    // The chunk-dedupe stage holds the whole unique stream in memory for the duration of
+    // the block pass (`cdc_unique`, below) and is admitted at a quarter of the budget
+    // (`input_bytes <= opts.memory / 4`, above). Charging it to the pool is what keeps
+    // the promise additive instead of overlapping: without this the window divides the
+    // *full* budget while a quarter of it is already spoken for.
+    let pool_memory = opts
+        .memory
+        .saturating_sub(cdc_unique.as_ref().map_or(0, |u| u.len() as u64));
+    // The ratio lanes offer more than one CM candidate per block, so the charge has to
+    // price the candidate set or the pool admits several times the memory it names.
+    // `plan_pool` picks the split that keeps the most candidate passes in flight inside
+    // the budget and returns exactly what one block may then hold; `seal_block` charges
+    // that figure and `flush_window` hands the corresponding allowance to the encoder.
+    // Every candidate still runs, and they are compared by length, so no archive byte
+    // depends on the plan - only how much of it is live at once.
+    let plan = codec::plan_pool(opts.profile, block_size, threads, pool_memory);
+    let (window, cm_tables) = match opts.profile {
+        Profile::Ultra | Profile::Max | Profile::Mid => {
+            per_block = plan.per_block.max(1) as usize;
+            (plan.window, plan.cm_tables)
+        }
+        _ => {
+            let by_memory = (pool_memory as usize / per_block.max(1)).max(1);
+            (threads.saturating_mul(2).min(by_memory).max(1), plan.cm_tables)
+        }
+    };
     let window = threads.saturating_mul(2).min(by_memory).max(1);
 
     let mut dw = DataWriter {

@@ -45,9 +45,29 @@ const PQ_MEM_BITS: u32 = 29;
 /// will not run. The writer's pool budget is sized from this per block, because charging
 /// the lane's 1 GiB for every block of the profile would run one worker on corpora where
 /// the lane never fires (media) and cost 5x the wall time for no ratio.
-pub fn pq_block_memory(profile: Profile, len: usize) -> u64 {
-    if profile == Profile::Ultra && len >= (4 << 20) {
-        (1u64 << PQ_MEM_BITS) * 2 + (2 * (1u64 << PQ_MEM_BITS.min(20)) * 4)
+/// The figure is `pq::declared_bytes`, the same function the reader uses, so the charge
+/// the writer pays and the memory the model allocates cannot drift: it counts the 1 GiB
+/// of counters, the 32 MiB block-tag array and the two match tables.
+///
+/// Whether the lane runs is decided by the *same* gate the chooser uses
+/// (`pq_candidate` below): `ultra` runs it on every block of 4 MiB or more and nothing
+/// else, so that test is exact. It used to be charged on `prose_like` alone, which is a
+/// *narrower* test than the one that starts the lane - so a binaries or media block at
+/// `ultra` held a gigabyte the pool had not been told about.
+///
+/// `max`'s trial is the one case the writer cannot price: the chooser asks
+/// `line_dense_sample` *and* `pq_trial_worth_it`, and the second is three sample encodes
+/// over the *filtered* block (64 KiB, ~0.1 s). Repeating that here would double it, and
+/// deciding on the raw block instead would move which blocks take the trial - i.e. change
+/// archives. Charging on the cheap gate alone is worse than not charging: `tree`,
+/// `smallfiles` and `versioned` all clear 20 newlines/KiB, so `max` would go from a
+/// 12-block window to 2 for a lane that mostly declines. The measured `max` overrun
+/// (`an earlier benchmark`, 5149 MB) is the CM wave, not this lane, and that is
+/// what the per-block charge below fixes.
+pub fn pq_block_memory(profile: Profile, data: &[u8]) -> u64 {
+    let runs = profile == Profile::Ultra && data.len() >= (4 << 20);
+    if runs {
+        crate::pq::declared_bytes(PQ_MEM_BITS, data.len() as u64)
     } else {
         0
     }
@@ -2119,6 +2139,47 @@ pub fn stored_digest(payload: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The writer's charge for the PAQ lane has to be the memory the lane allocates, and
+    /// it has to be paid on exactly the blocks the lane starts on. Both halves were wrong:
+    /// the figure omitted the 32 MiB block-tag array, and the gate was `prose_like`, which
+    /// is narrower than `pq_candidate` - so `ultra` on binaries and media held a gigabyte
+    /// the pool was never told about, and `max`'s trial held it for free.
+    #[test]
+    fn pq_charge_is_the_allocation_and_follows_the_lane_that_runs() {
+        let below = vec![b'x'; (4 << 20) - 1];
+        assert_eq!(pq_block_memory(Profile::Ultra, &below), 0);
+        assert_eq!(pq_block_memory(Profile::Max, &below), 0);
+
+        // Not prose, but `ultra` runs the lane on every block this big.
+        let binary: Vec<u8> = (0..(8usize << 20)).map(|i| (i.wrapping_mul(37) % 251) as u8).collect();
+        assert!(!prose_like(&binary));
+        let charged = pq_block_memory(Profile::Ultra, &binary);
+        assert_eq!(charged, crate::pq::declared_bytes(PQ_MEM_BITS, binary.len() as u64));
+        // The same figure the *reader* divides its budget by for such a payload, which is
+        // what ties the writer's charge to the decoder's promise: both call
+        // `pq::declared_bytes`, the writer with this block's length and the reader with
+        // the `raw_len` the payload carries.
+        let mut payload = vec![50u8, PQ_MEM_BITS as u8];
+        crate::varint::write_varint(&mut payload, binary.len() as u64);
+        assert_eq!(charged, crate::pq::declared_memory(&payload));
+        // 1 GiB of counters plus the tag and match arrays: a gigabyte is not optional.
+        assert!(charged >= (1 << 30) && charged <= (1100u64 << 20), "charged {charged}");
+
+        let mut prose = b"the quick brown fox jumps over the lazy dog
+".repeat(200_000);
+        prose.truncate(8 << 20);
+        assert!(line_dense_sample(&prose));
+        // `max`'s trial carries two sample encodes on the *filtered* block, which the
+        // writer cannot repeat without doubling them, so it stays unpriced here - the
+        // comment on `pq_block_memory` says why charging the cheap gate instead would be
+        // worse (a 6x smaller window on every line-dense corpus). Asserted so that a
+        // later change to this has to be deliberate.
+        for profile in [Profile::Fast, Profile::Balanced, Profile::Mid, Profile::Max] {
+            assert_eq!(pq_block_memory(profile, &prose), 0, "{profile:?}");
+            assert_eq!(pq_block_memory(profile, &binary), 0, "{profile:?}");
+        }
+    }
 
     #[test]
     fn prose_gate_separates_text_from_records() {
