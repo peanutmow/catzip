@@ -178,6 +178,37 @@ mod hostile_filter_tests {
         assert!(column_decode(&header).is_none(), "an impossible row count must be refused");
     }
 
+    /// `ncol` is read straight out of the payload and may be 64, and `mask >> ncol` is
+    /// then a shift overflow: it panicked wherever overflow checks are on (every
+    /// `cargo run` and every `cargo test` that is not `--release`), so a seventeen-byte
+    /// payload whose first byte is 64 aborted the process instead of returning `None`.
+    /// In a release build the same shift is masked to `mask >> 0`, which turns the guard
+    /// into "any mask bit at all" - the right answer for a wrong reason.
+    #[test]
+    fn a_sixty_four_column_header_must_not_shift_by_sixty_four() {
+        for header in [COLUMN_HEADER, COLUMN_DELTA_HEADER] {
+            for mask in [0u64, 1, u64::MAX] {
+                let mut payload = vec![64u8]; // 64 columns: the largest the decoder accepts
+                payload.extend_from_slice(&8u32.to_le_bytes()); // nrows
+                payload.extend_from_slice(&0u32.to_le_bytes()); // prefix
+                payload.extend_from_slice(&mask.to_le_bytes());
+                payload.truncate(header);
+                while payload.len() < header + 8 * 64 {
+                    payload.push(b'x');
+                }
+                // No panic is the first half; the delta id refuses a mask it cannot name.
+                let decoded = if header == COLUMN_HEADER {
+                    column_decode(&payload)
+                } else {
+                    column_delta_decode(&payload)
+                };
+                if header == COLUMN_DELTA_HEADER && mask != 0 {
+                    assert!(decoded.is_none(), "mask {mask:#x} over 64 columns must be refused");
+                }
+            }
+        }
+    }
+
     /// A buffer that ends exactly at the optional-header magic used to be indexed one
     /// and two bytes past its end.
     #[test]
@@ -187,7 +218,7 @@ mod hostile_filter_tests {
         mz[1] = b'Z';
         mz[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
         mz.resize(0x40 + 24, 0);
-        mz[0x40..0x44].copy_from_slice(b"PE  ");
+        mz[0x40..0x44].copy_from_slice(b"PE\0\0");
         assert!(!is_managed_assembly(&mz), "a header with no optional part is not managed");
         mz.extend_from_slice(&[0x0b, 0x01]);
         let _ = is_managed_assembly(&mz);
@@ -1478,7 +1509,15 @@ fn column_inverse(encoded: &[u8], header: usize, mask: u64) -> Option<Vec<u8>> {
     // A mask bit above the column count names a column the payload does not have. A
     // writer never sets one, so refuse it: ignoring it would decode a delta stream as
     // plain text and surface at the block digest instead of here.
-    if mask >> ncol != 0 {
+    //
+    // `ncol` is bounded at 64 above, and `mask >> 64` is a shift overflow: it panics
+    // wherever overflow checks are on (every `cargo run`/`cargo test` without
+    // `--release`) and is a masked shift to `mask >> 0` where they are off. A
+    // 17-byte payload whose first byte is 64 therefore aborted the process instead of
+    // returning `None`, and a release build silently turned the check into "any mask
+    // bit at all". At 64 columns every bit is inside the table, so the test is vacuous
+    // there: the count has to be excluded before the shift, never after it.
+    if ncol < 64 && mask >> ncol != 0 {
         return None;
     }
     if nrows < 8 || prefix > encoded.len().saturating_sub(header) {

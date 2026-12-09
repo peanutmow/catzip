@@ -518,9 +518,15 @@ fn column_choice(data: &[u8]) -> Option<(u8, Vec<u8>)> {
     }
     let raw_n = fast::encode_block(data, &fast::FastParams::fast()).len();
     let plain_n = fast::encode_block(&plain, &fast::FastParams::fast()).len();
-    if plain_n * 100 >= raw_n * 98 {
-        return None;
-    }
+    // The plain transpose keeps its own 2 % gate against the raw block, but losing it is
+    // no longer the end of the decision: on a table whose columns are each a run (a
+    // timestamp series, a counter, a tick) the transpose alone can *lose* to the raw block
+    // while the delta over it wins by two orders of magnitude. Bailing out here recorded
+    // such a block unfiltered - 520 KB of `date,x` rows priced at 78,182 B where the delta
+    // form is 2,121 B - because id 8 was only ever offered to a table id 7 had already
+    // accepted. Each form is now gated on its own price, and the *raw* block is the
+    // baseline for both.
+    let plain_ok = plain_n * 100 < raw_n * 98;
     // The delta is offered only where a column of this block is worth it, one column at a
     // time: the mask is the decision, so a table whose columns are all random never reaches
     // the encoder at all.
@@ -529,11 +535,27 @@ fn column_choice(data: &[u8]) -> Option<(u8, Vec<u8>)> {
         if let Some(delta) = filters::column_delta_encode(data, mask) {
             // Same rule for the second form: its own inverse, or it does not exist.
             if filters::column_delta_decode(&delta).map(|b| b == data).unwrap_or(false) {
-                return Some((FILTER_COLUMN_DELTA, delta));
+                let delta_n = fast::encode_block(&delta, &fast::FastParams::fast()).len();
+                // When the plain form is also viable the delta has to be *strictly*
+                // smaller: its payload carries the same bytes plus eight more (the column
+                // mask), so a tie is a loss. Otherwise it only has to clear the gate id 7
+                // answers to, so a transform that does not pay is still never recorded.
+                let wins = if plain_ok {
+                    delta_n < plain_n
+                } else {
+                    delta_n * 100 < raw_n * 98
+                };
+                if wins {
+                    return Some((FILTER_COLUMN_DELTA, delta));
+                }
             }
         }
     }
-    Some((FILTER_COLUMN, plain))
+    if plain_ok {
+        Some((FILTER_COLUMN, plain))
+    } else {
+        None
+    }
 }
 
 /// Which columns of this block are worth a decimal delta, one bit each.
@@ -2784,6 +2806,73 @@ mod tests {
         let mut out = Vec::new();
         decode(enc.codec, enc.filter, enc.stored_bytes(&table), &mut out, table.len()).unwrap();
         assert_eq!(out, table);
+    }
+
+    /// A timestamp/counter series: every value is a distinct eight-digit number at fixed
+    /// digit positions (so one width and one layout per column) and the step is constant
+    /// after the prefix the mask is decided on. This is the shape id 8 exists for.
+    fn tick_table(rows: u32) -> Vec<u8> {
+        let mut s = String::new();
+        for r in 0..rows {
+            let v = if r < 6000 {
+                10_000_000 + r
+            } else {
+                10_000_000 + r.wrapping_mul(9_999) % 89_999_999
+            };
+            s.push_str(&format!(
+                "{:04}-{:02}-{:02},x\n",
+                v / 10_000,
+                (v / 100) % 100,
+                v % 100
+            ));
+        }
+        s.into_bytes()
+    }
+
+    /// Id 8 must be priced on its own, never gated on id 7 having won.
+    ///
+    /// The block below is a tick series whose digit columns are scattered, so the
+    /// transpose *alone* loses to the raw block (120,850 B against 78,182 B for the block
+    /// as recorded) while the delta over the same table is a constant step (2,121 B).
+    /// `column_choice` used to return `None` on the first comparison and the block was
+    /// written unfiltered, at 47x the size the filter it never looked at would have
+    /// reached.
+    ///
+    /// The second assertion is the rule from the other side: an id 8 the chooser records
+    /// must be *strictly* smaller than the plain form it displaces, because its payload is
+    /// the same bytes plus the eight-byte column mask.
+    #[test]
+    fn a_table_whose_transpose_loses_is_still_delta_coded() {
+        let data = tick_table(40_000);
+        let fp = fast::FastParams::fast();
+        let plain = filters::column_encode(&data).expect("a table");
+        let mask = column_delta_mask(&data);
+        assert_eq!(mask, 1, "the tick column is monotone digits, the `x` column is not digits");
+        let raw_n = fast::encode_block(&data, &fp).len();
+        let plain_n = fast::encode_block(&plain, &fp).len();
+        assert!(
+            plain_n * 100 >= raw_n * 98,
+            "the plain transpose must lose this block (plain {plain_n}, raw {raw_n}) or the test proves nothing"
+        );
+        let (id, body) = column_choice(&data).expect("the delta pays on its own");
+        assert_eq!(id, FILTER_COLUMN_DELTA);
+        assert!(
+            fast::encode_block(&body, &fp).len() < plain_n,
+            "id 8 may not be recorded when it loses to id 7"
+        );
+        for profile in [Profile::Fast, Profile::Balanced] {
+            let enc = encode(&data, profile);
+            assert_eq!(enc.filter, FILTER_COLUMN_DELTA, "at {profile:?}");
+            assert!(
+                enc.payload.len() * 20 < data.len(),
+                "at {profile:?} the block is {} B for {} B of input: the delta did not pay",
+                enc.payload.len(),
+                data.len()
+            );
+            let mut out = Vec::new();
+            decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len()).unwrap();
+            assert_eq!(out, data, "the delta inverse must reproduce the block at {profile:?}");
+        }
     }
 
     /// A block that does not clear id 7's 2 % gate is recorded as unfiltered, never as a
