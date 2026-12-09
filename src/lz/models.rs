@@ -508,16 +508,22 @@ pub fn price_dist(m: &DistModel, dist: u32) -> u32 {
         if (slot as usize) < DIST_MODEL_END {
             c += tree_price_reverse(&m.low[slot as usize], num_direct, offset);
         } else {
-            // Deliberately *not* `(num_direct - 4) * 16`, although that is what the
-            // coder emits (four of those bits go through the align tree below). The
-            // honest price was built and measured: pooled over the nine corpora at
-            // `balanced`, correcting it makes the archive **0.414 % larger**
-            // (62,418,115 B against 62,160,908 B), and smaller on no corpus. A four-bit
-            // over-charge on every distance past 128 bytes is a bias toward short
-            // offsets, and that bias is worth more to the parse than the accuracy it
-            // costs - which means some *other* price in this model is still too low.
-            // Re-tune them together if this is ever revisited; do not "fix" this line.
-            c += num_direct * 16; // direct bits cost exactly 1 bit each
+            // Exactly what the coder emits: `num_direct - 4` direct bits, the other
+            // four going through the align tree below.
+            //
+            // This line used to read `num_direct * 16`, a deliberate four-bit
+            // over-charge on every distance past 128 bytes. That bias was measured at
+            // the time as worth **0.414 %** of the archive (62,160,908 B against
+            // 62,418,115 B) - because some *other* price in the model was too low, and
+            // it was the literal: the parser priced one literal table where the coder
+            // emits a blend (see `price_literal_pmix`). With the literal priced
+            // exactly, the honest distance term is worth another **0.43 %** rather
+            // than costing 0.41 %: at the `balanced` point, ten tuning corpora, exact
+            // literal price, 100 vs 120 literal percent byte-identical, the honest
+            // term takes the mean from -0.474 % to -0.899 % and the worst corpus from
+            // +0.235 % to -0.167 %. The two biases were compensating; there is nothing
+            // left to compensate, so the honest price ships.
+            c += (num_direct - 4) * 16; // direct bits cost exactly 1 bit each
             c += tree_price_reverse(&m.align, 4, offset & 15);
         }
     }
@@ -873,6 +879,62 @@ pub fn price_literal(probs: &[Prob], match_byte: Option<u8>, byte: u8) -> u32 {
     total
 }
 
+/// Price of one literal through the historical two-table `mix` coder
+/// ([`encode_literal_mixed`]).
+///
+/// The blend is an average of two 11-bit probabilities and therefore lives on the
+/// 12-bit scale the range coder's `encode_bit_prob` takes, so this prices with
+/// [`Prices::price12`] on the same table.
+pub fn price_literal_mixed(m1: &[Prob], m2: &[Prob], byte: u8) -> u32 {
+    let p = prices();
+    let mut symbol: usize = 1;
+    let mut total = 0;
+    for i in (0..8).rev() {
+        let bit = ((byte >> i) & 1) as u32;
+        let q = mix(m1[symbol] as u32, m2[symbol] as u32);
+        total += p.price12(q, bit);
+        symbol = (symbol << 1) | bit as usize;
+    }
+    total
+}
+
+/// Price of one literal through the mixture the coder actually emits.
+///
+/// [`encode_literal_pmix`] blends `N` literal tables in the probability domain and
+/// optionally refines the blend through the APM. This is the same arithmetic with a
+/// price lookup instead of a range-coder call, so an optimal parser can price the
+/// literal the decoder will decode rather than one of its inputs. The tables, the
+/// mixer and the APM are read-only here, exactly as the per-chunk snapshot reads
+/// them: the chunk this prices is encoded after the parse.
+pub fn price_literal_pmix<const N: usize>(
+    m1: &[Prob],
+    m2: &[Prob],
+    m3: &[Prob],
+    pmix: &ProbMix,
+    apm: Option<&Apm>,
+    byte: u8,
+) -> u32 {
+    let p = prices();
+    let mut symbol: usize = 1;
+    let mut total = 0;
+    for i in (0..8).rev() {
+        let bit = ((byte >> i) & 1) as u32;
+        let (a, b, c) = (m1[symbol] as u32, m2[symbol] as u32, m3[symbol] as u32);
+        let blended = if N == 3 {
+            pmix.blend3(symbol, a, b, c)
+        } else {
+            pmix.blend2(symbol, a, b)
+        };
+        let q = match apm {
+            Some(apm) => apm.predict(symbol, blended),
+            None => blended,
+        };
+        total += p.price12(q, bit);
+        symbol = (symbol << 1) | bit as usize;
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1044,6 +1106,53 @@ mod tests {
         for &d in &dists {
             assert_eq!(decode_dist(&mut dec, &mut dm), d);
         }
+    }
+
+    /// The mixture price must *degenerate* to the single-table price when the
+    /// mixer gives all its weight to that table: otherwise the parser is pricing a
+    /// coder it does not run. `blend2` with `w1 = 256` is exactly `p << 1`, and
+    /// `price12(p << 1) == price(p)` because the two scales differ by the bucket
+    /// width, so this is an identity, not a tolerance.
+    #[test]
+    fn mixture_price_degenerates_to_the_table_it_reduces_to() {
+        let mut m = vec![PROB_INIT; LIT_SIZE];
+        for (i, p) in m.iter_mut().enumerate() {
+            *p = 200 + ((i * 37) % 1600) as u16;
+        }
+        let byte = 0xA5;
+        let single = price_literal(&m, None, byte);
+        let mut pm = ProbMix::new(JOINT_CTXS, 2);
+        for ctx in 0..JOINT_CTXS {
+            pm.w[ctx] = 256;
+        }
+        assert_eq!(price_literal_pmix::<2>(&m, &m, &m, &pm, None, byte), single);
+        // A fresh APM is the identity until it learns (`apm_is_the_identity_until_
+        // it_learns`), so including it cannot move the price either.
+        let apm = Apm::new();
+        assert_eq!(
+            price_literal_pmix::<2>(&m, &m, &m, &pm, Some(&apm), byte),
+            single
+        );
+    }
+
+    /// ...and it must *use* the further tables: with a uniform order-1 table and a
+    /// skewed order-2 one, the blend the coder emits is not the price of `lit`, so a
+    /// parser reading only `lit` is pricing the wrong distribution.
+    #[test]
+    fn mixture_price_sees_the_tables_the_single_table_price_cannot() {
+        let m1 = vec![PROB_INIT; LIT_SIZE];
+        let mut m2 = vec![PROB_INIT; LIT_SIZE];
+        for (i, p) in m2.iter_mut().enumerate() {
+            *p = if i % 3 == 0 { 300 } else { 1800 };
+        }
+        let byte = 0x3C;
+        let single = price_literal(&m1, None, byte);
+        let pm = ProbMix::new(JOINT_CTXS, 2);
+        let mixed = price_literal_pmix::<2>(&m1, &m2, &m1, &pm, None, byte);
+        assert_ne!(
+            single, mixed,
+            "the blended price ignored the order-2 table: {single} == {mixed}"
+        );
     }
 
     #[test]
