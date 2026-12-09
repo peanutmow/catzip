@@ -2080,13 +2080,18 @@ fn check_filter(filter: u8) -> Result<()> {
         | filters::FILTER_PREV
         | FILTER_COLUMN
         | FILTER_COLUMN_DELTA => Ok(()),
-        FILTER_DELTA2 => Err(Error::Unsupported(
+        // `the format specification` §5.2's ids, spelled out: 3, 4 and 5. They are *not*
+        // `filters::FILTER_DELTA2`/`FILTER_DELTA4`, which are the payload-internal
+        // numbering (2 and 3) that `src/filters.rs:22` says disagrees with the
+        // container's at 2..4. Matching the constants here refused ids 2 and 3 and let
+        // 4 fall through to `Corrupt`, which is what the reserved-id tests catch.
+        3 => Err(Error::Unsupported(
             "block filter 3 (DELTA2): this build has no container-level inverse",
         )),
-        FILTER_DELTA4 => Err(Error::Unsupported(
+        4 => Err(Error::Unsupported(
             "block filter 4 (DELTA4): this build has no container-level inverse",
         )),
-        FILTER_UP => Err(Error::Unsupported(
+        5 => Err(Error::Unsupported(
             "block filter 5 (UP): the stride it needs has no place in the block header",
         )),
         _ => Err(Error::Corrupt("unknown block filter id")),
