@@ -2442,12 +2442,13 @@ mod tests {
             let mut out = Vec::new();
             let err = decode_with_dict(CODEC_STORE, id, &payload, &mut out, data.len(), None)
                 .expect_err("a reserved filter id must be refused");
-            // Reserved is not the same as corrupt: an id this build cannot invert may
-            // be a newer minor's filter, so the reader says "unsupported" (exit 3) and
-            // leaves the archive alone rather than calling the user's data broken.
+            // `check_filter` decides this, and it says `Unsupported` for 3/4/5: the spec
+            // names all three (DELTA2, DELTA4, UP), so an archive carrying one is sound
+            // and a build that implements them would read it. Only an id the spec does
+            // not define at all is corruption, and that is asserted below.
             assert!(
                 matches!(err, Error::Unsupported(_)),
-                "filter {id} must be refused as unsupported, got {err:?}"
+                "filter {id} is defined but unimplemented, so it must be refused as unsupported, got {err:?}"
             );
             assert!(out.is_empty(), "filter {id} produced bytes before refusing");
         }
