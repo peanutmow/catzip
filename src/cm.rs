@@ -2431,9 +2431,24 @@ impl CmModel {
     /// 8 bits per byte. Slots a model does not use are never written and stay zero from
     /// `Mixer::new`; the slots that are only sometimes live (match2, records) are zeroed
     /// explicitly, because a stale value there would change the prediction.
-    fn predict(&mut self) -> u32 {
-        let c0 = self.c0;
-        let nord = self.model.orders().len();
+    /// Write every live mixer input (`self.mixer.inputs`) for the current bit,
+    /// reading the counter slots through `R`.
+    ///
+    /// This is `predict`'s input loop moved out, so the counter-table choice becomes a
+    /// property of the monomorphised function instead of a branch per input. The
+    /// statements, their order and the slot indices are unchanged. Returns the match
+    /// model's live prediction, which the caller needs again for the mixer selector
+    /// and the SSE keys.
+    /// The modes that are neither the pair slot nor the plain table keep the old
+    /// `p0`/`bump` chain and stay out of line, so resolving the two hot arms does not
+    /// triple the bit loop's code.
+    #[inline(never)]
+    fn feed_generic(&mut self, c0: u32, nord: usize) -> Option<u32> {
+        self.feed::<GenericRead>(c0, nord)
+    }
+
+    #[inline]
+    fn feed<R: SlotRead>(&mut self, c0: u32, nord: usize) -> Option<u32> {
         let idx_order0 = nord + NWORD;
         let idx_match = nord + NWORD + 1;
         let idx_bias = nord + NWORD + 2;
@@ -2443,37 +2458,37 @@ impl CmModel {
         let idx_skip = nord + NWORD + 6;
         for i in 0..nord {
             let idx = ((self.h[i] ^ c0.wrapping_mul(0x9E37_79B1)) as usize) & self.mask;
-            let v = self.tb.stretch(self.p0(idx, i));
+            let v = self.tb.stretch(R::read(self, idx, i));
             self.mixer.inputs[i] = v;
         }
         for (k, h) in [self.word_hash, self.word_pair].iter().enumerate() {
             let idx = ((*h ^ c0.wrapping_mul(0x85EB_CA6B)) as usize) & self.mask;
-            let v = self.tb.stretch(self.p0(idx, nord + k));
+            let v = self.tb.stretch(R::read(self, idx, nord + k));
             self.mixer.inputs[nord + k] = v;
         }
         let idx0 = (c0.wrapping_mul(0x2545_F491) as usize) & self.mask;
-        let v0 = self.tb.stretch(self.p0(idx0, nord + 2));
+        let v0 = self.tb.stretch(R::read(self, idx0, nord + 2));
         self.mixer.inputs[idx_order0] = v0;
         if self.model.has_sparse() {
             let idxs = ((self.h_sparse ^ c0.wrapping_mul(0xC2B2_AE35)) as usize) & self.mask;
-            let v = self.tb.stretch(self.p0(idxs, nord + 3));
+            let v = self.tb.stretch(R::read(self, idxs, nord + 3));
             self.mixer.inputs[idx_sparse] = v;
         } else {
             self.mixer.inputs[idx_sparse] = 0;
         }
         if self.model.has_stride() {
             let i1 = (self.h_stride ^ c0.wrapping_mul(0x9E37_79B1)) as usize & self.mask;
-            let v1 = self.tb.stretch(self.p0(i1, nord + 4));
+            let v1 = self.tb.stretch(R::read(self, i1, nord + 4));
             self.mixer.inputs[idx_stride] = v1;
             let i2 = (self.h_skip ^ c0.wrapping_mul(0x85EB_CA6B)) as usize & self.mask;
-            let v2 = self.tb.stretch(self.p0(i2, nord + 5));
+            let v2 = self.tb.stretch(R::read(self, i2, nord + 5));
             self.mixer.inputs[idx_skip] = v2;
             if self.model.has_line() {
                 // V23 has no wider sparse family, so the two slots after the skip context
                 // are free and the mixer stays sized for the model.
                 for k in 0..2 {
                     let i = (self.h_line[k] ^ c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
-                    let v = self.tb.stretch(self.p0(i, nord + 7 + k));
+                    let v = self.tb.stretch(R::read(self, i, nord + 7 + k));
                     self.mixer.inputs[idx_skip + 1 + k] = v;
                 }
             }
@@ -2481,7 +2496,7 @@ impl CmModel {
                 let idx = idx_skip + 1 + k;
                 let h = self.h_extra[k];
                 let i = (h ^ c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
-                let v = self.tb.stretch(self.p0(i, nord + 6 + k));
+                let v = self.tb.stretch(R::read(self, i, nord + 6 + k));
                 self.mixer.inputs[idx] = v;
             }
             if self.model.has_record() {
@@ -2489,7 +2504,7 @@ impl CmModel {
                 if self.record > 0 {
                     for (k, h) in [self.h_rec1, self.h_rec2, self.h_rec3].into_iter().enumerate() {
                         let i = (h ^ c0.wrapping_mul(0x2545_F491)) as usize & self.mask;
-                        let v = self.tb.stretch(self.p0(i, nord + 10 + k));
+                        let v = self.tb.stretch(R::read(self, i, nord + 10 + k));
                         self.mixer.inputs[base + k] = v;
                     }
                 } else {
@@ -2507,32 +2522,32 @@ impl CmModel {
         if self.exp2 & 0x10 != 0 {
             for k in 0..2 {
                 let i = (self.h_ind[k] ^ c0.wrapping_mul(0x1655_1E1D)) as usize & self.mask;
-                let v = self.tb.stretch(self.p0(i, base + k));
+                let v = self.tb.stretch(R::read(self, i, base + k));
                 self.mixer.inputs[base + k] = v;
             }
         }
         if self.exp2 & 0x20 != 0 {
             for k in 0..2 {
                 let i = (self.h_sparse2[k] ^ c0.wrapping_mul(0x6B43_9E2D)) as usize & self.mask;
-                let v = self.tb.stretch(self.p0(i, base + 2 + k));
+                let v = self.tb.stretch(R::read(self, i, base + 2 + k));
                 self.mixer.inputs[base + 2 + k] = v;
             }
         }
         if self.exp2 & 0x80 != 0 {
             for k in 0..2 {
                 let i = (self.h_col[k] ^ c0.wrapping_mul(0x3C6E_F372)) as usize & self.mask;
-                let v = self.tb.stretch(self.p0(i, base + 4 + k));
+                let v = self.tb.stretch(R::read(self, i, base + 4 + k));
                 self.mixer.inputs[base + 4 + k] = v;
             }
         }
         if self.exp2 & 0x100 != 0 {
             let i = (self.h_ind[2] ^ c0.wrapping_mul(0x5BD1_E995)) as usize & self.mask;
-            let v = self.tb.stretch(self.p0(i, base + 6));
+            let v = self.tb.stretch(R::read(self, i, base + 6));
             self.mixer.inputs[base + 6] = v;
         }
         if self.exp2 & 0x4000 != 0 {
             let i = (self.h_word_ind ^ c0.wrapping_mul(0x4C9F_1D33)) as usize & self.mask;
-            let v = self.tb.stretch(self.p0(i, base + 8));
+            let v = self.tb.stretch(R::read(self, i, base + 8));
             self.mixer.inputs[base + 8] = v;
         }
         let mp = self.match_prediction();
@@ -2594,6 +2609,21 @@ impl CmModel {
             };
         }
         self.mixer.inputs[idx_bias] = 256; // bias
+        mp
+    }
+
+    fn predict(&mut self) -> u32 {
+        let c0 = self.c0;
+        let nord = self.model.orders().len();
+        // The counter mode is fixed by the model (`new`), so it is decided once here
+        // instead of once per input inside `p0`: `feed` is monomorphised on the
+        // reader, the branch leaves the input loop, and the three arms cover every
+        // shipped model - merged pair slots, the plain counter table, everything else.
+        let mp = match self.ctr() {
+            Ctr::Pair => self.feed::<PairRead>(c0, nord),
+            Ctr::Tab => self.feed::<TabRead>(c0, nord),
+            Ctr::Other => self.feed_generic(c0, nord),
+        };
 
         let len_bucket = match mp {
             None => 0usize,
@@ -2832,74 +2862,11 @@ impl CmModel {
             let nc = if c < 15 { c + 1 } else { 15 } as u16;
             self.sm_match[slot] = ((np as u16) << 4) | nc;
         }
-        for i in 0..self.model.orders().len() {
-            let idx = ((self.h[i] ^ self.c0.wrapping_mul(0x9E37_79B1)) as usize) & self.mask;
-            self.bump(idx, bit, i);
-        }
-        for k in 0..NWORD {
-            let h = if k == 0 { self.word_hash } else { self.word_pair };
-            let idx = ((h ^ self.c0.wrapping_mul(0x85EB_CA6B)) as usize) & self.mask;
-            self.bump(idx, bit, nord + k);
-        }
-        let idx0 = (self.c0.wrapping_mul(0x2545_F491) as usize) & self.mask;
-        self.bump(idx0, bit, nord + 2);
-        if self.model.has_sparse() {
-            let idxs = ((self.h_sparse ^ self.c0.wrapping_mul(0xC2B2_AE35)) as usize) & self.mask;
-            self.bump(idxs, bit, nord + 3);
-        }
-        if self.model.has_stride() {
-            let i1 = (self.h_stride ^ self.c0.wrapping_mul(0x9E37_79B1)) as usize & self.mask;
-            self.bump(i1, bit, nord + 4);
-            let i2 = (self.h_skip ^ self.c0.wrapping_mul(0x85EB_CA6B)) as usize & self.mask;
-            self.bump(i2, bit, nord + 5);
-            for k in 0..self.n_extra {
-                let h = self.h_extra[k];
-                let i = (h ^ self.c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
-                self.bump(i, bit, nord + 6 + k);
-            }
-            if self.model.has_line() {
-                // The two line-aligned contexts were predicted and never trained, so V23
-                // measured byte-identical to V11: an untrained counter is a constant input
-                // the mixer can only learn to ignore. Training them is what makes the
-                // model do anything at all.
-                for k in 0..2 {
-                    let i = (self.h_line[k] ^ self.c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
-                    self.bump(i, bit, nord + 7 + k);
-                }
-            }
-            if self.model.has_record() && self.record > 0 {
-                for (k, h) in [self.h_rec1, self.h_rec2, self.h_rec3].into_iter().enumerate() {
-                    let i = (h ^ self.c0.wrapping_mul(0x2545_F491)) as usize & self.mask;
-                    self.bump(i, bit, nord + 10 + k);
-                }
-            }
-        }
-        let base = self.base_exp;
-        if self.exp2 & 0x10 != 0 {
-            for k in 0..2 {
-                let i = (self.h_ind[k] ^ self.c0.wrapping_mul(0x1655_1E1D)) as usize & self.mask;
-                self.bump(i, bit, base + k);
-            }
-        }
-        if self.exp2 & 0x20 != 0 {
-            for k in 0..2 {
-                let i = (self.h_sparse2[k] ^ self.c0.wrapping_mul(0x6B43_9E2D)) as usize & self.mask;
-                self.bump(i, bit, base + 2 + k);
-            }
-        }
-        if self.exp2 & 0x80 != 0 {
-            for k in 0..2 {
-                let i = (self.h_col[k] ^ self.c0.wrapping_mul(0x3C6E_F372)) as usize & self.mask;
-                self.bump(i, bit, base + 4 + k);
-            }
-        }
-        if self.exp2 & 0x100 != 0 {
-            let i = (self.h_ind[2] ^ self.c0.wrapping_mul(0x5BD1_E995)) as usize & self.mask;
-            self.bump(i, bit, base + 6);
-        }
-        if self.exp2 & 0x4000 != 0 {
-            let i = (self.h_word_ind ^ self.c0.wrapping_mul(0x4C9F_1D33)) as usize & self.mask;
-            self.bump(i, bit, base + 8);
+        // Same hoist as `predict`: one branch per bit, then a monomorphised body.
+        match self.ctr() {
+            Ctr::Pair => self.train::<PairWrite>(bit, nord),
+            Ctr::Tab => self.train::<TabWrite>(bit, nord),
+            Ctr::Other => self.train_generic(bit, nord),
         }
         if let Some(pb) = predicted {
             if pb != bit {
@@ -2916,6 +2883,88 @@ impl CmModel {
         self.c0 = (self.c0 << 1) | bit;
         self.bitpos += 1;
     }
+
+    /// Train every live counter slot on `bit`, writing through `W`.
+    ///
+    /// `update`'s bump loop moved out for the same reason `feed` was: the mode branch
+    /// runs once per bit, not once per slot, and `W` is inlined into the loop body.
+    #[inline(never)]
+    fn train_generic(&mut self, bit: u32, nord: usize) {
+        self.train::<GenericWrite>(bit, nord);
+    }
+
+    #[inline]
+    fn train<W: SlotWrite>(&mut self, bit: u32, nord: usize) {
+        for i in 0..self.model.orders().len() {
+            let idx = ((self.h[i] ^ self.c0.wrapping_mul(0x9E37_79B1)) as usize) & self.mask;
+            W::write(self, idx, bit, i);
+        }
+        for k in 0..NWORD {
+            let h = if k == 0 { self.word_hash } else { self.word_pair };
+            let idx = ((h ^ self.c0.wrapping_mul(0x85EB_CA6B)) as usize) & self.mask;
+            W::write(self, idx, bit, nord + k);
+        }
+        let idx0 = (self.c0.wrapping_mul(0x2545_F491) as usize) & self.mask;
+        W::write(self, idx0, bit, nord + 2);
+        if self.model.has_sparse() {
+            let idxs = ((self.h_sparse ^ self.c0.wrapping_mul(0xC2B2_AE35)) as usize) & self.mask;
+            W::write(self, idxs, bit, nord + 3);
+        }
+        if self.model.has_stride() {
+            let i1 = (self.h_stride ^ self.c0.wrapping_mul(0x9E37_79B1)) as usize & self.mask;
+            W::write(self, i1, bit, nord + 4);
+            let i2 = (self.h_skip ^ self.c0.wrapping_mul(0x85EB_CA6B)) as usize & self.mask;
+            W::write(self, i2, bit, nord + 5);
+            for k in 0..self.n_extra {
+                let h = self.h_extra[k];
+                let i = (h ^ self.c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
+                W::write(self, i, bit, nord + 6 + k);
+            }
+            if self.model.has_line() {
+                // The two line-aligned contexts were predicted and never trained, so V23
+                // measured byte-identical to V11: an untrained counter is a constant input
+                // the mixer can only learn to ignore. Training them is what makes the
+                // model do anything at all.
+                for k in 0..2 {
+                    let i = (self.h_line[k] ^ self.c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
+                    W::write(self, i, bit, nord + 7 + k);
+                }
+            }
+            if self.model.has_record() && self.record > 0 {
+                for (k, h) in [self.h_rec1, self.h_rec2, self.h_rec3].into_iter().enumerate() {
+                    let i = (h ^ self.c0.wrapping_mul(0x2545_F491)) as usize & self.mask;
+                    W::write(self, i, bit, nord + 10 + k);
+                }
+            }
+        }
+        let base = self.base_exp;
+        if self.exp2 & 0x10 != 0 {
+            for k in 0..2 {
+                let i = (self.h_ind[k] ^ self.c0.wrapping_mul(0x1655_1E1D)) as usize & self.mask;
+                W::write(self, i, bit, base + k);
+            }
+        }
+        if self.exp2 & 0x20 != 0 {
+            for k in 0..2 {
+                let i = (self.h_sparse2[k] ^ self.c0.wrapping_mul(0x6B43_9E2D)) as usize & self.mask;
+                W::write(self, i, bit, base + 2 + k);
+            }
+        }
+        if self.exp2 & 0x80 != 0 {
+            for k in 0..2 {
+                let i = (self.h_col[k] ^ self.c0.wrapping_mul(0x3C6E_F372)) as usize & self.mask;
+                W::write(self, i, bit, base + 4 + k);
+            }
+        }
+        if self.exp2 & 0x100 != 0 {
+            let i = (self.h_ind[2] ^ self.c0.wrapping_mul(0x5BD1_E995)) as usize & self.mask;
+            W::write(self, i, bit, base + 6);
+        }
+        if self.exp2 & 0x4000 != 0 {
+            let i = (self.h_word_ind ^ self.c0.wrapping_mul(0x4C9F_1D33)) as usize & self.mask;
+            W::write(self, i, bit, base + 8);
+        }
+    }
 }
 
 /// Reciprocals for the adaptive counter rate: `1/(count+2)` in Q16.
@@ -2923,6 +2972,97 @@ const ADAPT_RECIP: [i32; 16] = [
     32768, 21845, 16384, 13107, 10922, 9362, 8192, 7281, 6553, 5957, 5461, 5041, 4681, 4369, 4096,
     3855,
 ];
+
+/// The counter layout, resolved once per model.
+///
+/// `new` fixes these flags for the whole block, so the bit loop asks this once per
+/// bit (`predict`/`update`) instead of once per input (`p0`/`bump`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ctr {
+    /// One 32-bit slot per context: counts, probability and StateMap index together.
+    Pair,
+    /// The plain 16-bit table, count-based or fixed shift.
+    Tab,
+    /// State counters, ISSE, eight-bit counters, the probe channel.
+    Other,
+}
+
+/// Which table a counter slot lives in. `CmModel::new` fixes the mode for the whole
+/// block, so `predict`/`update` pick a reader/writer once per bit (see `feed`/
+/// `train`) instead of branching on the mode for every one of the 15 live inputs.
+///
+/// The generic path keeps `p0`/`bump`, which dispatch on the mode themselves, so a
+/// model whose mode is not one of the two hot ones (`state`, `isse`, eight-bit
+/// counters, the probe channel) takes exactly the code it took before.
+trait SlotRead {
+    fn read(m: &CmModel, idx: usize, g: usize) -> u32;
+}
+
+trait SlotWrite {
+    fn write(m: &mut CmModel, idx: usize, bit: u32, g: usize);
+}
+
+/// Merged pair slot (`exp` bits 4+6): the V20/V24/V25/V28 lanes and the `max`/`ultra`
+/// candidates, i.e. the hot ratio-profile path.
+struct PairRead;
+struct PairWrite;
+
+impl SlotRead for PairRead {
+    #[inline(always)]
+    fn read(m: &CmModel, idx: usize, g: usize) -> u32 {
+        m.pair_mix(idx, g)
+    }
+}
+
+impl SlotWrite for PairWrite {
+    #[inline(always)]
+    fn write(m: &mut CmModel, idx: usize, bit: u32, g: usize) {
+        m.bump_pair(idx, bit, g)
+    }
+}
+
+/// Plain 16-bit counter table (`t`), count-based or fixed shift: the V11 apm lane
+/// (`mid`'s primary candidate) and every legacy method byte.
+struct TabRead;
+struct TabWrite;
+
+impl SlotRead for TabRead {
+    #[inline(always)]
+    fn read(m: &CmModel, idx: usize, _g: usize) -> u32 {
+        let v = m.t[idx] as u32;
+        if m.adaptive {
+            4096 - (v >> 4)
+        } else {
+            (65535 - v) >> 4
+        }
+    }
+}
+
+impl SlotWrite for TabWrite {
+    #[inline(always)]
+    fn write(m: &mut CmModel, idx: usize, bit: u32, g: usize) {
+        m.bump_tab(idx, bit, g)
+    }
+}
+
+/// Everything else: state counters, ISSE, eight-bit counters, the probe channel.
+struct GenericRead;
+struct GenericWrite;
+
+impl SlotRead for GenericRead {
+    #[inline(always)]
+    fn read(m: &CmModel, idx: usize, g: usize) -> u32 {
+        m.p0(idx, g)
+    }
+}
+
+impl SlotWrite for GenericWrite {
+    #[inline(always)]
+    fn write(m: &mut CmModel, idx: usize, bit: u32, g: usize) {
+        m.bump(idx, bit, g)
+    }
+}
+
 
 impl CmModel {
     /// Counts-pair update: increment the observed side, discount the opposite one
@@ -2951,6 +3091,18 @@ impl CmModel {
             }
         }
         (a, b)
+    }
+
+    /// The table this model's counters live in.
+    #[inline]
+    fn ctr(&self) -> Ctr {
+        if self.pair_mode {
+            Ctr::Pair
+        } else if !self.state_mode && self.exp2 & 0x400 == 0 {
+            Ctr::Tab
+        } else {
+            Ctr::Other
+        }
     }
 
     /// 12-bit P(1) held by counter `idx` of context group `g`.
@@ -3016,12 +3168,36 @@ impl CmModel {
     }
 
     /// Move counter `idx` of context group `g` towards the observed bit.
+    ///
+    /// One call per *bit* on the generic path; the bit loop uses `train::<W>`,
+    /// which inlines one of the mode bodies below and never comes through here.
     #[inline]
     fn bump(&mut self, idx: usize, bit: u32, g: usize) {
-        {
-            // Train the mix on the estimate the mixer actually saw, then move both
-            // counters towards the bit.
-            if self.pair_mode {
+        if self.pair_mode {
+            return self.bump_pair(idx, bit, g);
+        }
+        if self.isse {
+            // Train the mix on the estimate the mixer actually saw.
+            let (pr, sp, ss) = self.isse_mix(idx, g);
+            let err = ((bit as i32) << PROB_BITS) - pr as i32;
+            for (i, s) in [sp, ss].into_iter().enumerate() {
+                let w = &mut self.w_isse[g * 2 + i];
+                *w = (*w + ((s * err) >> 14)).clamp(-(1 << 20), 1 << 20);
+            }
+        }
+        if self.state_mode {
+            return self.bump_state(idx, bit, g);
+        }
+        if self.exp2 & 0x400 != 0 {
+            return self.bump_t8(idx, bit);
+        }
+        self.bump_tab(idx, bit, g);
+    }
+
+    /// Merged-slot update: the per-group weight, the StateMap and the probability
+    /// counter all share one 32-bit slot.
+    #[inline(always)]
+    fn bump_pair(&mut self, idx: usize, bit: u32, g: usize) {
                 let slot = self.t_pair[idx];
                 let low = (slot & 0xFFFF) as u32;
                 let st = (slot >> 16) as usize;
@@ -3050,17 +3226,12 @@ impl CmModel {
                 let (n0, n1) = self.discount((st >> 4) as u32, (st & 15) as u32, bit);
                 self.t_pair[idx] =
                     (((n0 << 4) | n1) << 16) | (((npc as u32) << 4) | ncc);
-                return;
-            } else if self.isse {
-                let (pr, sp, ss) = self.isse_mix(idx, g);
-                let err = ((bit as i32) << PROB_BITS) - pr as i32;
-                for (i, s) in [sp, ss].into_iter().enumerate() {
-                    let w = &mut self.w_isse[g * 2 + i];
-                    *w = (*w + ((s * err) >> 14)).clamp(-(1 << 20), 1 << 20);
-                }
-            }
-        }
-        if self.state_mode {
+    }
+
+    /// Count-pair update: a StateMap per context group, and the probability table kept
+    /// alive as the ISSE mix's other input.
+    #[inline]
+    fn bump_state(&mut self, idx: usize, bit: u32, g: usize) {
             let st = self.t_state[idx] as usize;
             let slot = g * 256 + st;
             let v = self.sm[slot];
@@ -3084,14 +3255,19 @@ impl CmModel {
                 let nc = if c < 15 { c + 1 } else { 15 } as u16;
                 self.t[idx] = ((np as u16) << 4) | nc;
             }
-            return;
-        }
-        if self.exp2 & 0x400 != 0 {
+    }
+
+    /// Eight-bit counter (`exp2 & 0x400`): half the footprint, a fixed shift.
+    #[inline]
+    fn bump_t8(&mut self, idx: usize, bit: u32) {
             let v = self.t8[idx] as i32;
             let target = if bit == 1 { 255 } else { 0 };
             self.t8[idx] = (v + ((target - v) >> self.shift8)).clamp(0, 255) as u8;
-            return;
-        }
+    }
+
+    /// The 16-bit counter: count-based when `adaptive`, fixed shift otherwise.
+    #[inline(always)]
+    fn bump_tab(&mut self, idx: usize, bit: u32, _g: usize) {
         if self.adaptive {
             let v = self.t[idx];
             let p = (v >> 4) as i32;
@@ -3100,11 +3276,11 @@ impl CmModel {
             let np = (p + (((target - p) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
             let nc = if c < 15 { c + 1 } else { 15 } as u16;
             self.t[idx] = ((np as u16) << 4) | nc;
-            return;
-        }
+        } else {
         let v = self.t[idx] as i32;
         let g: i32 = if bit == 0 { 65535 } else { 0 };
         self.t[idx] = (v + ((g - v) >> self.rate)) as u16;
+        }
     }
 }
 
@@ -4393,6 +4569,82 @@ mod tests {
     }
 
     #[test]
+    /// The counter mode is resolved once per bit (`feed`/`train` branch on `ctr()`)
+    /// instead of once per input (`p0`/`bump`), so pin both halves of that: which arm
+    /// each shipped model lands in, and that the arm's reader and writer move the one
+    /// table `CmModel::new` allocated for it. An arm that picked the wrong table would
+    /// decode to the right length and the wrong bytes.
+    #[test]
+    fn counter_mode_resolves_to_the_table_the_model_allocated() {
+        // pair slot, plain table (count-based and fixed shift), state counters, and
+        // the probe channel's eight-bit counters.
+        let cases = [
+            (Model::V20, true, 0u16, Ctr::Pair),
+            (Model::V11, true, 0, Ctr::Tab),
+            (Model::V2, false, 0, Ctr::Tab),
+            (Model::V17, true, 0, Ctr::Other),
+            (Model::V2, false, 0x400, Ctr::Other),
+        ];
+        for (model, adaptive, exp2, want) in cases {
+            let mut p = CmParams::max();
+            p.mem_bits = 16;
+            p.model = model;
+            p.adaptive = adaptive;
+            p.exp2 = exp2;
+            let mut m = CmModel::new(&p);
+            assert_eq!(m.ctr(), want, "{model:?} exp2={exp2:#x}");
+
+            let idx = 1234usize;
+            let g = 3usize;
+            let before_t = m.t.get(idx).copied();
+            let before_state = m.t_state.get(idx).copied();
+            let before_t8 = m.t8.get(idx).copied();
+            let before_sm = m.sm[g * 256];
+            let before_read = match want {
+                Ctr::Pair => PairRead::read(&m, idx, g),
+                Ctr::Tab => TabRead::read(&m, idx, g),
+                Ctr::Other => GenericRead::read(&m, idx, g),
+            };
+            match want {
+                Ctr::Pair => PairWrite::write(&mut m, idx, 1, g),
+                Ctr::Tab => TabWrite::write(&mut m, idx, 1, g),
+                Ctr::Other => GenericWrite::write(&mut m, idx, 1, g),
+            }
+            let after_read = match want {
+                Ctr::Pair => PairRead::read(&m, idx, g),
+                Ctr::Tab => TabRead::read(&m, idx, g),
+                Ctr::Other => GenericRead::read(&m, idx, g),
+            };
+            match want {
+                // Both probability counters move directly, so the read rises.
+                Ctr::Pair => {
+                    assert!(after_read > before_read, "{model:?}: {before_read} -> {after_read}");
+                    assert_ne!(m.t_pair[idx], 1 << 15, "pair slot untouched");
+                    assert_eq!(m.t.get(idx).copied(), before_t, "pair arm wrote `t`");
+                    assert_eq!(m.t_state.get(idx).copied(), before_state);
+                }
+                Ctr::Tab => {
+                    assert!(after_read > before_read, "{model:?}: {before_read} -> {after_read}");
+                    assert_ne!(m.t[idx], 32768, "counter untouched");
+                    assert_eq!(m.t_state.get(idx).copied(), before_state);
+                    assert_eq!(m.t8.get(idx).copied(), before_t8);
+                }
+                // The two generic tables are indices into a StateMap, so the read at
+                // the *next* index stays at even odds and the storage is what moves.
+                Ctr::Other => {
+                    if m.state_mode {
+                        assert_ne!(m.t_state[idx], 0, "state pair untouched");
+                        assert!(m.sm[g * 256] > before_sm, "StateMap untouched");
+                    } else {
+                        assert_ne!(m.t8[idx], 128, "eight-bit counter untouched");
+                    }
+                    assert_eq!(m.t.get(idx).copied(), before_t, "generic arm wrote `t`");
+                    assert!(after_read >= 1);
+                }
+            }
+        }
+    }
+
     fn tables_are_sane() {
         let t = tables();
         let mut last = 0;
