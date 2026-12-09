@@ -21,6 +21,32 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
+/// Workers a run uses when the caller does not say: one per core.
+///
+/// This used to stop at 16. The cap was a memory guard from before the pool charged what a
+/// block allocates, and it had two costs: a 24-core machine ran 16 workers by default, and
+/// - because the block plan was sized from `threads` - the default run planned a different
+/// archive than the `-T 24` rows every table in this repository was measured on.
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+/// The thread count that decides block geometry, which is **not** `opts.threads`.
+///
+/// `-T` is a scheduling knob: it must buy speed and nothing else, or two runs of the same
+/// command on the same input produce two different archives and no benchmark row can be
+/// compared across the flag. The plan still wants to know how wide the machine is (one
+/// block per worker is what keeps the pool full on a corpus that fits in a few blocks), so
+/// it reads the *machine* rather than the flag. Measured before this: 23 of the 51
+/// (corpus, lane) pairs in `an earlier benchmark` had a different ratio at
+/// `-T 1` and `-T 24`, `enwik8 max` by 3.5 % - 32 MiB blocks at one thread against 8.3 MiB
+/// at twenty-four.
+pub fn plan_threads() -> usize {
+    default_threads()
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub profile: Profile,
@@ -139,10 +165,7 @@ impl Default for Options {
             profile: Profile::Balanced,
             block_size: None,
             blocks: None,
-            threads: std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(16),
+            threads: default_threads(),
             memory: 4 << 30,
             dedupe: true,
             level: None,
@@ -1775,7 +1798,7 @@ fn write_archive(
             Profile::Mid | Profile::Max => 2,
             _ => 1,
         };
-        let target = ((opts.threads.max(1) as u64) / lanes).max(1);
+        let target = ((plan_threads().max(1) as u64) / lanes).max(1);
         ((total_bytes / target) as usize).max(speed_floor)
     } else {
         usize::MAX

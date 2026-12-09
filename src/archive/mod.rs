@@ -16,7 +16,7 @@ pub mod writer;
 pub use entry::{Entry, EntryKind};
 pub use index::{BlockDesc, Index};
 pub use reader::{Archive, ExtractReport, RecoveryGroup, RepairReport};
-pub use writer::{create, create_stream, Options, Summary};
+pub use writer::{create, create_stream, default_threads, plan_threads, Options, Summary};
 
 /// Library-level convenience: compress `inputs` into `archive`.
 pub fn compress(archive: &std::path::Path, inputs: &[std::path::PathBuf], opts: &Options) -> crate::Result<Summary> {
