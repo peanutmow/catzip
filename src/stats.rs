@@ -34,6 +34,10 @@ pub enum Counter {
     DecodeMatches,
     DecodeMatchBytes,
     CopyBytes,
+    /// One per entropy plan the fast lane prices before coding a split payload.
+    PairCostPasses,
+    /// One per table block the fast lane re-encodes after the column gate refused it.
+    ColumnSecondChance,
     Len,
 }
 
@@ -54,6 +58,8 @@ const NAMES: [&str; Counter::Len as usize] = [
     "decode_matches",
     "decode_match_bytes",
     "copy_bytes",
+    "pair_cost_passes",
+    "column_second_chance",
 ];
 
 #[cfg(feature = "stats")]

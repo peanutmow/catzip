@@ -935,6 +935,7 @@ pub fn encode_with_history(
         // encode, only on a block `tabular_sniff` already called a table, and it keeps the
         // smaller of the two forms, so it cannot lose ratio.
         if profile == Profile::Fast && filter == FILTER_NONE && tabular_sniff(data) {
+            crate::stats::bump(crate::stats::Counter::ColumnSecondChance, 1);
             if let Some(plain) = filters::column_encode(data) {
                 if filters::column_decode(&plain).map(|b| b == data).unwrap_or(false) {
                     let t = fast::encode_block(&plain, &fp);

@@ -1231,6 +1231,10 @@ pub fn pair_cost<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8]) -> u64 {
     if n < MIN_INPUT {
         return u64::MAX;
     }
+    // One plan priced. Every pass here is a full walk of the token stream, so the count
+    // is the fast lane's per-block pricing cost, and it is deterministic: it does not
+    // move with the machine's load the way a stopwatch does.
+    crate::stats::bump(crate::stats::Counter::PairCostPasses, 1);
     let mut counts = vec![[0u32; 256]; C::N];
     for i in 0..n {
         let sym = if i < split { a[i] } else { b[i - split] };
