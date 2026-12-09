@@ -366,18 +366,30 @@ pub fn looks_incompressible(data: &[u8]) -> bool {
     duplicate_probe_pm(data) < REPEAT_PM
 }
 
+/// Does this block look like machine code? Container magic, or call density.
+///
+/// Header sniff catches the first block of an executable; continuation blocks are
+/// recognised by call density (0xE8/0xE9). On the benchmark's binaries a 12-permille
+/// threshold catches cargo 17/20, python314 27, shell32 18/17 and the 14-permille
+/// DLLs, while text sits at 1-3 and random data at ~7.8.
+///
+/// This is the *content* judgement and it is deliberately separate from the BCJ
+/// **gain gate** (`apply_filter`), which is a measurement on a 256 KiB sample. They
+/// answer different questions - "is this code" vs "does the transform pay on this
+/// sample" - and a block can be code while the sample says the transform does not
+/// shrink it. Fusing the two cost the ratio lane a CM trial on exactly those blocks
+/// (see [`cm_trial_admitted`]).
+pub fn looks_executable(data: &[u8]) -> bool {
+    data.len() >= 4096
+        && (filters::sniff_executable(data)
+            || filters::call_density_per_mille(&data[..data.len().min(64 << 10)]) >= 12)
+}
+
 /// Choose a filter for this block. Filters are only ever applied to the LZ lane;
 /// CM is measured to lose with the word/columnar transforms in front of it
 /// (the original engine: +0.70 % word, +7 % columnar on `nci`).
 pub fn choose_filter(data: &[u8]) -> u8 {
-    // Header sniff catches the first block of an executable; continuation blocks
-    // are recognised by call density (0xE8/0xE9). On the benchmark's binaries a
-    // 12-permille threshold catches cargo 17/20, python314 27, shell32 18/17 and
-    // the 14-permille DLLs, while text sits at 1-3 and random data at ~7.8.
-    if data.len() >= 4096
-        && (filters::sniff_executable(data)
-            || filters::call_density_per_mille(&data[..data.len().min(64 << 10)]) >= 12)
-    {
+    if looks_executable(data) {
         return FILTER_BCJ;
     }
     // The CSV columnar transform is implemented and measured, but it does not pay
@@ -966,24 +978,7 @@ pub fn encode_with_history(
             // profile that puts ratio above speed. `lz_is_decisive` and
             // `lz_is_hopeless` still bound the trial, and the `best.payload`
             // comparison still keeps LZ when LZ is smaller.
-            let cm_cap = if matches!(profile, Profile::Ultra) {
-                64 << 20
-            } else {
-                4 << 20
-            };
-            // An executable block carries the BCJ filter, and CM+BCJ beats the LZ
-            // path on every executable measured (bash.exe 2.642 -> 2.794,
-            // cargo.exe 3.361 -> 3.519, git.exe 2.171 -> 2.206, the three DLLs by
-            // 6-15 %), so the size cap - which exists to stop CM trials on media
-            // and archives, where CM loses - is the wrong gate for it. `mid` keeps
-            // the old cap: its promise is speed, and this changes a 32 MiB
-            // executable block from 8.8 s to 40 s. Measured on the binaries
-            // corpus: max 3.053 -> 3.407 (+11.6 %) for 4.5x the pack time, which
-            // is within 1.5 % of `ultra` at a quarter of its time.
-            let exe_like = filter == FILTER_BCJ
-                && matches!(profile, Profile::Max | Profile::Ultra);
-            let cm_possible =
-                data.len() <= 64 << 20 && (cm_candidate(data) || data.len() <= cm_cap || exe_like);
+            let cm_possible = cm_trial_admitted(data, profile);
             // The greedy pre-pass only pays where CM can win by a wide margin, and
             // that is text: on mixed or binary blocks it would be one more pass over
             // 32 MiB for nothing (media and the executables measured slower).
@@ -1916,6 +1911,39 @@ fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
     bits.clamp(16, cap)
 }
 
+/// Is the CM lane offered this block at this profile? Three ways in, and one cap.
+///
+/// * `cm_candidate` - the block reads as text, where CM wins.
+/// * inside `cm_cap` - the trial is cheap enough to run on a guess (4 MiB at
+///   `mid`/`max`, the 64 MiB block ceiling at `ultra`).
+/// * **executable**, at a ratio profile. CM+BCJ beats the LZ path on every
+///   executable measured (bash.exe 2.642 -> 2.794, cargo.exe 3.361 -> 3.519,
+///   git.exe 2.171 -> 2.206, the three DLLs by 6-15 %), so the size cap - which
+///   exists to stop CM trials on media and archives, where CM loses - is the wrong
+///   gate for an image. Measured on the binaries corpus: max 3.053 -> 3.407
+///   (+11.6 %) for 4.5x the pack time, within 1.5 % of `ultra` at a quarter of its
+///   time. `mid` keeps the old cap: its promise is speed, and this turns a 32 MiB
+///   executable block from 8.8 s into 40 s.
+///
+/// The executable arm keys on [`looks_executable`] - the content judgement - and
+/// **not** on `filter == FILTER_BCJ`. Keying it on the filter fused two different
+/// decisions: a block whose 256 KiB BCJ gain sample said "no shrink" also lost its
+/// CM trial and fell to LZ, i.e. one proxy measured with the fast lane demoted a
+/// real executable out of the lane that pays 11.6 % on it. `the report` §10
+/// item 5 records that two of eight binary blocks fail that sample gate.
+fn cm_trial_admitted(data: &[u8], profile: Profile) -> bool {
+    if data.len() > 64 << 20 {
+        return false;
+    }
+    let cm_cap = if profile == Profile::Ultra {
+        64 << 20
+    } else {
+        4 << 20
+    };
+    let exe_like = looks_executable(data) && matches!(profile, Profile::Max | Profile::Ultra);
+    cm_candidate(data) || data.len() <= cm_cap || exe_like
+}
+
 pub fn cm_candidate(data: &[u8]) -> bool {
     if data.len() < 4096 {
         return false;
@@ -2257,6 +2285,48 @@ mod tests {
         assert!(!tabular_sniff(&prose));
         assert!(!tabular_sniff(b""));
         assert!(!tabular_sniff(&[b'\n'; 8192]));
+    }
+
+    /// The CM trial's executable arm follows the *detector*, not the BCJ gain gate.
+    ///
+    /// The two disagree on real images: `the report` §10 item 5 records that two
+    /// of eight binary blocks fail the 256 KiB BCJ sample gate. Keying the trial on
+    /// `filter == FILTER_BCJ` therefore demoted those blocks to LZ - one proxy
+    /// measured with the fast lane, deciding whether a 0.3 MB/s CM pass may run on
+    /// machine code that pays 11.6 % for it.
+    ///
+    /// The block below is machine code by call density and the BCJ transform is a
+    /// literal no-op on it (every operand's top byte is 0x01, so `test_ms_byte`
+    /// refuses to convert and the filtered form is byte-identical), which is exactly
+    /// the disagreement: detector yes, gain gate no.
+    #[test]
+    fn the_cm_trial_follows_the_executable_detector_not_the_bcj_gate() {
+        let mut data = vec![0x01u8; 5 << 20]; // over the 4 MiB `max` cap, not printable
+        for i in 0..data.len() / 50 {
+            data[i * 50] = 0xE8; // call: 20 per mille
+        }
+        assert!(
+            filters::call_density_per_mille(&data[..64 << 10]) >= 12,
+            "the block must read as code"
+        );
+        assert!(looks_executable(&data));
+        assert_eq!(choose_filter(&data), FILTER_BCJ, "the chooser still asks for BCJ");
+        assert!(
+            apply_filter(FILTER_BCJ, &data).is_none(),
+            "and the gain gate must refuse it, or this test proves nothing"
+        );
+        // The old rule refused the trial here. The content judgement admits it at the
+        // ratio profiles, and nowhere else: `mid`'s charter is speed, `fast`/`balanced`
+        // have no CM ladder.
+        assert!(cm_trial_admitted(&data, Profile::Max));
+        assert!(cm_trial_admitted(&data, Profile::Ultra));
+        assert!(!cm_trial_admitted(&data, Profile::Mid));
+        assert!(!cm_trial_admitted(&data, Profile::Balanced));
+        assert!(!cm_trial_admitted(&data, Profile::Fast));
+        // A text block still gets in through `cm_candidate`, and a small block through
+        // the cap - the other two arms are unchanged.
+        assert!(cm_trial_admitted(&vec![b'a'; 8 << 10], Profile::Mid));
+        assert!(cm_trial_admitted(&vec![0x01u8; 64 << 10], Profile::Mid));
     }
 
     #[test]
