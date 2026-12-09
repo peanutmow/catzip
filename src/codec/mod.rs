@@ -66,12 +66,18 @@ pub const CODEC_MAX: u8 = CODEC_PQ;
 /// the same transform as a method (71), not as a block filter.
 pub const FILTER_COLUMN: u8 = filters::FILTER_COLUMN;
 
+/// The same transform plus a per-column decimal delta (`filters::FILTER_COLUMN_DELTA`).
+/// Its payload is `raw_len + COLUMN_DELTA_HEADER`, fixed for the same reason id 7's is:
+/// the block header only carries `raw_len`, so the filter layer must be able to derive
+/// the coded length from the id alone.
+pub const FILTER_COLUMN_DELTA: u8 = filters::FILTER_COLUMN_DELTA;
+
 /// Highest filter id `the format specification` §5.2 defines. Anything above it is damage or a hostile
 /// archive, not a filter from a newer build - the same argument as `CODEC_MAX`. Note this
 /// is the bound a header is *checked* against, not the set this build inverts: ids 3, 4
 /// and 5 are inside it, are never emitted, and `decode_with_dict` refuses them as
-/// corruption, which is what §5.2 asks of a filter that cannot be reproduced.
-pub const FILTER_MAX: u8 = filters::FILTER_COLUMN;
+/// unsupported, which is what §5.2 asks of a filter this build cannot reproduce.
+pub const FILTER_MAX: u8 = filters::FILTER_COLUMN_DELTA;
 
 /// Per mille of sampled 24-byte runs a block must share with the previous block
 /// before the (expensive) sample encode is even tried. Measured long-match
@@ -366,18 +372,30 @@ pub fn looks_incompressible(data: &[u8]) -> bool {
     duplicate_probe_pm(data) < REPEAT_PM
 }
 
+/// Does this block look like machine code? Container magic, or call density.
+///
+/// Header sniff catches the first block of an executable; continuation blocks are
+/// recognised by call density (0xE8/0xE9). On the benchmark's binaries a 12-permille
+/// threshold catches cargo 17/20, python314 27, shell32 18/17 and the 14-permille
+/// DLLs, while text sits at 1-3 and random data at ~7.8.
+///
+/// This is the *content* judgement and it is deliberately separate from the BCJ
+/// **gain gate** (`apply_filter`), which is a measurement on a 256 KiB sample. They
+/// answer different questions - "is this code" vs "does the transform pay on this
+/// sample" - and a block can be code while the sample says the transform does not
+/// shrink it. Fusing the two cost the ratio lane a CM trial on exactly those blocks
+/// (see [`cm_trial_admitted`]).
+pub fn looks_executable(data: &[u8]) -> bool {
+    data.len() >= 4096
+        && (filters::sniff_executable(data)
+            || filters::call_density_per_mille(&data[..data.len().min(64 << 10)]) >= 12)
+}
+
 /// Choose a filter for this block. Filters are only ever applied to the LZ lane;
 /// CM is measured to lose with the word/columnar transforms in front of it
 /// (the original engine: +0.70 % word, +7 % columnar on `nci`).
 pub fn choose_filter(data: &[u8]) -> u8 {
-    // Header sniff catches the first block of an executable; continuation blocks
-    // are recognised by call density (0xE8/0xE9). On the benchmark's binaries a
-    // 12-permille threshold catches cargo 17/20, python314 27, shell32 18/17 and
-    // the 14-permille DLLs, while text sits at 1-3 and random data at ~7.8.
-    if data.len() >= 4096
-        && (filters::sniff_executable(data)
-            || filters::call_density_per_mille(&data[..data.len().min(64 << 10)]) >= 12)
-    {
+    if looks_executable(data) {
         return FILTER_BCJ;
     }
     // The CSV columnar transform is implemented and measured, but it does not pay
@@ -460,6 +478,72 @@ fn tabular_sniff(data: &[u8]) -> bool {
     let mode = hist.iter().copied().max().unwrap_or(0);
     let ncol = hist.iter().position(|&n| n == mode).unwrap_or(0);
     ncol >= 1 && mode * 10 >= lines * 9
+}
+
+/// Which column transform, if either, wins on this block.
+///
+/// Both ids are permutations of the same table, so the plain transpose (id 7) and the
+/// delta variant (id 8) differ *only* inside the columns that carry a delta bit - every
+/// other byte of the two payloads is identical, eight header bytes apart. That makes the
+/// arbitration cheap and honest: the whole block is priced once for the plain form, as it
+/// always was, and the delta form is priced on the bytes that actually differ.
+///
+/// A transform that does not clear the 2 % margin against the raw block is rejected here
+/// and never recorded - the rule `the report` §10 item 9 was written for.
+fn column_choice(data: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let plain = filters::column_encode(data)?;
+    // Self-verify: the inverse must reproduce the block, or the filter is not used at all.
+    if filters::column_decode(&plain)? != data {
+        return None;
+    }
+    let raw_n = fast::encode_block(data, &fast::FastParams::fast()).len();
+    let plain_n = fast::encode_block(&plain, &fast::FastParams::fast()).len();
+    if plain_n * 100 >= raw_n * 98 {
+        return None;
+    }
+    // The delta is offered only where a column of this block is worth it, one column at a
+    // time: the mask is the decision, so a table whose columns are all random never reaches
+    // the encoder at all.
+    let mask = column_delta_mask(data);
+    if mask != 0 {
+        if let Some(delta) = filters::column_delta_encode(data, mask) {
+            // Same rule for the second form: its own inverse, or it does not exist.
+            if filters::column_delta_decode(&delta).map(|b| b == data).unwrap_or(false) {
+                return Some((FILTER_COLUMN_DELTA, delta));
+            }
+        }
+    }
+    Some((FILTER_COLUMN, plain))
+}
+
+/// Which columns of this block are worth a decimal delta, one bit each.
+///
+/// The choice is **per column**, not per block. Taken once for the whole block it cost
+/// `fast` 2.32 % on the csv corpus (3,563,341 -> 3,646,186 B): the mask covered every column
+/// that *fits* the layout, and on that corpus that is `created_at` (monotone, the one column
+/// the delta exists for) plus `id`, `amount_cents` and `score`, whose values are random, so
+/// their deltas carry the same entropy as the values and the block paid the transform for
+/// nothing.
+///
+/// Each column is priced on its own first 16 KiB, with the fast lane: a column is masked
+/// only when the sample says the delta form is 5 % smaller there. `column_delta_samples`
+/// has already dropped the columns that are not monotone in the sample, which is what keeps
+/// a random column from winning one sample by luck. The whole block is never re-encoded - a
+/// third full pass on a table block is exactly what the trial cannot afford at `fast`.
+fn column_delta_mask(data: &[u8]) -> u64 {
+    const SAMPLE_PER_COLUMN: usize = 16 << 10;
+    let Some(samples) = filters::column_delta_samples(data, SAMPLE_PER_COLUMN) else {
+        return 0;
+    };
+    let mut mask = 0u64;
+    for (c, plain, delta) in samples {
+        let a = fast::encode_block(&plain, &fast::FastParams::fast()).len();
+        let b = fast::encode_block(&delta, &fast::FastParams::fast()).len();
+        if b * 100 < a * 95 {
+            mask |= 1 << c;
+        }
+    }
+    mask
 }
 
 /// Apply a filter, returning the filtered bytes. `None` means "do not use it".
@@ -677,27 +761,27 @@ pub fn encode_with_history(
     // block is a table and the measured trial agrees. `mid`/`max`/`ultra` do not: there
     // the column lane is a CM method (71) that transposes and models the block itself,
     // and a block filter on top would transpose twice and desynchronise the two.
-    let requested = match profile {
-        Profile::Fast | Profile::Balanced if tabular_sniff(data) => {
-            let base = choose_filter(data);
-            if base == FILTER_NONE {
-                FILTER_COLUMN
-            } else {
-                base
-            }
+    // The BCJ decision comes first: an executable block keeps BCJ and never sees the
+    // column transform (the two are mutually exclusive - a table is not code).
+    let base = choose_filter(data);
+    // On the LZ lanes a table is transposed, and *which* of the two column ids is used is
+    // a size decision on the bytes that differ (`column_choice`).
+    let column = match profile {
+        Profile::Fast | Profile::Balanced if base == FILTER_NONE && tabular_sniff(data) => {
+            column_choice(data)
         }
-        _ => choose_filter(data),
+        _ => None,
     };
     // `FILTER_NONE` borrows the block: the old path copied every block - 32 MiB per block
     // at the ratio profiles, 1 MiB at `fast` - only to hand the copy to a codec that reads
     // it. A filter that is actually applied still owns its transformed copy.
-    let (filter, filtered) = if requested == FILTER_NONE {
-        (FILTER_NONE, std::borrow::Cow::Borrowed(data))
-    } else {
-        match apply_filter(requested, data) {
-            Some(v) => (requested, std::borrow::Cow::Owned(v)),
+    let (mut filter, filtered) = match column {
+        Some((id, v)) => (id, std::borrow::Cow::Owned(v)),
+        None if base == FILTER_NONE => (FILTER_NONE, std::borrow::Cow::Borrowed(data)),
+        None => match apply_filter(base, data) {
+            Some(v) => (base, std::borrow::Cow::Owned(v)),
             None => (FILTER_NONE, std::borrow::Cow::Borrowed(data)),
-        }
+        },
     };
 
     // The word transform, when the caller asked for it (`--words`): replacing each
@@ -817,6 +901,23 @@ pub fn encode_with_history(
             };
             if !t.is_empty() && t.len() < best.len() {
                 best = t;
+            }
+        }
+        // `fast` only: the gate that accepts or rejects a column transform prices both
+        // forms with the token lane *before* its entropy stage (`FastParams::fast()` has
+        // `rans: false`), while the block is coded with the stage on. A table the gate
+        // turned down therefore gets one chance through the real payload. It costs one
+        // encode, only on a block `tabular_sniff` already called a table, and it keeps the
+        // smaller of the two forms, so it cannot lose ratio.
+        if profile == Profile::Fast && filter == FILTER_NONE && tabular_sniff(data) {
+            if let Some(plain) = filters::column_encode(data) {
+                if filters::column_decode(&plain).map(|b| b == data).unwrap_or(false) {
+                    let t = fast::encode_block(&plain, &fp);
+                    if t.len() < best.len() {
+                        best = t;
+                        filter = FILTER_COLUMN;
+                    }
+                }
             }
         }
         best
@@ -966,24 +1067,7 @@ pub fn encode_with_history(
             // profile that puts ratio above speed. `lz_is_decisive` and
             // `lz_is_hopeless` still bound the trial, and the `best.payload`
             // comparison still keeps LZ when LZ is smaller.
-            let cm_cap = if matches!(profile, Profile::Ultra) {
-                64 << 20
-            } else {
-                4 << 20
-            };
-            // An executable block carries the BCJ filter, and CM+BCJ beats the LZ
-            // path on every executable measured (bash.exe 2.642 -> 2.794,
-            // cargo.exe 3.361 -> 3.519, git.exe 2.171 -> 2.206, the three DLLs by
-            // 6-15 %), so the size cap - which exists to stop CM trials on media
-            // and archives, where CM loses - is the wrong gate for it. `mid` keeps
-            // the old cap: its promise is speed, and this changes a 32 MiB
-            // executable block from 8.8 s to 40 s. Measured on the binaries
-            // corpus: max 3.053 -> 3.407 (+11.6 %) for 4.5x the pack time, which
-            // is within 1.5 % of `ultra` at a quarter of its time.
-            let exe_like = filter == FILTER_BCJ
-                && matches!(profile, Profile::Max | Profile::Ultra);
-            let cm_possible =
-                data.len() <= 64 << 20 && (cm_candidate(data) || data.len() <= cm_cap || exe_like);
+            let cm_possible = cm_trial_admitted(data, profile);
             // The greedy pre-pass only pays where CM can win by a wide margin, and
             // that is text: on mixed or binary blocks it would be one more pass over
             // 32 MiB for nothing (media and the executables measured slower).
@@ -1916,6 +2000,48 @@ fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
     bits.clamp(16, cap)
 }
 
+/// Is the CM lane offered this block at this profile? Three ways in, and one cap.
+///
+/// * `cm_candidate` - the block reads as text, where CM wins.
+/// * inside `cm_cap` - the trial is cheap enough to run on a guess (4 MiB at
+///   `mid`/`max`, the 64 MiB block ceiling at `ultra`).
+/// * **executable**, at a ratio profile. CM+BCJ beats the LZ path on every
+///   executable measured (bash.exe 2.642 -> 2.794, cargo.exe 3.361 -> 3.519,
+///   git.exe 2.171 -> 2.206, the three DLLs by 6-15 %), so the size cap - which
+///   exists to stop CM trials on media and archives, where CM loses - is the wrong
+///   gate for an image. Measured on the binaries corpus: max 3.053 -> 3.407
+///   (+11.6 %) for 4.5x the pack time, within 1.5 % of `ultra` at a quarter of its
+///   time. `mid` keeps the old cap: its promise is speed, and this turns a 32 MiB
+///   executable block from 8.8 s into 40 s.
+///
+/// The executable arm keys on [`looks_executable`] - the content judgement - and
+/// **not** on `filter == FILTER_BCJ`. Keying it on the filter fused two different
+/// decisions: a block whose 256 KiB BCJ gain sample said "no shrink" also lost its
+/// CM trial and fell to LZ, i.e. one proxy measured with the fast lane demoted a
+/// real executable out of the lane that pays 11.6 % on it. `the report` §10
+/// item 5 records that two of eight binary blocks fail that sample gate.
+///
+/// **Measured effect on the nine benchmark corpora: none.** `binaries` at `max` writes a
+/// byte-identical archive (9,407,717 B, and all four of its 8 MiB blocks already took the
+/// CM lane under the old rule), and `csv` at `fast` and `balanced` is byte-identical, so
+/// every block the old rule admitted is still admitted - the two blocks that fail the BCJ
+/// sample are not in this corpus at this geometry. It is kept because the rule it replaces
+/// asked the wrong question: an executable block over 4 MiB whose 256 KiB BCJ sample came
+/// out a few bytes long was demoted out of the CM lane for a reason that says nothing about
+/// whether CM would win.
+fn cm_trial_admitted(data: &[u8], profile: Profile) -> bool {
+    if data.len() > 64 << 20 {
+        return false;
+    }
+    let cm_cap = if profile == Profile::Ultra {
+        64 << 20
+    } else {
+        4 << 20
+    };
+    let exe_like = looks_executable(data) && matches!(profile, Profile::Max | Profile::Ultra);
+    cm_candidate(data) || data.len() <= cm_cap || exe_like
+}
+
 pub fn cm_candidate(data: &[u8]) -> bool {
     if data.len() < 4096 {
         return false;
@@ -1931,6 +2057,80 @@ pub fn cm_candidate(data: &[u8]) -> bool {
     printable_pct >= 60 && !filters::sniff_executable(data)
 }
 
+/// Refuse a container filter this build cannot invert, before any payload is decoded.
+///
+/// `the format specification` §5.2 freezes eight ids. Six are inverted by [`decode_with_dict`]: NONE,
+/// BCJ, RECORDS, DELTA_PREV, COLUMN and COLUMN_DELTA. DELTA2 and DELTA4 have no
+/// block-level implementation here and `UP` cannot be decoded without a `stride` the
+/// block header has nowhere to put, so the three are `Unsupported` - the archive is
+/// sound and a build that implements them would read it, which is the same distinction
+/// the header makes for an unknown major version or a feature bit this build lacks
+/// (`format.rs`). An id above [`FILTER_MAX`] is not defined by anything, so it stays
+/// `Corrupt`.
+///
+/// This runs *before* the codec: a payload is never decoded under a filter that cannot
+/// be undone, which is what §5.2 forbids ("never partially applied"). It was dropped
+/// once when the reader's decode path was rewritten and the reserved-id test caught it,
+/// which is why the call sits above `let start` where no arm can swallow it.
+fn check_filter(filter: u8) -> Result<()> {
+    match filter {
+        FILTER_NONE
+        | FILTER_BCJ
+        | FILTER_RECORDS
+        | filters::FILTER_PREV
+        | FILTER_COLUMN
+        | FILTER_COLUMN_DELTA => Ok(()),
+        // `the format specification` §5.2's ids, spelled out: 3, 4 and 5. They are *not*
+        // `filters::FILTER_DELTA2`/`FILTER_DELTA4`, which are the payload-internal
+        // numbering (2 and 3) that `src/filters.rs:22` says disagrees with the
+        // container's at 2..4. Matching the constants here refused ids 2 and 3 and let
+        // 4 fall through to `Corrupt`, which is what the reserved-id tests catch.
+        3 => Err(Error::Unsupported(
+            "block filter 3 (DELTA2): this build has no container-level inverse",
+        )),
+        4 => Err(Error::Unsupported(
+            "block filter 4 (DELTA4): this build has no container-level inverse",
+        )),
+        5 => Err(Error::Unsupported(
+            "block filter 5 (UP): the stride it needs has no place in the block header",
+        )),
+        _ => Err(Error::Corrupt("unknown block filter id")),
+    }
+}
+
+/// Install a filter's inverse as the block's bytes, without copying it twice.
+///
+/// The reader decodes every block into a fresh buffer (`archive::reader` builds a
+/// `Vec::with_capacity(raw_len)` and calls [`decode_with_dict`] exactly once per block), so
+/// `start` is 0 there and the assignment moves no bytes: the payload's allocation is
+/// dropped and the block lands in the buffer the caller already owns. The old code
+/// allocated a second buffer inside the inverse and then copied it back, i.e. two extra
+/// passes of `raw_len` bytes per table block - which on csv at `fast` is the difference
+/// between 27 ms and 20 ms per 20 MB of extraction.
+///
+/// A caller that appends to output it already holds takes the truncate-and-extend path
+/// instead, so the function is safe for both shapes.
+fn install_decoded(
+    out: &mut Vec<u8>,
+    start: usize,
+    expected_len: usize,
+    decoded: Vec<u8>,
+) -> Result<()> {
+    if decoded.len() != expected_len {
+        out.truncate(start);
+        return Err(Error::LengthMismatch {
+            expected: expected_len,
+            actual: decoded.len(),
+        });
+    }
+    if start == 0 {
+        *out = decoded;
+    } else {
+        out.truncate(start);
+        out.extend_from_slice(&decoded);
+    }
+    Ok(())
+}
 /// Decode one payload into `out`, which must end up exactly `expected_len` bytes
 /// longer. Any inconsistency is an error; `out` is rolled back on failure so a
 /// caller never sees a half block.
@@ -1947,12 +2147,15 @@ pub fn decode_with_dict(
     expected_len: usize,
     dict: Option<&[u8]>,
 ) -> Result<()> {
+    check_filter(filter)?;
     let start = out.len();
     // The column filter's payload is the transposed stream, which is the block plus a
     // fixed nine-byte header - so the lane's output length is known before decoding
     // and no new block-header field is needed.
     let transposed_len = if filter == FILTER_COLUMN {
         expected_len + filters::COLUMN_HEADER
+    } else if filter == FILTER_COLUMN_DELTA {
+        expected_len + filters::COLUMN_DELTA_HEADER
     } else {
         expected_len
     };
@@ -2010,24 +2213,19 @@ pub fn decode_with_dict(
         }
         FILTER_RECORDS => {
             let decoded = records::decode(&out[start..], expected_len)?;
-            out.truncate(start);
-            out.extend_from_slice(&decoded);
+            install_decoded(out, start, expected_len, decoded)?;
         }
-        FILTER_COLUMN => {
-            // The payload decoded to `raw_len + COLUMN_HEADER` bytes (the transposed
-            // stream, which carries that fixed header); the inverse must land back on
-            // the block's own length.
-            let decoded = filters::column_decode(&out[start..])
-                .ok_or(Error::Corrupt("column filter payload is not a table"))?;
-            if decoded.len() != expected_len {
-                out.truncate(start);
-                return Err(Error::LengthMismatch {
-                    expected: expected_len,
-                    actual: decoded.len(),
-                });
+        FILTER_COLUMN | FILTER_COLUMN_DELTA => {
+            // The payload decoded to `raw_len + header` bytes (the transposed stream,
+            // which carries that fixed header); the inverse must land back on the
+            // block's own length.
+            let decoded = if filter == FILTER_COLUMN {
+                filters::column_decode(&out[start..])
+            } else {
+                filters::column_delta_decode(&out[start..])
             }
-            out.truncate(start);
-            out.extend_from_slice(&decoded);
+            .ok_or(Error::Corrupt("column filter payload is not a table"))?;
+            install_decoded(out, start, expected_len, decoded)?;
         }
         other => {
             // `the format specification` §5.2: a filter that cannot be reproduced is corruption. An
@@ -2259,9 +2457,161 @@ mod tests {
         assert!(!tabular_sniff(&[b'\n'; 8192]));
     }
 
+    /// A table with a zero-padded monotone counter, which is the shape id 8 exists for.
+    fn counter_table(rows: usize) -> Vec<u8> {
+        let mut s = String::from("seq,a,b,c\n");
+        for i in 0..rows {
+            s.push_str(&format!(
+                "{:06},{},{},{}\n",
+                i,
+                ["a", "b"][i % 2],
+                ["x", "y"][(i / 2) % 2],
+                ["p", "q", "r"][i % 3]
+            ));
+        }
+        s.into_bytes()
+    }
+
+    /// The same shape with no column that can carry a delta: every field is a word, and
+    /// the first column's words are not even one width.
+    fn word_table(rows: usize) -> Vec<u8> {
+        let mut s = String::from("name,a,b\n");
+        for i in 0..rows {
+            s.push_str(&format!(
+                "word{},{},{}\n",
+                i,
+                ["red", "green", "blue"][i % 3],
+                ["up", "down"][i % 2]
+            ));
+        }
+        s.into_bytes()
+    }
+
+    /// Filter 8 is chosen over 7 exactly when the delta wins on the bytes that differ.
     #[test]
-    fn tmp_col_lens() {
-        let nl = '\n';
+    fn column_delta_is_chosen_over_the_plain_transpose_when_it_pays() {
+        let table = counter_table(2000);
+        assert_eq!(column_delta_mask(&table), 1, "only the monotone counter column");
+        assert!(
+            filters::column_delta_encode(&table, column_delta_mask(&table)).is_some(),
+            "the counter column is one width"
+        );
+        let (id, body) = column_choice(&table).expect("a table");
+        assert_eq!(id, FILTER_COLUMN_DELTA);
+        assert_eq!(body.len(), table.len() + filters::COLUMN_DELTA_HEADER);
+        // And the block API records it, at both LZ profiles, and inverts it.
+        for profile in [Profile::Fast, Profile::Balanced] {
+            let enc = encode(&table, profile);
+            assert_eq!(enc.filter, FILTER_COLUMN_DELTA, "at {profile:?}");
+            let mut out = Vec::new();
+            decode(enc.codec, enc.filter, enc.stored_bytes(&table), &mut out, table.len())
+                .unwrap();
+            assert_eq!(out, table, "the delta inverse must reproduce the block at {profile:?}");
+        }
+    }
+
+    /// No delta-able column means no id 8: the transform could only add eight dead bytes,
+    /// so the chooser keeps id 7 and the block is exactly what CAT writes today.
+    #[test]
+    fn a_table_with_no_digit_column_keeps_the_plain_column_filter() {
+        let table = word_table(2000);
+        assert_eq!(column_delta_mask(&table), 0, "no column is monotone digits");
+        assert!(filters::column_delta_encode(&table, 0).is_none());
+        let (id, body) = column_choice(&table).expect("a table");
+        assert_eq!(id, FILTER_COLUMN);
+        assert_eq!(body.len(), table.len() + filters::COLUMN_HEADER);
+        let enc = encode(&table, Profile::Fast);
+        assert_eq!(enc.filter, FILTER_COLUMN);
+        let mut out = Vec::new();
+        decode(enc.codec, enc.filter, enc.stored_bytes(&table), &mut out, table.len()).unwrap();
+        assert_eq!(out, table);
+    }
+
+    /// A block that does not clear id 7's 2 % gate is recorded as unfiltered, never as a
+    /// column id whose inverse nobody applied (`the report` §10 item 9).
+    #[test]
+    fn a_table_that_does_not_pay_is_recorded_unfiltered() {
+        // Uniform commas, so the sniff fires, but the fields are high-entropy in every
+        // column: transposing cannot help, and the delta has no column to work on.
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut s = String::from("a,b,c
+");
+        for _ in 0..4000 {
+            for k in 0..3 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                if k > 0 {
+                    s.push(',');
+                }
+                for _ in 0..6 {
+                    s.push((b'!' + (x % 90) as u8) as char);
+                    x = x.rotate_left(11) ^ 0x2545f491;
+                }
+            }
+            s.push('\n');
+        }
+        let data = s.into_bytes();
+        let enc = encode(&data, Profile::Fast);
+        assert!(
+            enc.filter != FILTER_COLUMN_DELTA,
+            "a rejected filter must never be recorded"
+        );
+        // Nothing pays on this block, so it is stored: `codec 0` keeps no filter id at all,
+        // which is the strongest form of "a losing filter is never recorded". The payload
+        // is empty by contract (`Encoded::stored`), so the block must be read back through
+        // `stored_bytes` - the same path the writer uses.
+        assert_eq!(enc.codec, CODEC_STORE, "an incompressible table is stored");
+        assert_eq!(enc.filter, FILTER_NONE);
+        let mut out = Vec::new();
+        decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len()).unwrap();
+        assert_eq!(out, data);
+    }
+
+    /// The CM trial's executable arm follows the *detector*, not the BCJ gain gate.
+    ///
+    /// The two disagree on real images: `the report` §10 item 5 records that two
+    /// of eight binary blocks fail the 256 KiB BCJ sample gate. Keying the trial on
+    /// `filter == FILTER_BCJ` therefore demoted those blocks to LZ - one proxy
+    /// measured with the fast lane, deciding whether a 0.3 MB/s CM pass may run on
+    /// machine code that pays 11.6 % for it.
+    ///
+    /// The block below is machine code by call density and the BCJ transform is a
+    /// literal no-op on it (every operand's top byte is 0x01, so `test_ms_byte`
+    /// refuses to convert and the filtered form is byte-identical), which is exactly
+    /// the disagreement: detector yes, gain gate no.
+    #[test]
+    fn the_cm_trial_follows_the_executable_detector_not_the_bcj_gate() {
+        let mut data = vec![0x01u8; 5 << 20]; // over the 4 MiB `max` cap, not printable
+        for i in 0..data.len() / 50 {
+            data[i * 50] = 0xE8; // call: 20 per mille
+        }
+        assert!(
+            filters::call_density_per_mille(&data[..64 << 10]) >= 12,
+            "the block must read as code"
+        );
+        assert!(looks_executable(&data));
+        assert_eq!(choose_filter(&data), FILTER_BCJ, "the chooser still asks for BCJ");
+        assert!(
+            apply_filter(FILTER_BCJ, &data).is_none(),
+            "and the gain gate must refuse it, or this test proves nothing"
+        );
+        // The old rule refused the trial here. The content judgement admits it at the
+        // ratio profiles, and nowhere else: `mid`'s charter is speed, `fast`/`balanced`
+        // have no CM ladder.
+        assert!(cm_trial_admitted(&data, Profile::Max));
+        assert!(cm_trial_admitted(&data, Profile::Ultra));
+        assert!(!cm_trial_admitted(&data, Profile::Mid));
+        assert!(!cm_trial_admitted(&data, Profile::Balanced));
+        assert!(!cm_trial_admitted(&data, Profile::Fast));
+        // A text block still gets in through `cm_candidate`, and a small block through
+        // the cap - the other two arms are unchanged.
+        assert!(cm_trial_admitted(&vec![b'a'; 8 << 10], Profile::Mid));
+        assert!(cm_trial_admitted(&vec![0x01u8; 64 << 10], Profile::Mid));
+    }
+
+    #[test]
+    fn tmp_col_lens() {        let nl = '\n';
         let mut text = String::from("id,name,value,flag");
         text.push(nl);
         for i in 0..4000u32 {
