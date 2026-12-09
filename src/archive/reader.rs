@@ -473,6 +473,17 @@ impl Archive {
         if end_meta > len || end_index > len || footer.meta_off < format::HEADER_BYTES as u64 {
             return Err(Error::Corrupt("metadata or index outside the file"));
         }
+        // the format specification §2: the index region ends where the footer begins, so the three numbers
+        // have to add up. Without this a re-signed footer could declare an index region
+        // longer than the record it holds - the extra bytes being the footer's own tail -
+        // and the archive opened, with the surplus silently ignored.
+        if end_index
+            .checked_add(format::FOOTER_BYTES as u64)
+            .ok_or(Error::Corrupt("index span overflow"))?
+            != footer.total_len
+        {
+            return Err(Error::Corrupt("index region does not end at the footer"));
+        }
 
         // index record
         f.seek(SeekFrom::Start(footer.index_off))
