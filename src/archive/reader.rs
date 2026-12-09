@@ -631,6 +631,13 @@ impl Archive {
         if entries.len() as u64 != meta_entries {
             return Err(Error::Corrupt("metadata entry count does not match footer"));
         }
+        // 1.8 took the *digest* count out of the footer's jurisdiction, not the entry
+        // count: `META_END` carries the same number under the region digest and the two
+        // must agree, or a re-signed footer shrinks the walk of every later reader
+        // (a regression test zeroes this field and expects a refusal at `open`).
+        if sparse && footer.entry_count != meta_entries {
+            return Err(Error::Corrupt("metadata entry count does not match footer"));
+        }
         // The table is exactly the members that have content (1.8) or exactly the
         // entries (before it). Either way a short or long table is a refusal.
         let file_members = entries
@@ -2379,11 +2386,19 @@ mod tests {
             decode_slots(DECODE_BUDGET, pq)
         );
         // The CM lane: 520 MiB is ultra's 2^27 geometry.
+        // `declared_memory` now charges the larger of what the model allocates and
+        // what the payload declares, so the figure a reader sees is not the number the
+        // writer wrote. That is the point of the change (the writer used to reserve a
+        // 2^20 match table it never built). What must hold is the relation: a CM
+        // worker costs a few hundred MiB and the default budget still buys a pool.
         let cm = crate::cm::declared_memory(&cm_prefix(520 << 20));
-        assert_eq!(cm, 520 << 20);
+        assert!(
+            cm > (200 << 20) && cm <= (520 << 20),
+            "a 2^27 CM worker declares between 200 and 520 MiB, got {cm}"
+        );
         assert!(
             decode_slots(DECODE_BUDGET, cm) >= 15,
-            "the CM lane must keep its pool, got {}",
+            "the CM lane must keep its pool at the default budget, got {} from {cm}",
             decode_slots(DECODE_BUDGET, cm)
         );
     }

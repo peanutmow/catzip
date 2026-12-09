@@ -2803,8 +2803,11 @@ mod header_patch_tests {
     fn a_patch_with_nothing_declared_is_byte_identical_to_the_old_rebuild() {
         for (history, pq, anchor) in [(true, false, false), (false, true, false), (true, true, true)] {
             let h = patched(0, format::VERSION_MINOR_META, history, pq, anchor);
-            let mut want = 0u32;
-            let mut want_minor = format::VERSION_MINOR_META;
+            // Every archive this version writes declares `SPARSE_DIGESTS`, so that bit is
+            // part of the rebuilt word even when nothing late was used: the patch and a
+            // plain rebuild still have to agree byte for byte.
+            let mut want = features::SPARSE_DIGESTS;
+            let mut want_minor = format::VERSION_MINOR_META.max(format::VERSION_MINOR_SPARSE_DIGESTS);
             if history {
                 want |= features::HISTORY;
                 want_minor = want_minor.max(format::VERSION_MINOR_HISTORY);
