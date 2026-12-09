@@ -27,6 +27,7 @@ pub mod pq;
 pub mod rans;
 pub mod rc;
 pub mod records;
+pub mod scratch;
 pub mod stats;
 
 pub mod crc32;
