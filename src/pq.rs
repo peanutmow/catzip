@@ -69,6 +69,9 @@ const ORDERS: [usize; 5] = [1, 2, 3, 4, 6];
 const NCTX: usize = ORDERS.len() + 3;
 /// Mixer inputs: one per context, both match inputs and a bias.
 const NINPUTS: usize = NCTX + 3;
+/// Mixer weight sets, selected per bit by `sel`. Named because `declared_bytes` charges
+/// this table and the two must not drift.
+const MIX_SETS: usize = 2048;
 /// Counts above this sum are halved on the next update: the nonstationary rule that
 /// lets a context forget evidence that has stopped predicting (`zpaq` calls the same
 /// idea a discount, `lpaq` bakes it into its state table).
@@ -373,7 +376,7 @@ impl Pq {
             // One weight pair per (context, bit position): a shared set averages the
             // refinement over orders, which is the one thing an ISSE must not do.
             isse: Isse::new(NCTX * 256),
-            mix: Mixer::new(NINPUTS, 2048),
+            mix: Mixer::new(NINPUTS, MIX_SETS),
             blocks: vec![0u16; n * NCTX],
             tags: vec![0u8; (n / 16).max(1) * NCTX],
             per: n,
@@ -547,7 +550,13 @@ impl Coder for Dec<'_, '_> {
 /// The reader bounds how many blocks it decodes at once by this figure, so a crafted
 /// archive cannot ask for the table size times the thread count. A payload that cannot
 /// be parsed reports the ceiling rather than zero, so a malformed prefix can only reduce
-/// concurrency. The model also keeps two match tables of `2^min(bits, 20)` u32 each.
+/// concurrency.
+///
+/// The figure covers the tables *and* the two block-sized buffers the model codes through
+/// (`acc`, and the output vector those bytes are copied out of), which is why it needs the
+/// header's raw length: a 64 MiB block holds 128 MiB beyond its tables, and a declaration
+/// that ignored that ran the reader over budget on every large block. Header order is
+/// `[50][mem][raw]` or `[54][mem][raw][dict]` (SPEC §5.1.1).
 pub fn declared_memory(payload: &[u8]) -> u64 {
     let mut hpos = 1usize;
     let Ok(bits) = crate::varint::read_varint(payload, &mut hpos) else {
@@ -556,26 +565,49 @@ pub fn declared_memory(payload: &[u8]) -> u64 {
     if !(16..=30).contains(&bits) {
         return u64::MAX;
     }
-    declared_bytes(bits as u32)
+    let Ok(raw_len) = crate::varint::read_varint(payload, &mut hpos) else {
+        return u64::MAX;
+    };
+    let dict_len = if payload.first() == Some(&METHOD_PQ_PRIMED) {
+        match crate::varint::read_varint(payload, &mut hpos) {
+            Ok(v) => v,
+            // The reader hands in a 12-byte prefix and a primed header can be longer, so
+            // an unparseable history length falls back to the priming ceiling instead of
+            // to the ceiling of all numbers: over-charging costs concurrency, not safety.
+            Err(_) => PQ_PRIME_TAIL_MAX as u64,
+        }
+    } else {
+        0
+    };
+    declared_bytes(bits as u32, raw_len.saturating_add(dict_len))
 }
 
-/// What a model at `mem_bits` actually allocates, which is what the reader divides its
-/// budget by.
+/// What a model at `mem_bits` actually allocates to hold `held` raw bytes (the block plus
+/// any history prefix), which is what the reader divides its budget by.
 ///
 /// `Pq::new` rounds the per-context slot count *up* to a power of two, and at the
 /// 2^30 ceiling that rounding doubles the table: `(2^30 / NCTX)` is already a power of
 /// two only for some `NCTX`. Reporting `2^bits` understated the real figure by up to
 /// 2.3x, so a crafted archive got that much more concurrency than the budget allows.
-fn declared_bytes(mem_bits: u32) -> u64 {
+///
+/// Three terms this function used to get wrong, all of them under-reporting: the state map
+/// is `NSTATES * NCTX` **u32** entries (a 22-bit probability above a 10-bit count) and was
+/// charged at two bytes each; the mixer's weight table was missing entirely; and the two
+/// block-sized working vectors were not charged at all. The values here are pinned against
+/// the real `Pq` fields by `declared_bytes_is_what_the_model_allocates`.
+fn declared_bytes(mem_bits: u32, held: u64) -> u64 {
     let per = (1usize << mem_bits) / NCTX;
     let bits = (per.max(1 << 12)).next_power_of_two().trailing_zeros() as usize;
     let n = 1u64 << bits;
     let blocks = n * NCTX as u64 * 2; // u16 counters
     let tags = (n / 16).max(1) * NCTX as u64;
-    let states = (NSTATES * NCTX) as u64 * 2;
+    let states = (NSTATES * NCTX) as u64 * 4; // u32, not u16
     let isse = NCTX as u64 * 256 * 2 * 4;
+    let mix = (NINPUTS * MIX_SETS) as u64 * 4;
     let match_tables = 2 * (1u64 << mem_bits.min(20)) * 4;
-    blocks + tags + states + isse + match_tables + 64 * 1024
+    // `acc` (history for the contexts) and the decoded vector the payload is copied out of.
+    let working = held.saturating_mul(2);
+    blocks + tags + states + isse + mix + match_tables + working + 64 * 1024
 }
 
 /// Encode `data` with the PAQ-class model at `mem_bits` of context memory.
@@ -1009,6 +1041,104 @@ mod tests {
             let r = decode_block(&enc[..cut], &mut out, text.len());
             assert!(r.is_err() || out.len() <= text.len(), "cut {cut}");
         }
+    }
+
+    /// The declaration has to cover what the model actually allocates, or the reader's
+    /// concurrency cap is not a cap. Two versions of `declared_bytes` shipped under-reporting
+    /// (one byte per slot where the table is `u16`, two bytes per state where the map is
+    /// `u32`, and no charge at all for the block-sized buffers), so this pins the formula
+    /// against the real `Pq` fields rather than against a comment.
+    #[test]
+    fn declared_bytes_is_what_the_model_allocates() {
+        for bits in [16u32, 20, 24] {
+            let m = Pq::new(bits);
+            let real = (m.sm.len() * 4
+                + m.blocks.len() * 2
+                + m.tags.len()
+                + m.isse.w.len() * 4
+                + m.mix.w.len() * 4
+                + m.mm.ht.len() * 4
+                + m.mm2.ht.len() * 4) as u64;
+            let declared = declared_bytes(bits, 0);
+            assert!(
+                declared >= real,
+                "mem_bits {bits}: declared {declared} is under the real {real}"
+            );
+            // ...and not by more than the slack, so the figure stays honest in both directions.
+            assert!(
+                declared - real <= 64 * 1024,
+                "mem_bits {bits}: declared {declared} overstates the real {real} by more than the slack"
+            );
+        }
+        // The working buffers scale with what the model holds, and a declaration that ignores
+        // them lets a block decode with twice its own size uncounted.
+        for len in [1u64 << 20, 8 << 20, 64 << 20] {
+            assert_eq!(
+                declared_bytes(20, len) - declared_bytes(20, 0),
+                2 * len,
+                "len {len}: the working buffers are not charged"
+            );
+        }
+        // A real payload declares at least its own tables plus its two buffers.
+        let data = b"the declaration must cover the buffers
+".repeat(2000);
+        let enc = encode_block(&data, 20);
+        assert!(declared_memory(&enc) >= declared_bytes(20, data.len() as u64));
+        // A header too short to hold its fields, and one whose table size is out of range,
+        // both report the ceiling so they can only ever reduce concurrency.
+        assert_eq!(declared_memory(&[METHOD_PQ]), u64::MAX, "a header with no fields");
+        assert_eq!(declared_memory(&[METHOD_PQ, 99, 1]), u64::MAX, "mem_bits out of range");
+    }
+
+    /// SPEC §5.1.1 fixes the method-54 header as `[54][mem][raw][dict]`. The document used to
+    /// print the last two the other way round, and a reader built from it would reject every
+    /// primed payload, so this pins the order in all three places at once: what the encoder
+    /// writes, what the decoder accepts, and what it refuses.
+    #[test]
+    fn primed_header_is_mem_raw_dict_in_that_order() {
+        let data = b"the header order is normative, not cosmetic
+".repeat(300);
+        let dict = &data[..data.len() / 2];
+        assert_ne!(dict.len(), data.len(), "the swapped case has to be distinguishable");
+
+        let enc = encode_block_primed(&data, 16, dict);
+        let mut pos = 1usize;
+        assert_eq!(enc[0], METHOD_PQ_PRIMED);
+        assert_eq!(crate::varint::read_varint(&enc, &mut pos).unwrap(), 16);
+        assert_eq!(
+            crate::varint::read_varint(&enc, &mut pos).unwrap(),
+            data.len() as u64,
+            "raw_len must be the second field"
+        );
+        assert_eq!(
+            crate::varint::read_varint(&enc, &mut pos).unwrap(),
+            dict.len() as u64,
+            "dict_len must be the third field"
+        );
+        let stream = enc[pos..].to_vec();
+
+        // The same header, built by hand in the documented order, decodes to the same bytes.
+        let mut hand = vec![METHOD_PQ_PRIMED];
+        crate::varint::write_varint(&mut hand, 16);
+        crate::varint::write_varint(&mut hand, data.len() as u64);
+        crate::varint::write_varint(&mut hand, dict.len() as u64);
+        hand.extend_from_slice(&stream);
+        let mut out = Vec::new();
+        decode_block_primed(&hand, &mut out, data.len(), Some(dict)).unwrap();
+        assert_eq!(out, data);
+
+        // The order the document used to print is refused, not silently accepted.
+        let mut swapped = vec![METHOD_PQ_PRIMED];
+        crate::varint::write_varint(&mut swapped, 16);
+        crate::varint::write_varint(&mut swapped, dict.len() as u64);
+        crate::varint::write_varint(&mut swapped, data.len() as u64);
+        swapped.extend_from_slice(&stream);
+        let mut out = Vec::new();
+        assert!(
+            decode_block_primed(&swapped, &mut out, data.len(), Some(dict)).is_err(),
+            "a dict_len-first header must be a length mismatch, not a decode"
+        );
+        assert!(out.is_empty(), "a refused header must not leave bytes behind");
     }
 
     #[test]
