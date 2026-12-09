@@ -436,6 +436,63 @@ pub struct ExtractReport {
     pub stored_blocks: usize,
 }
 
+/// A reusable read buffer for one worker's block payloads.
+///
+/// `vec![0u8; stored_len]` per block pays a fresh allocation plus a full zero-fill
+/// of every stored byte, and `read_exact` then overwrites all of it. Growing a
+/// retained buffer once per worker removes both; the digests are unaffected, so
+/// nothing about an archive or a decode changes.
+///
+/// Above [`PAYLOAD_SCRATCH_MAX`] the bytes are not retained: a 64 MiB `ultra` block
+/// (or a crafted `stored_len`) would otherwise pin that much per worker for the rest
+/// of the run, and those blocks decode at a megabyte per second or two, where the
+/// zero-fill is invisible.
+struct PayloadScratch {
+    buf: Vec<u8>,
+    spill: Vec<u8>,
+}
+
+const PAYLOAD_SCRATCH_MAX: usize = 8 << 20;
+
+impl PayloadScratch {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            spill: Vec::new(),
+        }
+    }
+
+    /// Hand the bytes over instead of lending them.
+    ///
+    /// A stored block's payload *is* the block, and `decode_payload` returns that buffer
+    /// directly rather than copying it into a second one, so the scratch has to be able
+    /// to give it up. The buffer comes back empty and is re-grown by the next block.
+    fn take(&mut self, n: usize) -> Vec<u8> {
+        let src = if n > PAYLOAD_SCRATCH_MAX {
+            &mut self.spill
+        } else {
+            &mut self.buf
+        };
+        let mut v = std::mem::take(src);
+        v.truncate(n);
+        v
+    }
+
+    /// Read exactly `n` bytes and return them.
+    fn fill(&mut self, f: &mut File, n: usize) -> Result<&[u8]> {
+        let dst = if n > PAYLOAD_SCRATCH_MAX {
+            &mut self.spill
+        } else {
+            &mut self.buf
+        };
+        if dst.len() < n {
+            dst.resize(n, 0);
+        }
+        f.read_exact(&mut dst[..n]).map_err(|_| Error::Truncated)?;
+        Ok(&dst[..n])
+    }
+}
+
 impl Archive {
     pub fn open(path: &Path) -> Result<Self> {
         let mut f = File::open(path)
@@ -794,10 +851,10 @@ impl Archive {
         f: &mut File,
         h: &format::BlockHeader,
         dict: Option<&[u8]>,
+        scratch: &mut PayloadScratch,
     ) -> Result<Vec<u8>> {
-        let mut payload = vec![0u8; h.stored_len as usize];
-        f.read_exact(&mut payload).map_err(|_| Error::Truncated)?;
-        if codec::stored_digest(&payload) != h.stored_digest {
+        let payload = scratch.fill(f, h.stored_len as usize)?;
+        if codec::stored_digest(payload) != h.stored_digest {
             return Err(Error::Corrupt("block payload checksum mismatch"));
         }
         // A stored block's payload *is* the block, and the line above has already proved
@@ -806,14 +863,14 @@ impl Archive {
         // allocation per stored block - the whole cost of a stored block beyond the read
         // and the digest. `codec::decode` would do exactly this copy, and would reject a
         // filter or a length that does not match, so both are checked here.
-        if h.codec == codec::CODEC_STORE
+        let stored_as_is = h.codec == codec::CODEC_STORE
             && h.filter == codec::FILTER_NONE
-            && payload.len() == h.raw_len as usize
-        {
-            return Ok(payload);
+            && payload.len() == h.raw_len as usize;
+        if stored_as_is {
+            return Ok(scratch.take(h.raw_len as usize));
         }
         let mut out = Vec::with_capacity(h.raw_len as usize);
-        codec::decode_with_dict(h.codec, h.filter, &payload, &mut out, h.raw_len as usize, dict)?;
+        codec::decode_with_dict(h.codec, h.filter, payload, &mut out, h.raw_len as usize, dict)?;
         Ok(out)
     }
 
@@ -867,7 +924,8 @@ impl Archive {
         let (a_off, a_h) = self.header_and_offset(f, 0)?;
         f.seek(SeekFrom::Start(a_off + format::BLOCK_HEADER_BYTES as u64))
             .map_err(|e| Error::Io(format!("seek: {e}")))?;
-        let anchor: Vec<u8> = self.decode_payload(f, &a_h, None)?;
+        let mut scratch = PayloadScratch::new();
+        let anchor: Vec<u8> = self.decode_payload(f, &a_h, None, &mut scratch)?;
         let mut out: Vec<Option<Vec<u8>>> = (0..n).map(|_| None).collect();
         // The anchor's own slot, if it was requested, is already in hand.
         if let Some(pos) = wanted.iter().position(|&b| b == 0) {
@@ -885,7 +943,7 @@ impl Archive {
                 } else {
                     None
                 };
-                out[i] = Some(self.decode_payload(f, h, dict)?);
+                out[i] = Some(self.decode_payload(f, h, dict, &mut scratch)?);
             }
         } else {
             let next = AtomicUsize::new(0);
@@ -899,6 +957,7 @@ impl Archive {
                     let next = &next;
                     let headers = &headers;
                     s.spawn(move || {
+                        let mut scratch = PayloadScratch::new();
                         let mut f = match File::open(&self.path) {
                             Ok(f) => f,
                             Err(e) => {
@@ -924,7 +983,7 @@ impl Archive {
                             let res = f
                                 .seek(SeekFrom::Start(*off + format::BLOCK_HEADER_BYTES as u64))
                                 .map_err(|e| Error::Io(format!("seek: {e}")))
-                                .and_then(|_| self.decode_payload(&mut f, h, dict));
+                                .and_then(|_| self.decode_payload(&mut f, h, dict, &mut scratch));
                             match res {
                                 Ok(raw) => slots.lock().unwrap()[i] = Some(raw),
                                 Err(e) => {
@@ -975,6 +1034,9 @@ impl Archive {
             }
         }
         let last = wanted[wanted.len() - 1];
+        // One buffer for the whole run: a chain decodes every predecessor, so this is
+        // the path where the per-block zero-fill cost the most.
+        let mut scratch = PayloadScratch::new();
         let mut prev: Option<Vec<u8>> = None;
         // The anchor a `BLOCK_FLAG_DICT_ANCHOR` block primes from: the run's first block,
         // which is block 0 of the archive. Kept separately from `prev` because it must
@@ -1002,7 +1064,7 @@ impl Archive {
             } else {
                 None
             };
-            let raw = self.decode_payload(f, &h, dict)?;
+            let raw = self.decode_payload(f, &h, dict, &mut scratch)?;
             if anchor_raw.is_none() {
                 // The first block of the run is its own anchor.
                 anchor_raw = Some(raw.clone());
@@ -1086,10 +1148,11 @@ impl Archive {
         let mut out: Vec<Option<Vec<u8>>> = (0..n).map(|_| None).collect();
         let threads = threads.max(1).min(n).min(words);
         if threads == 1 {
+            let mut scratch = PayloadScratch::new();
             for (i, (off, h)) in headers.iter().enumerate() {
                 f.seek(SeekFrom::Start(off + format::BLOCK_HEADER_BYTES as u64))
                     .map_err(|e| Error::Io(format!("seek: {e}")))?;
-                out[i] = Some(self.decode_payload(&mut f, h, None)?);
+                out[i] = Some(self.decode_payload(&mut f, h, None, &mut scratch)?);
             }
         } else {
             let next = AtomicUsize::new(0);
@@ -1098,6 +1161,7 @@ impl Archive {
             std::thread::scope(|s| {
                 for _ in 0..threads {
                     s.spawn(|| {
+                        let mut scratch = PayloadScratch::new();
                         let mut f = match File::open(&self.path) {
                             Ok(f) => f,
                             Err(e) => {
@@ -1114,7 +1178,7 @@ impl Archive {
                             let res = f
                                 .seek(SeekFrom::Start(*off + format::BLOCK_HEADER_BYTES as u64))
                                 .map_err(|e| Error::Io(format!("seek: {e}")))
-                                .and_then(|_| self.decode_payload(&mut f, h, None));
+                                .and_then(|_| self.decode_payload(&mut f, h, None, &mut scratch));
                             match res {
                                 Ok(v) => slots.lock().unwrap()[i] = Some(v),
                                 Err(e) => {
@@ -1169,7 +1233,7 @@ impl Archive {
                     return;
                 }
             };
-            let mut buf: Vec<u8> = Vec::new();
+            let mut scratch = PayloadScratch::new();
             loop {
                 if err.lock().unwrap().is_some() {
                     return;
@@ -1191,13 +1255,11 @@ impl Archive {
                     if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
                         return Err(Error::Corrupt("block header disagrees with the index"));
                     }
-                    buf.clear();
-                    buf.resize(h.stored_len as usize, 0);
-                    f.read_exact(&mut buf).map_err(|_| Error::Truncated)?;
-                    if codec::stored_digest(&buf) != h.stored_digest {
+                    let payload = scratch.fill(&mut f, h.stored_len as usize)?;
+                    if codec::stored_digest(payload) != h.stored_digest {
                         return Err(Error::Corrupt("block payload checksum mismatch"));
                     }
-                    Ok(buf.len())
+                    Ok(payload.len())
                 })();
                 match checked {
                     Ok(len) => {
@@ -1235,7 +1297,7 @@ impl Archive {
     pub fn check_blocks(&self) -> Result<Vec<usize>> {
         let mut bad = Vec::new();
         let mut f = File::open(&self.path).map_err(|e| Error::Io(format!("open: {e}")))?;
-        let mut buf: Vec<u8> = Vec::new();
+        let mut scratch = PayloadScratch::new();
         for (b, d) in self.index.blocks.iter().enumerate() {
             let ok = (|| -> Result<bool> {
                 f.seek(SeekFrom::Start(d.record_offset))
@@ -1249,10 +1311,8 @@ impl Archive {
                 if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
                     return Ok(false);
                 }
-                buf.clear();
-                buf.resize(h.stored_len as usize, 0);
-                f.read_exact(&mut buf).map_err(|_| Error::Truncated)?;
-                Ok(codec::stored_digest(&buf) == h.stored_digest)
+                let payload = scratch.fill(&mut f, h.stored_len as usize)?;
+                Ok(codec::stored_digest(payload) == h.stored_digest)
             })();
             match ok {
                 Ok(true) => {}
@@ -2236,5 +2296,64 @@ mod tests {
         assert_eq!(decode_slots(100, 1 << 40), 1);
         assert_eq!(decode_slots(10 << 30, 1 << 30), 10);
         assert!(decode_slots(8 << 30, 1 << 30) > decode_slots(2 << 30, 1 << 30));
+    }
+}
+
+#[cfg(test)]
+mod payload_scratch_tests {
+    use super::{PayloadScratch, PAYLOAD_SCRATCH_MAX};
+    use crate::error::Error;
+    use std::fs;
+    use std::io::{Seek, SeekFrom};
+
+    fn scratch_file(tag: &str, body: &[u8]) -> std::fs::File {
+        // Beside the crate, not in `temp_dir()`: under a POSIX shell on Windows `TEMP`
+        // is `/tmp`, which the Windows API cannot create a file in.
+        let dir = std::env::current_dir().unwrap().join(".tmp/payload-scratch");
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{}-{tag}.bin", std::process::id()));
+        fs::write(&p, body).unwrap();
+        // `read`, not `File::create`: the point is to read the bytes back.
+        fs::File::open(&p).unwrap()
+    }
+
+    /// The whole point of the buffer: reading a block must not zero-fill it first.
+    ///
+    /// `vec![0u8; n]` per block wrote every stored byte twice (once as zero, once from
+    /// `read_exact`). A retained buffer grows once and is then overwritten in place, so
+    /// the second, smaller read must neither shrink it nor clear it.
+    #[test]
+    fn a_smaller_block_does_not_shrink_or_rezero_the_buffer() {
+        let mut f = scratch_file("grow", &[7u8; 32]);
+        let mut s = PayloadScratch::new();
+        assert_eq!(s.fill(&mut f, 8).unwrap(), &[7u8; 8]);
+        assert_eq!(s.buf.len(), 8, "the buffer keeps the largest block it has read");
+        f.seek(SeekFrom::Start(8)).unwrap();
+        assert_eq!(s.fill(&mut f, 3).unwrap(), &[7u8; 3]);
+        assert_eq!(s.buf.len(), 8, "a smaller read must not re-zero the buffer");
+        assert!(s.buf.capacity() >= 8);
+    }
+
+    /// A block that does not fit the retained ceiling is read and then released, so a
+    /// crafted - or a legitimate 64 MiB `ultra` - `stored_len` cannot pin a worker.
+    #[test]
+    fn a_block_over_the_ceiling_is_not_retained() {
+        let body = vec![1u8; PAYLOAD_SCRATCH_MAX + 1];
+        let mut f = scratch_file("spill", &body);
+        let mut s = PayloadScratch::new();
+        assert_eq!(s.fill(&mut f, body.len()).unwrap().len(), body.len());
+        assert!(s.buf.is_empty(), "the retained buffer stays small");
+        assert_eq!(s.spill.len(), body.len());
+    }
+
+    /// Reading past the end is the same `Truncated` a short archive reports.
+    #[test]
+    fn a_short_file_is_truncated_and_not_a_corrupt_payload() {
+        let mut f = scratch_file("short", &[0u8; 4]);
+        let mut s = PayloadScratch::new();
+        match s.fill(&mut f, 9) {
+            Err(Error::Truncated) => {}
+            other => panic!("expected Truncated, got {other:?}"),
+        }
     }
 }
