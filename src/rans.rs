@@ -31,6 +31,11 @@ pub const CTX: usize = 8;
 /// Below this many bytes the table costs more than the model can save.
 const MIN_INPUT: usize = 1 << 14;
 
+/// The coder's own gate, exported: a split stream shorter than this cannot be coded by
+/// any rule, so a caller may skip the flags walk and every price and land on exactly the
+/// plan such a block got before - the baseline rule, which then declines to encode.
+pub const MIN_STREAM: usize = MIN_INPUT;
+
 fn ctx_of(prev: u8) -> usize {
     (prev >> 5) as usize
 }
@@ -1257,6 +1262,44 @@ impl PairCtx for Order2Ctx {
 /// The same arithmetic `encode_pair` uses to choose its header forms, so the encoder can
 /// pick between two context rules without coding the body twice. Returns `u64::MAX` for
 /// an input the coder would refuse.
+/// What one rule's count table would cost to code: body plus coded model header.
+fn priced(counts: &[[u32; 256]]) -> u64 {
+    let mut total = 0u64;
+    for c in counts {
+        let (f, mode) = choose_context_model(c);
+        total += body_cost(c, &f) + header_bytes(&f, mode) as u64 * BYTE_Q16;
+    }
+    total
+}
+
+/// The three literal rules priced in **one** pass over the split streams.
+///
+/// [`pair_cost`] walks `a ++ b` once per rule, and the walk is the cost: the same symbol
+/// is decoded three times and three loops chase the same cache lines. This does the same
+/// arithmetic - the per-symbol context comes from the rule's own `PairCtx::ctx`, and the
+/// prices are [`priced`], exactly what `pair_cost` returns - in a single walk, so the
+/// archive cannot change and the price cannot drift. Returns `[class, state, order2]`,
+/// all `u64::MAX` when the streams are below the coder's own gate.
+pub fn pair_costs3(a: &[u8], b: &[u8], first: &[u8]) -> [u64; 3] {
+    let split = a.len();
+    let n = split + b.len();
+    if n < MIN_INPUT {
+        return [u64::MAX; 3];
+    }
+    let mut c_class = vec![[0u32; 256]; ClassCtx::N];
+    let mut c_state = vec![[0u32; 256]; StateCtx::N];
+    let mut c_o2 = vec![[0u32; 256]; Order2Ctx::N];
+    for i in 0..n {
+        let sym = if i < split { a[i] } else { b[i - split] } as usize;
+        // The three rules share `p1`, but each is asked through its own `ctx` so a
+        // change to a rule reaches the price that chooses it.
+        c_class[ClassCtx::ctx(a, b, i, split, first)][sym] += 1;
+        c_state[StateCtx::ctx(a, b, i, split, first)][sym] += 1;
+        c_o2[Order2Ctx::ctx(a, b, i, split, first)][sym] += 1;
+    }
+    [priced(&c_class), priced(&c_state), priced(&c_o2)]
+}
+
 pub fn pair_cost<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8]) -> u64 {
     let split = a.len();
     let n = split + b.len();
