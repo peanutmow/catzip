@@ -17,6 +17,33 @@ use std::sync::{Arc, Mutex};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// Give a file we have finished writing the mtime the archive recorded.
+///
+/// The format stores `mtime` (SPEC §2.3, "0 when unknown") and the metadata region
+/// is front-coded around it precisely because it is worth carrying: on a 1,723-file
+/// archive it is 4.2 % of the bytes. Extraction used to drop it, so a file from 2001
+/// - or one dated 2038 - came back stamped with the moment of extraction, and the
+/// `-T`-independent tree an extract reproduces silently lost a field both the writer
+/// and the reader pay for.
+///
+/// A timestamp the platform cannot represent is ignored on purpose: the content is
+/// what the digest protects, and a metadata call must never fail an otherwise good
+/// extraction. `0` means unknown, so it is left alone rather than set to the epoch.
+fn apply_mtime(f: &File, mtime: i64) {
+    if mtime == 0 {
+        return;
+    }
+    let t = if mtime >= 0 {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(mtime as u64))
+    } else {
+        SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(mtime.unsigned_abs()))
+    };
+    if let Some(t) = t {
+        let _ = f.set_modified(t);
+    }
+}
 
 /// How many blocks a single history chain may span. A chain is always walked one
 /// block at a time, so this only bounds the work a forged archive can ask for.
@@ -1890,6 +1917,12 @@ impl Archive {
                             }
                             let fh = File::create(&dest)
                                 .map_err(|err| Error::Io(format!("create: {err}")))?;
+                            // A zero-length member is never written again, so this is
+                            // its last chance to carry its mtime; a non-empty one gets
+                            // it when its final slice lands.
+                            if e.size == 0 {
+                                apply_mtime(&fh, e.mtime);
+                            }
                             // Deliberately *not* `set_len(e.size)`: the size is a
                             // declared field of an untrusted archive, and pre-sizing
                             // meant a crafted directory could ask for terabytes of
@@ -2036,6 +2069,15 @@ impl Archive {
                                     }
                                     f.write_all(&block[a..z])
                                         .map_err(|err| Error::Io(format!("write: {err}")))?;
+                                    // The write stamped "now" on the file; the final
+                                    // slice is the last chance to put the archive's
+                                    // timestamp back. Slices of one entry arrive in
+                                    // file-offset order, so the last one is the one
+                                    // that reaches the declared size.
+                                    let ent = &self.entries[sl.entry];
+                                    if sl.file_off + sl.len >= ent.size {
+                                        apply_mtime(&f, ent.mtime);
+                                    }
                                     shard
                                         .cached
                                         .insert(sl.entry, (f, sl.file_off + sl.len));
@@ -2146,8 +2188,9 @@ impl Archive {
                             // A zero-length member still has to exist on disk; its
                             // digest is the digest of nothing.
                             if !verify_only {
-                                File::create(&dest)
+                                let fh = File::create(&dest)
                                     .map_err(|err| Error::Io(format!("create: {err}")))?;
+                                apply_mtime(&fh, e.mtime);
                             }
                         } else {
                             let mut f = if verify_only {
@@ -2178,6 +2221,10 @@ impl Archive {
                                         .map_err(|err| Error::Io(format!("write: {err}")))?;
                                     at = sp.file_off + sp.len;
                                 }
+                            }
+                            // Every span of this member is written; restore the time.
+                            if let Some(f) = f.as_ref() {
+                                apply_mtime(f, e.mtime);
                             }
                         }
                         if h.digest() != e.digest {
