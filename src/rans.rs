@@ -150,6 +150,14 @@ fn write_model(out: &mut Vec<u8>, freq: &[[u32; 256]]) {
     }
 }
 
+/// Read the sparse model a payload carries, and prove it is a model.
+///
+/// The decoder indexes a `TOT`-slot table per context straight from these
+/// frequencies, so a context whose frequencies sum to more than `TOT` writes past
+/// the end of its own row (a panic on the last context, silent corruption of the
+/// next one's row on any other) — all from a payload of a few dozen bytes. The
+/// invariant the encoder maintains is exact: every context it emits is either empty
+/// (no symbol it can produce) or sums to `TOT`, so the reader can check it.
 fn read_model<const C: usize>(data: &[u8], at: &mut usize) -> Result<[[u32; 256]; C]> {
     let mut counts = [[0u32; 256]; C];
     for c in 0..C {
@@ -157,16 +165,29 @@ fn read_model<const C: usize>(data: &[u8], at: &mut usize) -> Result<[[u32; 256]
         if n > 256 {
             return Err(Error::Corrupt("rans: model too wide"));
         }
+        let mut total: u64 = 0;
         for _ in 0..n {
             if *at >= data.len() {
                 return Err(Error::Corrupt("rans: truncated model"));
             }
             let s = data[*at] as usize;
             *at += 1;
-            counts[c][s] = crate::varint::read_varint(data, at)? as u32;
-            if counts[c][s] == 0 {
-                return Err(Error::Corrupt("rans: zero frequency"));
+            let f = crate::varint::read_varint(data, at)?;
+            if f == 0 || f > TOT as u64 {
+                return Err(Error::Corrupt("rans: impossible frequency"));
             }
+            if counts[c][s] != 0 {
+                return Err(Error::Corrupt("rans: symbol listed twice"));
+            }
+            counts[c][s] = f as u32;
+            total += f;
+        }
+        // Empty is legal (a context no symbol fell into); anything else has to be
+        // exactly one table's worth, which is also what makes `PROB_BITS` a checked
+        // parameter rather than a shared constant: change it and every payload
+        // fails here instead of decoding to something else.
+        if total != 0 && total != TOT as u64 {
+            return Err(Error::Corrupt("rans: model does not sum to its total"));
         }
     }
     Ok(counts)
@@ -225,13 +246,16 @@ pub fn encode(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn decode(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
+/// `max_out` bounds what this body may produce: the wrapped token stream is never
+/// longer than the block it came from, so the declared symbol count can be checked
+/// against a real limit instead of reserving up to 256 MiB on a 20-byte payload.
+pub fn decode(payload: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usize> {
     let mut state = read_u32(payload, 0)?;
     let mut at = 4;
     let carried = read_model::<CTX>(payload, &mut at)?;
     let tables = tables_from_freq(&carried);
     let symbols = crate::varint::read_varint(payload, &mut at)? as usize;
-    if symbols > (1 << 28) {
+    if symbols > max_out {
         return Err(Error::Corrupt("rans: declared length out of range"));
     }
     let body = &payload[at..];
@@ -272,11 +296,63 @@ pub fn decode(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
 mod tests {
     use super::*;
 
+    /// The decode table is indexed straight from the payload's frequencies, so a
+    /// model whose context sums past `TOT` used to write into the next context's row
+    /// (or past the end of the table on the last one) - a panic from a payload of a
+    /// few dozen bytes. It has to be a refusal.
+    #[test]
+    fn a_model_that_overfills_its_table_is_refused() {
+        // [state][ctx0: one symbol (0) with frequency TOT+1][symbols][body]
+        let mut p = Vec::new();
+        p.extend_from_slice(&RANS_L.to_le_bytes());
+        crate::varint::write_varint(&mut p, 1);
+        p.push(0);
+        crate::varint::write_varint(&mut p, (TOT + 1) as u64);
+        for _ in 1..CTX {
+            crate::varint::write_varint(&mut p, 0);
+        }
+        crate::varint::write_varint(&mut p, 1);
+        let mut out = Vec::new();
+        let res = decode(&p, &mut out, 1024);
+        assert!(res.is_err(), "an impossible model must be refused: {res:?}");
+    }
+
+    /// A context that is short of `TOT` is equally impossible, and just as dangerous
+    /// to accept: the table would decode slots the encoder never assigned.
+    #[test]
+    fn a_model_that_underfills_its_table_is_refused() {
+        let mut p = Vec::new();
+        p.extend_from_slice(&RANS_L.to_le_bytes());
+        crate::varint::write_varint(&mut p, 1);
+        p.push(0);
+        crate::varint::write_varint(&mut p, (TOT / 2) as u64);
+        for _ in 1..CTX {
+            crate::varint::write_varint(&mut p, 0);
+        }
+        crate::varint::write_varint(&mut p, 1);
+        let mut out = Vec::new();
+        assert!(decode(&p, &mut out, 1024).is_err(), "a half model must be refused");
+    }
+
+    /// A declared symbol count larger than the block the stream came from used to
+    /// reserve up to 256 MiB from a 20-byte payload.
+    #[test]
+    fn a_declared_length_past_the_callers_bound_is_refused() {
+        let data = vec![b'a'; 40_000];
+        let coded = encode4(&data).expect("should code");
+        let mut out = Vec::new();
+        assert!(decode4(&coded, &mut out, 16).is_err(), "bound must be enforced");
+        // ... and the real bound still decodes it.
+        let mut ok = Vec::new();
+        decode4(&coded, &mut ok, data.len()).expect("decode");
+        assert_eq!(ok, data);
+    }
+
     fn roundtrip4(data: &[u8]) {
         match encode4(data) {
             Some(coded) => {
                 let mut back = Vec::new();
-                decode4(&coded, &mut back).expect("decode4");
+                decode4(&coded, &mut back, data.len()).expect("decode4");
                 assert_eq!(back.len(), data.len(), "rans4 round-trip changed the length");
                 if let Some(i) = back.iter().zip(data.iter()).position(|(a, b)| a != b) {
                     panic!("rans4 round-trip differs at byte {i}");
@@ -323,7 +399,7 @@ mod tests {
         match encode(data) {
             Some(coded) => {
                 let mut back = Vec::new();
-                decode(&coded, &mut back).expect("decode");
+                decode(&coded, &mut back, data.len()).expect("decode");
                 assert_eq!(back.len(), data.len(), "rANS round-trip changed the length");
                 if let Some(i) = back.iter().zip(data.iter()).position(|(a, b)| a != b) {
                     panic!("rANS round-trip differs at byte {i}: {:?} vs {:?}", back[i], data[i]);
@@ -456,7 +532,7 @@ pub fn encode4(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn decode4(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
+pub fn decode4(payload: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usize> {
     // The context count is written down rather than assumed. It used to be a
     // compile-time constant on both sides, which meant changing `CTX` silently
     // redefined every existing payload: the same bytes decode to different symbols,
@@ -479,7 +555,7 @@ pub fn decode4(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
     let carried = read_model::<CTX>(payload, &mut at)?;
     let tables = tables_from_freq(&carried);
     let symbols = crate::varint::read_varint(payload, &mut at)? as usize;
-    if symbols > (1 << 28) {
+    if symbols > max_out {
         return Err(Error::Corrupt("rans4: declared length out of range"));
     }
     let mut bodies: [&[u8]; ILV] = [&[]; ILV];
@@ -621,7 +697,12 @@ pub fn encode4_pair(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
 
 /// Decoder counterpart of [`encode4_pair`]: fills `a` with the first `split` symbols
 /// and `b` with the rest.
-pub fn decode4_pair(payload: &[u8], a: &mut Vec<u8>, b: &mut Vec<u8>) -> Result<()> {
+pub fn decode4_pair(
+    payload: &[u8],
+    a: &mut Vec<u8>,
+    b: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<()> {
     let ctx = *payload.first().ok_or(Error::Truncated)? as usize;
     if ctx != CTX_PAIR {
         return Err(Error::Corrupt("rans4_pair: unsupported context count"));
@@ -640,7 +721,7 @@ pub fn decode4_pair(payload: &[u8], a: &mut Vec<u8>, b: &mut Vec<u8>) -> Result<
     let tables = tables_from_freq(&carried);
     let split = crate::varint::read_varint(payload, &mut at)? as usize;
     let n = crate::varint::read_varint(payload, &mut at)? as usize;
-    if n > (1 << 28) || split > n {
+    if n > max_out || split > n {
         return Err(Error::Corrupt("rans4_pair: declared length out of range"));
     }
     let mut bodies: [&[u8]; ILV] = [&[]; ILV];

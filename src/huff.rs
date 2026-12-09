@@ -57,29 +57,47 @@ struct BitReader<'a> {
     at: usize,
     acc: u64,
     bits: u32,
+    /// Real bits of the body that have not been consumed yet. The lookahead may
+    /// read zeros past the end, so this - not `bits` - is what a symbol's length is
+    /// checked against.
+    avail: u64,
 }
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, at: 0, acc: 0, bits: 0 }
+        Self { data, at: 0, acc: 0, bits: 0, avail: data.len() as u64 * 8 }
     }
 
     /// Top up to at least `LIMIT` bits, then hand back the top `LIMIT` bits.
+    ///
+    /// Past the end of the body the missing bits read as zero, which is only ever
+    /// harmless in the *lookahead*: the caller checks each symbol's length against
+    /// [`Self::bits_left`] before consuming it, so a body that ends early is a
+    /// reported truncation and not a plausible-looking stream of zero bits.
     #[inline]
     fn peek(&mut self) -> u32 {
         while self.bits < LIMIT {
             let byte = self.data.get(self.at).copied().unwrap_or(0);
-            self.at += 1;
+            if self.at < self.data.len() {
+                self.at += 1;
+            }
             self.acc |= (byte as u64) << (56 - self.bits);
             self.bits += 8;
         }
         (self.acc >> (64 - LIMIT)) as u32
     }
 
+    /// Bits of the body left to consume, excluding the lookahead's zero padding.
+    #[inline]
+    fn bits_left(&self) -> u64 {
+        self.avail
+    }
+
     #[inline]
     fn skip(&mut self, len: u32) {
         self.acc <<= len;
         self.bits = self.bits.saturating_sub(len);
+        self.avail = self.avail.saturating_sub(len as u64);
     }
 }
 
@@ -225,7 +243,12 @@ pub fn encode(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Expand what [`encode`] wrote, appending exactly the coded bytes.
-pub fn decode(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
+///
+/// `max_out` is the caller's bound on how many bytes this body may produce (the
+/// wrapped token stream can never be longer than the block it came from). It is a
+/// structural limit on the one field a payload controls directly: `symbols` used to
+/// reserve up to 256 MiB from a 258-byte payload.
+pub fn decode(payload: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usize> {
     if payload.len() < 256 {
         return Err(Error::Corrupt("huff: truncated table"));
     }
@@ -234,11 +257,26 @@ pub fn decode(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
     if lens.iter().any(|&l| l as u32 > LIMIT) {
         return Err(Error::Corrupt("huff: code length out of range"));
     }
+    // A table whose lengths sum to more than one in Kraft terms assigns codes that
+    // do not fit in `LIMIT` bits, and the canonical walk then writes past the end of
+    // the decode table. The encoder's tree is complete by construction, so anything
+    // over-subscribed is corruption: refusing it here is what keeps a 256-byte
+    // prefix from panicking every decoder in the process.
+    let mut kraft = 0u64;
+    for &l in lens.iter() {
+        if l > 0 {
+            kraft += 1u64 << (LIMIT - l as u32);
+        }
+    }
+    if kraft > 1u64 << LIMIT {
+        return Err(Error::Corrupt("huff: over-subscribed code lengths"));
+    }
     let codes = codes(&lens);
     let table = build_decode_table(&lens, &codes);
     let mut at = 256;
     let symbols = crate::varint::read_varint(payload, &mut at)? as usize;
-    if symbols > (1 << 28) {
+    // Each symbol costs at least one bit, so the body bounds the count.
+    if symbols > max_out || symbols > payload.len().saturating_sub(at) * 8 {
         return Err(Error::Corrupt("huff: declared length out of range"));
     }
     let start_len = out.len();
@@ -249,8 +287,17 @@ pub fn decode(payload: &[u8], out: &mut Vec<u8>) -> Result<usize> {
         if len == 0 {
             return Err(Error::Corrupt("huff: undecodable code"));
         }
+        if len as u64 > r.bits_left() {
+            return Err(Error::Truncated);
+        }
         r.skip(len as u32);
         out.push(sym);
+    }
+    // The encoder pads its last byte with zero bits, so up to seven bits may be
+    // left over - and nothing more, which is what rejects a body that carries
+    // extra bytes.
+    if r.bits_left() > 7 {
+        return Err(Error::Corrupt("huff: body left over"));
     }
     Ok(out.len() - start_len)
 }
@@ -262,7 +309,7 @@ mod tests {
     fn roundtrip(data: &[u8]) {
         if let Some(coded) = encode(data) {
             let mut back = Vec::new();
-            decode(&coded, &mut back).expect("decode");
+            decode(&coded, &mut back, data.len()).expect("decode");
             assert_eq!(back.len(), data.len(), "huffman round-trip changed the length");
             if let Some(i) = back.iter().zip(data.iter()).position(|(a, b)| a != b) {
                 panic!("huffman differs at byte {i}");
@@ -318,5 +365,46 @@ mod tests {
     #[test]
     fn refuses_tiny_blocks() {
         assert!(encode(&vec![7u8; 100]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+
+    /// A length table that is over-subscribed assigns codes that do not fit in
+    /// `LIMIT` bits, so the canonical walk runs off the end of `table`. Every
+    /// decoder of an untrusted archive reaches this from a 256-byte prefix, so it
+    /// has to be a refusal, not a panic.
+    #[test]
+    fn an_over_subscribed_length_table_is_refused_not_indexed() {
+        let mut payload = vec![2u8; 256]; // 256 codes of length 2: Kraft sum is 64
+        crate::varint::write_varint(&mut payload, 4);
+        payload.extend_from_slice(&[0, 0, 0, 0]);
+        let mut out = Vec::new();
+        assert!(
+            decode(&payload, &mut out, 1 << 20).is_err(),
+            "an over-subscribed table must be refused"
+        );
+    }
+
+    /// The same table with one symbol is legal, so the check must not refuse it.
+    #[test]
+    fn a_complete_length_table_still_decodes() {
+        let data: Vec<u8> = (0..40000u32).map(|i| if i % 3 == 0 { 1u8 } else { 0 }).collect();
+        let coded = encode(&data).expect("should code");
+        let mut out = Vec::new();
+        decode(&coded, &mut out, data.len()).unwrap();
+        assert_eq!(out, data);
+    }
+
+    /// A body cut short must be reported, not zero-filled into plausible bytes.
+    #[test]
+    fn a_truncated_body_is_refused() {
+        let data: Vec<u8> = (0..60000u32).map(|i| (i % 17) as u8).collect();
+        let coded = encode(&data).expect("should code");
+        let short = &coded[..coded.len() - 64];
+        let mut out = Vec::new();
+        assert!(decode(short, &mut out, data.len()).is_err(), "a short body must be refused");
     }
 }

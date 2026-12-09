@@ -2314,7 +2314,7 @@ fn decode_inner(
     let filter = if method == METHOD_LZ_FILTERED {
         let f = *payload.get(hpos).ok_or(Error::Truncated)?;
         hpos += 1;
-        if !crate::filters::is_known(f) {
+        if !crate::filters::is_in_place(f) {
             return Err(Error::Corrupt("unknown filter id"));
         }
         if f == crate::filters::FILTER_UP {
@@ -2336,6 +2336,13 @@ fn decode_inner(
     // A dictionary block starts mid-history, so the order-2 context of its first
     // literal is not in the archive. The encoder never writes the bit there.
     let mixed_literals = mixed_literals && allow_back == 0;
+    // `parse_params` rejects the mixture for the one wrapper that sets `allow_back`,
+    // and the model constructor below turns the pair into a single decision: without
+    // this, a payload claiming `lit_mix` with `allow_back` set built a model with
+    // `lit2`/`lit3` empty and indexed them (a panic on hostile input). `parse_params`
+    // is the first line of defence; this is the invariant the rest of the function
+    // relies on.
+    let lit_mix = lit_mix && mixed_literals;
     if expected_len > 0 {
         out.reserve_exact(expected_len.min(64 << 20));
     }

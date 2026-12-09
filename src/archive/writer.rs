@@ -1180,9 +1180,33 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     {
         return create_dual_geometry(archive, inputs, opts);
     }
-    let mut f = File::create(archive)
-        .map_err(|e| Error::Io(format!("create {}: {e}", archive.display())))?;
-    write_archive(Sink::File(&mut f), Some(archive), inputs, opts)
+    // Write beside the destination and move it into place, so a run that fails part
+    // way through - an unreadable member, a full disk, an interrupt - cannot leave a
+    // half-written file at the archive path, and cannot have truncated a good archive
+    // that was already there. The rename is on the same filesystem and therefore
+    // atomic. A `--recovery` archive is written the same way; nothing reads the file
+    // while it is being produced.
+    let mut part = archive.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let written = {
+        let mut f = File::create(&part)
+            .map_err(|e| Error::Io(format!("create {}: {e}", part.display())))?;
+        let r = write_archive(Sink::File(&mut f), Some(archive), inputs, opts);
+        if r.is_err() {
+            drop(f);
+            let _ = fs::remove_file(&part);
+            return r;
+        }
+        r
+    };
+    fs::rename(&part, archive).map_err(|e| {
+        let _ = fs::remove_file(&part);
+        Error::Io(format!("rename {} -> {}: {e}", part.display(), archive.display()))
+    })?;
+    let mut summary = written?;
+    summary.archive_bytes = fs::metadata(archive).map(|m| m.len()).unwrap_or(summary.archive_bytes);
+    Ok(summary)
 }
 
 /// Pack at [`ULTRA_GEOMETRIES`], keep the smaller archive, and move it into place.
@@ -1344,8 +1368,17 @@ fn write_archive(
     // Normalize and reject duplicates early: two members with one name would make
     // extraction order-dependent.
     let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut exotic_paths = false;
     for (i, s) in scanned.iter_mut().enumerate() {
-        s.stored = pathsafe::normalize_stored(&s.stored)?;
+        // `NUL`, `CON`, `COM1`, ... are ordinary files on Unix and devices on Windows.
+        // Refusing to *store* one used to abort the whole compression on a tree any
+        // Unix user may legitimately have, and did it with a decode-side error
+        // ("corrupt compressed stream"). The name is recorded instead, and the archive
+        // declares `EXOTIC_PATHS` so a Windows extractor can refuse just that member.
+        s.stored = pathsafe::normalize_stored_with(&s.stored, true)?;
+        if s.stored.split('/').any(pathsafe::is_device_component) {
+            exotic_paths = true;
+        }
         if seen.insert(s.stored.clone(), i).is_some() {
             return Err(Error::InvalidInput("duplicate member path"));
         }
@@ -2018,6 +2051,10 @@ fn write_archive(
         head_features |= features::CDC;
         head_minor = head_minor.max(format::VERSION_MINOR_CDC);
     }
+    if exotic_paths {
+        head_features |= features::EXOTIC_PATHS;
+        head_minor = head_minor.max(format::VERSION_MINOR_EXOTIC);
+    }
     let header = format::Header {
         major: format::VERSION_MAJOR,
         minor: head_minor,
@@ -2238,10 +2275,11 @@ fn write_archive(
     w.write_all(&footer.encode()).map_err(io)?;
     w.flush().map_err(io)?;
     drop(w);
+    // The writer knows exactly how many bytes it wrote, so a failure to *stat* the
+    // result must not turn a finished archive into an error. `create` re-reads the
+    // length from the final path once the archive is in place.
     let archive_bytes = match archive {
-        Some(p) => fs::metadata(p)
-            .map_err(|e| Error::Io(format!("stat archive: {e}")))?
-            .len(),
+        Some(p) => fs::metadata(p).map(|m| m.len()).unwrap_or(pos + format::FOOTER_BYTES as u64),
         None => pos + format::FOOTER_BYTES as u64,
     };
 

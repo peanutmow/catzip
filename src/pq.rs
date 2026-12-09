@@ -140,8 +140,15 @@ impl Isse {
 
     #[inline]
     fn p(&self, cx: usize, x_stage: i32, x_prev: i32) -> u32 {
-        let dot = (self.w[cx * 2] * x_stage + self.w[cx * 2 + 1] * x_prev) >> 16;
-        tables().squash(dot)
+        // `w` is clamped to +-2^20 and a stretch to +-2047, so *one* product already
+        // sits at 2.1e9 - 99.95 % of `i32::MAX` - and the sum of two same-signed
+        // products overflows it. In debug that panics inside the decoder; in release
+        // it wraps and silently destroys the top of the weight range. `Mixer::p`
+        // accumulates the same shape in `i64`, which is the fix this was missing.
+        let dot = (((self.w[cx * 2] as i64) * x_stage as i64)
+            + ((self.w[cx * 2 + 1] as i64) * x_prev as i64))
+            >> 16;
+        tables().squash(dot.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
     }
 
     #[inline]
@@ -549,8 +556,26 @@ pub fn declared_memory(payload: &[u8]) -> u64 {
     if !(16..=30).contains(&bits) {
         return u64::MAX;
     }
-    let bits = bits as u32;
-    (1u64 << bits) + 2 * (1u64 << bits.min(20)) * 4
+    declared_bytes(bits as u32)
+}
+
+/// What a model at `mem_bits` actually allocates, which is what the reader divides its
+/// budget by.
+///
+/// `Pq::new` rounds the per-context slot count *up* to a power of two, and at the
+/// 2^30 ceiling that rounding doubles the table: `(2^30 / NCTX)` is already a power of
+/// two only for some `NCTX`. Reporting `2^bits` understated the real figure by up to
+/// 2.3x, so a crafted archive got that much more concurrency than the budget allows.
+fn declared_bytes(mem_bits: u32) -> u64 {
+    let per = (1usize << mem_bits) / NCTX;
+    let bits = (per.max(1 << 12)).next_power_of_two().trailing_zeros() as usize;
+    let n = 1u64 << bits;
+    let blocks = n * NCTX as u64 * 2; // u16 counters
+    let tags = (n / 16).max(1) * NCTX as u64;
+    let states = (NSTATES * NCTX) as u64 * 2;
+    let isse = NCTX as u64 * 256 * 2 * 4;
+    let match_tables = 2 * (1u64 << mem_bits.min(20)) * 4;
+    blocks + tags + states + isse + match_tables + 64 * 1024
 }
 
 /// Encode `data` with the PAQ-class model at `mem_bits` of context memory.

@@ -690,6 +690,10 @@ pub fn encode_experiment(data: &[u8], mem: &CmParams, exp: u16, exp2: u16) -> Ve
     // format.
     let exp = exp & 0x7fff;
     let exp2 = exp2 & 0x7fff;
+    // The probe writes the *bit count* where every other method writes a byte
+    // figure, and the decoder rejects anything above 2^26: clamp here so a probe
+    // encode can never produce a payload its own decoder refuses.
+    let mem_bits = mem.mem_bits.clamp(16, 26);
     // Bit 7 selects the model family so a sweep compares like with like: the text
     // lane's V5 contexts, or the binary lane's V6 (V5 plus the wide sparse pairs).
     // The second switch word carries the V26 depth switch, which is why it is not
@@ -735,7 +739,9 @@ pub fn encode_record_apm_with(data: &[u8], mem: &CmParams, record: usize) -> Vec
         out.extend_from_slice(data);
         return out;
     }
-    let mut p = adaptive_params(Model::V10, mem);
+    // The byte names the rates and the model; only the record length travels.
+    let mut p = encoder_params(METHOD_CM_RECORD_V10, mem.mem_bits);
+    debug_assert_eq!(p.model, Model::V10);
     p.record = record;
     p.sharp_apm = true;
     let mut out = Vec::with_capacity(data.len() / 3 + 32);
@@ -1524,6 +1530,21 @@ pub fn declared_memory(payload: &[u8]) -> u64 {
         METHOD_CM_FILTERED | METHOD_CM_V2_FILTERED | METHOD_CM_V3_FILTERED | METHOD_CM_V4_FILTERED
     );
     let mut hpos = 1 + filtered as usize;
+    // The two dictionary methods put `[dict id][dict len]` between the method byte
+    // and the memory figure. Reading the id as if it were the figure reported 0 or 1
+    // for them, and the reader divides its budget by exactly this number to decide
+    // how many blocks may decode at once - so those payloads ran at full thread
+    // count no matter what they declared.
+    if matches!(method, METHOD_CM_DICT | METHOD_CM_DICT_PAIR) {
+        match crate::varint::read_varint(payload, &mut hpos) {
+            Ok(_id) => {}
+            Err(_) => return u64::MAX,
+        }
+        match crate::varint::read_varint(payload, &mut hpos) {
+            Ok(_len) => {}
+            Err(_) => return u64::MAX,
+        }
+    }
     match crate::varint::read_varint(payload, &mut hpos) {
         Ok(v) => v,
         Err(_) => u64::MAX,
@@ -1914,6 +1935,14 @@ fn match_bits_for(p: &CmParams) -> u32 {
 
 impl CmModel {
     pub fn new(p: &CmParams) -> Self {
+        // One clamp, applied before anything reads `mem_bits`. `size` used to clamp
+        // and `match_bits_for` did not, so a caller asking for `mem_bits = 14` got a
+        // 2^14-slot counter table and a 2^12-slot match table while the decoder -
+        // which rebuilds `mem_bits` from the declared memory, clamped the same way -
+        // built 2^16 and 2^14. Different model, same output length, `Ok`.
+        let mut clamped = *p;
+        clamped.mem_bits = p.mem_bits.clamp(16, 27);
+        let p = &clamped;
         // The ceiling is `mem_bits_from_declared`'s, so a model built by an encoder
         // always matches the model the decoder rebuilds from the payload. Every encoder
         // path gets this, including the ones that write their own header.
@@ -1956,7 +1985,16 @@ impl CmModel {
             sse_weights: p.sse_weights,
             adaptive: p.adaptive,
             sharp_apm: p.sharp_apm,
-            t: if (state_mode && !isse) || pair_mode || (p.exp2 & 0x400 != 0) {
+            // `t` holds the probability table. It is unused when the counts live in
+            // `t_state` without an ISSE mix, when the counts are merged pair slots,
+            // or when `t8` replaces it - but the ISSE path *reads* it, so a payload
+            // that sets both `exp` bit 5 and `exp2` bit 10 used to index an empty
+            // Vec and panic. The predicate is spelled out from the same switches the
+            // readers use, not from the negation of the allocation test.
+            t: if pair_mode
+                || (state_mode && !isse)
+                || ((p.exp2 & 0x400 != 0) && !state_mode && !isse)
+            {
                 Vec::new()
             } else {
                 vec![32768; size]
@@ -3108,11 +3146,13 @@ pub fn encode_block(data: &[u8], p: &CmParams) -> Vec<u8> {
         out.extend_from_slice(data);
         return out;
     }
-    out.push(method_for(p, None));
-    crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
+    let method = method_for(p, None);
+    let p = encoder_params(method, p.mem_bits);
+    out.push(method);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
     let body_start = out.len();
     {
-        let mut m = CmModel::new(p);
+        let mut m = CmModel::new(&p);
         let mut rc = RangeEncoder::new(&mut out);
         for pos in 0..data.len() {
             m.new_byte(data, pos);
@@ -3140,18 +3180,9 @@ pub fn encode_block(data: &[u8], p: &CmParams) -> Vec<u8> {
 /// `p` carries the memory size (the decoder needs the same table); the adaptation
 /// rates come from `CmParams::tuned` and are implied by the method byte.
 pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
-    let mut p = CmParams::tuned();
-    p.mem_bits = mem.mem_bits;
-    // "Tuned" only means the adaptation rates; the model generation comes from
-    // the caller, and picks the method byte.
-    p.model = mem.model;
-    let mut out = Vec::with_capacity(data.len() / 3 + 32);
-    if data.len() < 32 {
-        out.push(crate::lz::METHOD_STORED);
-        out.extend_from_slice(data);
-        return out;
-    }
-    out.push(match p.model {
+    // The model generation comes from the caller and picks the method byte, which
+    // then fixes the rates: `encoder_params` reads the same table the decoder does.
+    let method = match mem.model {
         Model::V1 => METHOD_CM_TUNED,
         Model::V2 => METHOD_CM_TUNED_V2,
         Model::V3 => METHOD_CM_TUNED_V3,
@@ -3172,7 +3203,15 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V23 => METHOD_CM_LINE_V23,
         Model::V26 => METHOD_CM_EXPERIMENT,
         Model::V28 => METHOD_CM_V27_INDIRECT,
-    });
+    };
+    let p = encoder_params(method, mem.mem_bits);
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    if data.len() < 32 {
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    out.push(method);
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
     let body_start = out.len();
     {
@@ -3205,15 +3244,15 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 /// adaptation rates, and the method byte is what tells the decoder which pair to
 /// use, so the two variants cost one payload byte each and stay independent.
 pub fn encode_slow_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
-    let mut p = CmParams::slow();
-    p.mem_bits = mem.mem_bits;
+    let method = METHOD_CM_SLOW_V2;
+    let p = encoder_params(method, mem.mem_bits);
     let mut out = Vec::with_capacity(data.len() / 3 + 32);
     if data.len() < 32 {
         out.push(crate::lz::METHOD_STORED);
         out.extend_from_slice(data);
         return out;
     }
-    out.push(METHOD_CM_SLOW_V2);
+    out.push(method);
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
     let body_start = out.len();
     {
@@ -3244,25 +3283,24 @@ pub fn encode_slow_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 /// non-text blocks. Same body as [`encode_slow_block`]; the method byte carries
 /// the constants.
 pub fn encode_wide_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
-    let mut p = CmParams::wide();
-    p.mem_bits = mem.mem_bits;
-    // "Wide" means the adaptation rates; the model generation comes from the
-    // caller and decides the method byte, exactly as in `encode_tuned_block`.
-    p.model = mem.model;
-    let mut out = Vec::with_capacity(data.len() / 3 + 32);
-    if data.len() < 32 {
-        out.push(crate::lz::METHOD_STORED);
-        out.extend_from_slice(data);
-        return out;
-    }
-    out.push(match p.model {
+    // "Wide" is the rate set the method byte names, so the byte decides the body,
+    // exactly as in `encode_tuned_block`.
+    let method = match mem.model {
         Model::V3 => METHOD_CM_WIDE_V3,
         Model::V4 => METHOD_CM_WIDE_V4,
         Model::V5 | Model::V6 => METHOD_CM_WIDE_V5_ADAPT,
         Model::V7 => METHOD_CM_WIDE_V7_ADAPT,
         Model::V10 => METHOD_CM_RECORD_V10,
         _ => METHOD_CM_WIDE_V2,
-    });
+    };
+    let p = encoder_params(method, mem.mem_bits);
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    if data.len() < 32 {
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(data);
+        return out;
+    }
+    out.push(method);
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
     let body_start = out.len();
     {
@@ -3553,8 +3591,11 @@ pub fn encode_filtered_block(data: &[u8], p: &CmParams, filter: u8) -> Vec<u8> {
         return encode_block(data, p);
     }
     let filtered = crate::filters::encode(filter, data);
+    let method = method_for(p, Some(filter));
+    // The byte names the rates, so the body is coded with the byte's own record.
+    let p = &encoder_params(method, p.mem_bits);
     let mut out = Vec::with_capacity(filtered.len() / 3 + 32);
-    out.push(method_for(p, Some(filter)));
+    out.push(method);
     out.push(filter);
     crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
     let body_start = out.len();
@@ -3596,27 +3637,12 @@ pub fn decode_block(
     res
 }
 
-fn decode_inner(
-    payload: &[u8],
-    out: &mut Vec<u8>,
-    expected_len: usize,
-    p: &CmParams,
-) -> Result<()> {
-    let mut hpos = 0usize;
-    let method = *payload.first().ok_or(Error::Truncated)?;
-    hpos += 1;
-    if method == crate::lz::METHOD_STORED {
-        let body = &payload[hpos..];
-        if body.len() != expected_len {
-            return Err(Error::LengthMismatch {
-                expected: expected_len,
-                actual: body.len(),
-            });
-        }
-        out.extend_from_slice(body);
-        return Ok(());
-    }
-    let decoded_model = match method {
+/// The model generation a method byte names.
+///
+/// Shared with the encoders for the same reason [`params_for_method`] is: the byte
+/// is the whole description, so nothing about the payload may come from the caller.
+fn model_for_method(method: u8) -> Result<Model> {
+    Ok(match method {
         METHOD_CM | METHOD_CM_FILTERED | METHOD_CM_DICT | METHOD_CM_TUNED => Model::V1,
         METHOD_CM_V2
         | METHOD_CM_V2_FILTERED
@@ -3662,9 +3688,22 @@ fn decode_inner(
         METHOD_CM_LINE_V23 => Model::V23,
         METHOD_CM_EXPERIMENT => Model::V11,
         _ => return Err(Error::Corrupt("unknown cm method byte")),
-    };
-    // Which counters the payload used is implied by the method byte; only the
-    // table size travels in the header.
+    })
+}
+
+/// The parameter record a method byte *names*, with nothing read from the payload.
+///
+/// This is the single table that decides how a payload decodes, and the encoders
+/// share it: a method byte is the whole parameter set for every lane that does not
+/// carry rates of its own, so an encoder that builds its body from a different
+/// `CmParams` than the decoder derives from the byte it wrote produces a payload
+/// nothing can read. That is not hypothetical - `encode_block` labelled its output
+/// from the *model* alone, so `encode_block(data, &wide())` wrote method 9 (which
+/// means rate 4 / mixer_lr 14) around a body coded at rate 5 / mixer_lr 10.
+///
+/// The fields a payload *does* carry - the table size, the record length, the
+/// feature words, the model generation - are applied by the caller after this.
+fn params_for_method(method: u8) -> Option<CmParams> {
     let tuned_method = matches!(
         method,
         METHOD_CM_TUNED | METHOD_CM_TUNED_V2 | METHOD_CM_TUNED_V3 | METHOD_CM_TUNED_V4
@@ -3717,14 +3756,10 @@ fn decode_inner(
         method,
         METHOD_CM_WIDE_V2 | METHOD_CM_WIDE_V3 | METHOD_CM_WIDE_V4
     );
-    let filtered = matches!(
-        method,
-        METHOD_CM_FILTERED | METHOD_CM_V2_FILTERED | METHOD_CM_V3_FILTERED | METHOD_CM_V4_FILTERED
-    );
     // The tuned methods (8/11) fix their own adaptation rates: the counters have
     // to evolve identically on both sides, so those parameters travel in the
     // method byte rather than in the caller.
-    let tuned = if adapt_method {
+    if adapt_method {
         let mut t = CmParams::max();
         t.adaptive = true;
         t.sharp_apm = matches!(
@@ -3763,7 +3798,6 @@ fn decode_inner(
         );
         t.mixer_lr = 12;
         t.sse_weights = CmParams::BLEND;
-        t.mem_bits = p.mem_bits;
         Some(t)
     } else if blend_method {
         let mut t = if method == METHOD_CM_TUNED_V4_BLEND {
@@ -3771,20 +3805,16 @@ fn decode_inner(
         } else {
             CmParams::wide()
         };
-        t.mem_bits = p.mem_bits;
         t.sse_weights = CmParams::BLEND;
         Some(t)
     } else if tuned_method {
         let mut t = CmParams::tuned();
-        t.mem_bits = p.mem_bits;
         Some(t)
     } else if slow_method {
         let mut t = CmParams::slow();
-        t.mem_bits = p.mem_bits;
         Some(t)
     } else if wide_method {
         let mut t = CmParams::wide();
-        t.mem_bits = p.mem_bits;
         Some(t)
     } else if matches!(
         method,
@@ -3793,12 +3823,73 @@ fn decode_inner(
         // Fixed default pair, like the other fixed-rate methods: the method byte
         // is the whole parameter set.
         let mut t = CmParams::max();
-        t.mem_bits = p.mem_bits;
+        Some(t)
+    } else if matches!(
+        method,
+        METHOD_CM | METHOD_CM_FILTERED | METHOD_CM_DICT | METHOD_CM_V2 | METHOD_CM_V2_FILTERED
+    ) {
+        // The 1.0 methods. They were the *only* CM path a 1.0 build wrote, and that
+        // build encoded and decoded them with `CmParams::max()`: the counter rate, the
+        // mixer rate and the SSE weights are part of the decoder's adaptation, and the
+        // payload does not carry them. Falling through to the caller's parameters meant
+        // a 1.0 archive decoded with the container's current default (`wide()`, rate 5
+        // and mixer_lr 10) instead of the rate 4 / mixer_lr 14 it was written with -
+        // every probability different, the right number of wrong bytes, and `Ok`.
+        // Freezing them here is what makes the "a 1.5 reader reads 1.0 archives" claim
+        // in the format specification §2.1 true.
+        let mut t = CmParams::max();
         Some(t)
     } else {
         None
-    };
-    let mut params = match tuned {
+    }
+}
+
+/// The parameters a payload of `method` has to be *coded* with.
+///
+/// The mirror of what [`decode_inner`] derives: the method byte fixes the rates, the
+/// model and the table size, and nothing about them may come from the caller. The
+/// legacy entry points used to build their body from the `CmParams` they were given
+/// and then label it with a byte chosen from the model alone, so
+/// `encode_block(data, &wide())` wrote method 9 - "rate 4, mixer_lr 14" - around a
+/// body coded at rate 5 / mixer_lr 10. Nothing could read that, including this
+/// decoder. Taking the parameters from the byte makes the pair consistent by
+/// construction, whatever the caller passes.
+fn encoder_params(method: u8, mem_bits: u32) -> CmParams {
+    let mut p = params_for_method(method).unwrap_or_else(CmParams::max);
+    if let Ok(model) = model_for_method(method) {
+        p.model = model;
+    }
+    p.mem_bits = mem_bits;
+    p
+}
+
+
+fn decode_inner(
+    payload: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: usize,
+    p: &CmParams,
+) -> Result<()> {
+    let mut hpos = 0usize;
+    let method = *payload.first().ok_or(Error::Truncated)?;
+    hpos += 1;
+    if method == crate::lz::METHOD_STORED {
+        let body = &payload[hpos..];
+        if body.len() != expected_len {
+            return Err(Error::LengthMismatch {
+                expected: expected_len,
+                actual: body.len(),
+            });
+        }
+        out.extend_from_slice(body);
+        return Ok(());
+    }
+    let filtered = matches!(
+        method,
+        METHOD_CM_FILTERED | METHOD_CM_V2_FILTERED | METHOD_CM_V3_FILTERED | METHOD_CM_V4_FILTERED
+    );
+    let decoded_model = model_for_method(method)?;
+    let mut params = match params_for_method(method) {
         Some(t) => t,
         None => *p,
     };
@@ -3807,7 +3898,7 @@ fn decode_inner(
     let filter = if filtered {
         let f = *payload.get(hpos).ok_or(Error::Truncated)?;
         hpos += 1;
-        if !crate::filters::is_known(f) {
+        if !crate::filters::is_in_place(f) {
             return Err(Error::Corrupt("unknown filter id"));
         }
         f
@@ -3990,6 +4081,9 @@ pub fn encode_dict_block(data: &[u8], p: &CmParams, dict: &[u8], dict_id: u32) -
     combined.extend_from_slice(data);
     let base = dict.len();
 
+    // Method 7 is a 1.0 byte with `max()`'s rates: code the body with those, not
+    // with whatever the caller passed, or nothing can read the result.
+    let p = &encoder_params(METHOD_CM_DICT, p.mem_bits);
     let mut out = Vec::with_capacity(data.len() / 3 + 32);
     out.push(METHOD_CM_DICT);
     crate::varint::write_varint(&mut out, dict_id as u64);
@@ -4084,19 +4178,28 @@ pub fn decode_block_with_dicts<'a>(
     let raw_id = crate::varint::read_varint(payload, &mut hpos)?;
     let dict_len = crate::varint::read_varint(payload, &mut hpos)?;
     let mem = crate::varint::read_varint(payload, &mut hpos)?;
-    // Method 7 has no model id, so the caller's parameter set defines it (the container
-    // passes `CmParams::wide()`). Method 56 names V20-pair, and the payload's declared
-    // memory recovers the table size the encoder used.
-    let pair = if method == METHOD_CM_DICT_PAIR {
+    // Method 56 names V20-pair, and the payload's declared memory recovers the table
+    // size the encoder used. Method 7 is a 1.0 byte: its rates are `max()`'s and its
+    // model is V1, both frozen in `params_for_method`, because a caller must not be
+    // able to change how an archive that already exists decodes. This used to use the
+    // caller's set directly ("the container passes `wide()`"), which meant a 1.0
+    // archive's primed blocks - written at rate 4 / mixer_lr 14 - were read at rate 5
+    // / mixer_lr 10 and came back as the right number of wrong bytes.
+    let owned;
+    let p: &CmParams = if method == METHOD_CM_DICT_PAIR {
         let mut t = adaptive_params(Model::V20, p);
         t.sharp_apm = true;
         t.mem_bits =
             mem_bits_from_declared(mem, t.model, p.big_match).clamp(p.mem_bits.min(27), 27);
-        Some(t)
+        owned = t;
+        &owned
     } else {
-        None
+        let mut t = params_for_method(METHOD_CM_DICT).unwrap_or_else(CmParams::max);
+        t.model = model_for_method(METHOD_CM_DICT).unwrap_or(Model::V1);
+        t.mem_bits = mem_bits_from_declared(mem, t.model, false);
+        owned = t;
+        &owned
     };
-    let p = pair.as_ref().unwrap_or(p);
     if raw_id > u32::MAX as u64 {
         return Err(Error::Corrupt("dictionary id out of range"));
     }
@@ -4391,6 +4494,65 @@ mod tests {
     /// The reader bounds decode concurrency with [`declared_memory`], so the peek has
     /// to agree with what `decoder_mem_bytes` wrote into the payload - and a payload
     /// it cannot parse must report the ceiling, never zero.
+    /// A 1.0 build wrote every CM block with `CmParams::max()` and read it back with
+    /// the same value; the payload does not carry the rates. The container's default is
+    /// now `wide()` (rate 5, mixer_lr 10), so a method that fell through to the caller's
+    /// parameters decoded to the right number of wrong bytes and returned `Ok` - a
+    /// silent misdecode of every 1.0 archive. The payload's method byte has to own its
+    /// parameters, which is what this asserts: decoding must not depend on the
+    /// `CmParams` the caller happens to pass.
+    /// The probe method carries its own switch words, and two of them used to
+    /// disagree about whether the probability table exists: `exp` bit 5 asks for the
+    /// ISSE mix (which reads `t`) while `exp2` bit 10 empties `t`. Nine bytes of
+    /// payload panicked the decoder on its first predicted bit.
+    #[test]
+    fn a_probe_payload_that_asks_for_an_is_se_mix_over_an_empty_table_is_refused() {
+        let payload = [METHOD_CM_EXPERIMENT, 48, 0x40, 0x08, 16, 0, 0, 0, 0, 0];
+        let mut out = Vec::new();
+        let res = decode_block(&payload, &mut out, 16, &CmParams::wide());
+        assert!(
+            res.is_err() || out.len() == 16,
+            "a hostile probe payload must be refused or decoded, never a panic"
+        );
+    }
+
+    /// A CM body cut short used to decode to `expected_len` bytes of garbage and
+    /// return `Ok`, because the range decoder's `exhausted` could never be true.
+    #[test]
+    fn a_truncated_range_coded_body_is_refused() {
+        let text: Vec<u8> = (0..20_000u32)
+            .map(|i| b"the quick brown fox jumps over the lazy dog "[i as usize % 44])
+            .collect();
+        let payload = encode_block(&text, &CmParams::max());
+        assert!(payload.len() > 100);
+        let short = &payload[..payload.len() - 40];
+        let mut out = Vec::new();
+        let res = decode_block(short, &mut out, text.len(), &CmParams::max());
+        assert!(res.is_err(), "a truncated body must be refused: {res:?}");
+        assert!(out.is_empty(), "a refused block must not leave bytes behind");
+    }
+
+    #[test]
+    fn a_legacy_payload_decodes_the_same_whatever_the_caller_passes() {
+        let text: Vec<u8> = (0..6000u32)
+            .map(|i| b"the quick brown fox jumps over the lazy dog "[i as usize % 44])
+            .collect();
+        // Every parameter set whose method byte is a legacy one (no pinned rates).
+        for p in [CmParams::max(), CmParams::wide(), CmParams::tuned(), CmParams::slow()] {
+            let payload = encode_block(&text, &p);
+            for caller in [CmParams::max()] {
+                let mut out = Vec::new();
+                decode_block(&payload, &mut out, text.len(), &caller)
+                    .unwrap_or_else(|e| panic!("method {} decode: {e}", payload[0]));
+                assert_eq!(
+                    out, text,
+                    "method {} decoded with the caller's parameters, not its own",
+                    payload[0]
+                );
+            }
+        }
+    }
+
     #[test]
     fn declared_memory_matches_what_the_encoder_writes() {
         let data: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();

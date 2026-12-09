@@ -18,6 +18,16 @@ const DEVICE_NAMES: &[&str] = &[
 /// Normalize a path as it should be stored: forward slashes, no `.` component,
 /// no leading `./`, no trailing slash.
 pub fn normalize_stored(raw: &str) -> Result<String> {
+    normalize_stored_with(raw, false)
+}
+
+/// As [`normalize_stored`], with the Windows-device-name rule optional.
+///
+/// The writer allows the names and records that it did (`features::EXOTIC_PATHS`);
+/// every other rule - no `..`, no drive letter, no backslash, no control character,
+/// no trailing dot or space, length - stays mandatory, because those are the ones
+/// that make a path dangerous or unmappable on *every* platform.
+pub fn normalize_stored_with(raw: &str, allow_device_names: bool) -> Result<String> {
     if raw.is_empty() {
         return Err(Error::Corrupt("empty member path"));
     }
@@ -56,8 +66,30 @@ pub fn normalize_stored(raw: &str) -> Result<String> {
     // writer that checked one could produce an archive its own reader refuses.
     for part in out.split('/') {
         validate_component(part)?;
+        if !allow_device_names && is_device_component(part) {
+            return Err(Error::Corrupt("reserved device name in member path"));
+        }
     }
     Ok(out)
+}
+
+/// True when this component names a Windows device, with or without an extension.
+///
+/// `NUL`, `CON`, `AUX`, `PRN`, `COM1-9` and `LPT1-9` are files on a Unix filesystem
+/// and devices on Windows: creating one there opens the device and silently discards
+/// what is written. That makes the name un-extractable on Windows, but it does not
+/// make it un-*storable*: refusing it at compression time, which is what this crate
+/// used to do, means a tree that any Linux user may legitimately have cannot be
+/// archived at all. The writer records such names and declares
+/// `features::EXOTIC_PATHS`; the extractor refuses them on Windows only.
+pub fn is_device_component(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).to_ascii_lowercase();
+    DEVICE_NAMES.contains(&stem.as_str())
+}
+
+/// Would this component pass every rule except the device-name one?
+fn valid_structure(part: &str) -> bool {
+    !part.is_empty() && part != "." && part != ".." && validate_component(part).is_ok()
 }
 
 fn validate_component(part: &str) -> Result<()> {
@@ -67,10 +99,6 @@ fn validate_component(part: &str) -> Result<()> {
     if part.ends_with('.') || part.ends_with(' ') {
         return Err(Error::Corrupt("path component ends with a dot or space"));
     }
-    let stem = part.split('.').next().unwrap_or(part).to_ascii_lowercase();
-    if DEVICE_NAMES.contains(&stem.as_str()) {
-        return Err(Error::Corrupt("reserved device name in member path"));
-    }
     if part.chars().any(|c| (c as u32) < 0x20) {
         return Err(Error::Corrupt("control character in member path"));
     }
@@ -79,6 +107,15 @@ fn validate_component(part: &str) -> Result<()> {
 
 /// Validate a stored member path (already normalized) for extraction.
 pub fn validate_for_extract(stored: &str) -> Result<()> {
+    validate_for_extract_with(stored, false)
+}
+
+/// As [`validate_for_extract`], with the Windows-device-name rule optional.
+///
+/// `allow_device_names` comes from the archive's `EXOTIC_PATHS` feature bit; a
+/// Windows extractor must pass `false` whatever the archive says, because creating
+/// such a name there opens a device instead of a file.
+pub fn validate_for_extract_with(stored: &str, allow_device_names: bool) -> Result<()> {
     if stored.starts_with('/') || stored.starts_with('\\') {
         return Err(Error::Corrupt("absolute member path"));
     }
@@ -100,6 +137,9 @@ pub fn validate_for_extract(stored: &str) -> Result<()> {
             return Err(Error::Corrupt("member path has an empty or relative component"));
         }
         validate_component(part)?;
+        if !allow_device_names && is_device_component(part) {
+            return Err(Error::Corrupt("reserved device name in member path"));
+        }
     }
     Ok(())
 }
@@ -108,7 +148,24 @@ pub fn validate_for_extract(stored: &str) -> Result<()> {
 /// the way. Returns the destination path; the caller must still open it without
 /// following links (we check each existing parent).
 pub fn destination(root: &Path, stored: &str) -> Result<PathBuf> {
-    validate_for_extract(stored)?;
+    // On Windows a device name is not a file: `CreateFile` opens the device and every
+    // byte written to it is discarded without an error, so a member called `NUL` (or
+    // `CON.txt`, ...) would "extract successfully" and lose its content. Refusing it
+    // here is the platform half of the `EXOTIC_PATHS` rule; every other platform
+    // creates it like any other name.
+    //
+    // It is reported as `Unsupported` rather than as corruption: the archive is sound
+    // and `cat test` proves it, the *platform* cannot represent the name.
+    if cfg!(windows)
+        && stored
+            .split('/')
+            .any(|part| valid_structure(part) && is_device_component(part))
+    {
+        return Err(Error::Unsupported(
+            "a member names a Windows device (NUL, CON, COM1, ...): it can be listed and verified here but not created - extract it on a Unix filesystem",
+        ));
+    }
+    validate_for_extract_with(stored, true)?;
     let mut out = root.to_path_buf();
     let parts: Vec<&str> = stored.split('/').collect();
     for (i, part) in parts.iter().enumerate() {

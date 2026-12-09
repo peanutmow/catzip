@@ -33,6 +33,12 @@ pub const VERSION_MINOR_CDC: u16 = 5;
 /// archive that contains one declares it, because a reader that predates the flag would
 /// otherwise prime such a block from its predecessor and decode a different file.
 pub const VERSION_MINOR_ANCHOR: u16 = 6;
+/// 1.7: a stored path names a Windows device, so the archive declares
+/// `EXOTIC_PATHS`. The name is a file on Unix and a device on Windows; without the
+/// bit a 1.6 reader refuses the whole archive at the header, which is the honest
+/// outcome, and with it a reader accepts the member and decides by platform whether
+/// it can create it.
+pub const VERSION_MINOR_EXOTIC: u16 = 7;
 
 /// 1.4: the metadata region may be a single `META_PACK` record whose body is one
 /// codec payload. A reader that does not know kind 6 stops (it is a *required*
@@ -56,7 +62,12 @@ pub mod features {
     /// codec 4 must refuse the archive rather than guess, and this bit is what makes
     /// it refuse at the header instead of at the first block.
     pub const PQ: u32 = 1 << 2;
-    pub const KNOWN: u32 = CDC | HISTORY | PQ;
+    /// At least one stored path names a Windows device (`NUL`, `CON`, `COM1`, ...)
+    /// with or without an extension. Such a name is an ordinary file on Unix and a
+    /// device on Windows, so a Windows extractor must refuse that member instead of
+    /// opening the device. Archives without one are byte-identical to 1.6.
+    pub const EXOTIC_PATHS: u32 = 1 << 3;
+    pub const KNOWN: u32 = CDC | HISTORY | PQ | EXOTIC_PATHS;
 }
 
 /// Record kinds. 0x00..0x7f are required: a reader that does not know one must
@@ -212,6 +223,12 @@ impl Footer {
             return Err(Error::Corrupt("footer checksum mismatch"));
         }
         let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        // Reserved, and covered by the checksum, but a reader that ignored a later
+        // writer's meaning here would misread the footer rather than refuse it - the
+        // same argument as the block header's reserved word.
+        if b[8..12] != [0, 0, 0, 0] {
+            return Err(Error::Corrupt("footer flags are not zero"));
+        }
         Ok(Footer {
             flags: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
             index_off: u64_at(12),
@@ -364,7 +381,7 @@ mod tests {
     #[test]
     fn footer_roundtrip_and_crc() {
         let f = Footer {
-            flags: 3,
+            flags: 0,
             index_off: 1234,
             index_len: 99,
             meta_off: 24,
@@ -380,6 +397,14 @@ mod tests {
         let mut bad = b.clone();
         bad[20] ^= 1;
         assert!(Footer::parse(&bad).is_err());
+        // The flags word is reserved and inside the checksum, so a meaning a later
+        // writer put there has to be refused rather than ignored.
+        let mut nonzero = Footer { flags: 1, ..f };
+        nonzero.flags = 1;
+        let mut enc = nonzero.encode();
+        let crc = crc32c(&enc[..68]);
+        enc[68..72].copy_from_slice(&crc.to_le_bytes());
+        assert!(Footer::parse(&enc).is_err(), "reserved flags must be zero");
     }
 
     #[test]

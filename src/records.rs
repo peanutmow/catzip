@@ -201,7 +201,11 @@ pub fn decode(buf: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     // 1 << 26 cells is 512 MiB of `usize` at once, from a payload that may be a few
     // dozen bytes. A record row is at least one byte of output, so a cell count far
     // above the declared output length is a crafted shape, not a dense table.
-    if total > 1 << 26 || total > expected_len.saturating_mul(4).max(4096) {
+    // Every cell costs at least one byte of length varint, so the payload itself bounds
+    // the count. Without that, `fields = 2^20, records = 64` (two varints) passed both
+    // of the checks here at a 16 MiB `expected_len` and then reserved 512 MiB before the
+    // first length varint failed.
+    if total > 1 << 26 || total > expected_len.saturating_mul(4).max(4096) || total > buf.len() - p {
         return Err(Error::Corrupt("record filter cell count"));
     }
     let mut lens = vec![0usize; total];

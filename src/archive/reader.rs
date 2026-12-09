@@ -79,20 +79,31 @@ pub struct CdcMap {
 }
 
 impl CdcMap {
-    fn new(logical_len: u64, table: Vec<crate::cdc::ChunkRef>, ids: Vec<u32>) -> Self {
+    /// Build the prefix sums, or refuse a map whose ids do not name chunks.
+    ///
+    /// `table[id]` used to be indexed directly, safe only because `cdc::decode_map`
+    /// happened to validate first; a reader must not depend on a sibling having done
+    /// the check.
+    fn new(logical_len: u64, table: Vec<crate::cdc::ChunkRef>, ids: Vec<u32>) -> Result<Self> {
         let mut starts = Vec::with_capacity(ids.len() + 1);
         let mut at = 0u64;
         starts.push(0);
         for &id in &ids {
-            at += table[id as usize].len as u64;
+            let len = table
+                .get(id as usize)
+                .ok_or(Error::Corrupt("chunk id outside the table"))?
+                .len as u64;
+            at = at
+                .checked_add(len)
+                .ok_or(Error::Corrupt("chunk map length overflows"))?;
             starts.push(at);
         }
-        Self {
+        Ok(Self {
             logical_len,
             table,
             ids,
             starts,
-        }
+        })
     }
 
     /// Split `[start, end)` of the logical stream into runs of the unique stream:
@@ -231,7 +242,7 @@ fn find_cdc_map(region: &[u8]) -> Result<Option<CdcMap>> {
                 .get(start..start + len)
                 .ok_or(Error::Corrupt("chunk map record"))?;
             let (logical_len, table, ids) = crate::cdc::decode_map(body)?;
-            let map = CdcMap::new(logical_len, table, ids);
+            let map = CdcMap::new(logical_len, table, ids)?;
             if map.starts.last().copied().unwrap_or(0) != logical_len {
                 return Err(Error::Corrupt("chunk map does not add up to its length"));
             }
@@ -411,10 +422,6 @@ impl Archive {
         if end_meta > len || end_index > len || footer.meta_off < format::HEADER_BYTES as u64 {
             return Err(Error::Corrupt("metadata or index outside the file"));
         }
-        if header.minor > format::VERSION_MINOR_COMPACT {
-            // A newer minor version may add skippable records; only an unknown
-            // required feature (checked in Header::parse) is fatal.
-        }
 
         // index record
         f.seek(SeekFrom::Start(footer.index_off))
@@ -456,8 +463,13 @@ impl Archive {
         }
         let starts = index.block_starts();
         let total_raw = *starts.last().unwrap_or(&0);
+        // A stored path may name a Windows device when the archive declares
+        // `EXOTIC_PATHS` (the format specification §6). That is a *storage* fact, not a decode hazard:
+        // listing, testing and verifying such an archive are all sound, because nothing
+        // is created. The refusal belongs where a file would be created, which is
+        // `pathsafe::destination` - it is a platform rule, not a format one.
         for (i, e) in entries.iter_mut().enumerate() {
-            pathsafe::validate_for_extract(&e.path)?;
+            pathsafe::validate_for_extract_with(&e.path, true)?;
             e.digest = index.digests[i];
         }
 
@@ -632,6 +644,19 @@ impl Archive {
         }
         if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
             return Err(Error::Corrupt("block header disagrees with the index"));
+        }
+        // the format specification §5.3.1: bit1 says "my history is the archive's first block", so it
+        // is meaningless without bit0 ("I have history") and impossible on block 0
+        // itself. Neither combination was checked, and a reader that honours bit1 while
+        // ignoring bit0 primes from the wrong dictionary - a decode that is silently
+        // wrong rather than refused.
+        if h.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0 {
+            if h.flags & format::BLOCK_FLAG_HISTORY == 0 {
+                return Err(Error::Corrupt("anchored block without the history flag"));
+            }
+            if block == 0 {
+                return Err(Error::Corrupt("block 0 cannot name itself an anchor"));
+            }
         }
         Ok(h)
     }
@@ -1091,6 +1116,9 @@ impl Archive {
                 let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
                 f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
                 let h = format::BlockHeader::parse(&hb)?;
+                if h.block_index as usize != b {
+                    return Ok(false);
+                }
                 if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
                     return Ok(false);
                 }

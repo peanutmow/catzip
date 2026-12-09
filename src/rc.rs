@@ -155,6 +155,8 @@ pub struct RangeDecoder<'a> {
     code: u32,
     input: &'a [u8],
     pos: usize,
+    /// A renormalisation asked for a byte the payload no longer has.
+    overrun: bool,
 }
 
 impl<'a> RangeDecoder<'a> {
@@ -175,20 +177,26 @@ impl<'a> RangeDecoder<'a> {
             code,
             input,
             pos: 5,
+            overrun: false,
         })
     }
 
     #[inline]
     fn next_byte(&mut self) -> u8 {
-        // Callers normalize only while holding a valid stream; running out of
-        // bytes here is caught by `finished_ok`/`check_end` at the end, and the
-        // zero fill keeps the loop finite (no panic, no unbounded work).
+        // The zero fill keeps the loop finite (no panic, no unbounded work) on a
+        // stream that ends early - but it must not be silent: `overrun` is what
+        // lets the decoder report the truncation instead of returning a block of
+        // plausible garbage. It is checked once, after the last bit, by
+        // `exhausted`.
         match self.input.get(self.pos) {
             Some(&b) => {
                 self.pos += 1;
                 b
             }
-            None => 0,
+            None => {
+                self.overrun = true;
+                0
+            }
         }
     }
 
@@ -278,8 +286,14 @@ impl<'a> RangeDecoder<'a> {
         self.pos
     }
 
+    /// True if the stream ended before the decoder finished with it.
+    ///
+    /// This used to be `pos > input.len()`, which `next_byte` could never make
+    /// true - it does not advance past the end - so every caller's truncation
+    /// check was dead code and a body cut short decoded to `expected_len` bytes of
+    /// zeros-continued garbage and returned `Ok`.
     pub fn exhausted(&self) -> bool {
-        self.pos > self.input.len()
+        self.overrun
     }
 }
 

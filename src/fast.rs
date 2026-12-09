@@ -853,12 +853,37 @@ fn decode_tokens<const WIDE: bool>(
 }
 
 fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Result<()> {
+    decode_at(payload, out, expected_len, 0)
+}
+
+/// Decode one payload, `depth` wrappers deep.
+///
+/// Every stage wrapper carries another payload of this same table, so the decoder is
+/// naturally recursive - and unboundedly so: method 12 copies its prefix verbatim
+/// into the inner stream, so a 1 MiB block nests ~25 000 frames and overflows the
+/// stack, which aborts the process instead of returning an error. The encoder ever
+/// writes one wrapper, so one is the limit (`lz::decode_inner` bounds its own
+/// word-wrapper the same way).
+fn decode_at(
+    payload: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: usize,
+    depth: u32,
+) -> Result<()> {
     let start = out.len();
     let method = *payload.first().ok_or(Error::Truncated)?;
+    if depth >= 1
+        && matches!(
+            method,
+            METHOD_TOKENS_HUFF | METHOD_TOKENS_RANS | METHOD_TOKENS_RANS4 | METHOD_TOKENS_SPLIT_RANS4
+        )
+    {
+        return Err(Error::Corrupt("nested entropy wrapper payload"));
+    }
     if method == METHOD_TOKENS_HUFF {
         let mut inner = Vec::new();
-        crate::huff::decode(&payload[1..], &mut inner)?;
-        return decode_inner(&inner, out, expected_len);
+        crate::huff::decode(&payload[1..], &mut inner, expected_len)?;
+        return decode_at(&inner, out, expected_len, depth + 1);
     }
     if method == METHOD_TOKENS_SPLIT_RANS4 {
         let mut at = 1usize;
@@ -867,25 +892,25 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
         let prefix = payload.get(at..prefix_end).ok_or(Error::Truncated)?;
         let mut st = Vec::new();
         let mut lit = Vec::new();
-        crate::rans::decode4_pair(&payload[prefix_end..], &mut st, &mut lit)?;
+        crate::rans::decode4_pair(&payload[prefix_end..], &mut st, &mut lit, expected_len)?;
         let merged =
             merge_token_stream(&st, &lit).ok_or(Error::Corrupt("fast split stream malformed"))?;
         let mut inner = Vec::with_capacity(prefix.len() + merged.len());
         inner.extend_from_slice(prefix);
         inner.extend_from_slice(&merged);
-        return decode_inner(&inner, out, expected_len);
+        return decode_at(&inner, out, expected_len, depth + 1);
     }
     if method == METHOD_TOKENS_RANS4 {
         let mut inner = Vec::new();
-        crate::rans::decode4(&payload[1..], &mut inner)?;
-        return decode_inner(&inner, out, expected_len);
+        crate::rans::decode4(&payload[1..], &mut inner, expected_len)?;
+        return decode_at(&inner, out, expected_len, depth + 1);
     }
     if method == METHOD_TOKENS_RANS {
         // Expand the stage, then decode the inner stream it carries. Depth is one:
         // the wrapper is only ever applied to a stream that is not itself wrapped.
         let mut inner = Vec::new();
-        crate::rans::decode(&payload[1..], &mut inner)?;
-        return decode_inner(&inner, out, expected_len);
+        crate::rans::decode(&payload[1..], &mut inner, expected_len)?;
+        return decode_at(&inner, out, expected_len, depth + 1);
     }
     let mut body = &payload[1..];
     if method == METHOD_STORED {
@@ -904,7 +929,7 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
     } else if method == METHOD_TOKENS_FILTERED || method == METHOD_TOKENS_MEM_FILTERED {
         let f = *body.first().ok_or(Error::Truncated)?;
         body = &body[1..];
-        if !crate::filters::is_known(f) {
+        if !crate::filters::is_in_place(f) {
             return Err(Error::Corrupt("unknown filter id"));
         }
         f
@@ -991,6 +1016,32 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every stage wrapper carries another payload of this same table, and method 12
+    /// copies its prefix verbatim into the inner stream - so a crafted block nests
+    /// thousands of frames and overflows the stack (an abort, not an error). One
+    /// wrapper is all the encoder ever writes, so one is the limit.
+    #[test]
+    fn a_nested_entropy_wrapper_is_refused_not_recursed() {
+        for method in [
+            METHOD_TOKENS_HUFF,
+            METHOD_TOKENS_RANS,
+            METHOD_TOKENS_RANS4,
+            METHOD_TOKENS_SPLIT_RANS4,
+        ] {
+            let payload = [method];
+            let mut out = Vec::new();
+            let err = decode_at(&payload, &mut out, 64, 1).unwrap_err();
+            assert!(
+                matches!(err, Error::Corrupt("nested entropy wrapper payload")),
+                "method {method} at depth 1 gave {err:?}"
+            );
+            // At depth 0 the same byte is merely a truncated body, which is what
+            // proves the guard - not the parser - is what fired above.
+            let mut out = Vec::new();
+            assert!(decode_at(&payload, &mut out, 64, 0).is_err());
+        }
+    }
 
     fn roundtrip(data: &[u8]) {
         for p in [FastParams::fast(), FastParams::balanced()] {

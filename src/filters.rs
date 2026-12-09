@@ -100,6 +100,67 @@ pub fn is_known(id: u8) -> bool {
     )
 }
 
+/// Whether [`apply_in_place`] can invert this id with nothing but the bytes.
+///
+/// Four of the eight ids cannot be undone by a bare in-place pass: `WORDS` and
+/// `COLUMN` change the length, `UP` needs its stride and `PREV` needs the
+/// predecessor's bytes. A *payload-internal* filter byte can only name one of these
+/// five, so this - not [`is_known`] - is the right check for the CM/LZ/FAST method
+/// headers. Using `is_known` there accepted `[10][4]...` and decoded the filtered
+/// bytes as if they were plain, which is a silent misdecode of a hostile block and
+/// the one thing the format specification §5.2 forbids.
+pub fn is_in_place(id: u8) -> bool {
+    matches!(id, FILTER_NONE | FILTER_X86 | FILTER_DELTA2 | FILTER_DELTA4)
+}
+
+#[cfg(test)]
+mod hostile_filter_tests {
+    use super::*;
+
+    /// A payload-internal filter byte may only name an in-place invertible id. Four
+    /// of the eight ids cannot be undone without more than the bytes, and `decode`
+    /// used to do *nothing* for them: the block came back as filtered bytes with the
+    /// right length and no error.
+    #[test]
+    fn only_invertible_ids_are_accepted_in_a_payload() {
+        for id in [FILTER_WORDS, FILTER_UP, FILTER_PREV, FILTER_COLUMN] {
+            assert!(is_known(id), "id {id} is a known filter");
+            assert!(!is_in_place(id), "id {id} cannot be inverted in place");
+        }
+        for id in [FILTER_NONE, FILTER_X86, FILTER_DELTA2, FILTER_DELTA4] {
+            assert!(is_in_place(id), "id {id} must stay accepted");
+        }
+    }
+
+    /// `nrows` is a `u32` read straight from the payload, and the row buffer was
+    /// reserved before a single newline was scanned: a nine-byte header asked for
+    /// 4 GiB and 64 GiB. The shape has to fit inside the stream first.
+    #[test]
+    fn a_column_header_cannot_order_an_allocation() {
+        let mut header = vec![2u8]; // two columns
+        header.extend_from_slice(&u32::MAX.to_le_bytes()); // nrows
+        header.extend_from_slice(&0u32.to_le_bytes()); // prefix
+        header.extend_from_slice(b"a,b
+");
+        assert!(column_decode(&header).is_none(), "an impossible row count must be refused");
+    }
+
+    /// A buffer that ends exactly at the optional-header magic used to be indexed one
+    /// and two bytes past its end.
+    #[test]
+    fn a_truncated_managed_assembly_header_is_not_indexed_past() {
+        let mut mz = vec![0u8; 0x40];
+        mz[0] = b'M';
+        mz[1] = b'Z';
+        mz[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        mz.resize(0x40 + 24, 0);
+        mz[0x40..0x44].copy_from_slice(b"PE  ");
+        assert!(!is_managed_assembly(&mz), "a header with no optional part is not managed");
+        mz.extend_from_slice(&[0x0b, 0x01]);
+        let _ = is_managed_assembly(&mz);
+    }
+}
+
 /// XOR `data` against `reference` (self-inverse, so encode and decode are the same
 /// call). The caller guarantees `reference.len() >= data.len()`.
 pub fn prev_xor(reference: &[u8], data: &mut [u8]) {
@@ -1064,6 +1125,14 @@ pub fn column_decode(encoded: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let rest = &encoded[COLUMN_HEADER..];
+    // Every field of every row is at least one byte of the stream, so the shape has
+    // to fit inside `rest` before anything reserves for it. `nrows` is a `u32` read
+    // straight out of the payload: unguarded, a nine-byte header asked for 4 GiB
+    // here and 64 GiB for the column slices, which is an allocation abort rather
+    // than the refusal `None` promises.
+    if nrows.checked_mul(ncol)? > rest.len() {
+        return None;
+    }
     let mut at = 0usize;
     let mut out = Vec::with_capacity(encoded.len() + nrows);
     out.extend_from_slice(&rest[..prefix]);
@@ -1257,7 +1326,10 @@ pub fn is_managed_assembly(data: &[u8]) -> bool {
         return false;
     }
     let pe = u32::from_le_bytes([data[0x3C], data[0x3D], data[0x3E], data[0x3F]]) as usize;
-    let Some(pe_end) = pe.checked_add(24) else {
+    // 24 bytes of COFF header *and* the two-byte optional-header magic, which is
+    // read below: a buffer that ends exactly at `pe + 24` used to pass this guard
+    // and then index one and two bytes past its end.
+    let Some(pe_end) = pe.checked_add(24 + 2) else {
         return false;
     };
     if pe_end > data.len() {

@@ -271,6 +271,14 @@ pub fn rebuild(
     ids: &[u32],
     logical_len: usize,
 ) -> Result<Vec<u8>> {
+    // `logical_len` comes straight out of the map record, so reserving it before a
+    // single chunk is checked let a ~3-byte body (`logical_len = 2^60, n = 0`) ask for
+    // an exabyte. The ids bound the stream: each one names a chunk of at most
+    // `MAX_CHUNK` bytes.
+    let cap = (ids.len() as u64).saturating_mul(MAX_CHUNK as u64);
+    if logical_len as u64 > cap {
+        return Err(Error::Corrupt("chunk map declares more than its chunks can hold"));
+    }
     let mut out = Vec::with_capacity(logical_len);
     for &id in ids {
         let c = table
@@ -303,7 +311,8 @@ pub fn decode_table(buf: &[u8]) -> Result<Vec<ChunkRef>> {
 /// Decode one table starting at `*p`, leaving `*p` just past it.
 fn decode_table_at(buf: &[u8], p: &mut usize) -> Result<Vec<ChunkRef>> {
     let n = read_varint(buf, p)?;
-    if n > (1 << 32) {
+    // §8: at most 2^32 - 1 unique chunks.
+    if n >= 1 << 32 {
         return Err(Error::Corrupt("chunk table too long"));
     }
     let mut table = Vec::with_capacity(n.min(1 << 20) as usize);
@@ -313,7 +322,10 @@ fn decode_table_at(buf: &[u8], p: &mut usize) -> Result<Vec<ChunkRef>> {
             .checked_add(read_varint(buf, p)?)
             .ok_or(Error::Corrupt("chunk offset overflows"))?;
         let len = read_varint(buf, p)?;
-        if len > MAX_CHUNK as u64 {
+        // the format specification §5.4: a chunk is 1..=128 KiB. Zero used to be accepted, which makes
+        // a map whose ids point at empty chunks - a shape no writer can produce and a
+        // reader must refuse.
+        if len == 0 || len > MAX_CHUNK as u64 {
             return Err(Error::Corrupt("chunk length out of range"));
         }
         table.push(ChunkRef {
