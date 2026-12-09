@@ -631,6 +631,13 @@ impl Archive {
         if entries.len() as u64 != meta_entries {
             return Err(Error::Corrupt("metadata entry count does not match footer"));
         }
+        // 1.8 took the *digest* count out of the footer's jurisdiction, not the entry
+        // count: `META_END` carries the same number under the region digest and the two
+        // must agree, or a re-signed footer shrinks the walk of every later reader
+        // (a regression test zeroes this field and expects a refusal at `open`).
+        if sparse && footer.entry_count != meta_entries {
+            return Err(Error::Corrupt("metadata entry count does not match footer"));
+        }
         // The table is exactly the members that have content (1.8) or exactly the
         // entries (before it). Either way a short or long table is a refusal.
         let file_members = entries
