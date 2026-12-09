@@ -213,6 +213,8 @@ impl Options {
             // All candidates at once; `flush_window` overwrites it with the plan's
             // allowance, which is the same value whenever the budget can hold the wave.
             cm_tables: 0,
+            // Set by `encode_window` from the pool and the block count, not by an option.
+            parallel: false,
         }
     }
 }
@@ -916,6 +918,27 @@ fn encode_window(
     if n == 0 {
         return Vec::new();
     }
+
+    // A block may run its two candidate passes side by side when the window has more
+    // workers than blocks. The LZ lanes (`fast`, `balanced`) queue a whole-block pass
+    // per candidate - the plain parse and the word-tokenised one - so they fill the
+    // pool at half the thread count, exactly the `lanes` accounting `mid`/`max` already
+    // get at `src/archive/writer.rs:1700`. This changes *when* the passes run, never
+    // which block they run over or which payload wins, so the archive is unchanged;
+    // with the pool already full (`2n > threads`) the passes stay serial, because a
+    // second thread per block there only oversubscribes it.
+    // `CAT_INBLOCK` is the measurement seam, in the style of `CAT_CM_BITS`: 0 forces
+    // the serial schedule, 2 relaxes the target from `2n <= threads` to `n <= threads`
+    // (one candidate per core rather than one per spare core). An unset or unknown
+    // value is the shipped policy.
+    let policy = std::env::var("CAT_INBLOCK").ok().and_then(|v| v.parse::<u32>().ok());
+    let mut knobs = knobs;
+    knobs.parallel = threads > 1
+        && match policy {
+            Some(0) => false,
+            Some(2) => n <= threads,
+            _ => n.saturating_mul(2) <= threads,
+        };
     // The history of block i is the raw content of block i-1: inside the window
     // that is the previous item, and for the first item it is the last block of
     // the previous window. Only the max lane is allowed to spend it.
