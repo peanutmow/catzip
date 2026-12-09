@@ -2499,7 +2499,8 @@ mod tests {
             let enc = encode(&table, profile);
             assert_eq!(enc.filter, FILTER_COLUMN_DELTA, "at {profile:?}");
             let mut out = Vec::new();
-            decode(enc.codec, enc.filter, &enc.payload, &mut out, table.len()).unwrap();
+            decode(enc.codec, enc.filter, enc.stored_bytes(&table), &mut out, table.len())
+                .unwrap();
             assert_eq!(out, table, "the delta inverse must reproduce the block at {profile:?}");
         }
     }
@@ -2517,7 +2518,7 @@ mod tests {
         let enc = encode(&table, Profile::Fast);
         assert_eq!(enc.filter, FILTER_COLUMN);
         let mut out = Vec::new();
-        decode(enc.codec, enc.filter, &enc.payload, &mut out, table.len()).unwrap();
+        decode(enc.codec, enc.filter, enc.stored_bytes(&table), &mut out, table.len()).unwrap();
         assert_eq!(out, table);
     }
 
@@ -2551,8 +2552,14 @@ mod tests {
             enc.filter != FILTER_COLUMN_DELTA,
             "a rejected filter must never be recorded"
         );
+        // Nothing pays on this block, so it is stored: `codec 0` keeps no filter id at all,
+        // which is the strongest form of "a losing filter is never recorded". The payload
+        // is empty by contract (`Encoded::stored`), so the block must be read back through
+        // `stored_bytes` - the same path the writer uses.
+        assert_eq!(enc.codec, CODEC_STORE, "an incompressible table is stored");
+        assert_eq!(enc.filter, FILTER_NONE);
         let mut out = Vec::new();
-        decode(enc.codec, enc.filter, &enc.payload, &mut out, data.len()).unwrap();
+        decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len()).unwrap();
         assert_eq!(out, data);
     }
 
