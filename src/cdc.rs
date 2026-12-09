@@ -584,4 +584,50 @@ mod tests {
             }
         }
     }
+
+    /// the format specification §5.4 pins the chunker because it decides which bytes an archive stores
+    /// twice, so its parameters are part of the format and not tunables. This test is the
+    /// other half of that sentence: the derived values the spec quotes have to be the ones
+    /// the code computes, `gear[0]` has to be the *post-round* state (reading "started at
+    /// the seed" as "word 0 is the seed" changes every cut in every archive), and a cut may
+    /// not depend on where a feed boundary falls - the stream is cut as one stream, never
+    /// per member.
+    #[test]
+    fn the_pinned_parameters_are_what_the_spec_states() {
+        let c = Chunker::default();
+        assert_eq!(DEFAULT_AVG, 8 << 10);
+        assert_eq!(MIN_CHUNK, 1024);
+        assert_eq!(MAX_CHUNK, 128 << 10);
+        assert_eq!(c.mask, 8191, "avg 8 KiB means 13 bits of decision");
+        assert_eq!(c.min, 1024, "min = min(1024, avg)");
+        assert_eq!(c.max, 32768, "max = min(4 * avg, 128 KiB)");
+        let seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut x = seed;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        assert_eq!(c.gear[0], x, "gear[0] must be the post-round state");
+        assert_ne!(c.gear[0], seed, "the table must not start at the seed");
+
+        // The same bytes delivered in one feed and in a thousand must cut identically:
+        // that is what "the whole logical stream, once" means, and what a per-member
+        // implementation would get wrong.
+        let unit = pseudo(8 << 10, 11);
+        let mut data = Vec::new();
+        for _ in 0..8 {
+            data.extend_from_slice(&unit);
+        }
+        let once = build(&data, &c).expect("build").expect("repeats dedupe");
+        let mut b = Builder::new(c.clone());
+        for part in data.chunks(1_000) {
+            b.feed(part).unwrap();
+        }
+        let fed = b.finish().expect("finish").expect("repeats dedupe");
+        assert_eq!(
+            once.table, fed.table,
+            "a different feed boundary must not move a cut"
+        );
+        assert_eq!(once.unique, fed.unique);
+        assert_eq!(once.ids, fed.ids);
+    }
 }
