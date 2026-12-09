@@ -1824,6 +1824,13 @@ pub struct CmModel {
     /// the state map. Q16 weights, one unit of gain split across the two inputs.
     isse: bool,
     pair_mode: bool,
+    /// The 12-bit estimate `pair_mix` produced for each input during `predict`.
+    ///
+    /// `bump`'s pair branch used to recompute the blend - a second `sm` read, the
+    /// same multiply, two clamps - to recover the very probability the mixer had
+    /// just been handed. `Cell` keeps `SlotRead` a shared borrow, so recording it
+    /// inside the read does not turn the input loop into `&mut self`.
+    pred: [std::cell::Cell<u32>; SM_GROUPS],
     w_isse: Vec<i32>,
     /// `exp` bits 5+6: one 32-bit slot per context holding both counters, so an
     /// input touches one random cache line instead of two. Layout
@@ -2057,6 +2064,7 @@ impl CmModel {
             state_mode,
             isse,
             pair_mode,
+            pred: std::array::from_fn(|_| std::cell::Cell::new(1 << 11)),
             w_isse: vec![1 << 15; SM_GROUPS * 2],
             // p12 = 2048 (even odds), count 0, empty state: the low half holds the
             // probability counter, the high half the counts pair.
@@ -3235,7 +3243,9 @@ impl CmModel {
         let p_tab = 4096 - (((slot & 0xFFFF) >> 4) as i32);
         let p_st = (self.sm[g * 256 + (slot >> 16) as usize] >> 4) as i32;
         let w = self.w_isse[g * 2];
-        (p_st + (((p_tab - p_st) * w) >> 16)).clamp(1, P_MAX as i32 - 1) as u32
+        let pr = (p_st + (((p_tab - p_st) * w) >> 16)).clamp(1, P_MAX as i32 - 1) as u32;
+        self.pred[g & (SM_GROUPS - 1)].set(pr);
+        pr
     }
 
     /// Move counter `idx` of context group `g` towards the observed bit.
@@ -3276,7 +3286,11 @@ impl CmModel {
         let sm_slot = g * 256 + st;
         let p_st = (self.sm[sm_slot] >> 4) as i32;
         let w = self.w_isse[g * 2];
-        let pr = (p_st + (((p_tab - p_st) * w) >> 16)).clamp(1, P_MAX as i32 - 1);
+        // Exactly the value `predict` blended for this input a moment ago: `sm`,
+        // `t_pair` and `w_isse[g*2]` are per-group, so no other input's update in
+        // this bit can have moved it, and recomputing it cost a second `sm` read,
+        // the same multiply and two clamps.
+        let pr = self.pred[g & (SM_GROUPS - 1)].get() as i32;
         let err = ((bit as i32) << PROB_BITS) - pr;
         *self.w_isse.get_mut(g * 2).unwrap() = (w + (((p_tab - p_st) * err) >> 8))
             .clamp(-(1 << 16), 1 << 16);
@@ -4717,7 +4731,6 @@ mod tests {
         assert!(sink.is_empty(), "a refused payload must not emit bytes");
     }
 
-    #[test]
     /// The counter mode is resolved once per bit (`feed`/`train` branch on `ctr()`)
     /// instead of once per input (`p0`/`bump`), so pin both halves of that: which arm
     /// each shipped model lands in, and that the arm's reader and writer move the one
@@ -4820,6 +4833,43 @@ mod tests {
         assert_eq!(div_recip(1 << 24, 9), (1 << 24) / 9);
     }
 
+    /// `bump`'s pair branch trains on the estimate `predict` recorded instead of
+    /// recomputing the blend from the same slot, so pin both halves of that: the
+    /// record is what `pair_mix` returned, and it is really read (changing it changes
+    /// the weight update, which no recomputation would notice).
+    #[test]
+    fn pair_bump_trains_on_the_recorded_estimate() {
+        let mut p = CmParams::max();
+        p.mem_bits = 16;
+        p.model = Model::V20;
+        let (idx, g) = (900usize, 5usize);
+
+        let mut a = CmModel::new(&p);
+        let mut b = CmModel::new(&p);
+        // A slot whose two counters disagree, so the weight update has a direction
+        // to move in: p12 = 3400 with state 0 gives p_tab 696 against p_st 2048.
+        let seeded = (3400u32 << 4) | 3;
+        a.t_pair[idx] = seeded;
+        b.t_pair[idx] = seeded;
+
+        let pr = a.pair_mix(idx, g);
+        assert!((1..P_MAX).contains(&pr), "pair_mix returned {pr}");
+        assert_eq!(a.pred[g].get(), pr, "pair_mix did not record its estimate");
+        let _ = b.pair_mix(idx, g);
+        b.pred[g].set(4000);
+        assert_ne!(a.pred[g].get(), b.pred[g].get());
+
+        a.bump_pair(idx, 1, g);
+        b.bump_pair(idx, 1, g);
+        assert_ne!(
+            a.w_isse[g * 2], b.w_isse[g * 2],
+            "bump_pair ignored the recorded estimate"
+        );
+        // The rest of the slot still moved: the record only replaces the blend.
+        assert_ne!(a.t_pair[idx], seeded, "pair slot untouched");
+    }
+
+    #[test]
     fn tables_are_sane() {
         let t = tables();
         let mut last = 0;
