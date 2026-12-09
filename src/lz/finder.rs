@@ -41,6 +41,16 @@ pub struct MatchFinder {
     /// only with the `probe-stats` feature: a release build pays nothing.
     #[cfg(feature = "probe-stats")]
     probes: std::cell::Cell<u64>,
+    /// Positions where the 2-byte table produced a candidate at least two bytes
+    /// long, behind the same feature gate.
+    ///
+    /// This is the number the short table's *sizing* has to be read against: the
+    /// table is one slot per bucket and its width is a fixed 16 bits whatever the
+    /// block size, so on an 8 MiB block a bucket is shared by ~128 positions and only
+    /// the newest survives. A hit rate near 1 says the newest entry is a real
+    /// repeat nearly every time; a low rate says the interesting entry was evicted.
+    #[cfg(feature = "probe-stats")]
+    short_hits: std::cell::Cell<u64>,
 }
 
 impl MatchFinder {
@@ -89,6 +99,8 @@ impl MatchFinder {
             origin,
             #[cfg(feature = "probe-stats")]
             probes: std::cell::Cell::new(0),
+            #[cfg(feature = "probe-stats")]
+            short_hits: std::cell::Cell::new(0),
         }
     }
 
@@ -96,6 +108,12 @@ impl MatchFinder {
     #[cfg(feature = "probe-stats")]
     pub fn probe_count(&self) -> u64 {
         self.probes.get()
+    }
+
+    /// Positions where the 2-byte table produced a candidate (same feature gate).
+    #[cfg(feature = "probe-stats")]
+    pub fn short_hit_count(&self) -> u64 {
+        self.short_hits.get()
     }
 
     #[inline]
@@ -287,6 +305,8 @@ impl MatchFinder {
 
         // Short match first: newest position sharing the 2-byte prefix.
         let mut best_len = 1usize;
+        #[cfg(feature = "probe-stats")]
+        let mut hit = false;
         if let Some(h) = h2 {
             let cand = self.short[h];
             if cand != NO_POS && (cand as usize) < pos {
@@ -299,11 +319,19 @@ impl MatchFinder {
                     if len >= 2 {
                         out.push((len as u32, d as u32));
                         best_len = len;
+                        #[cfg(feature = "probe-stats")]
+                        {
+                            hit = true;
+                        }
                     }
                 }
             }
         }
 
+        #[cfg(feature = "probe-stats")]
+        if hit {
+            self.short_hits.set(self.short_hits.get() + 1);
+        }
         if pos + 4 > data.len() {
             return;
         }
@@ -669,6 +697,63 @@ mod tests {
                 assert!(d as usize <= 16);
             }
             mf.insert(&data, pos);
+        }
+    }
+
+    /// The `probe-stats` counters count the chain walk, and compiling them in
+    /// changes no candidate.
+    ///
+    /// 2 KiB of a 16-byte cycle, so every position from 16 on has a real match at
+    /// distance 16 that the *2-byte* table alone can serve: the newest position with
+    /// the same two-byte prefix is exactly `pos - 16`, in every phase, and the true
+    /// length there is long. That makes both the frontier and the short-hit count
+    /// exactly predictable, which is what a counter needs before it can be trusted to
+    /// size a table: a hit is "the newest bucket entry was a real repeat", not "the
+    /// bucket was occupied".
+    #[test]
+    fn probe_counters_count_the_walk_and_change_no_candidate() {
+        let data: Vec<u8> = (0..2048).map(|i| (i % 16) as u8).collect();
+        let mut mf = MatchFinder::new(data.len(), 1 << 20, 64, 273);
+        let mut out = Vec::new();
+        let mut with_candidate = 0usize;
+        let mut at_32 = None;
+        for pos in 0..data.len() {
+            mf.find_and_insert(&data, pos, 273, &mut out);
+            if !out.is_empty() {
+                with_candidate += 1;
+            }
+            if pos == 32 {
+                at_32 = Some(out.clone());
+            }
+            // The frontier is strictly increasing in length and distance, and every
+            // entry is a match that really is there.
+            let mut last = (0u32, 0u32);
+            for &(l, d) in out.iter() {
+                assert!(l > last.0 && d > last.1, "frontier not monotone at {pos}: {out:?}");
+                assert!(d as usize <= pos, "distance past the start at {pos}");
+                let n = MatchFinder::match_len(&data, pos - d as usize, pos, 273);
+                assert_eq!(n, l as usize, "candidate does not hold at {pos}: {l} at {d}");
+                last = (l, d);
+            }
+        }
+        // Positions 0..16 have no history; 2047 cannot be indexed by the 2-byte
+        // table (it needs two bytes and 2047 is the last one); everything between has
+        // the distance-16 match, including 2046 where the length is clamped to 2.
+        assert_eq!(with_candidate, 2048 - 16 - 1);
+        let at_32 = at_32.expect("pos 32 has a candidate");
+        assert!(
+            at_32.iter().any(|&(l, d)| d == 16 && l >= 16),
+            "expected the 16-byte cycle at distance 16, got {at_32:?}"
+        );
+
+        #[cfg(feature = "probe-stats")]
+        {
+            assert!(mf.probe_count() > 0, "the chain walk visited no nodes");
+            assert_eq!(
+                mf.short_hit_count(),
+                with_candidate as u64,
+                "every position with a candidate here is served by the 2-byte table"
+            );
         }
     }
 }
