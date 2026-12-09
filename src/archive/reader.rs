@@ -600,15 +600,34 @@ impl Archive {
         let mut mb = vec![0u8; footer.meta_len as usize];
         f.read_exact(&mut mb).map_err(|_| Error::Truncated)?;
         let copy = find_meta_copy(&mb);
-        let primary = unpack_meta_pack(mb)?;
-        let (mut entries, meta_entries): (Vec<Entry>, u64) = match walk_metadata(&primary, expected)
-        {
-            Ok(e) => e,
-            Err(primary_err) => match copy {
-                Some(c) => walk_metadata(&c, expected)?,
-                None => return Err(primary_err),
-            },
-        };
+        // The fallback covers *unpacking* as well as walking, and it yields the region the
+        // entries came from so later records are read from the same bytes. It used to
+        // cover only the walk, because the token lane fails softly - a flipped byte
+        // decodes to garbage that the region digest then rejects - while a model-coded
+        // payload fails hard inside the decoder ("match distance beyond block start"), and
+        // `?` turned that into a refused archive even when `--meta-copy` held a clean
+        // copy. A region that cannot be unpacked is exactly the damage the copy exists
+        // for, and the copy carries every record the primary does.
+        let (region, mut entries, meta_entries): (Vec<u8>, Vec<Entry>, u64) =
+            match unpack_meta_pack(mb) {
+                Ok(p) => match walk_metadata(&p, expected) {
+                    Ok((e, n)) => (p, e, n),
+                    Err(err) => match copy {
+                        Some(c) => {
+                            let (e, n) = walk_metadata(&c, expected)?;
+                            (c, e, n)
+                        }
+                        None => return Err(err),
+                    },
+                },
+                Err(err) => match copy {
+                    Some(c) => {
+                        let (e, n) = walk_metadata(&c, expected)?;
+                        (c, e, n)
+                    }
+                    None => return Err(err),
+                },
+            };
         if entries.len() as u64 != meta_entries {
             return Err(Error::Corrupt("metadata entry count does not match footer"));
         }
@@ -694,7 +713,7 @@ impl Archive {
 
         // A 1.5 archive stores the unique chunks and keeps every entry offset in the
         // logical stream, so the map has to be there whenever the feature is on.
-        let cdc = find_cdc_map(&primary)?;
+        let cdc = find_cdc_map(&region)?;
         if header.required_features & format::features::CDC != 0 && cdc.is_none() {
             return Err(Error::Corrupt("archive declares chunk dedupe without a map"));
         }

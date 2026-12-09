@@ -1494,6 +1494,45 @@ pub fn create_stream<W: Write>(out: W, inputs: &[PathBuf], opts: &Options) -> Re
     write_archive(Sink::Stream(Box::new(out)), None, &[], inputs, opts)
 }
 
+/// The largest metadata region that gets a second, model-based candidate.
+///
+/// The token lane's entropy stage refuses anything under 16 KiB (`rans::MIN_INPUT`),
+/// so below that it is a bare token stream: 362 bytes of entry records come out at
+/// 285 through it and at 217 through the CM lane, and on a 920-byte archive that
+/// 68 bytes is 7.4 % of the file. Above the cap the same pass would cost the speed
+/// lanes real wall clock - a many-file corpus has a 27-44 kB region, and the pass is
+/// a full model run over it - so the second candidate is bounded by the region's own
+/// size. the earlier notes §5-A has the measurement and the cliff.
+const META_CM_MAX: usize = 8 << 10;
+
+/// Encode the metadata region with the best lane the profile and the region's size
+/// can justify.
+///
+/// `max`/`ultra` are unchanged: they already ask the ratio ladder, so their archives
+/// stay byte-identical to 1.7. The speed lanes keep the token lane, and gain the
+/// model only where the region is small enough that the pass is bounded - which is
+/// exactly the tiny and many-file shape the token lane is worst at. Both candidates
+/// are coded and the smaller payload wins, so no archive can grow because of this.
+fn encode_meta(meta: &[u8], profile: Profile) -> codec::Encoded {
+    match profile {
+        Profile::Max | Profile::Ultra => codec::encode(meta, Profile::Max),
+        _ if meta.len() <= META_CM_MAX => {
+            let token = codec::encode(meta, Profile::Fast);
+            // `mid`, not `max`: `cm_mem_bits` sizes the counter table to the block,
+            // so a 362-byte region pays 2^17 slots instead of the profile's 2^26
+            // (64 MiB), and a two-byte region pays for a two-byte region. The payload
+            // declares its own table size, so nothing about the reader changes.
+            let modelled = codec::encode(meta, Profile::Mid);
+            if modelled.payload.len() < token.payload.len() {
+                modelled
+            } else {
+                token
+            }
+        }
+        _ => codec::encode(meta, Profile::Fast),
+    }
+}
+
 fn write_archive(
     sink: Sink<'_>,
     archive: Option<&Path>,
@@ -2152,10 +2191,14 @@ fn write_archive(
     format::record_header(kinds::META_END, end.len(), &mut meta);
     meta.extend_from_slice(&end);
     // ---- metadata packing (1.4) -------------------------------------------
-    // Entry records are text: paths, UTF-8 link targets, digests. On a 1723-file
-    // corpus the region is 43,743 B of a 2,711,080 B archive (1.6 %), and the cheap
-    // token lane takes roughly half of it. Packing is applied only when it pays, so
-    // an archive can never grow because of this.
+    // Entry records are text: paths, UTF-8 link targets, modes. On a 1723-file corpus
+    // the region is 43,743 B of a 2,711,080 B archive (1.6 %), and the cheap token lane
+    // takes roughly half of it. Packing is applied only when it pays, so an archive can
+    // never grow because of this. Which lane packs it is [`encode_meta`]'s business, and
+    // on a *tiny* archive that is the whole story: 362 bytes of entries go to 285
+    // through the token lane and to 218 through the model, because the token lane's
+    // entropy stage declines below 16 KiB (`rans::MIN_INPUT`) - 67 bytes of a 912-byte
+    // archive for one candidate pass.
     // Keep the plain region if a redundant copy was asked for; it is written
     // *unpacked* on purpose, so a reader can recover the listing even when the
     // packed primary cannot be decoded.
@@ -2165,16 +2208,7 @@ fn write_archive(
         None
     };
     let (meta, meta_packed) = {
-        // The ratio profiles ask their own ladder instead: the region is text with
-        // repetition across entries, which is exactly what the CM lane is for, and at
-        // `max`/`ultra` a few tens of kilobytes cost a fraction of a block's time. The
-        // fast profiles keep the token lane, which is what makes packing nearly free
-        // there. Still only when it pays, so no profile can lose a byte to this.
-        let pack_profile = match opts.profile {
-            Profile::Max | Profile::Ultra => Profile::Max,
-            _ => Profile::Fast,
-        };
-        let packed = codec::encode(&meta, pack_profile);
+        let packed = encode_meta(&meta, opts.profile);
         // The metadata region goes through the same `Encoded`, so it has the same rule:
         // a stored payload is the region itself and was never copied.
         let packed_bytes = packed.stored_bytes(&meta);
