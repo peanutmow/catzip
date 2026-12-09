@@ -27,7 +27,31 @@ const MAX_HISTORY_CHAIN: usize = 1 << 16;
 /// A CM block declares its own table size (up to 2^27 counters, 256 MiB), so a
 /// 24-thread extraction of 32 MiB blocks would ask for 6 GiB if it decoded one block
 /// per thread. Concurrency is capped by declared memory instead of by threads alone.
-const DECODE_BUDGET: u64 = 2 << 30;
+///
+/// The figure has to be a *multiple of the largest worker*, or the cap silently
+/// becomes "one block at a time" and `-T` does nothing. Two workers size it:
+///
+/// * a PAQ (`ultra`) block at 2^29 slots declares 1.04 GiB (`pq::declared_bytes`),
+///   so the old 2 GiB bought **one** worker - 2 GiB / 1.04 GiB floors to 1 - and
+///   `ultra` extraction was single-threaded at every `-T` (measured: 0.45 MB/s
+///   single-threaded, the same at `-T 24`);
+/// * a CM block at 2^26 counters declares 391 MiB, so the same 2 GiB bought five.
+///
+/// 8 GiB is seven PAQ workers or twenty CM workers - enough for the block count of
+/// any realistic archive, and the arithmetic is the only thing that decides it. A
+/// machine that cannot afford that many workers in flight passes `--memory`, which
+/// lowers the ceiling for this call and nothing else.
+const DECODE_BUDGET: u64 = 8 << 30;
+
+/// Blocks that may decode at once: the budget divided by the declared memory of the
+/// largest worker in the chunk, never zero.
+///
+/// Pure, and separate, because the whole concurrency policy is this one division and
+/// it is what silently pinned the PAQ lane to one worker (`decode_slots(2 GiB,
+/// 1.04 GiB) == 1`).
+fn decode_slots(budget: u64, worst_mem: u64) -> usize {
+    ((budget / worst_mem.max(1)) as usize).max(1)
+}
 
 /// The budget in effect for one call: the default unless the caller raised it.
 /// Only extraction can raise it, because only the caller knows how much memory the
@@ -824,8 +848,7 @@ impl Archive {
             }
             headers.push((off, h));
         }
-        let budget_slots = (budget / worst_mem.max(1)) as usize;
-        let threads = threads.max(1).min(n).min(budget_slots.max(1));
+        let threads = threads.max(1).min(n).min(decode_slots(budget, worst_mem));
         // Block 0 always, and always cold: it is both the anchor and a block the caller may
         // have asked for, so decoding it once here is what makes the wave sound.
         let (a_off, a_h) = self.header_and_offset(f, 0)?;
@@ -1030,8 +1053,7 @@ impl Archive {
                 worst_mem = worst_mem.max(declared);
             }
         }
-        let budget_slots = (budget / worst_mem.max(1)) as usize;
-        let words = budget_slots.max(1);
+        let words = decode_slots(budget, worst_mem);
         if chained {
             let mut order: Vec<usize> = wanted.to_vec();
             order.sort_unstable();
@@ -2139,4 +2161,40 @@ fn parse_recovery(body: &[u8]) -> Result<Option<RecoveryGroup>> {
         count,
         parity: body[24..24 + parity_len].to_vec(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The PAQ lane is the case this policy exists for: at 2^29 slots a block declares
+    /// 1.04 GiB, and the old 2 GiB default divided down to **one** worker, so a
+    /// 24-thread extraction of a seven-block `ultra` archive ran one block at a time
+    /// and `-T` changed nothing. The default has to afford a pool.
+    #[test]
+    fn default_budget_affords_a_paq_pool() {
+        let pq = crate::pq::declared_memory(&[50, 29]);
+        assert!(pq > (1 << 30), "a 2^29 PQ block declares over a GiB: {pq}");
+        assert_eq!(decode_slots(2 << 30, pq), 1, "the 2 GiB default is the bug");
+        assert!(
+            decode_slots(DECODE_BUDGET, pq) >= 4,
+            "default budget {} gives {} PAQ workers",
+            DECODE_BUDGET,
+            decode_slots(DECODE_BUDGET, pq)
+        );
+        // The CM lane at 2^26 counters with 2^24 match tables declares 384 MiB and was
+        // never the problem; it must not regress either.
+        let cm = crate::cm::declared_memory(&[43, 0]);
+        assert!(decode_slots(DECODE_BUDGET, cm) >= 4);
+    }
+
+    /// The division never yields zero, even for a worker that declares more than the
+    /// whole budget: a block that cannot fit still has to decode, one at a time.
+    #[test]
+    fn decode_slots_never_zero_and_monotone() {
+        assert_eq!(decode_slots(0, 0), 1);
+        assert_eq!(decode_slots(100, 1 << 40), 1);
+        assert_eq!(decode_slots(10 << 30, 1 << 30), 10);
+        assert!(decode_slots(8 << 30, 1 << 30) > decode_slots(2 << 30, 1 << 30));
+    }
 }
