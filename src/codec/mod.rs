@@ -1290,9 +1290,13 @@ fn cm_dense_payload(
     // Offered as a *candidate*, compared by size, so a block the selector does not help
     // keeps what it had.
     // The ratio-first profiles run the state-pair lane with the second mixer layer (method
-    // 65); `mid` keeps the plain lane, because its charter is speed and the layer costs
-    // 5-15 % of a pass.
-    let layered = matches!(profile, Profile::Max | Profile::Ultra);
+    // 65), and so does `mid`: the layer *replaces* the plain lane behind the same
+    // candidate comparison instead of adding a pass, so a block it does not help keeps
+    // the payload it had, and the measured cost was -0.06 % of archive for no wall clock
+    // at `max` (the measurement log §2.96). `mid` used to keep the plain lane on the argument that
+    // the layer costs 5-15 % of a pass; measured per corpus at `mid`, that is the number
+    // this change has to hold (the earlier notes §3, idea D).
+    let layered = matches!(profile, Profile::Mid | Profile::Max | Profile::Ultra);
     let third_sel = |d: &[u8]| {
         if layered {
             cm::encode_second_layer_block(d, cmp, big_match)
