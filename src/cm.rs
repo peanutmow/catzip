@@ -673,27 +673,51 @@ pub fn encode_record_v21_with(data: &[u8], mem: &CmParams, record: usize) -> Vec
     out
 }
 
-/// Encode with the probe method (`[41][uvar exp][uvar mem][stream]`): model V11
-/// with the switches in [`CmParams::exp`]. This is a sweep harness, not a shipped
-/// lane - nothing in the chooser emits it - and the payload stays self-describing
-/// so the probe can decode what it wrote.
+/// Encode with the probe method: `[41][uvar exp][uvar exp2][uvar exp3][uvar
+/// mem_bits][stream]`, model V11 (or V6/V23/V26, selected by the switch words)
+/// with the switches in [`CmParams::exp`], [`CmParams::exp2`] and
+/// [`CmParams::exp3`]. This is a sweep harness, not a shipped lane - nothing in the
+/// chooser emits it - and the payload stays self-describing so the probe can decode
+/// what it wrote.
+///
+/// **The channel now reaches `ultra`'s table size.** `mem_bits` is clamped to
+/// `16..=27`, so a probe can measure at the geometry `ultra` actually encodes
+/// (`codec::cm_mem_bits`, 2^27) instead of stopping at `max`'s 2^26. That was the
+/// reason `METHOD_CM_TUNED_V24_STATE_PAIR` had to be promoted to a real method byte:
+/// the same configuration could not be read back through the container at 2^27.
+/// Two things still differ from a shipped payload and both matter to a caller:
+/// `declared_memory` reports `u64::MAX` for method 41, so an archive carrying a
+/// probe block decodes one block at a time, and the decoder reads `mem_bits` as a
+/// *bit count* here instead of a byte figure. A switch word is masked to the 15 bits
+/// the decoder accepts, so a probe run cannot write a payload that refuses to read.
+///
+/// `exp3` is the third word: `exp` and `exp2` are full. No bit of it is assigned
+/// yet, so `encode_experiment` (the two-word form, kept for every existing caller)
+/// is exactly `encode_experiment3(.., .., .., .., 0)`.
 pub fn encode_experiment(data: &[u8], mem: &CmParams, exp: u16, exp2: u16) -> Vec<u8> {
+    encode_experiment3(data, mem, exp, exp2, 0)
+}
+
+/// The three-word form of [`encode_experiment`]; see it for the payload layout and
+/// the two ways a probe payload is not a shipped one.
+pub fn encode_experiment3(data: &[u8], mem: &CmParams, exp: u16, exp2: u16, exp3: u16) -> Vec<u8> {
     if data.len() < 32 {
         let mut out = Vec::with_capacity(data.len() + 1);
         out.push(crate::lz::METHOD_STORED);
         out.extend_from_slice(data);
         return out;
     }
-    // Mask the switch channel to the bits `decode_block` accepts, so a probe run
+    // Mask each switch channel to the bits `decode_block` accepts, so a probe run
     // cannot write a payload the decoder would reject. The encoder and the decoder
-    // agree on the same 13 bits; anything above them is a caller mistake, not a
-    // format.
+    // agree on the same 15 bits per word; anything above them is a caller mistake,
+    // not a format.
     let exp = exp & 0x7fff;
     let exp2 = exp2 & 0x7fff;
+    let exp3 = exp3 & 0x7fff;
     // The probe writes the *bit count* where every other method writes a byte
-    // figure, and the decoder rejects anything above 2^26: clamp here so a probe
+    // figure, and the decoder rejects anything above 2^27: clamp here so a probe
     // encode can never produce a payload its own decoder refuses.
-    let mem_bits = mem.mem_bits.clamp(16, 26);
+    let mem_bits = mem.mem_bits.clamp(16, 27);
     // Bit 7 selects the model family so a sweep compares like with like: the text
     // lane's V5 contexts, or the binary lane's V6 (V5 plus the wide sparse pairs).
     // The second switch word carries the V26 depth switch, which is why it is not
@@ -713,11 +737,13 @@ pub fn encode_experiment(data: &[u8], mem: &CmParams, exp: u16, exp2: u16) -> Ve
     p.sharp_apm = true;
     p.exp = exp;
     p.exp2 = exp2;
+    p.exp3 = exp3;
     p.mem_bits = mem_bits;
     let mut out = Vec::with_capacity(data.len() / 3 + 32);
     out.push(METHOD_CM_EXPERIMENT);
     crate::varint::write_varint(&mut out, exp as u64);
     crate::varint::write_varint(&mut out, exp2 as u64);
+    crate::varint::write_varint(&mut out, exp3 as u64);
     crate::varint::write_varint(&mut out, p.mem_bits as u64);
     encode_stream(data, &p, &mut out);
     out
@@ -1313,6 +1339,12 @@ pub struct CmParams {
     /// partial byte), bit3 = model V26's two extra byte contexts. Zero everywhere
     /// else, which is what every shipped method byte sets.
     pub exp2: u16,
+    /// Third switch word for the probe channel: `exp` and `exp2` are both full (14
+    /// and 15 live bits, masked to `0x7fff`), so a model experiment that needs a new
+    /// switch uses this one. **No bit is assigned yet**; the word is carried and
+    /// validated so that an experiment can claim one without changing the payload
+    /// layout again. Zero on every shipped method byte.
+    pub exp3: u16,
     /// Whether the match tables scale to 2^24 slots instead of the shipped 2^20.
     ///
     /// The two tables are 4 MiB each at 2^20 and 64 MiB each at 2^24, which is the
@@ -1354,6 +1386,7 @@ impl CmParams {
             sharp_apm: false,
             exp: 0,
             exp2: 0,
+            exp3: 0,
             big_match: false,
         }
     }
@@ -1371,6 +1404,7 @@ impl CmParams {
             sharp_apm: false,
             exp: 0,
             exp2: 0,
+            exp3: 0,
             big_match: false,
         }
     }
@@ -1388,6 +1422,7 @@ impl CmParams {
             sharp_apm: false,
             exp: 0,
             exp2: 0,
+            exp3: 0,
             big_match: false,
         }
     }
@@ -1419,6 +1454,7 @@ impl CmParams {
             sharp_apm: false,
             exp: 0,
             exp2: 0,
+            exp3: 0,
             big_match: false,
         }
     }
@@ -1441,6 +1477,7 @@ impl CmParams {
             sharp_apm: false,
             exp: 0,
             exp2: 0,
+            exp3: 0,
             big_match: false,
         }
     }
@@ -1459,6 +1496,7 @@ impl CmParams {
             sharp_apm: false,
             exp: 0,
             exp2: 0,
+            exp3: 0,
             big_match: false,
         }
     }
@@ -3922,6 +3960,13 @@ fn decode_inner(
     } else {
         0
     };
+    // And a third when `exp2` filled up as well. Carried and validated, no bit
+    // assigned yet; `encode_experiment` writes it as zero.
+    let exp3 = if method == METHOD_CM_EXPERIMENT {
+        crate::varint::read_varint(payload, &mut hpos)?
+    } else {
+        0
+    };
     let declared_mem = crate::varint::read_varint(payload, &mut hpos)?;
     // The declared decoder memory *is* the counter-table size, so the payload is
     // self-describing: the decoder derives `mem_bits` from it instead of trusting
@@ -3932,7 +3977,9 @@ fn decode_inner(
     // `decoder_mem_bytes` models the shipped lanes; the probe method changes the
     // match-table size with its own switches, so it declares the table size itself.
     let mem_bits = if method == METHOD_CM_EXPERIMENT {
-        if declared_mem > 26 {
+        // 2^27 is `ultra`'s table size, so the ceiling has to admit it: the probe
+        // must be able to measure the geometry that actually ships.
+        if declared_mem > 27 {
             return Err(Error::Corrupt("experimental table size out of range"));
         }
         declared_mem as u32
@@ -3964,6 +4011,7 @@ fn decode_inner(
     };
     let mut params = CmParams {
         exp2: 0,
+        exp3: 0,
         adaptive: p.adaptive,
         sse_weights: p.sse_weights,
         match_conf: p.match_conf,
@@ -3987,6 +4035,10 @@ fn decode_inner(
             return Err(Error::Corrupt("experimental switches out of range"));
         }
         params.exp2 = exp2 as u16;
+        if exp3 & !0x7fff != 0 {
+            return Err(Error::Corrupt("experimental switches out of range"));
+        }
+        params.exp3 = exp3 as u16;
         if exp2 & 0x200 != 0 {
             params.model = Model::V23;
         } else if exp2 & 8 != 0 {
@@ -4308,6 +4360,70 @@ mod tests {
         let mut out = Vec::new();
         decode_block(&junk, &mut out, data.len(), &p).expect("probe payload decodes");
         assert_eq!(out, data);
+    }
+
+    /// The probe channel must reach `ultra`'s table size (2^27), carry a third switch
+    /// word, and keep the old two-word entry point bit-identical to `exp3 = 0`.
+    ///
+    /// Before this, `encode_experiment` clamped to 2^26 and the decoder refused a
+    /// declared table above it, so no `ultra` payload could be measured or varied
+    /// through the probe - which is why `METHOD_CM_TUNED_V24_STATE_PAIR` had to be
+    /// promoted to a real method byte instead.
+    #[test]
+    fn the_probe_reaches_ultras_table_and_carries_a_third_word() {
+        let data: Vec<u8> = (0..2048u32).map(|i| (i.wrapping_mul(37) >> 3) as u8).collect();
+        let p = CmParams::clamped(&CmParams {
+            mem_bits: 27,
+            ..CmParams::max()
+        });
+        let enc27 = encode_experiment(&data, &p, 0, 0);
+        assert_eq!(enc27[0], METHOD_CM_EXPERIMENT);
+        // The declared table is the bit count (27), not a byte figure, and it is what
+        // the decoder rebuilds from.
+        assert_eq!(declared_memory(&enc27), u64::MAX, "a probe payload reports no budget");
+        let mut out = Vec::new();
+        decode_block(&enc27, &mut out, data.len(), &p).expect("a 2^27 probe payload decodes");
+        assert_eq!(out, data);
+
+        // The third word travels: a different value is a different payload that still
+        // decodes to the same bytes.
+        let enc3 = encode_experiment3(&data, &p, 0, 0, 0x1234);
+        assert_ne!(enc3, enc27, "exp3 must be in the payload");
+        let mut out3 = Vec::new();
+        decode_block(&enc3, &mut out3, data.len(), &p).expect("a payload with exp3 decodes");
+        assert_eq!(out3, data);
+
+        // The two-word form *is* the three-word form with a zero third word, and both
+        // are masked to the 15 bits the decoder accepts.
+        assert_eq!(encode_experiment(&data, &p, 0, 0), encode_experiment3(&data, &p, 0, 0, 0));
+        assert_eq!(
+            encode_experiment3(&data, &p, 0, 0, 0x9abc),
+            encode_experiment3(&data, &p, 0, 0, 0x1abc),
+            "switches above bit 14 must be dropped"
+        );
+    }
+
+    /// The probe's own guards, both new: a declared table above 2^27 and a third word
+    /// above its mask are refused, not clamped, so a hand-built payload cannot make
+    /// the decoder allocate 512 MiB of counters per block.
+    #[test]
+    fn a_probe_payload_above_the_new_ceiling_is_refused() {
+        let data = vec![0u8; 64];
+        let p = CmParams::max();
+        // [41][exp][exp2][exp3][mem_bits][body]: mem_bits 28 is above the ceiling.
+        let payload = [
+            METHOD_CM_EXPERIMENT, 0, 0, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut out = Vec::new();
+        let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
+        assert!(format!("{err}").contains("experimental table size out of range"));
+        // exp3 = 0x8000 is above the 0x7fff the decoder accepts (LEB128: 0x80 0x80 0x02).
+        let payload = [
+            METHOD_CM_EXPERIMENT, 0, 0, 0x80, 0x80, 0x02, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut out = Vec::new();
+        let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
+        assert!(format!("{err}").contains("experimental switches out of range"));
     }
 
     /// The promoted probe configuration must round-trip at `ultra`'s table size -
@@ -5052,6 +5168,7 @@ mod tests {
             sharp_apm: false,
             exp: 0,
             exp2: 0,
+            exp3: 0,
             big_match: false,
         };
         let enc = encode_block(&data, &p);
