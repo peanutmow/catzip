@@ -1133,6 +1133,20 @@ pub trait PairCtx {
     fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>>;
 }
 
+/// True when a rule that conditions on the literal state map can be handed one.
+///
+/// The decoder *derives* the map from the structure half and refuses a payload whose
+/// map is not exactly one entry per literal byte (`rans pair: literal state map
+/// length`), so an encoder that accepts a map of any other length emits a stream its
+/// own reader rejects. That is what `encode4_pair_state(&st, &lit, &[])` used to do:
+/// it coded every literal in context 0 of the literal half and then handed back a
+/// payload that fails with `literal state map length`. `ClassCtx` ignores the map, so
+/// it is exempt, and the empty map stays legal for it.
+#[inline]
+fn state_map_fits<C: PairCtx>(literals: usize, map: usize) -> bool {
+    C::LIT <= 8 || (literals == 0 && map == 0) || map == literals
+}
+
 /// Historical rule: `(class << 3) | (previous byte >> 5)`.
 pub struct ClassCtx;
 
@@ -1157,7 +1171,7 @@ impl PairCtx for ClassCtx {
     }
 }
 
-/// Literal-half rule of method 14, cheap form: `8 | (prev1 >> 5) | (first-of-run <<
+/// Literal-half rule of method 14, cheap form: `8 + (prev1 >> 5) + (first-of-run <<
 /// 3)`, i.e. the token state and one byte of history, 16 contexts.
 ///
 /// The state bit is the part that is new information; a second history byte doubles the
@@ -1180,7 +1194,18 @@ impl PairCtx for StateCtx {
         let j = i - split;
         let p1 = if j == 0 { 0 } else { b[j - 1] };
         let st = if j < first.len() { first[j] as usize } else { 0 };
-        8 | (p1 >> 5) as usize | st << 3
+        // SPEC §5.1.1.2 is `8 + (prev1 >> 5) + (first_of_run << 3)`: the fields are
+        // *added*, not OR-ed. Writing `8 | ... | st << 3` is the same value as
+        // `8 | (prev1 >> 5)` for both values of `st`, because `st << 3` is 8 and the
+        // base is 8, so the first-of-run bit never reached the context and the model
+        // used 8 of its 16 literal contexts - the whole state map was derived, carried
+        // through `prepare`, verified for length and then multiplied away.
+        //
+        // `st` is masked because the context is an index into a `C::N`-row table: a
+        // caller that hands in a map with a value above 1 must not be able to steer it
+        // out of the row. `PairCtx::prepare` only ever produces 0 or 1, so this is a
+        // guard on the boundary, not a behaviour change.
+        8 + (p1 >> 5) as usize + ((st & 1) << 3)
     }
 
     fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>> {
@@ -1188,7 +1213,7 @@ impl PairCtx for StateCtx {
     }
 }
 
-/// Literal-half rule of method 14: `8 | (prev1 >> 5) | ((prev2 >> 7) << 3) |
+/// Literal-half rule of method 14: `8 + (prev1 >> 5) + ((prev2 >> 7) << 3) +
 /// (first-of-run << 4)`.
 ///
 /// The literal half is a sequence of literal runs, and the byte that opens a run is the
@@ -1212,7 +1237,14 @@ impl PairCtx for Order2Ctx {
         let p1 = if j == 0 { 0 } else { b[j - 1] };
         let p2 = if j < 2 { 0 } else { b[j - 2] };
         let st = if j < first.len() { first[j] as usize } else { 0 };
-        8 | (p1 >> 5) as usize | ((p2 >> 7) as usize) << 3 | st << 4
+        // SPEC §5.1.1.2: `8 + (prev1 >> 5) + ((prev2 >> 7) << 3) + (first_of_run << 4)`.
+        // The same OR-instead-of-add mistake as [`StateCtx`] was here, twice over: the
+        // `prev2` bit lands on bit 3, which the base 8 already sets, and the
+        // first-of-run bit on bit 4. The rule therefore used 16 of its 32 literal
+        // contexts and read as order-1 whenever the state agreed.
+        //
+        // `st` is masked for the same boundary reason as in [`StateCtx`].
+        8 + (p1 >> 5) as usize + (((p2 >> 7) as usize) << 3) + ((st & 1) << 4)
     }
 
     fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>> {
@@ -1228,7 +1260,7 @@ impl PairCtx for Order2Ctx {
 pub fn pair_cost<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8]) -> u64 {
     let split = a.len();
     let n = split + b.len();
-    if n < MIN_INPUT {
+    if n < MIN_INPUT || !state_map_fits::<C>(b.len(), first.len()) {
         return u64::MAX;
     }
     let mut counts = vec![[0u32; 256]; C::N];
@@ -1248,7 +1280,7 @@ pub fn pair_cost<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8]) -> u64 {
 fn encode_pair<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8], coding: ModelCoding) -> Option<Vec<u8>> {
     let split = a.len();
     let n = split + b.len();
-    if n < MIN_INPUT {
+    if n < MIN_INPUT || !state_map_fits::<C>(b.len(), first.len()) {
         return None;
     }
     let mut counts = vec![[0u32; 256]; C::N];
@@ -1462,4 +1494,237 @@ pub fn decode4_pair_o2(
     max_out: usize,
 ) -> Result<()> {
     decode_pair::<Order2Ctx>(payload, a, b, max_out, ModelCoding::Coded)
+}
+// ---------------------------------------------------------------------------
+// Method 14's context rules, the reciprocal's domain, and the pair encoder's
+// state-map contract. These live in their own module because they pin the
+// SPEC §5.1.1.2 formulas and the encoder/decoder boundary, not the coder.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod adversarial_tests {
+    use super::*;
+
+    /// SPEC §5.1.1.2 is a sum, not a bitwise OR:
+    ///
+    /// ```text
+    /// 24 -> 8 + (prev1 >> 5) + (first_of_run << 3)
+    /// 40 -> 8 + (prev1 >> 5) + ((prev2 >> 7) << 3) + (first_of_run << 4)
+    /// ```
+    ///
+    /// The implementation OR-ed the shifted fields onto a base of 8, which is the same
+    /// value the `first_of_run` field produces on its own: `x | 8 | 8 == x | 8`, so the
+    /// first-of-run bit never reached the context. `Order2Ctx` lost `prev2 >> 7` the
+    /// same way. Both rules therefore modelled a literal on one byte of history while
+    /// declaring 16 or 32 contexts, and half of each table was never reachable - which
+    /// also means a payload written to the SPEC by another implementation decodes to
+    /// different bytes here, caught only by the block digest.
+    #[test]
+    fn method_14_literal_contexts_are_the_spec_formula() {
+        let a = [0u8];
+        let split = a.len();
+        // StateCtx: i = split + 1 so j = 1, prev1 = b[0], first[1] = st.
+        for p1 in [0u8, 0x1f, 0x20, 0xa5, 0xff] {
+            for st in [0u8, 1] {
+                let b = [p1, 0];
+                let first = [st, st];
+                let want = 8 + (p1 >> 5) as usize + ((st as usize) << 3);
+                assert_eq!(
+                    StateCtx::ctx(&a, &b, split + 1, split, &first),
+                    want,
+                    "StateCtx prev1={p1:#04x} first={st}"
+                );
+            }
+        }
+        // Order2Ctx: i = split + 2 so j = 2, prev1 = b[1], prev2 = b[0], first[2] = st.
+        for prev2 in [0u8, 0x7f, 0x80, 0xff] {
+            for prev1 in [0u8, 0x20, 0xe0] {
+                for st in [0u8, 1] {
+                    let b = [prev2, prev1, 0];
+                    let first = [st, st, st];
+                    let want = 8
+                        + (prev1 >> 5) as usize
+                        + (((prev2 >> 7) as usize) << 3)
+                        + ((st as usize) << 4);
+                    assert_eq!(
+                        Order2Ctx::ctx(&a, &b, split + 2, split, &first),
+                        want,
+                        "Order2Ctx prev1={prev1:#04x} prev2={prev2:#04x} first={st}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every context a method-14 rule declares has to be reachable, and none of them may
+    /// fall outside the row the decoder indexes. Before the fix this set was 8..16 for
+    /// `StateCtx` and 8..16 plus 24..32 for `Order2Ctx`: half of each table was dead.
+    #[test]
+    fn method_14_reaches_every_declared_context() {
+        let a = [0u8];
+        let split = a.len();
+        let mut seen = std::collections::BTreeSet::new();
+        for p1 in 0..=255u8 {
+            for st in [0u8, 1] {
+                let b = [p1, 0];
+                seen.insert(StateCtx::ctx(&a, &b, split + 1, split, &[st, st]));
+            }
+        }
+        assert_eq!(
+            seen.iter().copied().collect::<Vec<_>>(),
+            (8..8 + StateCtx::LIT).collect::<Vec<_>>(),
+            "StateCtx must use exactly its {} literal contexts",
+            StateCtx::LIT
+        );
+
+        let mut seen = std::collections::BTreeSet::new();
+        for prev2 in [0u8, 0x80] {
+            for prev1 in 0..=255u8 {
+                for st in [0u8, 1] {
+                    let b = [prev2, prev1, 0];
+                    seen.insert(Order2Ctx::ctx(&a, &b, split + 2, split, &[st, st, st]));
+                }
+            }
+        }
+        assert_eq!(
+            seen.iter().copied().collect::<Vec<_>>(),
+            (8..8 + Order2Ctx::LIT).collect::<Vec<_>>(),
+            "Order2Ctx must use exactly its {} literal contexts",
+            Order2Ctx::LIT
+        );
+        assert_eq!(8 + Order2Ctx::LIT, Order2Ctx::N, "the table has no spare row");
+        assert_eq!(8 + StateCtx::LIT, StateCtx::N, "the table has no spare row");
+    }
+
+    /// The state bit has to buy something, or the rule is `ClassCtx` wearing a different
+    /// id and the per-block cost model is choosing between two identical models. A
+    /// literal stream whose byte value is decided by `first_of_run` costs the
+    /// state-aware rule almost nothing and the state-blind one a bit per byte; when the
+    /// flag is inert the two costs are the same number.
+    #[test]
+    fn method_14_state_bit_separates_two_distributions() {
+        let st: Vec<u8> = vec![0x41; 4];
+        let n = 40_000usize;
+        let lit: Vec<u8> = (0..n).map(|j| if j % 2 == 0 { b'a' } else { b'b' }).collect();
+        let mut flags = vec![0u8; n];
+        for (j, f) in flags.iter_mut().enumerate() {
+            *f = (j % 2) as u8;
+        }
+        let informed = pair_cost::<StateCtx>(&st, &lit, &flags);
+        let blind = pair_cost::<StateCtx>(&st, &lit, &vec![0u8; n]);
+        assert!(informed < u64::MAX && blind < u64::MAX);
+        assert!(
+            informed * 4 < blind,
+            "a state-correlated literal stream should cost under a quarter of the \
+             state-blind price: informed {informed}, blind {blind}"
+        );
+    }
+
+    /// The decoder derives the map and refuses a payload whose map is not exactly one
+    /// entry per literal byte, so the encoder may not accept a map of any other length:
+    /// `encode4_pair_state(&st, &lit, &[])` used to return a payload that then failed
+    /// with `rans pair: literal state map length`. A coder that emits what its own
+    /// reader rejects is a coder that can lose a block.
+    #[test]
+    fn a_paired_encoder_refuses_a_map_its_reader_cannot_rebuild() {
+        let st = vec![0x11u8; 200];
+        let lit: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        let short = vec![0u8; lit.len() / 2];
+        assert!(
+            encode4_pair_state(&st, &lit, &[]).is_none(),
+            "an empty state map is not something the reader can derive"
+        );
+        assert!(encode4_pair_state(&st, &lit, &short).is_none(), "a short map");
+        assert!(encode4_pair_o2(&st, &lit, &[]).is_none(), "an empty map, order 2");
+        // ... and the map the reader does derive is accepted, and round-trips.
+        if let Some(flags) = crate::fast::lit_run_flags(&st, lit.len()) {
+            if flags.len() == lit.len() {
+                if let Some(coded) = encode4_pair_state(&st, &lit, &flags) {
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    decode4_pair_state(&coded, &mut a, &mut b, st.len() + lit.len())
+                        .expect("decode 14");
+                    assert_eq!(a, st);
+                    assert_eq!(b, lit);
+                }
+            }
+        }
+        // `ClassCtx` ignores the map, so it stays exempt.
+        assert!(encode4_pair_coded(&st, &lit).is_some());
+    }
+
+    /// Both method-14 rules, round-tripped with a state map that varies, so an
+    /// encoder/decoder divergence in the context rule cannot pass. This is the
+    /// byte-identity contract at the payload level.
+    #[test]
+    fn method_14_both_rules_round_trip() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let n = 60_000usize;
+        let st: Vec<u8> = (0..n / 4).map(|_| (next() & 0x77) as u8).collect();
+        let lit: Vec<u8> = (0..n / 4)
+            .map(|_| b"the quick brown fox "[(next() % 20) as usize])
+            .collect();
+        let flags = match crate::fast::lit_run_flags(&st, lit.len()) {
+            Some(f) if f.len() == lit.len() => f,
+            _ => return,
+        };
+        assert!(flags.iter().any(|&v| v == 1) && flags.iter().any(|&v| v == 0));
+
+        let coded = encode4_pair_state(&st, &lit, &flags).expect("state should code");
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        decode4_pair_state(&coded, &mut a, &mut b, st.len() + lit.len()).expect("decode state");
+        assert_eq!(a, st);
+        assert_eq!(b, lit);
+
+        let coded = encode4_pair_o2(&st, &lit, &flags).expect("o2 should code");
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        decode4_pair_o2(&coded, &mut a, &mut b, st.len() + lit.len()).expect("decode o2");
+        assert_eq!(a, st);
+        assert_eq!(b, lit);
+    }
+
+    /// The reciprocal `m = floor(2^32 / f) + 1` is exact for **every** frequency the
+    /// model can emit and **every** state the coder can present, not "almost always".
+    ///
+    /// The argument: write `m = (2^32 + e) / f` with `e = m*f - 2^32`, `0 <= e <= f`.
+    /// Then `n*m/2^32 = n/f + n*e/(f*2^32)` and `n*e < (2^32-1)(f+1) < f*2^32 + f`, so
+    /// the correction term is below 1 and `q = mulhi(n, m)` is `n/f` or one more. When
+    /// it is one more the remainder `n - q*f` wraps below zero, which is what the sign
+    /// bit of `r` reports, and adding `f` back once repairs both halves.
+    ///
+    /// The machine check walks the encoder's real domain: it renormalises until
+    /// `state < ((RANS_L >> PROB_BITS) << 8) * f = 2^20 * f`, so that is the range `n`
+    /// can take. Inside one block `[kf, (k+1)f)` the overshoot condition
+    /// `frac(n/f) + n*e/(f*2^32) >= 1` increases with `n`, so the last `n` of every
+    /// block is the only place a quotient can be wrong by two - sweeping every block
+    /// end is a complete check of the reachable domain, not a sample of it.
+    #[test]
+    fn reciprocal_is_exact_over_every_reachable_state() {
+        let check = |f: u32, m: u64, n: u32| {
+            assert_eq!(
+                div_mod_exact(n, f, m),
+                (n / f, n % f),
+                "reciprocal wrong at f={f} n={n}"
+            );
+        };
+        for f in 1..=TOT {
+            let m = recip_of(f);
+            assert_eq!(m, (1u64 << 32) / f as u64 + 1);
+            // Every small state, where a reciprocal is most likely to be off by one.
+            for n in 0..1024u32 {
+                check(f, m, n);
+            }
+            // Every block end in the reachable domain.
+            let top = (1u64 << 20) * f as u64;
+            let mut k = 1u64;
+            while k * f as u64 <= top {
+                check(f, m, (k * f as u64 - 1) as u32);
+                k += 1;
+            }
+        }
+    }
 }
