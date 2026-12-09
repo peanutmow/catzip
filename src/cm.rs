@@ -2735,7 +2735,7 @@ impl CmModel {
                     a4_live = 1;
                 }
             }
-            let first = (sum / tot).clamp(1, P_MAX - 1);
+            let first = div_recip(sum, tot).clamp(1, P_MAX - 1);
             // Second layer (`exp2` bit 0): the four or five probability sources above
             // are combined by a fixed average today. They are not equally good -
             // which one to trust depends on the match state, the byte position and
@@ -2770,7 +2770,7 @@ impl CmModel {
                 acc += r;
                 n += 1;
             }
-            (acc / n).clamp(1, P_MAX - 1)
+            div_recip(acc, n).clamp(1, P_MAX - 1)
         } else {
             self.apm3.pp(self.tb, p, 0);
             ((p + a1 + 2 * a2) >> 2).clamp(1, P_MAX - 1)
@@ -2964,6 +2964,39 @@ impl CmModel {
             let i = (self.h_word_ind ^ self.c0.wrapping_mul(0x4C9F_1D33)) as usize & self.mask;
             W::write(self, i, bit, base + 8);
         }
+    }
+}
+
+/// `ceil(2^32 / d)` for the small divisors the probability blend averages over.
+/// Slots 0 and 1 are unused: every divisor here is at least 2.
+const RECIP32: [u32; 64] = {
+    let mut t = [0u32; 64];
+    let mut d = 2usize;
+    while d < 64 {
+        t[d] = ((1u64 << 32) / d as u64 + 1) as u32;
+        d += 1;
+    }
+    t
+};
+
+/// `x / d` without the divider.
+///
+/// The blend at the end of `predict` averages its probability sources twice per
+/// coded *bit* - once over the weights, once over the stages - and both divisors
+/// are properties of the method byte, so `idiv` (20-26 cycles, unpipelined) sat on
+/// the loop's serial chain for nothing. `x` is a weighted sum of 12-bit
+/// probabilities, so it is below 2^24, and for `d` in 2..=15 with
+/// `m = floor(2^32/d) + 1` the product `x * m >> 32` is exactly `floor(x / d)`:
+/// the round-up error is under `x / 2^32 < 2^-8`, while a non-integral `x / d`
+/// has a fraction of at least `1/15`. Anything outside that domain - a caller
+/// that sets `sse_weights` by hand - takes the divider.
+#[inline(always)]
+fn div_recip(x: u32, d: u32) -> u32 {
+    if d >= 2 && d <= 15 && x < (1 << 24) {
+        let m = RECIP32[(d & 63) as usize] as u64;
+        (((x as u64) * m) >> 32) as u32
+    } else {
+        x.checked_div(d).unwrap_or(0)
     }
 }
 
@@ -3198,71 +3231,71 @@ impl CmModel {
     /// counter all share one 32-bit slot.
     #[inline(always)]
     fn bump_pair(&mut self, idx: usize, bit: u32, g: usize) {
-                let slot = self.t_pair[idx];
-                let low = (slot & 0xFFFF) as u32;
-                let st = (slot >> 16) as usize;
-                let p_tab = 4096 - ((low >> 4) as i32);
-                let sm_slot = g * 256 + st;
-                let p_st = (self.sm[sm_slot] >> 4) as i32;
-                let w = self.w_isse[g * 2];
-                let pr = (p_st + (((p_tab - p_st) * w) >> 16)).clamp(1, P_MAX as i32 - 1);
-                let err = ((bit as i32) << PROB_BITS) - pr;
-                *self.w_isse.get_mut(g * 2).unwrap() = (w + (((p_tab - p_st) * err) >> 8))
-                    .clamp(-(1 << 16), 1 << 16);
-                // StateMap towards the bit.
-                let v = self.sm[sm_slot];
-                let c = (v & 15) as usize;
-                let target = if bit == 1 { 4096 } else { 0 };
-                let np = (p_st + (((target - p_st) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
-                let nc = if c < 15 { c + 1 } else { 15 } as u16;
-                self.sm[sm_slot] = ((np as u16) << 4) | nc;
-                // Probability counter towards the bit.
-                let pc = (low >> 4) as i32;
-                let cc = (low & 15) as usize;
-                let target0 = if bit == 0 { 4096 } else { 0 };
-                let npc = (pc + (((target0 - pc) * ADAPT_RECIP[cc]) >> 16)).clamp(1, 4095);
-                let ncc = if cc < 15 { cc + 1 } else { 15 } as u32;
-                // Counts pair: increment the observed side, discount the opposite.
-                let (n0, n1) = self.discount((st >> 4) as u32, (st & 15) as u32, bit);
-                self.t_pair[idx] =
-                    (((n0 << 4) | n1) << 16) | (((npc as u32) << 4) | ncc);
+        let slot = self.t_pair[idx];
+        let low = (slot & 0xFFFF) as u32;
+        let st = (slot >> 16) as usize;
+        let p_tab = 4096 - ((low >> 4) as i32);
+        let sm_slot = g * 256 + st;
+        let p_st = (self.sm[sm_slot] >> 4) as i32;
+        let w = self.w_isse[g * 2];
+        let pr = (p_st + (((p_tab - p_st) * w) >> 16)).clamp(1, P_MAX as i32 - 1);
+        let err = ((bit as i32) << PROB_BITS) - pr;
+        *self.w_isse.get_mut(g * 2).unwrap() = (w + (((p_tab - p_st) * err) >> 8))
+            .clamp(-(1 << 16), 1 << 16);
+        // StateMap towards the bit.
+        let v = self.sm[sm_slot];
+        let c = (v & 15) as usize;
+        let target = if bit == 1 { 4096 } else { 0 };
+        let np = (p_st + (((target - p_st) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
+        let nc = if c < 15 { c + 1 } else { 15 } as u16;
+        self.sm[sm_slot] = ((np as u16) << 4) | nc;
+        // Probability counter towards the bit.
+        let pc = (low >> 4) as i32;
+        let cc = (low & 15) as usize;
+        let target0 = if bit == 0 { 4096 } else { 0 };
+        let npc = (pc + (((target0 - pc) * ADAPT_RECIP[cc]) >> 16)).clamp(1, 4095);
+        let ncc = if cc < 15 { cc + 1 } else { 15 } as u32;
+        // Counts pair: increment the observed side, discount the opposite.
+        let (n0, n1) = self.discount((st >> 4) as u32, (st & 15) as u32, bit);
+        self.t_pair[idx] =
+            (((n0 << 4) | n1) << 16) | (((npc as u32) << 4) | ncc);
     }
 
     /// Count-pair update: a StateMap per context group, and the probability table kept
     /// alive as the ISSE mix's other input.
     #[inline]
     fn bump_state(&mut self, idx: usize, bit: u32, g: usize) {
-            let st = self.t_state[idx] as usize;
-            let slot = g * 256 + st;
-            let v = self.sm[slot];
+        let st = self.t_state[idx] as usize;
+        let slot = g * 256 + st;
+        let v = self.sm[slot];
+        let p = (v >> 4) as i32;
+        let c = (v & 15) as usize;
+        let target = if bit == 1 { 4096 } else { 0 };
+        let np = (p + (((target - p) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
+        let nc = if c < 15 { c + 1 } else { 15 } as u16;
+        self.sm[slot] = ((np as u16) << 4) | nc;
+        // Counts pair: increment the observed side, discount the opposite one
+        // once it is stale evidence rather than fact.
+        let (n0, n1) = self.discount((st >> 4) as u32, (st & 15) as u32, bit);
+        self.t_state[idx] = ((n0 << 4) | n1) as u8;
+        if self.isse {
+            // Keep the probability table alive as the mix's other input.
+            let v = self.t[idx];
             let p = (v >> 4) as i32;
             let c = (v & 15) as usize;
-            let target = if bit == 1 { 4096 } else { 0 };
+            let target = if bit == 0 { 4096 } else { 0 };
             let np = (p + (((target - p) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
             let nc = if c < 15 { c + 1 } else { 15 } as u16;
-            self.sm[slot] = ((np as u16) << 4) | nc;
-            // Counts pair: increment the observed side, discount the opposite one
-            // once it is stale evidence rather than fact.
-            let (n0, n1) = self.discount((st >> 4) as u32, (st & 15) as u32, bit);
-            self.t_state[idx] = ((n0 << 4) | n1) as u8;
-            if self.isse {
-                // Keep the probability table alive as the mix's other input.
-                let v = self.t[idx];
-                let p = (v >> 4) as i32;
-                let c = (v & 15) as usize;
-                let target = if bit == 0 { 4096 } else { 0 };
-                let np = (p + (((target - p) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
-                let nc = if c < 15 { c + 1 } else { 15 } as u16;
-                self.t[idx] = ((np as u16) << 4) | nc;
-            }
+            self.t[idx] = ((np as u16) << 4) | nc;
+        }
     }
 
     /// Eight-bit counter (`exp2 & 0x400`): half the footprint, a fixed shift.
     #[inline]
     fn bump_t8(&mut self, idx: usize, bit: u32) {
-            let v = self.t8[idx] as i32;
-            let target = if bit == 1 { 255 } else { 0 };
-            self.t8[idx] = (v + ((target - v) >> self.shift8)).clamp(0, 255) as u8;
+        let v = self.t8[idx] as i32;
+        let target = if bit == 1 { 255 } else { 0 };
+        self.t8[idx] = (v + ((target - v) >> self.shift8)).clamp(0, 255) as u8;
     }
 
     /// The 16-bit counter: count-based when `adaptive`, fixed shift otherwise.
@@ -4643,6 +4676,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The blend divides twice per coded bit by a runtime divisor; the multiply-shift
+    /// replacement has to agree with `idiv` on every value it can see, or the payload
+    /// changes. The reachable domain is a weighted sum of 12-bit probabilities, i.e.
+    /// at most 4095 * 16 with a divisor of 2..=16, so this is exhaustive over it.
+    #[test]
+    fn div_recip_matches_integer_division() {
+        for d in 2..=16u32 {
+            for x in 0..=(4095 * 16u32) {
+                assert_eq!(div_recip(x, d), x / d, "div_recip({x}, {d})");
+            }
+            // The far corner of the domain the fast path accepts, plus values that
+            // sit just below a multiple of d (where a rounding error would show).
+            for x in [(1u32 << 24) - 1, (1u32 << 24) - 3, (1 << 24) - 16] {
+                assert_eq!(div_recip(x, d), x / d, "corner {x}/{d}");
+                let below = (x / d) * d;
+                if below > 0 {
+                    assert_eq!(div_recip(below - 1, d), (below - 1) / d, "below {d}");
+                }
+            }
+        }
+        // Outside the domain the divider is still right, including its two edges.
+        assert_eq!(div_recip(7, 1), 7);
+        assert_eq!(div_recip(7, 0), 0);
+        assert_eq!(div_recip(1 << 24, 9), (1 << 24) / 9);
     }
 
     fn tables_are_sane() {
