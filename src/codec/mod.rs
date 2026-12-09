@@ -57,24 +57,6 @@ pub fn pq_block_memory(profile: Profile, len: usize) -> u64 {
 pub const FILTER_NONE: u8 = 0;
 pub const FILTER_BCJ: u8 = 1;
 pub const FILTER_RECORDS: u8 = 2;
-/// The three `the format specification` §5.2 container filter ids this build has no inverse for:
-/// 3 `DELTA2`, 4 `DELTA4`, 5 `UP`.
-///
-/// `filters.rs` numbers delta-2/delta-4 *2 and 3* in its payload space, so these are
-/// distinct constants, not aliases: the transforms exist here only as inner lanes of
-/// the `fast`/`cm` payloads, and no writer selects them as block filters.
-// Ids 3 and 4 are measured and NOT selected: wired to the three-window probe in
-// `filters::choose_delta_by_probe` they changed no archive on any of the five
-// benchmark corpora while costing up to 9 % of pack time, because the data that wants
-// them (16-bit imagery, audio) is not what this set contains. `UP` cannot be decoded at
-// all without the `stride` that §5.2 puts in a filter payload this container has no room
-// for. So the three ids are refused rather than implemented - and refused explicitly,
-// with the id named, instead of as an "unknown" id this build would be claiming never to
-// have heard of.
-pub const FILTER_DELTA2: u8 = 3;
-pub const FILTER_DELTA4: u8 = 4;
-pub const FILTER_UP: u8 = 5;
-
 /// Highest codec id this build can decode. A block header or index entry that
 /// names anything above it is corrupt, not "a codec from the future": ids are
 /// frozen forever, so an unknown one means the archive is damaged or hostile.
@@ -85,9 +67,10 @@ pub const CODEC_MAX: u8 = CODEC_PQ;
 pub const FILTER_COLUMN: u8 = filters::FILTER_COLUMN;
 
 /// Highest filter id `the format specification` §5.2 defines. Anything above it is damage or a hostile
-/// archive, not a filter from a newer build - the same argument as `CODEC_MAX`. Note
-/// this is the bound a header is *checked* against, not the set this build inverts:
-/// [`FILTER_DELTA2`], [`FILTER_DELTA4`] and [`FILTER_UP`] are inside it and refused.
+/// archive, not a filter from a newer build - the same argument as `CODEC_MAX`. Note this
+/// is the bound a header is *checked* against, not the set this build inverts: ids 3, 4
+/// and 5 are inside it, are never emitted, and `decode_with_dict` refuses them as
+/// corruption, which is what §5.2 asks of a filter that cannot be reproduced.
 pub const FILTER_MAX: u8 = filters::FILTER_COLUMN;
 
 /// Per mille of sampled 24-byte runs a block must share with the previous block
@@ -1898,34 +1881,6 @@ pub fn cm_candidate(data: &[u8]) -> bool {
     printable_pct >= 60 && !filters::sniff_executable(data)
 }
 
-/// Refuse a container filter this build cannot invert, before any payload is decoded.
-///
-/// `the format specification` §5.2 freezes seven ids. Five are inverted by [`decode_with_dict`]: NONE,
-/// BCJ, RECORDS, DELTA_PREV and COLUMN. DELTA2 and DELTA4 have no block-level
-/// implementation here and `UP` cannot be decoded without a `stride` the block header
-/// has nowhere to put, so the three are `Unsupported` - the archive is sound and a build
-/// that implements them would read it, which is the same distinction the header makes
-/// for an unknown major version or a feature bit this build lacks (`format.rs`). An id
-/// above [`FILTER_MAX`] is not defined by anything, so it stays `Corrupt`.
-///
-/// This runs *before* the codec: a payload is never decoded under a filter that cannot
-/// be undone, which is what §5.2 forbids ("never partially applied").
-fn check_filter(filter: u8) -> Result<()> {
-    match filter {
-        FILTER_NONE | FILTER_BCJ | FILTER_RECORDS | filters::FILTER_PREV | FILTER_COLUMN => Ok(()),
-        FILTER_DELTA2 => Err(Error::Unsupported(
-            "block filter 3 (DELTA2): this build has no container-level inverse",
-        )),
-        FILTER_DELTA4 => Err(Error::Unsupported(
-            "block filter 4 (DELTA4): this build has no container-level inverse",
-        )),
-        FILTER_UP => Err(Error::Unsupported(
-            "block filter 5 (UP): the stride it needs has no place in the block header",
-        )),
-        _ => Err(Error::Corrupt("unknown block filter id")),
-    }
-}
-
 /// Decode one payload into `out`, which must end up exactly `expected_len` bytes
 /// longer. Any inconsistency is an error; `out` is rolled back on failure so a
 /// caller never sees a half block.
@@ -1942,7 +1897,6 @@ pub fn decode_with_dict(
     expected_len: usize,
     dict: Option<&[u8]>,
 ) -> Result<()> {
-    check_filter(filter)?;
     let start = out.len();
     // The column filter's payload is the transposed stream, which is the block plus a
     // fixed nine-byte header - so the lane's output length is known before decoding
