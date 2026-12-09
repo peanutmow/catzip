@@ -462,6 +462,22 @@ impl PayloadScratch {
         }
     }
 
+    /// Hand the bytes over instead of lending them.
+    ///
+    /// A stored block's payload *is* the block, and `decode_payload` returns that buffer
+    /// directly rather than copying it into a second one, so the scratch has to be able
+    /// to give it up. The buffer comes back empty and is re-grown by the next block.
+    fn take(&mut self, n: usize) -> Vec<u8> {
+        let src = if n > PAYLOAD_SCRATCH_MAX {
+            &mut self.spill
+        } else {
+            &mut self.buf
+        };
+        let mut v = std::mem::take(src);
+        v.truncate(n);
+        v
+    }
+
     /// Read exactly `n` bytes and return them.
     fn fill(&mut self, f: &mut File, n: usize) -> Result<&[u8]> {
         let dst = if n > PAYLOAD_SCRATCH_MAX {
@@ -836,11 +852,11 @@ impl Archive {
         // allocation per stored block - the whole cost of a stored block beyond the read
         // and the digest. `codec::decode` would do exactly this copy, and would reject a
         // filter or a length that does not match, so both are checked here.
-        if h.codec == codec::CODEC_STORE
+        let stored_as_is = h.codec == codec::CODEC_STORE
             && h.filter == codec::FILTER_NONE
-            && payload.len() == h.raw_len as usize
-        {
-            return Ok(payload);
+            && payload.len() == h.raw_len as usize;
+        if stored_as_is {
+            return Ok(scratch.take(h.raw_len as usize));
         }
         let mut out = Vec::with_capacity(h.raw_len as usize);
         codec::decode_with_dict(h.codec, h.filter, payload, &mut out, h.raw_len as usize, dict)?;
@@ -2272,6 +2288,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 mod payload_scratch_tests {
     use super::{PayloadScratch, PAYLOAD_SCRATCH_MAX};
     use crate::error::Error;

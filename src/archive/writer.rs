@@ -1165,8 +1165,15 @@ impl<'a> DataWriter<'a> {
             format::record_header(kinds::BLOCK, hb.len() + payload.len(), &mut rec);
             let header_off = self.pos + rec.len() as u64;
             rec.extend_from_slice(&hb);
-            rec.extend_from_slice(payload);
+            // Two writes, not one. Building one record meant copying every stored byte
+            // into `rec` first, which is a full extra pass over the archive; the codec
+            // already left the payload in its own buffer, so write that where it lies.
+            // The record header is smaller than the `BufWriter`'s buffer and is flushed
+            // by the payload write behind it, so this is still one syscall per block in
+            // the common case.
+            let record_len = rec.len() as u64 + payload.len() as u64;
             self.w.write_all(&rec).map_err(io)?;
+            self.w.write_all(payload).map_err(io)?;
             self.parity_add(payload)?;
             self.blocks.push(BlockDesc {
                 record_offset: header_off,
@@ -1175,7 +1182,7 @@ impl<'a> DataWriter<'a> {
                 codec: enc.codec,
                 filter: enc.filter,
             });
-            self.pos += rec.len() as u64;
+            self.pos += record_len;
             self.per_codec[enc.codec as usize] += 1;
             if enc.history {
                 self.used_history = true;
