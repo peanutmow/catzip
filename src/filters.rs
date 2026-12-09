@@ -285,8 +285,53 @@ fn chosen_words(ranked: &[(usize, usize, usize, u32)], cap: usize) -> Vec<(usize
         .collect()
 }
 
+std::thread_local! {
+    /// The word table, reused across blocks: it is 576 KiB, and a fresh one per call
+    /// was 576 KiB of allocation and first-touch page faults per 1 MiB block, on every
+    /// worker of the pool (the transform runs twice per block on the text lanes).
+    static WORD_TABLE: std::cell::RefCell<Option<WordTable>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// This worker's word table, emptied, and handed back when it goes out of scope.
+///
+/// A guard rather than take/return pairs because both callers return early - the
+/// "dense binary, nothing to spend on codes" path - and a table lost there would be
+/// reallocated on the next block, which is the cost this exists to remove.
+struct WordTableGuard(Option<WordTable>);
+
+impl std::ops::Deref for WordTableGuard {
+    type Target = WordTable;
+    fn deref(&self) -> &WordTable {
+        self.0.as_ref().expect("word table taken")
+    }
+}
+
+impl std::ops::DerefMut for WordTableGuard {
+    fn deref_mut(&mut self) -> &mut WordTable {
+        self.0.as_mut().expect("word table taken")
+    }
+}
+
+impl Drop for WordTableGuard {
+    fn drop(&mut self) {
+        if let Some(mut t) = self.0.take() {
+            t.used.clear();
+            WORD_TABLE.with(|c| *c.borrow_mut() = Some(t));
+        }
+    }
+}
+
+fn word_table() -> WordTableGuard {
+    let mut t = WORD_TABLE
+        .with(|c| c.borrow_mut().take())
+        .unwrap_or_else(WordTable::new);
+    t.reset();
+    WordTableGuard(Some(t))
+}
+
 pub fn words_encode(data: &[u8]) -> Vec<u8> {
-    let mut table = WordTable::new();
+    let mut table = word_table();
     table.count(data);
 
     // Rank: frequency first, then bytes, so the order is machine-independent.
@@ -395,6 +440,16 @@ impl WordTable {
             val: vec![0u32; WT_SLOTS],
             used: Vec::new(),
         }
+    }
+
+    /// Empty the table for another block, in place.
+    ///
+    /// Only `off` is the occupancy predicate - `find` reads a slot's `len`/`val` only
+    /// after it has seen a non-sentinel `off` - so the other two arrays need no
+    /// clearing, and that is 320 KiB of the 576 KiB the per-block `vec![...]` touched.
+    fn reset(&mut self) {
+        self.off.fill(WT_EMPTY);
+        self.used.clear();
     }
 
     /// The slot holding `word`, the first free slot when it is absent, or `None`
@@ -552,7 +607,7 @@ pub fn words_encode_1b(data: &[u8]) -> Vec<u8> {
 /// the only byte the two-byte form escapes. Without this, choosing between the alphabets
 /// means running the whole transform twice (the measurement log §2.54).
 pub fn words_encode_1b_with_two_len(data: &[u8]) -> (Vec<u8>, usize) {
-    let mut table = WordTable::new();
+    let mut table = word_table();
     table.count(data);
     let mut ranked = table.candidates();
     ranked.sort_unstable_by(|a, b| {

@@ -247,19 +247,56 @@ fn plain_token_body(inner: &[u8]) -> Option<usize> {
 ///
 /// The prefix (method byte and declared memory) stays verbatim: it is a handful of
 /// bytes and parsing it out of the token stream would need a per-method grammar.
-fn wrap_rans_split(inner: Vec<u8>) -> Option<Vec<u8>> {
-    let at = plain_token_body(&inner)?;
-    let (st, lit) = split_token_stream(&inner[at..]);
-    let coded = crate::rans::encode4_pair(&st, &lit)?;
+/// `Ok(split payload)` when the paired coder wins, `Err(inner)` with the stream handed
+/// straight back when it does not - `inner` by value rather than a clone, because the
+/// caller needs it again in exactly that case and the default `fast` configuration has
+/// no second stage to compare against.
+fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
+    let Some(at) = plain_token_body(&inner) else {
+        return Err(inner);
+    };
+    let coded = {
+        let (mut st, mut lit) = take_split_streams();
+        split_token_stream(&inner[at..], &mut st, &mut lit);
+        let coded = crate::rans::encode4_pair(&st, &lit);
+        give_split_streams(st, lit);
+        let Some(coded) = coded else {
+            return Err(inner);
+        };
+        coded
+    };
     let mut out = Vec::with_capacity(coded.len() + at + 4);
     out.push(METHOD_TOKENS_SPLIT_RANS4);
     crate::varint::write_varint(&mut out, at as u64);
     out.extend_from_slice(&inner[..at]);
     out.extend_from_slice(&coded);
     if out.len() >= inner.len() {
-        return None;
+        return Err(inner);
     }
-    Some(out)
+    Ok(out)
+}
+
+std::thread_local! {
+    /// The split coder's two streams, reused across blocks. They are pure scratch -
+    /// every byte is rewritten by `split_token_stream` before `encode4_pair` reads
+    /// them - and they were 1.3 MiB of fresh allocation per 1 MiB block.
+    static SPLIT_STREAMS: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+fn take_split_streams() -> (Vec<u8>, Vec<u8>) {
+    SPLIT_STREAMS.with(|c| {
+        let mut c = c.borrow_mut();
+        (std::mem::take(&mut c.0), std::mem::take(&mut c.1))
+    })
+}
+
+fn give_split_streams(st: Vec<u8>, lit: Vec<u8>) {
+    SPLIT_STREAMS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.0 = st;
+        c.1 = lit;
+    });
 }
 
 fn wrap_rans(inner: Vec<u8>) -> Vec<u8> {
@@ -285,9 +322,9 @@ fn wrap_rans(inner: Vec<u8>) -> Vec<u8> {
 /// The splitter exists so the *coding* can change without touching the writer or the
 /// reader of the token stream itself - the pair of streams is a view of the same bytes,
 /// and [`merge_token_stream`] rebuilds them exactly.
-fn split_token_stream(body: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut st = Vec::with_capacity(body.len() / 3 + 16);
-    let mut lit = Vec::with_capacity(body.len());
+fn split_token_stream(body: &[u8], st: &mut Vec<u8>, lit: &mut Vec<u8>) {
+    st.clear();
+    lit.clear();
     let mut ip = 0usize;
     while ip < body.len() {
         let token = body[ip];
@@ -296,7 +333,7 @@ fn split_token_stream(body: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let mut lit_len = (token >> 4) as usize;
         if lit_len == 15 {
             loop {
-                let Some(&b) = body.get(ip) else { return (st, lit) };
+                let Some(&b) = body.get(ip) else { return };
                 ip += 1;
                 st.push(b);
                 lit_len += b as usize;
@@ -321,7 +358,7 @@ fn split_token_stream(body: &[u8]) -> (Vec<u8>, Vec<u8>) {
         // path is only taken when it is off, so every offset is the two bytes above.
         if token & 0x0F == 15 {
             loop {
-                let Some(&b) = body.get(ip) else { return (st, lit) };
+                let Some(&b) = body.get(ip) else { return };
                 ip += 1;
                 st.push(b);
                 if b != 255 {
@@ -330,7 +367,6 @@ fn split_token_stream(body: &[u8]) -> (Vec<u8>, Vec<u8>) {
             }
         }
     }
-    (st, lit)
 }
 
 /// Rebuild the interleaved token stream from its two halves. Returns `None` when the
@@ -436,12 +472,21 @@ fn wrap_huff(inner: Vec<u8>) -> Vec<u8> {
 /// has to expand, so archives stay self-describing.
 fn wrap_stage_best(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
     if p.split {
-        if let Some(split) = wrap_rans_split(inner.clone()) {
+        if !p.huff {
+            // The default configuration: there is no second stage to compare against,
+            // so the interleaved stream is either replaced by the split payload or
+            // encoded by the interleaved rANS coder - never cloned, and never split
+            // twice. `p.huff` is off here, so this is exactly `wrap_stage(inner, p)`
+            // with the split attempt hoisted instead of repeated.
+            return match wrap_rans_split(inner) {
+                Ok(split) => split,
+                Err(inner) if p.rans => wrap_rans(inner),
+                Err(inner) => inner,
+            };
+        }
+        if let Ok(split) = wrap_rans_split(inner.clone()) {
             // The split payload is final: it is not an entropy stage over the whole
             // stream, so nothing below may wrap it again.
-            if !p.huff {
-                return split;
-            }
             let huff = wrap_huff(inner);
             return if split.len() <= huff.len() { split } else { huff };
         }
@@ -462,7 +507,7 @@ fn wrap_stage_best(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
 
 fn wrap_stage(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
     if p.split {
-        if let Some(split) = wrap_rans_split(inner.clone()) {
+        if let Ok(split) = wrap_rans_split(inner.clone()) {
             return split;
         }
     }
@@ -541,7 +586,11 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
     // traffic than the block itself. `u32::MAX` is the same all-ones pattern the `usize`
     // sentinel was, so the fill is still a memset.
     let bits = p.hash_bits.clamp(12, 24);
-    let mut head = vec![u32::MAX; 1 << bits];
+    // Per-worker tables, refilled per block but allocated once (see `scratch`). The
+    // fill is unchanged - the memset was never the cost - while the allocation and
+    // its first-touch page faults were: a 1 MiB block ran two of these passes, so
+    // 1 MiB of table churn per MiB of input, on every worker of the pool.
+    let (mut head, mut prev) = take_token_tables();
     // The chain only ever follows candidates inside `max_offset`, which is 64 KiB, so
     // `prev` is a ring of that size rather than one slot per input byte. As a
     // full-length table it was four bytes per input byte: 32 MiB of table for an 8 MiB
@@ -555,7 +604,8 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
     let ring = if p.wide { WIDE_MAX_OFFSET + 1 } else { MAX_OFFSET + 1 };
     let mask = ring - 1;
     let window = p.window();
-    let mut prev = vec![u32::MAX; ring];
+    crate::scratch::fill(&mut head, 1 << bits, u32::MAX);
+    crate::scratch::fill(&mut prev, ring, u32::MAX);
     let mut anchor = 0usize;
     let mut pos = 0usize;
     let limit = data.len();
@@ -714,6 +764,28 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
         out.push(rem as u8);
     }
     out.extend_from_slice(&data[anchor..limit]);
+    give_token_tables(head, prev);
+}
+
+std::thread_local! {
+    /// The token parser's hash head and chain ring, reused across blocks.
+    static TOKEN_TABLES: std::cell::RefCell<(Vec<u32>, Vec<u32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+fn take_token_tables() -> (Vec<u32>, Vec<u32>) {
+    TOKEN_TABLES.with(|c| {
+        let mut c = c.borrow_mut();
+        (std::mem::take(&mut c.0), std::mem::take(&mut c.1))
+    })
+}
+
+fn give_token_tables(head: Vec<u32>, prev: Vec<u32>) {
+    TOKEN_TABLES.with(|c| {
+        let mut c = c.borrow_mut();
+        c.0 = head;
+        c.1 = prev;
+    });
 }
 
 /// Encode with a pre-filter applied (BCJ on code, delta on 16-bit media).
@@ -1139,7 +1211,8 @@ mod tests {
         for data in cases {
             let mut tok = Vec::new();
             encode_tokens(&data, &p, &mut tok);
-            let (st, lit) = split_token_stream(&tok);
+            let (mut st, mut lit) = (Vec::new(), Vec::new());
+            split_token_stream(&tok, &mut st, &mut lit);
             assert_eq!(
                 st.len() + lit.len(),
                 tok.len(),
@@ -1348,5 +1421,47 @@ mod mem_tests {
             assert!(decode_block(&enc[..cut.min(enc.len())], &mut out, data.len()).is_err());
             assert!(out.is_empty());
         }
+    }
+
+    /// The per-worker token tables and split streams are reused, not rebuilt.
+    ///
+    /// Two properties at once: a second block of the same size allocates nothing (the
+    /// counter in `crate::scratch` stops moving), and the split streams come back to
+    /// the thread-local instead of being dropped with the call.
+    #[test]
+    fn token_scratch_is_reused_across_blocks() {
+        let mut data = Vec::new();
+        while data.len() < (256 << 10) {
+            data.extend_from_slice(b"the quick brown fox jumps over the lazy dog, again; ");
+        }
+        let p = FastParams::fast();
+        // The first block on this thread allocates the tables and the streams.
+        let first = encode_block(&data, &p);
+        let after_first = crate::scratch::allocs();
+        assert!(
+            split_stream_capacities().0 > 0,
+            "the split streams must be handed back to the thread-local"
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                encode_block(&data, &p),
+                first,
+                "reusing the scratch must not change a byte"
+            );
+        }
+        assert_eq!(
+            crate::scratch::allocs(),
+            after_first,
+            "a block of the same size must reuse the head/chain tables"
+        );
+    }
+
+    /// Capacities of this thread's split streams; zero means they were dropped.
+    #[cfg(test)]
+    fn split_stream_capacities() -> (usize, usize) {
+        SPLIT_STREAMS.with(|c| {
+            let c = c.borrow();
+            (c.0.capacity(), c.1.capacity())
+        })
     }
 }
