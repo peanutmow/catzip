@@ -863,9 +863,13 @@ struct DataWriter<'a> {
     used_pq: bool,
     /// At least one block primed from the archive's anchor, so the header has to say 1.6.
     used_anchor: bool,
-    /// The metadata region was written as one packed record, which the header's
-    /// minor version has to keep saying when the features are patched later.
-    meta_packed: bool,
+    /// The feature word and minor the header was *first* written with, so the late patch
+    /// adds to them instead of rebuilding the word. `CDC` and `EXOTIC_PATHS` are known
+    /// before the header goes out (the chunk map and the paths are both decided by then)
+    /// and no block can discover them later: a rebuild that started from `features::NONE`
+    /// silently dropped both, which is what `ultra --dedupe-chunks` produced.
+    declared_features: u32,
+    declared_minor: u16,
     /// Recovery group size, if parity is being written.
     rec_group: Option<u32>,
     /// One parity shard: every 16 KiB shard of the group XORed together.
@@ -886,13 +890,12 @@ impl<'a> DataWriter<'a> {
         if !self.used_history && !self.used_pq && !self.used_anchor {
             return Ok(());
         }
-        let mut required = features::NONE;
+        // Start from what the header already declares, never from zero: a feature the
+        // metadata region or the path set announced at write time cannot be re-derived
+        // here, because the writer no longer looks at the inputs once the data pass runs.
+        let mut required = self.declared_features;
         // Never drop the metadata version while adding a feature bit.
-        let mut minor = if self.meta_packed {
-            format::VERSION_MINOR_META
-        } else {
-            format::VERSION_MINOR_COMPACT
-        };
+        let mut minor = self.declared_minor;
         if self.used_history {
             required |= features::HISTORY;
             minor = minor.max(format::VERSION_MINOR_HISTORY);
@@ -902,8 +905,9 @@ impl<'a> DataWriter<'a> {
             minor = minor.max(format::VERSION_MINOR_PQ);
         }
         if self.used_anchor {
-            // No feature bit of its own: the flag lives in the block header, which a
-            // reader that does not know it refuses (bits it does not define MUST be 0).
+            // No feature bit of its own: an anchor block is a history block that names
+            // block 0, so `HISTORY` above covers it, and the flag bit itself is refused by
+            // any reader that does not define it (`format::BLOCK_FLAG_KNOWN`, the format specification §5).
             minor = minor.max(format::VERSION_MINOR_ANCHOR);
         }
         self.w.flush().map_err(io)?;
@@ -2131,7 +2135,8 @@ fn write_archive(
         used_history: false,
         used_pq: false,
         used_anchor: false,
-        meta_packed,
+        declared_features: head_features,
+        declared_minor: head_minor,
         rec_group: opts.recovery,
         parity: Vec::new(),
         group_bytes: 0,
@@ -2401,5 +2406,145 @@ mod dup_probe_tests {
             "an edited copy must score as one, got {edited} pm"
         );
         assert!(stranger < 200, "unrelated files must not, got {stranger} pm");
+    }
+}
+
+/// The header is written before the blocks, so the bits a block can only discover later
+/// (`HISTORY`, `PQ`, the anchor's minor) are patched in afterwards. That patch used to
+/// rebuild the feature word from `features::NONE`, which dropped the two bits that are
+/// already known when the header goes out - `CDC` and `EXOTIC_PATHS` - and produced an
+/// archive that used a chunk map while declaring nothing (`ultra --dedupe-chunks`). This
+/// test drives the patch on a real file with every combination of late bits and reads the
+/// header back, because the failure mode is invisible in the API: the archive still opens,
+/// it just lies.
+#[cfg(test)]
+mod header_patch_tests {
+    use super::*;
+    use crate::archive::format::{features, Header, HEADER_BYTES};
+
+    fn patched(declared: u32, declared_minor: u16, history: bool, pq: bool, anchor: bool) -> Header {
+        // The same writable scratch the integration tests use (`.tmp/tests`); the system
+        // temp dir is not reliably writable in every sandbox this runs in.
+        let base = std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(".tmp/tests");
+        let _ = fs::create_dir_all(&base);
+        let path = base.join(format!(
+            "cat-patch-{}-{}-{}-{}-{}.cat",
+            std::process::id(),
+            declared,
+            history as u8,
+            pq as u8,
+            anchor as u8
+        ));
+        let mut f = File::create(&path).unwrap();
+        // What `create` writes first: the metadata region's decisions, before any block.
+        let first = Header {
+            major: format::VERSION_MAJOR,
+            minor: declared_minor,
+            required_features: declared,
+            header_bytes: HEADER_BYTES as u32,
+        };
+        f.write_all(&first.encode()).unwrap();
+        {
+            let mut dw = DataWriter {
+                w: BufWriter::new(Sink::File(&mut f)),
+                pos: HEADER_BYTES as u64,
+                history_tail: Vec::new(),
+                anchor_tail: None,
+                used_history: history,
+                used_pq: pq,
+                used_anchor: anchor,
+                declared_features: declared,
+                declared_minor,
+                rec_group: None,
+                parity: Vec::new(),
+                group_bytes: 0,
+                group_first: 0,
+                group_count: 0,
+                group_index: 0,
+                blocks: Vec::new(),
+                per_codec: [0; 5],
+            };
+            dw.patch_header_features().unwrap();
+            dw.w.flush().unwrap();
+        }
+        let bytes = fs::read(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        Header::parse(&bytes[..HEADER_BYTES]).unwrap()
+    }
+
+    #[test]
+    fn the_late_patch_keeps_the_bits_the_header_already_had() {
+        // What the header says when a chunk map is written and a device-named member is
+        // stored, both decided before the first block: minor 7 covers the map too.
+        let declared = features::CDC | features::EXOTIC_PATHS;
+        let minor = format::VERSION_MINOR_EXOTIC;
+        for (history, pq, anchor) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let h = patched(declared, minor, history, pq, anchor);
+            assert_eq!(
+                h.required_features & declared,
+                declared,
+                "history={history} pq={pq} anchor={anchor} dropped a declared bit: {:#06x}",
+                h.required_features
+            );
+            if history {
+                assert_ne!(h.required_features & features::HISTORY, 0, "HISTORY missing");
+            }
+            if pq {
+                assert_ne!(h.required_features & features::PQ, 0, "PQ missing");
+            }
+            if anchor {
+                assert!(
+                    h.minor >= format::VERSION_MINOR_ANCHOR,
+                    "the anchor flag needs minor 6, got {}",
+                    h.minor
+                );
+            }
+            // The metadata version is a floor, never a ceiling: the patch may raise the
+            // minor, never lower it, or a 1.4 packed region would be read as a 1.3 one.
+            assert!(h.minor >= minor, "the patch lowered the minor to {}", h.minor);
+        }
+    }
+
+    /// No late bit means no rewrite, so an archive whose header is already right keeps the
+    /// bytes it had. That is why archives written before this fix are unaffected by it.
+    #[test]
+    fn nothing_to_patch_leaves_the_header_alone() {
+        let declared = features::CDC;
+        let h = patched(declared, format::VERSION_MINOR_CDC, false, false, false);
+        assert_eq!(h.required_features, declared);
+        assert_eq!(h.minor, format::VERSION_MINOR_CDC);
+    }
+
+    /// The shape every archive written before this fix had: nothing declared up front, so
+    /// the patch's rebuilt word and the carried word are the same value and the archive is
+    /// byte-identical. This is the assertion that keeps "no archive byte changes" honest
+    /// for every archive that was not already non-conforming.
+    #[test]
+    fn a_patch_with_nothing_declared_is_byte_identical_to_the_old_rebuild() {
+        for (history, pq, anchor) in [(true, false, false), (false, true, false), (true, true, true)] {
+            let h = patched(0, format::VERSION_MINOR_META, history, pq, anchor);
+            let mut want = 0u32;
+            let mut want_minor = format::VERSION_MINOR_META;
+            if history {
+                want |= features::HISTORY;
+                want_minor = want_minor.max(format::VERSION_MINOR_HISTORY);
+            }
+            if pq {
+                want |= features::PQ;
+                want_minor = want_minor.max(format::VERSION_MINOR_PQ);
+            }
+            if anchor {
+                want_minor = want_minor.max(format::VERSION_MINOR_ANCHOR);
+            }
+            assert_eq!(h.required_features, want, "history={history} pq={pq} anchor={anchor}");
+            assert_eq!(h.minor, want_minor, "history={history} pq={pq} anchor={anchor}");
+        }
     }
 }
