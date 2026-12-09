@@ -2241,4 +2241,44 @@ mod tests {
         bin[100..104].copy_from_slice(&[0xff, 0x15, 0x00, 0x00]);
         assert!(!cm_candidate(&bin));
     }
+    /// the format specification §5.2: filter ids 3, 4 and 5 are reserved and *not implemented* - no writer
+    /// emits one, and a reader must refuse a block that names one rather than hand back the
+    /// bytes untransformed. This is the test that keeps that paragraph honest: if a future
+    /// change wires up a delta filter, this is where it has to be registered (and then the
+    /// spec paragraph and the id change together).
+    #[test]
+    fn the_reserved_filter_ids_are_refused_not_decoded() {
+        let data = b"0123456789abcdef".repeat(8);
+        for id in [3u8, 4, 5] {
+            assert!(
+                apply_filter(id, &data).is_none(),
+                "filter {id} is documented as never emitted, so no encode path may produce it"
+            );
+            let payload = vec![0xAAu8; data.len()];
+            let mut out = Vec::new();
+            let err = decode_with_dict(CODEC_STORE, id, &payload, &mut out, data.len(), None)
+                .expect_err("a reserved filter id must be refused");
+            assert!(
+                matches!(err, Error::Corrupt(_)),
+                "filter {id} must be corruption, got {err:?}"
+            );
+            assert!(out.is_empty(), "filter {id} produced bytes before refusing");
+        }
+    }
+
+    /// the format specification §5.1.1 method 0: the lanes' own stored form. No archive written by this
+    /// version carries one at block level (the chooser turns it into codec 0), but a reader
+    /// must accept it, and all three lanes that have one must agree on the byte.
+    #[test]
+    fn the_lane_store_form_decodes_in_every_lane_that_has_one() {
+        let data = b"stored inside the lane, not the container".repeat(8);
+        for codec in [CODEC_FAST, CODEC_LZ, CODEC_PQ] {
+            let mut payload = vec![0u8];
+            payload.extend_from_slice(&data);
+            let mut out = Vec::new();
+            decode_with_dict(codec, FILTER_NONE, &payload, &mut out, data.len(), None)
+                .unwrap_or_else(|e| panic!("codec {codec} method 0 must decode: {e:?}"));
+            assert_eq!(out, data, "codec {codec} method 0 changed the bytes");
+        }
+    }
 }

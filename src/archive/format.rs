@@ -116,6 +116,21 @@ pub const BLOCK_FLAG_HISTORY: u16 = 1 << 0;
 /// +5.42 %) and 75 % on a source tree (+2.35 % against +3.14 %).
 pub const BLOCK_FLAG_DICT_ANCHOR: u16 = 1 << 1;
 
+/// Every block flag bit this build defines. A writer MUST NOT set a bit outside it, and a
+/// reader MUST refuse one rather than ignore it (`the format specification` §5, §7).
+///
+/// This is the rule that lets `flags` grow at all, and it is the only field in the format
+/// for which a *silently ignored* bit is worse than a refused archive: the block's payload
+/// digest covers the *stored* bytes, so a bit that changes how the payload decodes leaves
+/// that digest valid. A reader that ignored bit1, for instance, would prime the block from
+/// its predecessor instead of the anchor and produce the right number of wrong bytes; only
+/// the per-entry digest would notice, after the file had been written. So **a new flag bit
+/// MUST ship with a bit in `required_features`** (which an older reader refuses at the
+/// header, before it reads a block), and this mask is the belt to that brace: bits that
+/// predate the rule - bit0 and bit1, both covered by `features::HISTORY` - stay legal, and
+/// everything else is an error today.
+pub const BLOCK_FLAG_KNOWN: u16 = BLOCK_FLAG_HISTORY | BLOCK_FLAG_DICT_ANCHOR;
+
 /// Maximum sizes a v1.0 reader will accept, so a corrupted header cannot make it
 /// allocate the address space.
 pub const MAX_BLOCK_RAW: u32 = 64 << 20;
@@ -294,6 +309,16 @@ impl BlockHeader {
         if h.codec > crate::codec::CODEC_MAX || h.filter > crate::codec::FILTER_MAX {
             return Err(Error::Corrupt("unknown codec or filter id in block header"));
         }
+        // The rule from `BLOCK_FLAG_KNOWN`, enforced: a bit this build does not define is a
+        // refusal, never a bit to carry along. `Unsupported` rather than `Corrupt` because a
+        // well-formed header from a newer writer is the likelier cause, and the two want
+        // different advice ("upgrade the reader" against "restore the file"). It is the same
+        // classification the header gives an unknown required-feature bit (see `Header::parse`).
+        if h.flags & !BLOCK_FLAG_KNOWN != 0 {
+            return Err(Error::Unsupported(
+                "block header sets a flag bit this build does not define (the format specification §5)",
+            ));
+        }
         // The four reserved bytes sit *after* the checksum (which covers 0..24), so
         // they are the one part of the fixed header no checksum protects. The spec
         // says they MUST be zero, and that is the only thing left that can catch a
@@ -377,6 +402,49 @@ mod tests {
         let mut bad_crc = b;
         bad_crc[5] ^= 1;
         assert!(BlockHeader::parse(&bad_crc).is_err());
+    }
+
+    /// the format specification §5: a flag bit this build does not define is a refusal, not an extension
+    /// point, and the message has to name the flag so a user can tell "newer writer" from
+    /// "damaged file". Every bit of the word is exercised, not a sample: a mask that
+    /// covered, say, bit2 would pass a spot check and still ignore a later bit.
+    #[test]
+    fn block_header_refuses_every_flag_bit_it_does_not_define() {
+        let base = BlockHeader {
+            block_index: 1,
+            raw_len: 4096,
+            stored_len: 1000,
+            codec: 1,
+            filter: 0,
+            flags: 0,
+            stored_digest: 0x0BAD_C0DE_1234_5678,
+        };
+        for bit in 0..16u16 {
+            let flags = 1u16 << bit;
+            let h = BlockHeader { flags, ..base };
+            let parsed = BlockHeader::parse(&h.encode());
+            if BLOCK_FLAG_KNOWN & flags != 0 {
+                let back = parsed.expect("a defined bit must parse");
+                assert_eq!(back.flags, flags);
+                continue;
+            }
+            match parsed {
+                Err(Error::Unsupported(msg)) => assert!(
+                    msg.contains("flag"),
+                    "bit {bit}: the message must name the flag, got {msg:?}"
+                ),
+                Err(other) => panic!("bit {bit}: wrong error class: {other:?}"),
+                Ok(_) => panic!("bit {bit}: an undefined flag bit was accepted"),
+            }
+        }
+        // Two bits at once, and every bit above the defined ones together: the mask is a
+        // mask, not an equality check against either constant.
+        for flags in [0x8000u16, 0xFFFC, BLOCK_FLAG_KNOWN | 0x8000] {
+            assert!(
+                BlockHeader::parse(&BlockHeader { flags, ..base }.encode()).is_err(),
+                "flags {flags:#06x} must be refused"
+            );
+        }
     }
 
     #[test]

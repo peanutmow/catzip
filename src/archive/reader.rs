@@ -505,6 +505,23 @@ impl Archive {
             pathsafe::validate_for_extract_with(&e.path, true)?;
             e.digest = index.digests[i];
         }
+        // The other half of the `EXOTIC_PATHS` rule (the format specification §6): the bit is a permission,
+        // not an assertion. A member that needs it while the header does not carry it makes
+        // the archive contradict itself - the one thing a reader must not paper over, since
+        // an extractor decides from the bit whether a name is safe to create. The converse
+        // (the bit set, no member needing it) is legal and does nothing: a writer may store
+        // a batch of trees and declare up front, and refusing that would break a reader for
+        // no gain. Both directions are tested.
+        let declares_exotic = header.required_features & format::features::EXOTIC_PATHS != 0;
+        if !declares_exotic {
+            for e in &entries {
+                if e.path.split('/').any(pathsafe::is_device_component) {
+                    return Err(Error::Corrupt(
+                        "a member names a Windows device but the archive does not declare EXOTIC_PATHS",
+                    ));
+                }
+            }
+        }
 
         // Two members with one name would make extraction order-dependent: the second
         // `File::create` truncates what the first wrote, and both of them overwrite
@@ -705,6 +722,21 @@ impl Archive {
             if block == 0 {
                 return Err(Error::Corrupt("block 0 cannot name itself an anchor"));
             }
+        }
+        // the format specification §5, §7: a flag bit announces a feature the header has to declare, because
+        // that declaration is what an older reader refuses. The mask in
+        // `BlockHeader::parse` covers bits this build does not define; this is the direction
+        // no checksum covers - a block that *uses* a feature the header does not declare.
+        // Both defined bits are covered by `HISTORY` (an anchor block is a history block
+        // that names block 0), so one test covers them. Without it the feature word is a
+        // comment: a writer that forgot to patch the header would produce an archive that
+        // this reader decodes and a 1.0 reader decodes differently.
+        if h.flags & format::BLOCK_FLAG_KNOWN != 0
+            && (self.header.required_features & format::features::HISTORY) == 0
+        {
+            return Err(Error::Corrupt(
+                "block sets a history flag but the archive does not declare the HISTORY feature",
+            ));
         }
         Ok(h)
     }
