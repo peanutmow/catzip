@@ -963,6 +963,31 @@ fn test_ms_byte(b: u8) -> bool {
     b == 0 || b == 0xFF
 }
 
+/// Whether any of the first 32 bytes of `win` is `0xE8` or `0xE9`.
+///
+/// The scan below visits one byte at a time and its body is two compares and a
+/// branch; on an executable block the answer is "not a call" for the overwhelming
+/// majority of positions, so almost all of that work is the "is this byte E8/E9"
+/// test. This answers the same question for 32 bytes with eight loads, two XORs and
+/// the classic zero-byte test (`(v - 0x01..) & !v & 0x80..` is nonzero exactly where
+/// `v` has a zero byte), so a clean window costs one test instead of 32. No
+/// intrinsics: this is safe `u64` arithmetic, which is what the crate allows.
+#[inline]
+fn has_call_op_32(win: &[u8]) -> bool {
+    debug_assert!(win.len() >= 32);
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut hit = 0u64;
+    for k in 0..4 {
+        let w = u64::from_le_bytes(win[k * 8..k * 8 + 8].try_into().unwrap());
+        for op in [0xE8u64, 0xE9] {
+            let v = w ^ (op * ONES);
+            hit |= (v.wrapping_sub(ONES)) & !v & HIGH;
+        }
+    }
+    hit != 0
+}
+
 /// Apply or undo the x86 BCJ transform in place. `decode = true` undoes it.
 pub fn x86_bcj(data: &mut [u8], decode: bool) {
     const MASK_TO_BIT_NUMBER: [u32; 5] = [0, 1, 2, 2, 3];
@@ -977,6 +1002,19 @@ pub fn x86_bcj(data: &mut [u8], decode: bool) {
     let mut buffer_pos = 0usize;
 
     while buffer_pos <= limit {
+        // Skip a window that holds no call opcode at all. This cannot change the
+        // result: every branch below fires only on `0xE8`/`0xE9`, and the state a
+        // skipped byte would have touched is either unused or overwritten before it
+        // is read - the next candidate is at least 32 bytes past the previous one, so
+        // its `offset > 5` arm resets `prev_mask`, which is exactly the reset that
+        // discards the `prev_mask |= 1` the byte loop accumulates on non-candidates.
+        // `prev_pos` is deliberately left alone, as the byte loop also only touches it
+        // at a candidate. `tests::bcj_window_skip_matches_byte_scan` pins the whole
+        // function against the unskipped scan on random, PE and real code bytes.
+        if buffer_pos + 32 <= limit && !has_call_op_32(&data[buffer_pos..buffer_pos + 32]) {
+            buffer_pos += 32;
+            continue;
+        }
         let b0 = data[buffer_pos];
         if b0 != 0xE8 && b0 != 0xE9 {
             buffer_pos += 1;
@@ -1620,6 +1658,156 @@ mod tests {
             let mut back = filtered.clone();
             x86_bcj(&mut back, true);
             assert_eq!(back, orig, "x86 BCJ must be exactly invertible (n={n})");
+        }
+    }
+
+    /// The window skip is only sound if the output is byte-for-byte what the
+    /// unskipped scan produces, so the test carries its own copy of that scan (the
+    /// function as it stood before the skip) and compares all of them.
+    #[test]
+    fn bcj_window_skip_matches_byte_scan() {
+        // The pre-skip scan, verbatim, so the oracle cannot drift from the claim.
+        #[allow(clippy::all)]
+    fn byte_scan(data: &mut [u8], decode: bool) {
+        const MASK_TO_BIT_NUMBER: [u32; 5] = [0, 1, 2, 2, 3];
+        let size = data.len();
+        if size < 5 {
+            return;
+        }
+        let now_pos: u32 = 0;
+        let mut prev_mask: u32 = 0;
+        let mut prev_pos: u32 = now_pos.wrapping_sub(5);
+        let limit = size - 5;
+        let mut buffer_pos = 0usize;
+
+        while buffer_pos <= limit {
+            let b0 = data[buffer_pos];
+            if b0 != 0xE8 && b0 != 0xE9 {
+                buffer_pos += 1;
+                continue;
+            }
+            let here = now_pos.wrapping_add(buffer_pos as u32);
+            let offset = here.wrapping_sub(prev_pos);
+            prev_pos = here;
+            if offset > 5 {
+                prev_mask = 0;
+            } else {
+                for _ in 0..offset {
+                    prev_mask &= 0x77;
+                    prev_mask <<= 1;
+                }
+            }
+
+            let b = data[buffer_pos + 4];
+            if test_ms_byte(b) && (prev_mask >> 1) <= 4 && (prev_mask >> 1) != 3 {
+                let mut src = ((b as u32) << 24)
+                    | ((data[buffer_pos + 3] as u32) << 16)
+                    | ((data[buffer_pos + 2] as u32) << 8)
+                    | (data[buffer_pos + 1] as u32);
+
+                let mut dest;
+                loop {
+                    let pos_plus = now_pos.wrapping_add(buffer_pos as u32).wrapping_add(5);
+                    dest = if decode {
+                        src.wrapping_sub(pos_plus)
+                    } else {
+                        src.wrapping_add(pos_plus)
+                    };
+                    if prev_mask == 0 {
+                        break;
+                    }
+                    let i = MASK_TO_BIT_NUMBER[(prev_mask >> 1) as usize];
+                    let bb = (dest >> (24 - i * 8)) as u8;
+                    if !test_ms_byte(bb) {
+                        break;
+                    }
+                    // The reference relies on a 32-bit shift here; make the edge
+                    // case (i == 0) explicitly defined: it masks nothing.
+                    let bits = 32 - i * 8;
+                    let mask = if bits >= 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << bits) - 1
+                    };
+                    src = dest ^ mask;
+                }
+                let hi = ((dest >> 24) & 1).wrapping_sub(1);
+                data[buffer_pos + 4] = !hi as u8;
+                data[buffer_pos + 3] = (dest >> 16) as u8;
+                data[buffer_pos + 2] = (dest >> 8) as u8;
+                data[buffer_pos + 1] = dest as u8;
+                buffer_pos += 5;
+                prev_mask = 0;
+            } else {
+                buffer_pos += 1;
+                prev_mask |= 1;
+                if test_ms_byte(b) {
+                    prev_mask |= 0x10;
+                }
+            }
+        }
+    }
+
+        let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+        // Every short length against four fills, which covers the `size < 5` return,
+        // the `limit = size - 5` tail, and a window that cannot be skipped at all.
+        for n in 0..=80usize {
+            for fill in [0x00u8, 0xE8, 0xE9, 0x90] {
+                cases.push(("fill", vec![fill; n]));
+            }
+        }
+        // Call opcodes at every possible spacing around the 5-byte `offset > 5`
+        // boundary and around the 32-byte window boundary: 4, 5, 6, 31, 32, 33.
+        for gap in [4usize, 5, 6, 31, 32, 33, 64] {
+            let mut v = Vec::new();
+            for i in 0..40u32 {
+                v.push(0xE8);
+                v.extend_from_slice(&(0x1000u32 + i).to_le_bytes());
+                for _ in 0..gap {
+                    v.push(0x90);
+                }
+            }
+            cases.push(("gap", v));
+        }
+        // A pseudo-random stream at several call densities, and real code shape.
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 24) as u8
+        };
+        for dense in [0u32, 1, 3, 8, 50, 100] {
+            let mut v = Vec::with_capacity(20_000);
+            while v.len() < 20_000 {
+                let r = next();
+                v.push(if (r as u32 % 100) < dense {
+                    if r & 1 == 0 { 0xE8 } else { 0xE9 }
+                } else {
+                    r
+                });
+            }
+            cases.push(("dense", v));
+        }
+        cases.push(("pe", pseudo_executable(100_000)));
+
+        for (what, orig) in cases {
+            for decode in [false, true] {
+                let mut got = orig.clone();
+                x86_bcj(&mut got, decode);
+                let mut want = orig.clone();
+                byte_scan(&mut want, decode);
+                assert_eq!(
+                    got, want,
+                    "window skip changed the {decode} output of a {what} case of {} bytes",
+                    orig.len()
+                );
+            }
+            // And the pair still inverts, which is what the container relies on.
+            let mut f = orig.clone();
+            x86_bcj(&mut f, false);
+            x86_bcj(&mut f, true);
+            assert_eq!(f, orig, "BCJ must stay exactly invertible ({what})");
         }
     }
 
