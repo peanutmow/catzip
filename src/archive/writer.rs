@@ -259,6 +259,24 @@ struct WalkNode {
 
 /// Stat one path and, for a directory, list its children. No recursion: the
 /// caller drives the levels so it can spread them over the pool.
+/// Is `path` the archive being written, or the temporary file it is being written to?
+///
+/// `create` writes `<archive>.part` and renames it, so the walk has to skip *both*:
+/// skipping only the final name let the running archive walk into its own output and
+/// store it (a second run then embedded the first run's archive, which grew without
+/// bound), and skipping only the temporary let an existing archive be archived.
+fn is_own_output(path: &Path, skip: &Path) -> bool {
+    if path == skip {
+        return true;
+    }
+    let mut part = skip.as_os_str().to_owned();
+    part.push(".part");
+    // `Path` equality, not `OsStr`: on Windows `read_dir` yields backslash
+    // separators while the caller's archive path has whatever it was typed with, and
+    // `Path` compares component by component.
+    path == Path::new(&part)
+}
+
 fn walk_one(root: &Path, keep_dir_children: &Path) -> Result<WalkNode> {
     let md = fs::symlink_metadata(root)
         .map_err(|e| Error::Io(format!("stat {}: {e}", root.display())))?;
@@ -294,7 +312,7 @@ fn walk_one(root: &Path, keep_dir_children: &Path) -> Result<WalkNode> {
                 .into_string()
                 .map_err(|_| Error::InvalidInput("file name is not UTF-8"))?;
             let path = item.path();
-            if path == keep_dir_children {
+            if is_own_output(&path, keep_dir_children) {
                 continue;
             }
             children.push((name, path));
