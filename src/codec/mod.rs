@@ -703,7 +703,7 @@ pub fn encode_with_history(
     // `FILTER_NONE` borrows the block: the old path copied every block - 32 MiB per block
     // at the ratio profiles, 1 MiB at `fast` - only to hand the copy to a codec that reads
     // it. A filter that is actually applied still owns its transformed copy.
-    let (filter, filtered) = if requested == FILTER_NONE {
+    let (mut filter, filtered) = if requested == FILTER_NONE {
         (FILTER_NONE, std::borrow::Cow::Borrowed(data))
     } else {
         match apply_filter(requested, data) {
@@ -829,6 +829,23 @@ pub fn encode_with_history(
             };
             if !t.is_empty() && t.len() < best.len() {
                 best = t;
+            }
+        }
+        // `fast` only: the gate that accepts or rejects a column transform prices both
+        // forms with the token lane *before* its entropy stage (`FastParams::fast()` has
+        // `rans: false`), while the block is coded with the stage on. A table the gate
+        // turned down therefore gets one chance through the real payload. It costs one
+        // encode, only on a block `tabular_sniff` already called a table, and it keeps the
+        // smaller of the two forms, so it cannot lose ratio.
+        if profile == Profile::Fast && filter == FILTER_NONE && tabular_sniff(data) {
+            if let Some(plain) = filters::column_encode(data) {
+                if filters::column_decode(&plain).map(|b| b == data).unwrap_or(false) {
+                    let t = fast::encode_block(&plain, &fp);
+                    if t.len() < best.len() {
+                        best = t;
+                        filter = FILTER_COLUMN;
+                    }
+                }
             }
         }
         best
@@ -1959,6 +1976,74 @@ pub fn cm_candidate(data: &[u8]) -> bool {
     printable_pct >= 60 && !filters::sniff_executable(data)
 }
 
+/// Refuse a container filter this build cannot invert, before any payload is decoded.
+///
+/// `the format specification` §5.2 freezes eight ids. Six are inverted by [`decode_with_dict`]: NONE,
+/// BCJ, RECORDS, DELTA_PREV, COLUMN and COLUMN_DELTA. DELTA2 and DELTA4 have no
+/// block-level implementation here and `UP` cannot be decoded without a `stride` the
+/// block header has nowhere to put, so the three are `Unsupported` - the archive is
+/// sound and a build that implements them would read it, which is the same distinction
+/// the header makes for an unknown major version or a feature bit this build lacks
+/// (`format.rs`). An id above [`FILTER_MAX`] is not defined by anything, so it stays
+/// `Corrupt`.
+///
+/// This runs *before* the codec: a payload is never decoded under a filter that cannot
+/// be undone, which is what §5.2 forbids ("never partially applied"). It was dropped
+/// once when the reader's decode path was rewritten and the reserved-id test caught it,
+/// which is why the call sits above `let start` where no arm can swallow it.
+fn check_filter(filter: u8) -> Result<()> {
+    match filter {
+        FILTER_NONE
+        | FILTER_BCJ
+        | FILTER_RECORDS
+        | filters::FILTER_PREV
+        | FILTER_COLUMN
+        | FILTER_COLUMN_DELTA => Ok(()),
+        FILTER_DELTA2 => Err(Error::Unsupported(
+            "block filter 3 (DELTA2): this build has no container-level inverse",
+        )),
+        FILTER_DELTA4 => Err(Error::Unsupported(
+            "block filter 4 (DELTA4): this build has no container-level inverse",
+        )),
+        FILTER_UP => Err(Error::Unsupported(
+            "block filter 5 (UP): the stride it needs has no place in the block header",
+        )),
+        _ => Err(Error::Corrupt("unknown block filter id")),
+    }
+}
+
+/// Install a filter's inverse as the block's bytes, without copying it twice.
+///
+/// The reader decodes every block into a fresh buffer (`archive::reader` builds a
+/// `Vec::with_capacity(raw_len)` and calls [`decode_with_dict`] exactly once per block), so
+/// `start` is 0 there and the assignment moves no bytes: the payload's allocation is
+/// dropped and the block lands in the buffer the caller already owns. The old code
+/// allocated a second buffer inside the inverse and then copied it back, i.e. two extra
+/// passes of `raw_len` bytes per table block.
+///
+/// A caller that appends to output it already holds takes the truncate-and-extend path
+/// instead, so the function is safe for both shapes.
+fn install_decoded(
+    out: &mut Vec<u8>,
+    start: usize,
+    expected_len: usize,
+    decoded: Vec<u8>,
+) -> Result<()> {
+    if decoded.len() != expected_len {
+        out.truncate(start);
+        return Err(Error::LengthMismatch {
+            expected: expected_len,
+            actual: decoded.len(),
+        });
+    }
+    if start == 0 {
+        *out = decoded;
+    } else {
+        out.truncate(start);
+        out.extend_from_slice(&decoded);
+    }
+    Ok(())
+}
 /// Decode one payload into `out`, which must end up exactly `expected_len` bytes
 /// longer. Any inconsistency is an error; `out` is rolled back on failure so a
 /// caller never sees a half block.
@@ -1975,6 +2060,7 @@ pub fn decode_with_dict(
     expected_len: usize,
     dict: Option<&[u8]>,
 ) -> Result<()> {
+    check_filter(filter)?;
     let start = out.len();
     // The column filter's payload is the transposed stream, which is the block plus a
     // fixed nine-byte header - so the lane's output length is known before decoding
@@ -2038,8 +2124,7 @@ pub fn decode_with_dict(
         }
         FILTER_RECORDS => {
             let decoded = records::decode(&out[start..], expected_len)?;
-            out.truncate(start);
-            out.extend_from_slice(&decoded);
+            install_decoded(out, start, expected_len, decoded)?;
         }
         FILTER_COLUMN => {
             // The payload decoded to `raw_len + COLUMN_HEADER` bytes (the transposed
@@ -2047,15 +2132,7 @@ pub fn decode_with_dict(
             // the block's own length.
             let decoded = filters::column_decode(&out[start..])
                 .ok_or(Error::Corrupt("column filter payload is not a table"))?;
-            if decoded.len() != expected_len {
-                out.truncate(start);
-                return Err(Error::LengthMismatch {
-                    expected: expected_len,
-                    actual: decoded.len(),
-                });
-            }
-            out.truncate(start);
-            out.extend_from_slice(&decoded);
+            install_decoded(out, start, expected_len, decoded)?;
         }
         other => {
             // `the format specification` §5.2: a filter that cannot be reproduced is corruption. An
@@ -2327,6 +2404,36 @@ mod tests {
         // the cap - the other two arms are unchanged.
         assert!(cm_trial_admitted(&vec![b'a'; 8 << 10], Profile::Mid));
         assert!(cm_trial_admitted(&vec![0x01u8; 64 << 10], Profile::Mid));
+    }
+
+    /// `install_decoded` must give the same bytes whichever shape the caller has: the
+    /// reader's fresh buffer (`start == 0`, the swap) and an appending buffer (the
+    /// truncate-and-extend path).
+    #[test]
+    fn a_column_block_installs_the_same_bytes_into_either_buffer() {
+        let mut text = String::from("id,name,value,flag\n");
+        for i in 0..4000u32 {
+            text.push_str(&format!(
+                "{},{},{}.{:02},{}\n",
+                i,
+                ["alpha", "beta", "gamma", "delta"][(i % 4) as usize],
+                i % 97,
+                (i * 7919) % 100,
+                if i % 3 == 0 { "yes" } else { "no" }
+            ));
+        }
+        let data = text.into_bytes();
+        let enc = encode(&data, Profile::Fast);
+        assert_eq!(enc.filter, FILTER_COLUMN, "the fixture must be a table");
+        // The reader's shape: a fresh buffer per block.
+        let mut fresh = Vec::with_capacity(data.len());
+        decode(enc.codec, enc.filter, &enc.payload, &mut fresh, data.len()).unwrap();
+        assert_eq!(fresh, data);
+        // A caller that appends: the earlier bytes survive and the block follows them.
+        let mut appended = vec![0xA5u8; 1234];
+        decode(enc.codec, enc.filter, &enc.payload, &mut appended, data.len()).unwrap();
+        assert_eq!(&appended[..1234], &[0xA5u8; 1234][..]);
+        assert_eq!(&appended[1234..], &data[..]);
     }
 
     #[test]
