@@ -12,7 +12,7 @@ use crate::archive::pathsafe;
 use crate::codec;
 use crate::error::{Error, Result};
 use crate::xxh64::Xxh64;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -504,6 +504,21 @@ impl Archive {
         for (i, e) in entries.iter_mut().enumerate() {
             pathsafe::validate_for_extract_with(&e.path, true)?;
             e.digest = index.digests[i];
+        }
+
+        // Two members with one name would make extraction order-dependent: the second
+        // `File::create` truncates what the first wrote, and both of them overwrite
+        // whatever was already at that path. the format specification §4 invariant I5 forbids it ("two
+        // entries MUST NOT have the same `path`"), and `writer.rs` refuses the input,
+        // so no archive this crate wrote can reach here - a hand-built, third-party or
+        // re-signed one can, and the member path is an instruction to write a file.
+        // The check belongs in `open`, not in `extract`: `list`, `test` and `info` must
+        // not present an archive that cannot be extracted safely.
+        let mut names: HashSet<&str> = HashSet::with_capacity(entries.len());
+        for e in &entries {
+            if !names.insert(e.path.as_str()) {
+                return Err(Error::Corrupt("duplicate member path"));
+            }
         }
 
         // A 1.5 archive stores the unique chunks and keeps every entry offset in the
