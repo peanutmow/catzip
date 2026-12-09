@@ -37,10 +37,12 @@ const MAX_HISTORY_CHAIN: usize = 1 << 16;
 ///   single-threaded, the same at `-T 24`);
 /// * a CM block at 2^26 counters declares 391 MiB, so the same 2 GiB bought five.
 ///
-/// 8 GiB is seven PAQ workers or twenty CM workers - enough for the block count of
-/// any realistic archive, and the arithmetic is the only thing that decides it. A
-/// machine that cannot afford that many workers in flight passes `--memory`, which
-/// lowers the ceiling for this call and nothing else.
+/// 8 GiB is six PAQ workers (a 2^29 block declares 1.17 GiB once `pq::declared_bytes`
+/// charges the state map and the working buffers at their real size) and twenty-one CM
+/// workers (520 MiB each). 2 GiB bought one PAQ worker and three CM workers, which is
+/// why a 24-thread extraction of a multi-block `ultra` archive ran one block at a time.
+/// A machine that cannot spare that much passes `--memory`, which lowers the ceiling for
+/// this call and nothing else; the arithmetic in `decode_slots` is the whole policy.
 const DECODE_BUDGET: u64 = 8 << 30;
 
 /// Blocks that may decode at once: the budget divided by the declared memory of the
@@ -2167,25 +2169,52 @@ fn parse_recovery(body: &[u8]) -> Result<Option<RecoveryGroup>> {
 mod tests {
     use super::*;
 
-    /// The PAQ lane is the case this policy exists for: at 2^29 slots a block declares
-    /// 1.04 GiB, and the old 2 GiB default divided down to **one** worker, so a
-    /// 24-thread extraction of a seven-block `ultra` archive ran one block at a time
-    /// and `-T` changed nothing. The default has to afford a pool.
+    /// A real PAQ method header: `[METHOD_PQ][varint bits][varint raw_len]`.
+    fn pq_prefix(bits: u64, raw_len: u64) -> Vec<u8> {
+        let mut p = vec![crate::pq::METHOD_PQ];
+        crate::varint::write_varint(&mut p, bits);
+        crate::varint::write_varint(&mut p, raw_len);
+        p
+    }
+
+    /// A real CM method header: `[METHOD_CM][varint declared bytes]`.
+    fn cm_prefix(bytes: u64) -> Vec<u8> {
+        let mut p = vec![crate::cm::METHOD_CM];
+        crate::varint::write_varint(&mut p, bytes);
+        p
+    }
+
+    /// The PAQ lane is the case this policy exists for. These payloads are real method
+    /// headers - `[method][varint bits][varint raw len]` and `[method][varint bytes]` -
+    /// because the first draft of this test passed a bare `&[50, 29]` and the parser read
+    /// it as a truncated header that saturated to `u64::MAX`. A memory figure of infinity
+    /// makes every assertion about it pass for the wrong reason.
     #[test]
-    fn default_budget_affords_a_paq_pool() {
-        let pq = crate::pq::declared_memory(&[50, 29]);
-        assert!(pq > (1 << 30), "a 2^29 PQ block declares over a GiB: {pq}");
-        assert_eq!(decode_slots(2 << 30, pq), 1, "the 2 GiB default is the bug");
+    fn the_default_budget_affords_a_paq_pool() {
+        let pq = crate::pq::declared_memory(&pq_prefix(29, 64 << 20));
+        assert!(
+            pq > (1 << 30) && pq < (2 << 30),
+            "a 2^29 PAQ block declares between one and two GiB: {pq}"
+        );
+        assert_eq!(
+            decode_slots(2 << 30, pq),
+            1,
+            "2 GiB is one PAQ worker, which is the bug this constant fixes"
+        );
         assert!(
             decode_slots(DECODE_BUDGET, pq) >= 4,
             "default budget {} gives {} PAQ workers",
             DECODE_BUDGET,
             decode_slots(DECODE_BUDGET, pq)
         );
-        // The CM lane at 2^26 counters with 2^24 match tables declares 384 MiB and was
-        // never the problem; it must not regress either.
-        let cm = crate::cm::declared_memory(&[43, 0]);
-        assert!(decode_slots(DECODE_BUDGET, cm) >= 4);
+        // The CM lane: 520 MiB is ultra's 2^27 geometry.
+        let cm = crate::cm::declared_memory(&cm_prefix(520 << 20));
+        assert_eq!(cm, 520 << 20);
+        assert!(
+            decode_slots(DECODE_BUDGET, cm) >= 15,
+            "the CM lane must keep its pool, got {}",
+            decode_slots(DECODE_BUDGET, cm)
+        );
     }
 
     /// The division never yields zero, even for a worker that declares more than the

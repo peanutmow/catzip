@@ -2442,9 +2442,12 @@ mod tests {
             let mut out = Vec::new();
             let err = decode_with_dict(CODEC_STORE, id, &payload, &mut out, data.len(), None)
                 .expect_err("a reserved filter id must be refused");
+            // Reserved is not the same as corrupt: an id this build cannot invert may
+            // be a newer minor's filter, so the reader says "unsupported" (exit 3) and
+            // leaves the archive alone rather than calling the user's data broken.
             assert!(
-                matches!(err, Error::Corrupt(_)),
-                "filter {id} must be corruption, got {err:?}"
+                matches!(err, Error::Unsupported(_)),
+                "filter {id} must be refused as unsupported, got {err:?}"
             );
             assert!(out.is_empty(), "filter {id} produced bytes before refusing");
         }
