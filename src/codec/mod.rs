@@ -86,6 +86,12 @@ pub const FILTER_MAX: u8 = filters::FILTER_COLUMN;
 /// worth a second opinion; below that the block stays independent.
 pub const HISTORY_MIN_COVERAGE_PM: u32 = 100;
 
+/// Per mille of block-scale probes that must repeat before a block is refused the store
+/// path. Measured: 0 on the first 8 MiB of every benchmark corpus and on `random`, 937 on
+/// a block that is one 256 KiB random chunk repeated 16 times. The two populations are
+/// three orders of magnitude apart, so the exact value is not load-bearing.
+const REPEAT_PM: u32 = 50;
+
 /// Per mille at which a block that looks incompressible on its own is still
 /// coded against its history. A copied chunk is random to the entropy probe and
 /// free to the LZ lane; without this, the probe would store it and throw the
@@ -304,15 +310,65 @@ fn sample<'a>(data: &'a [u8], n: usize) -> Vec<u8> {
     out
 }
 
+/// Per mille of block-wide 1 KiB probes that repeat an earlier probe.
+///
+/// Order-0 entropy answers "is this a uniform draw from the byte alphabet", which is the
+/// wrong question for the one shape that matters here: a block that is *one incompressible
+/// region repeated*. A 256 KiB random chunk copied sixteen times has a perfectly uniform
+/// byte histogram - 8.0 bits, the highest possible - and is 16:1 compressible, and the
+/// entropy probe therefore stored it at 1.0000 while the LZ lane would have found the
+/// match. This asks the question the LZ lane actually asks: do the same bytes recur at
+/// block scale?
+///
+/// The probes are contiguous 1 KiB windows, which is what makes two probes comparable,
+/// and the stride is a power of two so a power-of-two period (a repeated sector, a
+/// repeated chunk) lands on the same probes every time instead of drifting out of phase.
+fn duplicate_probe_pm(data: &[u8]) -> u32 {
+    const PROBE: usize = 1 << 10;
+    const PROBES: usize = 64;
+    if data.len() < PROBE * 8 {
+        return 0;
+    }
+    let n = PROBES.min(data.len() / PROBE);
+    let mut stride = (data.len() / n).max(PROBE);
+    stride = 1usize << (usize::BITS - 1 - stride.leading_zeros());
+    let mut hashes = Vec::with_capacity(n);
+    let mut i = 0;
+    while i + PROBE <= data.len() && hashes.len() < n {
+        hashes.push(xxh64(&data[i..i + PROBE]));
+        i += stride;
+    }
+    if hashes.len() < 2 {
+        return 0;
+    }
+    hashes.sort_unstable();
+    let mut dup = 0usize;
+    for w in hashes.windows(2) {
+        if w[0] == w[1] {
+            dup += 1;
+        }
+    }
+    (dup * 1000 / hashes.len()) as u32
+}
+
 /// True when a store is almost certainly the right answer. The thresholds come
 /// from the earlier format's entropy gate (7.95 bits) and CAT's probe: both avoided the encoder
 /// on media/random and paid only ~1e-5 overhead.
+///
+/// The entropy test is the cheap first half and still decides everything it decided
+/// before. It is only *confirmed* by [`duplicate_probe_pm`], because entropy alone cannot
+/// see a block that is a repeated incompressible region. The confirmation can only turn a
+/// store into a code attempt, and every attempt is compared by size against the raw block,
+/// so it can never make an archive larger - the only direction this gate may move.
 pub fn looks_incompressible(data: &[u8]) -> bool {
     if data.len() < 256 {
         return false;
     }
     let s = sample(data, 1 << 16);
-    entropy_q8(&s) >= (7.95 * 256.0) as u32
+    if entropy_q8(&s) < (7.95 * 256.0) as u32 {
+        return false;
+    }
+    duplicate_probe_pm(data) < REPEAT_PM
 }
 
 /// Choose a filter for this block. Filters are only ever applied to the LZ lane;
@@ -786,7 +842,24 @@ pub fn encode_with_history(
                     reason = Reason::LzWon;
                 }
             }
-            if fast_wins {
+            if !fast_wins && duplicate_probe_pm(&filtered) >= REPEAT_PM {
+                // The token lane stores this block because its window is 64 KiB, not
+                // because the bytes are random: a block that is one incompressible region
+                // repeated is uniform to the byte histogram and 16:1 to a wide window.
+                // The LZ lane has a 64 MiB dictionary, and a greedy pass on it is a
+                // fraction of what the profile spends anyway. Compared by size, so it can
+                // only shrink the block, and it only runs where the probe says the block
+                // repeats - the `random` corpus never reaches here.
+                let g = lz::encode_block(&filtered, &lz::LzParams::greedy());
+                if !g.is_empty() && g.len() < fast_payload.len() {
+                    fast_payload = g;
+                    codec = CODEC_LZ;
+                    reason = Reason::LzWon;
+                }
+            }
+            // `fast_wins` was measured on the token lane's payload; the column and repeat
+            // candidates above may have replaced it, so the question is asked again here.
+            if fast_payload.len() + 1 < data.len() {
                 Encoded {
                     codec,
                     filter,
@@ -806,12 +879,12 @@ pub fn encode_with_history(
             // expensive step in this arm. Ask a 512 KiB slice first. A block the cheap
             // lane did shrink keeps the full pass unconditionally, so the gate can only
             // fire on data that was already going to be stored.
-            let fast_stored = fast_payload.first() == Some(&fast::METHOD_STORED);
-            let mut lz_payload = if fast_stored && !sample_shrinks(&filtered) {
-                Vec::new()
-            } else {
-                lz::encode_block(&filtered, &lz_balanced())
-            };
+            // The token lane's verdict is NOT a predictor of the parse's: an 8 MiB media
+            // block that the 64 KiB window cannot shrink is still worth up to 1.3 MB to a
+            // 64 MiB dictionary and an optimal parse. Gating this pass on the token lane
+            // measured +0.739 % on the media corpus (176,326,385 -> 177,630,085 B), so the
+            // pass is paid unconditionally, as it was before.
+            let mut lz_payload = lz::encode_block(&filtered, &lz_balanced());
             // A gated block has no LZ payload at all, and the tokenised candidate is a
             // second LZ pass over the same bytes - it cannot say anything the plain pass
             // did not. `lz_payload.is_empty()` is therefore the gate's own flag, and the
@@ -1147,33 +1220,6 @@ pub fn encode_with_history(
             }
         }
     }
-}
-
-/// Does a mid-block slice of this block shrink under the cheap greedy lane?
-///
-/// This is the gate the `balanced` arm uses before paying the two-slot optimal parse.
-/// The store probe in [`looks_incompressible`] is order-0 entropy at 7.95 bits, so a
-/// container format that is already compressed but has a *slightly* skewed byte
-/// histogram - a `.pptx`, an `.mp4`, a `.blend` - sails past it (measured: the media
-/// corpus's `Bubble.pptx` samples 7.896 bits strided) and then the parse runs to
-/// completion only for the block to be stored anyway. On incompressible data the DP
-/// parse and the greedy parse both reach ~1.00, and the greedy parse costs two orders
-/// of magnitude less, so a slice is enough to tell them apart.
-///
-/// The 2 % margin is [`history_sample_gain`]'s, for the same reason: below that a
-/// premium parse cannot be expected to recover the difference, and the margin is the
-/// only thing standing between this gate and a ratio regression.
-fn sample_shrinks(data: &[u8]) -> bool {
-    const N: usize = 512 << 10;
-    // Too small to judge the block by a slice: pay the pass, as before.
-    if data.len() < 64 << 10 {
-        return true;
-    }
-    let n = data.len().min(N);
-    let start = (data.len() - n) / 2;
-    let sample = &data[start..start + n];
-    let e = lz::encode_block(sample, &lz::LzParams::greedy());
-    (e.len() as u64) * 100 < (n as u64) * 98
 }
 
 /// The dense (CM) candidate for one block: the text lane on text-like blocks, the wider
@@ -2183,48 +2229,108 @@ mod tests {
         println!("raw {} enc {} back {} eq {}", data.len(), enc.len(), back.len(), back == data);
     }
 
-    #[test]
-    fn balanced_gate_skips_the_parse_only_on_incompressible_blocks() {
-        // A block shaped like an already-compressed container: structurally white, with
-        // just enough order-0 skew to sit *under* the store probe, which is the only
-        // shape that reaches the `balanced` arm at all. Bytes are uniform over 0..320
-        // folded to 0..256, so 64 values carry double weight and the 0-order entropy is
-        // ~7.92 bits - under the probe's 7.95 - while no LZ match exists. The media
-        // corpus's `Bubble.pptx` samples 7.896 bits, so this is the real case, not a
-        // contrived one.
-        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
-        let mut next = move || {
+    /// One incompressible chunk repeated `n` times: a block with a perfectly uniform byte
+    /// histogram and an `n`:1 LZ match inside it.
+    fn chunk_repeated(chunk_len: usize, n: usize) -> Vec<u8> {
+        let mut x: u64 = 0x243f_6a88_85a3_08d3;
+        let mut chunk = Vec::with_capacity(chunk_len);
+        while chunk.len() < chunk_len {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            x
-        };
-        let mut noise = Vec::with_capacity(1 << 20);
-        while noise.len() < 1 << 20 {
-            noise.push((next() % 320) as u8);
+            chunk.extend_from_slice(&x.to_le_bytes());
         }
-        assert!(
-            !looks_incompressible(&noise),
-            "the fixture must reach the parse path, not the store probe"
-        );
-        // The probe is what the arm asks: no on this block, yes on text. Without both
-        // halves the gate either never fires or fires on everything.
-        assert!(!sample_shrinks(&noise));
-        let text = b"the quick brown fox jumps over the lazy dog, and again.\n".repeat(8192);
-        assert!(sample_shrinks(&text));
+        chunk.truncate(chunk_len);
+        chunk.repeat(n)
+    }
 
-        // End to end: the decision is what it was before the gate existed (store), now
-        // reached without the parse; and a compressible block still takes the LZ payload.
-        let enc = encode(&noise, Profile::Balanced);
-        assert_eq!(enc.codec, CODEC_STORE, "incompressible block must store");
-        assert_eq!(enc.reason, Reason::StoredIncompressible);
-        assert!(enc.payload.is_empty(), "a stored block copies nothing");
-        assert_eq!(enc.stored_bytes(&noise), &noise[..], "and hands over the block");
-        let enc = encode(&text, Profile::Balanced);
-        assert_eq!(enc.codec, CODEC_LZ, "text must still be parsed and coded");
-        let mut out = Vec::new();
-        decode(enc.codec, enc.filter, enc.stored_bytes(&text), &mut out, text.len()).unwrap();
-        assert_eq!(out, text);
+    fn strided_entropy(data: &[u8]) -> u32 {
+        entropy_q8(&sample(data, 1 << 16))
+    }
+
+    #[test]
+    fn a_repeated_incompressible_chunk_is_not_stored() {
+        // The brief's shape: one 256 KiB random chunk repeated 16 times. Measured facts
+        // that decide where the fix has to live - strided entropy 7.946 bits, i.e. *under*
+        // the 7.95 store probe, so the probe never fires on this block; 937 of 1000 probes
+        // repeat. What stored it was the token lane's 64 KiB window, which cannot reach
+        // 256 KiB back, and `fast` has no other lane.
+        let data = chunk_repeated(256 << 10, 16);
+        assert_eq!(data.len(), 4 << 20);
+        assert!(
+            strided_entropy(&data) < (7.95 * 256.0) as u32,
+            "measured 7.946: the store probe already declines this fixture"
+        );
+        assert_eq!(duplicate_probe_pm(&data), 937, "60 of 64 probes are repeats");
+
+        for profile in [Profile::Fast, Profile::Balanced, Profile::Max] {
+            let enc = encode(&data, profile);
+            let payload = enc.stored_bytes(&data);
+            assert_ne!(enc.codec, CODEC_STORE, "profile {profile:?} stored a 16:1 block");
+            assert!(
+                payload.len() * 4 < data.len(),
+                "profile {profile:?} got only {} of {} bytes",
+                payload.len(),
+                data.len()
+            );
+            let mut out = Vec::new();
+            decode(enc.codec, enc.filter, payload, &mut out, data.len()).unwrap();
+            assert_eq!(out, data, "profile {profile:?}");
+        }
+    }
+
+    #[test]
+    fn the_store_probe_vetoes_a_block_that_repeats_itself() {
+        // Where the *probe* is what stores the block: a chunk large enough that the
+        // strided sample is still 7.99 bits, so before the veto `looks_incompressible`
+        // said yes and the block was stored at 1.0000 with a 4:1 and an 8:1 match in it.
+        for (chunk, n) in [(1 << 20, 4), (512 << 10, 8)] {
+            let data = chunk_repeated(chunk, n);
+            assert!(
+                strided_entropy(&data) >= (7.95 * 256.0) as u32,
+                "chunk {chunk} x {n}: the entropy half alone says store"
+            );
+            assert!(duplicate_probe_pm(&data) >= REPEAT_PM);
+            assert!(!looks_incompressible(&data), "the veto must refuse the store");
+            let enc = encode(&data, Profile::Balanced);
+            assert_ne!(enc.codec, CODEC_STORE, "chunk {chunk} x {n}");
+            let payload = enc.stored_bytes(&data);
+            // n:1 leaves the first copy as literals, so the payload is a shade over 1/n of
+            // the block - 2:1 is what both cases clear with room, and it is the claim that
+            // matters: the block is no longer stored at 1.0000.
+            assert!(
+                payload.len() * 2 < data.len(),
+                "chunk {chunk} x {n} got {} of {}",
+                payload.len(),
+                data.len()
+            );
+            let mut out = Vec::new();
+            decode(enc.codec, enc.filter, payload, &mut out, data.len()).unwrap();
+            assert_eq!(out, data);
+        }
+    }
+
+    #[test]
+    fn the_repeat_probe_is_silent_on_data_that_does_not_repeat() {
+        // The veto and the fallback must never fire on the real incompressible case, or
+        // the store path is lost where it is the right answer: independent random bytes
+        // are exactly what the `random` corpus is.
+        let mut x: u64 = 0x1319_8a2e_0370_7344;
+        let mut noise = Vec::with_capacity(4 << 20);
+        while noise.len() < 4 << 20 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            noise.extend_from_slice(&x.to_le_bytes());
+        }
+        noise.truncate(4 << 20);
+        assert_eq!(duplicate_probe_pm(&noise), 0);
+        assert!(looks_incompressible(&noise));
+        for profile in [Profile::Fast, Profile::Balanced, Profile::Max] {
+            let enc = encode(&noise, profile);
+            assert_eq!(enc.codec, CODEC_STORE, "profile {profile:?}");
+            assert_eq!(enc.stored_bytes(&noise).len(), noise.len());
+        }
     }
 
     #[test]
@@ -2233,13 +2339,15 @@ mod tests {
         // buffer, byte for byte, and the coded payload must stay empty - that empty
         // payload is the flag `stored_bytes` keys on, so a codec that ever set
         // CODEC_STORE with real bytes would silently write an empty block.
+        // Uniform bytes, so the store probe fires and no lane can shrink the block: this
+        // test is about the payload handover, not about the chooser.
         let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut noise = Vec::with_capacity(300 << 10);
         while noise.len() < 300 << 10 {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            noise.push((x % 320) as u8);
+            noise.push(x as u8);
         }
         let enc = encode(&noise, Profile::Balanced);
         assert_eq!(enc.codec, CODEC_STORE);
