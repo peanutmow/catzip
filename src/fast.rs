@@ -649,6 +649,21 @@ fn wrap_stage(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
     }
 }
 
+/// Does this codec-1 payload carry the split coder with the *coded* model header
+/// (methods 13/14)? The archive writer turns a yes into [`features::FAST_SPLIT_CODED`],
+/// which is what makes a reader that does not implement them refuse at the header
+/// instead of at the block that uses one.
+///
+/// Only the outermost method byte can be one of the two: `wrap_rans_split`'s payload is
+/// final - `wrap_stage_best` compares it against Huffman and the interleaved coder and
+/// never wraps it again - so the answer is one byte, not a walk of the stage stack.
+pub fn carries_coded_model(payload: &[u8]) -> bool {
+    matches!(
+        payload.first(),
+        Some(&METHOD_TOKENS_SPLIT_RANS4_CODED) | Some(&METHOD_TOKENS_SPLIT_RANS4_O2)
+    )
+}
+
 pub fn encode_block(data: &[u8], p: &FastParams) -> Vec<u8> {
     // One whole fast-lane block encode. Trials count too: that is the point - a block
     // the writer encodes twice for one archive costs two of these.

@@ -1111,6 +1111,9 @@ struct DataWriter<'a> {
     used_pq: bool,
     /// At least one block primed from the archive's anchor, so the header has to say 1.6.
     used_anchor: bool,
+    /// At least one payload - a block's or the packed metadata region's - took codec 1's
+    /// methods 13/14, so the header has to declare [`features::FAST_SPLIT_CODED`].
+    used_coded_model: bool,
     /// The feature word and minor the header was *first* written with, so the late patch
     /// adds to them instead of rebuilding the word. `CDC` and `EXOTIC_PATHS` are known
     /// before the header goes out (the chunk map and the paths are both decided by then)
@@ -1135,7 +1138,7 @@ impl<'a> DataWriter<'a> {
     /// first), so the bit can only be set afterwards; the write is at offset 0 and
     /// the file is seekable, and the header checksum is recomputed.
     fn patch_header_features(&mut self) -> Result<()> {
-        if !self.used_history && !self.used_pq && !self.used_anchor {
+        if !self.used_history && !self.used_pq && !self.used_anchor && !self.used_coded_model {
             return Ok(());
         }
         // Start from what the header already declares, never from zero: a feature the
@@ -1151,6 +1154,12 @@ impl<'a> DataWriter<'a> {
         if self.used_pq {
             required |= features::PQ;
             minor = minor.max(format::VERSION_MINOR_PQ);
+        }
+        if self.used_coded_model {
+            // A capability, not a version: the minor stays where it is, because a 1.7
+            // reader that meets the bit refuses at the header either way, and an archive
+            // that never chooses method 13/14 does not carry it at all (the format specification §11.1).
+            required |= features::FAST_SPLIT_CODED;
         }
         if self.used_anchor {
             // No feature bit of its own: an anchor block is a history block that names
@@ -1365,6 +1374,9 @@ impl<'a> DataWriter<'a> {
             }
             if enc.anchor {
                 self.used_anchor = true;
+            }
+            if enc.codec == crate::codec::CODEC_FAST && crate::fast::carries_coded_model(payload) {
+                self.used_coded_model = true;
             }
             // Held only for the next window's history, so it outlives every read of
             // `raw` in this body and no longer keeps the block alive while it is written.
@@ -2300,6 +2312,14 @@ fn write_archive(
             feats |= features::HISTORY;
             minor = minor.max(format::VERSION_MINOR_HISTORY);
         }
+        // Codec 1's coded-model split (methods 13/14) can come out of the metadata region
+        // and out of the cheap block lane, and a stream cannot patch the word afterwards,
+        // so it promises the capability whenever the profile may choose one - the same
+        // rule as `HISTORY` just above, and the reason a streamed archive may declare a
+        // bit whose methods it did not end up using.
+        if matches!(opts.profile, Profile::Fast | Profile::Balanced | Profile::Mid) {
+            feats |= features::FAST_SPLIT_CODED;
+        }
         if matches!(opts.profile, Profile::Ultra) {
             feats |= features::PQ;
             minor = minor.max(format::VERSION_MINOR_PQ);
@@ -2356,11 +2376,17 @@ fn write_archive(
     } else {
         None
     };
+    let mut meta_coded = false;
     let (meta, meta_packed) = {
         let packed = encode_meta(&meta, opts.profile);
         // The metadata region goes through the same `Encoded`, so it has the same rule:
         // a stored payload is the region itself and was never copied.
         let packed_bytes = packed.stored_bytes(&meta);
+        if packed.codec == codec::CODEC_FAST && crate::fast::carries_coded_model(packed_bytes) {
+            // The packed region is decoded before any block, so the declaration has to
+            // cover this payload too: an undeclared one would fail mid-metadata.
+            meta_coded = true;
+        }
         if packed_bytes.len() + 8 < meta.len() {
             let mut body = Vec::with_capacity(packed_bytes.len() + 8);
             body.push(packed.codec);
@@ -2385,6 +2411,9 @@ fn write_archive(
         head_minor
     };
     let mut head_features = head_features;
+    if meta_coded {
+        head_features |= features::FAST_SPLIT_CODED;
+    }
     if cdc_map.is_some() {
         head_features |= features::CDC;
         head_minor = head_minor.max(format::VERSION_MINOR_CDC);
@@ -2460,6 +2489,7 @@ fn write_archive(
         used_history: false,
         used_pq: false,
         used_anchor: false,
+        used_coded_model: false,
         declared_features: head_features,
         declared_minor: head_minor,
         rec_group: opts.recovery,
@@ -2935,6 +2965,7 @@ mod header_patch_tests {
                 used_history: history,
                 used_pq: pq,
                 used_anchor: anchor,
+                used_coded_model: false,
                 declared_features: declared,
                 declared_minor,
                 rec_group: None,
