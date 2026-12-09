@@ -658,6 +658,21 @@ impl Archive {
                 return Err(Error::Corrupt("block 0 cannot name itself an anchor"));
             }
         }
+        // the format specification §5, §7: a flag bit announces a feature the header has to declare, because
+        // that declaration is what an older reader refuses. The mask in
+        // `BlockHeader::parse` covers bits this build does not define; this is the direction
+        // no checksum covers - a block that *uses* a feature the header does not declare.
+        // Both defined bits are covered by `HISTORY` (an anchor block is a history block
+        // that names block 0), so one test covers them. Without it the feature word is a
+        // comment: a writer that forgot to patch the header would produce an archive that
+        // this reader decodes and a 1.0 reader decodes differently.
+        if h.flags & format::BLOCK_FLAG_KNOWN != 0
+            && (self.header.required_features & format::features::HISTORY) == 0
+        {
+            return Err(Error::Corrupt(
+                "block sets a history flag but the archive does not declare the HISTORY feature",
+            ));
+        }
         Ok(h)
     }
 
