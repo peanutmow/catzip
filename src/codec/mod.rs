@@ -236,6 +236,9 @@ impl Reason {
 pub struct Encoded {
     pub codec: u8,
     pub filter: u8,
+    /// The coded payload. **Empty when `codec == CODEC_STORE`**: a stored block's payload
+    /// is the block's own bytes, so it is handed over as a borrow instead of a copy of a
+    /// buffer the writer already owns. [`Encoded::stored_bytes`] is the only reader.
     pub payload: Vec<u8>,
     pub reason: Reason,
     /// The payload references the previous block as a dictionary (LZ method 5).
@@ -249,14 +252,30 @@ pub struct Encoded {
 }
 
 impl Encoded {
-    pub fn stored(data: &[u8], reason: Reason) -> Self {
+    /// A stored block. `data` is not copied: `stored_bytes` returns the caller's own
+    /// buffer for it. The old form allocated and memcpy'd a whole block - 1 MiB per block
+    /// at `fast`, 8 MiB at `balanced` - and then handed it to a writer that had the block
+    /// in hand already (the earlier notes 8.2.10).
+    pub fn stored(_data: &[u8], reason: Reason) -> Self {
         Encoded {
             codec: CODEC_STORE,
             filter: FILTER_NONE,
-            payload: data.to_vec(),
+            payload: Vec::new(),
             reason,
             history: false,
             anchor: false,
+        }
+    }
+
+    /// The bytes the container must write for this block.
+    ///
+    /// A stored block's payload *is* the block, so the caller's `raw` buffer is the
+    /// answer and no copy was made. Every other codec owns its payload.
+    pub fn stored_bytes<'a>(&'a self, raw: &'a [u8]) -> &'a [u8] {
+        if self.codec == CODEC_STORE {
+            raw
+        } else {
+            &self.payload
         }
     }
 }
@@ -799,18 +818,39 @@ pub fn encode_with_history(
             }
         }
         Profile::Balanced => {
-            let mut lz_payload = lz::encode_block(&filtered, &lz_balanced());
+            // The token lane is the cheap one and it runs first, so its answer is
+            // already in hand: when it had to *store* the block, no LZ parse has ever
+            // found anything in it either, and the two-slot optimal parse is the most
+            // expensive step in this arm. Ask a 512 KiB slice first. A block the cheap
+            // lane did shrink keeps the full pass unconditionally, so the gate can only
+            // fire on data that was already going to be stored.
+            let fast_stored = fast_payload.first() == Some(&fast::METHOD_STORED);
+            let mut lz_payload = if fast_stored && !sample_shrinks(&filtered) {
+                Vec::new()
+            } else {
+                lz::encode_block(&filtered, &lz_balanced())
+            };
+            // A gated block has no LZ payload at all, and the tokenised candidate is a
+            // second LZ pass over the same bytes - it cannot say anything the plain pass
+            // did not. `lz_payload.is_empty()` is therefore the gate's own flag, and the
+            // comparison below tests it rather than `0 < fast_payload.len()`, which would
+            // hand an empty payload the win.
             if let Some((tok, one)) = &tokenised {
-                let t = if *one {
-                    lz::encode_tokenised_words_block_1b(tok, filtered.len(), &lz_balanced())
-                } else {
-                    lz::encode_tokenised_words_block(tok, filtered.len(), &lz_balanced())
-                };
-                if !t.is_empty() && t.len() < lz_payload.len() {
-                    lz_payload = t;
+                if !lz_payload.is_empty() {
+                    let t = if *one {
+                        lz::encode_tokenised_words_block_1b(tok, filtered.len(), &lz_balanced())
+                    } else {
+                        lz::encode_tokenised_words_block(tok, filtered.len(), &lz_balanced())
+                    };
+                    if !t.is_empty() && t.len() < lz_payload.len() {
+                        lz_payload = t;
+                    }
                 }
             }
-            if lz_payload.len() < fast_payload.len() && lz_payload.len() < data.len() {
+            if !lz_payload.is_empty()
+                && lz_payload.len() < fast_payload.len()
+                && lz_payload.len() < data.len()
+            {
                 Encoded {
                     codec: CODEC_LZ,
                     filter,
@@ -1125,6 +1165,33 @@ pub fn encode_with_history(
             }
         }
     }
+}
+
+/// Does a mid-block slice of this block shrink under the cheap greedy lane?
+///
+/// This is the gate the `balanced` arm uses before paying the two-slot optimal parse.
+/// The store probe in [`looks_incompressible`] is order-0 entropy at 7.95 bits, so a
+/// container format that is already compressed but has a *slightly* skewed byte
+/// histogram - a `.pptx`, an `.mp4`, a `.blend` - sails past it (measured: the media
+/// corpus's `Bubble.pptx` samples 7.896 bits strided) and then the parse runs to
+/// completion only for the block to be stored anyway. On incompressible data the DP
+/// parse and the greedy parse both reach ~1.00, and the greedy parse costs two orders
+/// of magnitude less, so a slice is enough to tell them apart.
+///
+/// The 2 % margin is [`history_sample_gain`]'s, for the same reason: below that a
+/// premium parse cannot be expected to recover the difference, and the margin is the
+/// only thing standing between this gate and a ratio regression.
+fn sample_shrinks(data: &[u8]) -> bool {
+    const N: usize = 512 << 10;
+    // Too small to judge the block by a slice: pay the pass, as before.
+    if data.len() < 64 << 10 {
+        return true;
+    }
+    let n = data.len().min(N);
+    let start = (data.len() - n) / 2;
+    let sample = &data[start..start + n];
+    let e = lz::encode_block(sample, &lz::LzParams::greedy());
+    (e.len() as u64) * 100 < (n as u64) * 98
 }
 
 /// The dense (CM) candidate for one block: the text lane on text-like blocks, the wider
@@ -2135,7 +2202,7 @@ mod tests {
                 "table block was not transposed at {profile:?}"
             );
             let mut out = Vec::new();
-            decode(enc.codec, enc.filter, &enc.payload, &mut out, data.len()).unwrap();
+            decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len()).unwrap();
             assert_eq!(out, data, "column inverse must reproduce the block");
         }
         // A table is not prose: no stable comma count, so the sniff never offers the
@@ -2161,6 +2228,83 @@ mod tests {
         let enc = filters::column_encode(&data).unwrap();
         let back = filters::column_decode(&enc).unwrap();
         println!("raw {} enc {} back {} eq {}", data.len(), enc.len(), back.len(), back == data);
+    }
+
+    #[test]
+    fn balanced_gate_skips_the_parse_only_on_incompressible_blocks() {
+        // A block shaped like an already-compressed container: structurally white, with
+        // just enough order-0 skew to sit *under* the store probe, which is the only
+        // shape that reaches the `balanced` arm at all. Bytes are uniform over 0..320
+        // folded to 0..256, so 64 values carry double weight and the 0-order entropy is
+        // ~7.92 bits - under the probe's 7.95 - while no LZ match exists. The media
+        // corpus's `Bubble.pptx` samples 7.896 bits, so this is the real case, not a
+        // contrived one.
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut noise = Vec::with_capacity(1 << 20);
+        while noise.len() < 1 << 20 {
+            noise.push((next() % 320) as u8);
+        }
+        assert!(
+            !looks_incompressible(&noise),
+            "the fixture must reach the parse path, not the store probe"
+        );
+        // The probe is what the arm asks: no on this block, yes on text. Without both
+        // halves the gate either never fires or fires on everything.
+        assert!(!sample_shrinks(&noise));
+        let text = b"the quick brown fox jumps over the lazy dog, and again.\n".repeat(8192);
+        assert!(sample_shrinks(&text));
+
+        // End to end: the decision is what it was before the gate existed (store), now
+        // reached without the parse; and a compressible block still takes the LZ payload.
+        let enc = encode(&noise, Profile::Balanced);
+        assert_eq!(enc.codec, CODEC_STORE, "incompressible block must store");
+        assert_eq!(enc.reason, Reason::StoredIncompressible);
+        assert!(enc.payload.is_empty(), "a stored block copies nothing");
+        assert_eq!(enc.stored_bytes(&noise), &noise[..], "and hands over the block");
+        let enc = encode(&text, Profile::Balanced);
+        assert_eq!(enc.codec, CODEC_LZ, "text must still be parsed and coded");
+        let mut out = Vec::new();
+        decode(enc.codec, enc.filter, enc.stored_bytes(&text), &mut out, text.len()).unwrap();
+        assert_eq!(out, text);
+    }
+
+    #[test]
+    fn a_stored_block_is_borrowed_not_copied() {
+        // Everything the container writes for a stored block must be the caller's own
+        // buffer, byte for byte, and the coded payload must stay empty - that empty
+        // payload is the flag `stored_bytes` keys on, so a codec that ever set
+        // CODEC_STORE with real bytes would silently write an empty block.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut noise = Vec::with_capacity(300 << 10);
+        while noise.len() < 300 << 10 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            noise.push((x % 320) as u8);
+        }
+        let enc = encode(&noise, Profile::Balanced);
+        assert_eq!(enc.codec, CODEC_STORE);
+        assert!(enc.payload.is_empty());
+        assert_eq!(enc.stored_bytes(&noise).as_ptr(), noise.as_ptr(),
+                   "the block must be borrowed, not copied");
+        assert_eq!(enc.stored_bytes(&noise).len(), noise.len());
+        assert_eq!(stored_digest(enc.stored_bytes(&noise)), stored_digest(&noise));
+
+        // A coded block still reports its own payload, and the container's length and
+        // digest come from there - not from the raw block.
+        let text = b"the quick brown fox jumps over the lazy dog, and again.
+".repeat(4096);
+        let enc = encode(&text, Profile::Balanced);
+        assert_ne!(enc.codec, CODEC_STORE);
+        assert!(!enc.payload.is_empty());
+        assert_eq!(enc.stored_bytes(&text).as_ptr(), enc.payload.as_ptr());
+        assert!(enc.stored_bytes(&text).len() < text.len());
     }
 
     #[test]
@@ -2191,7 +2335,7 @@ mod tests {
         for profile in [Profile::Fast, Profile::Balanced, Profile::Max] {
             let enc = encode(&text, profile);
             let mut out = Vec::new();
-            decode(enc.codec, enc.filter, &enc.payload, &mut out, text.len()).unwrap();
+            decode(enc.codec, enc.filter, enc.stored_bytes(&text), &mut out, text.len()).unwrap();
             assert_eq!(out, text, "profile {:?} codec {}", profile, enc.codec);
         }
     }
@@ -2201,7 +2345,7 @@ mod tests {
         let data = b"abc".repeat(100);
         let enc = encode(&data, Profile::Balanced);
         let mut out = Vec::new();
-        let err = decode(enc.codec, enc.filter, &enc.payload, &mut out, data.len() + 1);
+        let err = decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len() + 1);
         assert!(err.is_err());
         assert!(out.is_empty());
     }
@@ -2228,7 +2372,7 @@ mod tests {
             let enc = encode(&data, profile);
             assert_ne!(enc.filter, FILTER_BCJ, "profile {:?}", profile);
             let mut out = Vec::new();
-            decode(enc.codec, enc.filter, &enc.payload, &mut out, data.len()).unwrap();
+            decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len()).unwrap();
             assert_eq!(out, data, "profile {:?} codec {}", profile, enc.codec);
         }
     }

@@ -1111,12 +1111,10 @@ impl<'a> DataWriter<'a> {
                 let tail_at = raw.len().saturating_sub(codec::PRIME_TAIL_MAX);
                 self.anchor_tail = Some(raw[tail_at..].to_vec());
             }
-            self.history_tail = if matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra) {
-                raw
-            } else {
-                Vec::new()
-            };
-            let stored_len = enc.payload.len() as u32;
+            // The block's own bytes are the payload when it stored, so the borrow has to
+            // be taken before `raw` moves into `history_tail` at the end of this body.
+            let payload = enc.stored_bytes(&raw);
+            let stored_len = payload.len() as u32;
             let h = format::BlockHeader {
                 block_index: index,
                 raw_len,
@@ -1135,16 +1133,16 @@ impl<'a> DataWriter<'a> {
                 } else {
                     0
                 },
-                stored_digest: codec::stored_digest(&enc.payload),
+                stored_digest: codec::stored_digest(payload),
             };
             let hb = h.encode();
             let mut rec = Vec::with_capacity(1 + 10 + 32);
-            format::record_header(kinds::BLOCK, hb.len() + enc.payload.len(), &mut rec);
+            format::record_header(kinds::BLOCK, hb.len() + payload.len(), &mut rec);
             let header_off = self.pos + rec.len() as u64;
             rec.extend_from_slice(&hb);
-            rec.extend_from_slice(&enc.payload);
+            rec.extend_from_slice(payload);
             self.w.write_all(&rec).map_err(io)?;
-            self.parity_add(&enc.payload)?;
+            self.parity_add(payload)?;
             self.blocks.push(BlockDesc {
                 record_offset: header_off,
                 raw_len,
@@ -1163,6 +1161,13 @@ impl<'a> DataWriter<'a> {
             if enc.anchor {
                 self.used_anchor = true;
             }
+            // Held only for the next window's history, so it outlives every read of
+            // `raw` in this body and no longer keeps the block alive while it is written.
+            self.history_tail = if matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra) {
+                raw
+            } else {
+                Vec::new()
+            };
         }
         Ok(())
     }
@@ -2110,11 +2115,14 @@ fn write_archive(
             _ => Profile::Fast,
         };
         let packed = codec::encode(&meta, pack_profile);
-        if packed.payload.len() + 8 < meta.len() {
-            let mut body = Vec::with_capacity(packed.payload.len() + 8);
+        // The metadata region goes through the same `Encoded`, so it has the same rule:
+        // a stored payload is the region itself and was never copied.
+        let packed_bytes = packed.stored_bytes(&meta);
+        if packed_bytes.len() + 8 < meta.len() {
+            let mut body = Vec::with_capacity(packed_bytes.len() + 8);
             body.push(packed.codec);
             write_varint(&mut body, meta.len() as u64);
-            body.extend_from_slice(&packed.payload);
+            body.extend_from_slice(packed_bytes);
             let mut region = Vec::with_capacity(body.len() + 8);
             format::record_header(kinds::META_PACK, body.len(), &mut region);
             region.extend_from_slice(&body);
