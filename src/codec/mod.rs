@@ -2222,13 +2222,17 @@ pub fn cm_candidate(data: &[u8]) -> bool {
 /// Refuse a container filter this build cannot invert, before any payload is decoded.
 ///
 /// `the format specification` §5.2 freezes eight ids. Six are inverted by [`decode_with_dict`]: NONE,
-/// BCJ, RECORDS, DELTA_PREV, COLUMN and COLUMN_DELTA. DELTA2 and DELTA4 have no
-/// block-level implementation here and `UP` cannot be decoded without a `stride` the
-/// block header has nowhere to put, so the three are `Unsupported` - the archive is
-/// sound and a build that implements them would read it, which is the same distinction
-/// the header makes for an unknown major version or a feature bit this build lacks
-/// (`format.rs`). An id above [`FILTER_MAX`] is not defined by anything, so it stays
-/// `Corrupt`.
+/// BCJ, RECORDS, DELTA_PREV, COLUMN and COLUMN_DELTA. DELTA2, DELTA4 and `UP` are
+/// reserved: no conforming writer emits them, so an archive that declares itself
+/// readable and then carries one is damaged, and the three are `Corrupt` - the same
+/// verdict as an id above [`FILTER_MAX`], and the rule `a regression test` pins end
+/// to end.
+///
+/// `Unsupported` is deliberately *not* used here. Forward compatibility does not live
+/// in a filter id: a writer that wants a new filter bumps the minor or sets a feature
+/// bit, and the reader refuses both at the header (`format.rs`) before any block is
+/// parsed. Inside an archive this build has already agreed to read, an id it cannot
+/// invert is corruption and is reported as such.
 ///
 /// This runs *before* the codec: a payload is never decoded under a filter that cannot
 /// be undone, which is what §5.2 forbids ("never partially applied"). It was dropped
@@ -2247,14 +2251,14 @@ fn check_filter(filter: u8) -> Result<()> {
         // numbering (2 and 3) that `src/filters.rs:22` says disagrees with the
         // container's at 2..4. Matching the constants here refused ids 2 and 3 and let
         // 4 fall through to `Corrupt`, which is what the reserved-id tests catch.
-        3 => Err(Error::Unsupported(
-            "block filter 3 (DELTA2): this build has no container-level inverse",
+        3 => Err(Error::Corrupt(
+            "block filter 3 (DELTA2) is reserved: no writer emits it, so this is damage",
         )),
-        4 => Err(Error::Unsupported(
-            "block filter 4 (DELTA4): this build has no container-level inverse",
+        4 => Err(Error::Corrupt(
+            "block filter 4 (DELTA4) is reserved: no writer emits it, so this is damage",
         )),
-        5 => Err(Error::Unsupported(
-            "block filter 5 (UP): the stride it needs has no place in the block header",
+        5 => Err(Error::Corrupt(
+            "block filter 5 (UP) is reserved: no writer emits it, so this is damage",
         )),
         _ => Err(Error::Corrupt("unknown block filter id")),
     }
@@ -3108,7 +3112,7 @@ mod tests {
     #[test]
     fn the_reserved_filter_ids_are_refused_not_decoded() {
         let data = b"0123456789abcdef".repeat(8);
-        for id in [3u8, 4, 5] {
+        for (id, name) in [(3u8, "DELTA2"), (4, "DELTA4"), (5, "UP")] {
             assert!(
                 apply_filter(id, &data).is_none(),
                 "filter {id} is documented as never emitted, so no encode path may produce it"
@@ -3117,14 +3121,19 @@ mod tests {
             let mut out = Vec::new();
             let err = decode_with_dict(CODEC_STORE, id, &payload, &mut out, data.len(), None)
                 .expect_err("a reserved filter id must be refused");
-            // `check_filter` decides this, and it says `Unsupported` for 3/4/5: the spec
-            // names all three (DELTA2, DELTA4, UP), so an archive carrying one is sound
-            // and a build that implements them would read it. Only an id the spec does
-            // not define at all is corruption, and that is asserted below.
-            assert!(
-                matches!(err, Error::Unsupported(_)),
-                "filter {id} is defined but unimplemented, so it must be refused as unsupported, got {err:?}"
-            );
+            // Reserved is corruption, not a capability gap: no conforming writer emits
+            // 3/4/5, and an archive that declares itself readable and carries one is
+            // damaged. Forward compatibility is the header's job (minor version, feature
+            // bit), which is where `Unsupported` lives - see `check_filter` and
+            // `the format specification` §5.2. The refusal must still name the filter, so a user with a
+            // file in front of them learns which transform the archive claims.
+            match err {
+                Error::Corrupt(why) => assert!(
+                    why.contains(name),
+                    "filter {id} must name {name} in its refusal, got {why:?}"
+                ),
+                other => panic!("filter {id} must be corruption, got {other:?}"),
+            }
             assert!(out.is_empty(), "filter {id} produced bytes before refusing");
         }
     }
