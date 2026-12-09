@@ -224,6 +224,9 @@ impl Reason {
 pub struct Encoded {
     pub codec: u8,
     pub filter: u8,
+    /// The coded payload. **Empty when `codec == CODEC_STORE`**: a stored block's payload
+    /// is the block's own bytes, so it is handed over as a borrow instead of a copy of a
+    /// buffer the writer already owns. [`Encoded::stored_bytes`] is the only reader.
     pub payload: Vec<u8>,
     pub reason: Reason,
     /// The payload references the previous block as a dictionary (LZ method 5).
@@ -237,14 +240,30 @@ pub struct Encoded {
 }
 
 impl Encoded {
-    pub fn stored(data: &[u8], reason: Reason) -> Self {
+    /// A stored block. `data` is not copied: `stored_bytes` returns the caller's own
+    /// buffer for it. The old form allocated and memcpy'd a whole block - 1 MiB per block
+    /// at `fast`, 8 MiB at `balanced` - and then handed it to a writer that had the block
+    /// in hand already (the earlier notes 8.2.10).
+    pub fn stored(_data: &[u8], reason: Reason) -> Self {
         Encoded {
             codec: CODEC_STORE,
             filter: FILTER_NONE,
-            payload: data.to_vec(),
+            payload: Vec::new(),
             reason,
             history: false,
             anchor: false,
+        }
+    }
+
+    /// The bytes the container must write for this block.
+    ///
+    /// A stored block's payload *is* the block, so the caller's `raw` buffer is the
+    /// answer and no copy was made. Every other codec owns its payload.
+    pub fn stored_bytes<'a>(&'a self, raw: &'a [u8]) -> &'a [u8] {
+        if self.codec == CODEC_STORE {
+            raw
+        } else {
+            &self.payload
         }
     }
 }
@@ -2136,7 +2155,7 @@ mod tests {
                 "table block was not transposed at {profile:?}"
             );
             let mut out = Vec::new();
-            decode(enc.codec, enc.filter, &enc.payload, &mut out, data.len()).unwrap();
+            decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len()).unwrap();
             assert_eq!(out, data, "column inverse must reproduce the block");
         }
         // A table is not prose: no stable comma count, so the sniff never offers the
@@ -2199,12 +2218,46 @@ mod tests {
         let enc = encode(&noise, Profile::Balanced);
         assert_eq!(enc.codec, CODEC_STORE, "incompressible block must store");
         assert_eq!(enc.reason, Reason::StoredIncompressible);
-        assert_eq!(enc.payload, noise, "a stored block is the raw bytes");
+        assert!(enc.payload.is_empty(), "a stored block copies nothing");
+        assert_eq!(enc.stored_bytes(&noise), &noise[..], "and hands over the block");
         let enc = encode(&text, Profile::Balanced);
         assert_eq!(enc.codec, CODEC_LZ, "text must still be parsed and coded");
         let mut out = Vec::new();
-        decode(enc.codec, enc.filter, &enc.payload, &mut out, text.len()).unwrap();
+        decode(enc.codec, enc.filter, enc.stored_bytes(&text), &mut out, text.len()).unwrap();
         assert_eq!(out, text);
+    }
+
+    #[test]
+    fn a_stored_block_is_borrowed_not_copied() {
+        // Everything the container writes for a stored block must be the caller's own
+        // buffer, byte for byte, and the coded payload must stay empty - that empty
+        // payload is the flag `stored_bytes` keys on, so a codec that ever set
+        // CODEC_STORE with real bytes would silently write an empty block.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut noise = Vec::with_capacity(300 << 10);
+        while noise.len() < 300 << 10 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            noise.push((x % 320) as u8);
+        }
+        let enc = encode(&noise, Profile::Balanced);
+        assert_eq!(enc.codec, CODEC_STORE);
+        assert!(enc.payload.is_empty());
+        assert_eq!(enc.stored_bytes(&noise).as_ptr(), noise.as_ptr(),
+                   "the block must be borrowed, not copied");
+        assert_eq!(enc.stored_bytes(&noise).len(), noise.len());
+        assert_eq!(stored_digest(enc.stored_bytes(&noise)), stored_digest(&noise));
+
+        // A coded block still reports its own payload, and the container's length and
+        // digest come from there - not from the raw block.
+        let text = b"the quick brown fox jumps over the lazy dog, and again.
+".repeat(4096);
+        let enc = encode(&text, Profile::Balanced);
+        assert_ne!(enc.codec, CODEC_STORE);
+        assert!(!enc.payload.is_empty());
+        assert_eq!(enc.stored_bytes(&text).as_ptr(), enc.payload.as_ptr());
+        assert!(enc.stored_bytes(&text).len() < text.len());
     }
 
     #[test]
@@ -2235,7 +2288,7 @@ mod tests {
         for profile in [Profile::Fast, Profile::Balanced, Profile::Max] {
             let enc = encode(&text, profile);
             let mut out = Vec::new();
-            decode(enc.codec, enc.filter, &enc.payload, &mut out, text.len()).unwrap();
+            decode(enc.codec, enc.filter, enc.stored_bytes(&text), &mut out, text.len()).unwrap();
             assert_eq!(out, text, "profile {:?} codec {}", profile, enc.codec);
         }
     }
@@ -2245,7 +2298,7 @@ mod tests {
         let data = b"abc".repeat(100);
         let enc = encode(&data, Profile::Balanced);
         let mut out = Vec::new();
-        let err = decode(enc.codec, enc.filter, &enc.payload, &mut out, data.len() + 1);
+        let err = decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len() + 1);
         assert!(err.is_err());
         assert!(out.is_empty());
     }
@@ -2272,7 +2325,7 @@ mod tests {
             let enc = encode(&data, profile);
             assert_ne!(enc.filter, FILTER_BCJ, "profile {:?}", profile);
             let mut out = Vec::new();
-            decode(enc.codec, enc.filter, &enc.payload, &mut out, data.len()).unwrap();
+            decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len()).unwrap();
             assert_eq!(out, data, "profile {:?} codec {}", profile, enc.codec);
         }
     }

@@ -683,6 +683,18 @@ impl Archive {
         if codec::stored_digest(&payload) != h.stored_digest {
             return Err(Error::Corrupt("block payload checksum mismatch"));
         }
+        // A stored block's payload *is* the block, and the line above has already proved
+        // it byte for byte. Handing the buffer over instead of allocating a second
+        // `raw_len` buffer and copying into it removes one full pass and one fresh
+        // allocation per stored block - the whole cost of a stored block beyond the read
+        // and the digest. `codec::decode` would do exactly this copy, and would reject a
+        // filter or a length that does not match, so both are checked here.
+        if h.codec == codec::CODEC_STORE
+            && h.filter == codec::FILTER_NONE
+            && payload.len() == h.raw_len as usize
+        {
+            return Ok(payload);
+        }
         let mut out = Vec::with_capacity(h.raw_len as usize);
         codec::decode_with_dict(h.codec, h.filter, &payload, &mut out, h.raw_len as usize, dict)?;
         Ok(out)
