@@ -218,19 +218,7 @@ fn hash4(data: &[u8], pos: usize, bits: u32) -> usize {
 #[inline]
 fn match_len(data: &[u8], a: usize, b: usize, max: usize) -> usize {
     debug_assert!(a < b && b + max <= data.len());
-    let mut n = 0usize;
-    while n + 8 <= max {
-        let x = u64::from_le_bytes(data[a + n..a + n + 8].try_into().unwrap())
-            ^ u64::from_le_bytes(data[b + n..b + n + 8].try_into().unwrap());
-        if x != 0 {
-            return n + (x.trailing_zeros() / 8) as usize;
-        }
-        n += 8;
-    }
-    while n < max && data[a + n] == data[b + n] {
-        n += 1;
-    }
-    n
+    crate::lz::common_prefix_from(&data[a..], &data[b..], 0, max)
 }
 
 /// Wrap a finished inner stream in the rANS stage, or hand it back unchanged when
