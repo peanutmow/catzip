@@ -260,25 +260,50 @@ struct WalkNode {
 
 /// Stat one path and, for a directory, list its children. No recursion: the
 /// caller drives the levels so it can spread them over the pool.
-/// Is `path` the archive being written, or the temporary file it is being written to?
+/// Every path this run may write for the destination `dest`.
 ///
-/// `create` writes `<archive>.part` and renames it, so the walk has to skip *both*:
-/// skipping only the final name let the running archive walk into its own output and
-/// store it (a second run then embedded the first run's archive, which grew without
-/// bound), and skipping only the temporary let an existing archive be archived.
-fn is_own_output(path: &Path, skip: &Path) -> bool {
-    if path == skip {
-        return true;
+/// `create` stages through `<archive>.part` and renames it, and `ultra` with an
+/// automatic geometry packs two `<archive>.geom<KiB>` candidates beside it, so the
+/// member walk has to skip the whole family - not just the one name the current pass
+/// happens to hold. Skipping only the final name let the running archive walk into its
+/// own output and store it (a second run then embedded the first run's archive, which
+/// grew without bound); skipping only the staging name let an existing archive be
+/// archived; and skipping only *this* pass's staging name let the other `ultra`
+/// candidate - a file the sibling thread is still growing - be read as an input.
+///
+/// Both the path as typed and its canonical form are listed, because `read_dir`
+/// yields whichever form the caller's inputs were expressed with.
+fn own_outputs(dest: &Path) -> Vec<PathBuf> {
+    let mut bases = vec![dest.to_path_buf()];
+    if let Ok(c) = fs::canonicalize(dest) {
+        if c != dest {
+            bases.push(c);
+        }
     }
-    let mut part = skip.as_os_str().to_owned();
-    part.push(".part");
+    let mut out = Vec::with_capacity(bases.len() * (2 + ULTRA_GEOMETRIES.len()));
+    for base in bases {
+        out.push(base.clone());
+        let mut part = base.as_os_str().to_owned();
+        part.push(".part");
+        out.push(PathBuf::from(part));
+        for size in ULTRA_GEOMETRIES {
+            let mut geom = base.as_os_str().to_owned();
+            geom.push(format!(".geom{}", size >> 10));
+            out.push(PathBuf::from(geom));
+        }
+    }
+    out
+}
+
+/// Is `path` one of the files this run produces? See [`own_outputs`].
+fn is_own_output(path: &Path, outputs: &[PathBuf]) -> bool {
     // `Path` equality, not `OsStr`: on Windows `read_dir` yields backslash
     // separators while the caller's archive path has whatever it was typed with, and
     // `Path` compares component by component.
-    path == Path::new(&part)
+    outputs.iter().any(|o| path == o)
 }
 
-fn walk_one(root: &Path, keep_dir_children: &Path) -> Result<WalkNode> {
+fn walk_one(root: &Path, outputs: &[PathBuf]) -> Result<WalkNode> {
     let md = fs::symlink_metadata(root)
         .map_err(|e| Error::Io(format!("stat {}: {e}", root.display())))?;
     let ft = md.file_type();
@@ -313,7 +338,7 @@ fn walk_one(root: &Path, keep_dir_children: &Path) -> Result<WalkNode> {
                 .into_string()
                 .map_err(|_| Error::InvalidInput("file name is not UTF-8"))?;
             let path = item.path();
-            if is_own_output(&path, keep_dir_children) {
+            if is_own_output(&path, outputs) {
                 continue;
             }
             children.push((name, path));
@@ -352,7 +377,7 @@ fn emit(path: &Path, stored: &str, nodes: &HashMap<PathBuf, WalkNode>, out: &mut
 /// byte-identical to the serial walk's.
 fn walk_parallel(
     inputs: &[PathBuf],
-    skip: &Path,
+    outputs: &[PathBuf],
     threads: usize,
 ) -> Result<Vec<Scanned>> {
     let mut roots: Vec<(PathBuf, String)> = Vec::with_capacity(inputs.len());
@@ -378,7 +403,7 @@ fn walk_parallel(
                 s.spawn(move || {
                     let mut mine = Vec::with_capacity(part.len());
                     for path in part {
-                        match walk_one(path, skip) {
+                        match walk_one(path, outputs) {
                             Ok(node) => mine.push((path.clone(), node)),
                             Err(e) => {
                                 *err.lock().unwrap() = Some(e);
@@ -1281,10 +1306,11 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     let mut part = archive.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
+    let outputs = own_outputs(archive);
     let written = {
         let mut f = File::create(&part)
             .map_err(|e| Error::Io(format!("create {}: {e}", part.display())))?;
-        let r = write_archive(Sink::File(&mut f), Some(archive), inputs, opts);
+        let r = write_archive(Sink::File(&mut f), Some(archive), &outputs, inputs, opts);
         if r.is_err() {
             drop(f);
             let _ = fs::remove_file(&part);
@@ -1327,9 +1353,9 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
     // second pass would double an already hours-long pack. The walk is metadata only and the
     // skip path is the one the first candidate will pass to `write_archive`, so the total is
     // the same number that pass would have reported.
-    let first = temp_for(ULTRA_GEOMETRIES[0]);
+    let outputs = own_outputs(archive);
     let small_block = ULTRA_GEOMETRIES[ULTRA_GEOMETRIES.len() - 1] as u64;
-    let scanned = walk_parallel(inputs, &first, opts.threads)?;
+    let scanned = walk_parallel(inputs, &outputs, opts.threads)?;
     let total: u64 = scanned.iter().map(|s| s.size).sum();
     // A version series is the one shape where the two candidates cannot differ: `large_align`
     // cuts one block per version, which is the same cut for any geometry at or above a
@@ -1354,6 +1380,7 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
         vec![ULTRA_GEOMETRIES[0]]
     };
     let share = (opts.memory / sizes.len() as u64).max(1);
+    let outputs = &outputs;
     let outcomes: Vec<Result<(PathBuf, Summary)>> = std::thread::scope(|s| {
         let handles: Vec<_> = sizes
             .iter()
@@ -1371,7 +1398,7 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
                         // output out of the input walk - both have to name the file actually
                         // being written, not the destination.
                         .and_then(|mut f| {
-                            write_archive(Sink::File(&mut f), Some(tmp.as_path()), inputs, &o)
+                            write_archive(Sink::File(&mut f), Some(tmp.as_path()), &outputs, inputs, &o)
                         });
                     match attempt {
                         Ok(summary) => Ok((tmp, summary)),
@@ -1434,12 +1461,13 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
 /// block took one: free on a current reader, and the price of not being able to
 /// seek back.
 pub fn create_stream<W: Write>(out: W, inputs: &[PathBuf], opts: &Options) -> Result<Summary> {
-    write_archive(Sink::Stream(Box::new(out)), None, inputs, opts)
+    write_archive(Sink::Stream(Box::new(out)), None, &[], inputs, opts)
 }
 
 fn write_archive(
     sink: Sink<'_>,
     archive: Option<&Path>,
+    outputs: &[PathBuf],
     inputs: &[PathBuf],
     opts: &Options,
 ) -> Result<Summary> {
@@ -1448,14 +1476,8 @@ fn write_archive(
         return Err(Error::InvalidInput("no input paths"));
     }
     let streaming = archive.is_none();
-    let archive_abs = match archive {
-        Some(p) if p.exists() => fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
-        Some(p) => p.to_path_buf(),
-        // Nothing was created, so nothing in the input tree can be the output.
-        None => PathBuf::new(),
-    };
 
-    let mut scanned: Vec<Scanned> = walk_parallel(inputs, &archive_abs, opts.threads)?;
+    let mut scanned: Vec<Scanned> = walk_parallel(inputs, outputs, opts.threads)?;
 
     // Normalize and reject duplicates early: two members with one name would make
     // extraction order-dependent.
@@ -2662,6 +2684,48 @@ mod header_patch_tests {
             }
             assert_eq!(h.required_features, want, "history={history} pq={pq} anchor={anchor}");
             assert_eq!(h.minor, want_minor, "history={history} pq={pq} anchor={anchor}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod own_output_tests {
+    use super::{is_own_output, own_outputs, ULTRA_GEOMETRIES};
+    use std::path::PathBuf;
+
+    /// Every name one run can create for a destination has to be in the family the
+    /// member walk skips - the archive, the `.part` staging file, and *both* `ultra`
+    /// geometry candidates. The candidate this pass is not writing is a file the
+    /// sibling thread is still growing, so missing it does not just leak a temp into
+    /// the archive: it makes the archive depend on how far that thread had got.
+    #[test]
+    fn the_whole_output_family_is_recognised() {
+        let dest = std::env::temp_dir()
+            .join(format!("cat-own-output-{}-probe", std::process::id()))
+            .join("out.cat");
+        let outputs = own_outputs(&dest);
+        let mut family = vec![dest.clone()];
+        let mut part = dest.as_os_str().to_owned();
+        part.push(".part");
+        family.push(PathBuf::from(part));
+        for size in ULTRA_GEOMETRIES {
+            let mut geom = dest.as_os_str().to_owned();
+            geom.push(format!(".geom{}", size >> 10));
+            family.push(PathBuf::from(geom));
+        }
+        for member in &family {
+            assert!(
+                is_own_output(member, &outputs),
+                "writer creates {} but the walk would store it",
+                member.display()
+            );
+        }
+        let dir = dest.parent().unwrap();
+        for other in ["out.cat.bak", "out.cat.geom1", "other.cat", "out.cat.part2"] {
+            assert!(
+                !is_own_output(&dir.join(other), &outputs),
+                "{other} is a real member name and must not be skipped"
+            );
         }
     }
 }
