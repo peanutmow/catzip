@@ -74,6 +74,29 @@ pub const METHOD_TOKENS_RANS4: u8 = 10;
 /// prefix verbatim and states its length.
 pub const METHOD_TOKENS_SPLIT_RANS4: u8 = 12;
 
+/// Method 12's payload with the model header coded instead of written sparsely
+/// ([`crate::rans::encode4_pair_coded`]).
+///
+/// The body is byte-identical to method 12's for the same model; only the table's own
+/// serialisation changes, and the table is where a token stream's structure half was
+/// expensive: a context near-uniform over the 256 byte values cost 514 bytes written
+/// sparsely and costs one byte written flat. A reader that does not know the id
+/// refuses the payload rather than misreading it.
+pub const METHOD_TOKENS_SPLIT_RANS4_CODED: u8 = 13;
+
+/// The same coded header with method 14's literal contexts: the literal stream's own
+/// history plus the token state ([`crate::rans::encode4_pair_state`],
+/// [`crate::rans::encode4_pair_o2`]).
+///
+/// The literal half is a sequence of runs, and the byte that opens a run follows a
+/// match, so its distribution is not the distribution of the text inside the run. The
+/// historical rule cannot express that: it keys on the previous byte of *either*
+/// stream, so a literal that follows an offset byte is modelled as if the offset were
+/// text. Chosen by size like every other candidate, so a block that does not pay keeps
+/// method 13.
+pub const METHOD_TOKENS_SPLIT_RANS4_O2: u8 = 14;
+
+
 /// Longest match distance the wide escape names: just under 1 MiB, so the chain
 /// ring that has to hold it stays a power of two (the escape itself could address
 /// 16 MiB, but the ring is memory every worker pays for).
@@ -243,30 +266,73 @@ fn plain_token_body(inner: &[u8]) -> Option<usize> {
     Some(at)
 }
 
-/// Pack the token stream's two alphabets separately, behind the paired coder.
+/// Pack the token stream's two alphabets separately, behind the paired coder with the
+/// coded model header and the cheaper literal context rule (methods 13 and 14).
 ///
 /// The prefix (method byte and declared memory) stays verbatim: it is a handful of
 /// bytes and parsing it out of the token stream would need a per-method grammar.
+///
 /// `Ok(split payload)` when the paired coder wins, `Err(inner)` with the stream handed
 /// straight back when it does not - `inner` by value rather than a clone, because the
 /// caller needs it again in exactly that case and the default `fast` configuration has
-/// no second stage to compare against.
+/// no second stage to compare against. The two streams come from the per-worker scratch
+/// pool and go straight back, so the split costs the coder's own work and no allocation.
+///
+/// Three context rules, one body: every rule is priced from its own counts with the
+/// model's integer price, so the rules cost counting passes and the body is coded once
+/// with the winner. Method 14 covers both literal rules - plan 0 stays method 13 - and
+/// the context count byte inside the body says which rule a reader must use (24
+/// state-only, 40 with the second history bit).
 fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
     let Some(at) = plain_token_body(&inner) else {
         return Err(inner);
     };
-    let coded = {
+    let (method, coded) = {
         let (mut st, mut lit) = take_split_streams();
         split_token_stream(&inner[at..], &mut st, &mut lit);
-        let coded = crate::rans::encode4_pair(&st, &lit);
+        let flags = lit_run_flags(&st, lit.len());
+        let state = match &flags {
+            Some(f) if f.len() == lit.len() => f.as_slice(),
+            _ => &[][..],
+        };
+        let mut best = (
+            crate::rans::pair_cost::<crate::rans::ClassCtx>(&st, &lit, &[]),
+            0u8,
+        );
+        if !state.is_empty() {
+            for (cost, plan) in [
+                (
+                    crate::rans::pair_cost::<crate::rans::StateCtx>(&st, &lit, state),
+                    1u8,
+                ),
+                (
+                    crate::rans::pair_cost::<crate::rans::Order2Ctx>(&st, &lit, state),
+                    2u8,
+                ),
+            ] {
+                if cost < best.0 {
+                    best = (cost, plan);
+                }
+            }
+        }
+        let coded = match best.1 {
+            0 => crate::rans::encode4_pair_coded(&st, &lit),
+            1 => crate::rans::encode4_pair_state(&st, &lit, state),
+            _ => crate::rans::encode4_pair_o2(&st, &lit, state),
+        };
         give_split_streams(st, lit);
         let Some(coded) = coded else {
             return Err(inner);
         };
-        coded
+        let method = if best.1 == 0 {
+            METHOD_TOKENS_SPLIT_RANS4_CODED
+        } else {
+            METHOD_TOKENS_SPLIT_RANS4_O2
+        };
+        (method, coded)
     };
     let mut out = Vec::with_capacity(coded.len() + at + 4);
-    out.push(METHOD_TOKENS_SPLIT_RANS4);
+    out.push(method);
     crate::varint::write_varint(&mut out, at as u64);
     out.extend_from_slice(&inner[..at]);
     out.extend_from_slice(&coded);
@@ -297,6 +363,63 @@ fn give_split_streams(st: Vec<u8>, lit: Vec<u8>) {
         c.0 = st;
         c.1 = lit;
     });
+}
+
+/// One flag per literal byte: 1 if it opens a literal run, else 0.
+///
+/// This is the token grammar of [`merge_token_stream`] walked forwards, read only for
+/// literal positions, and it is what [`crate::rans::Order2Ctx`] conditions on - a byte
+/// that opens a run follows a match, a byte inside the run does not. `max` bounds the
+/// output: a hostile structure stream can name a 65 KiB run per token, so the walk
+/// refuses rather than allocating what the payload claims.
+pub fn lit_run_flags(st: &[u8], max: usize) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut sp = 0usize;
+    while sp < st.len() {
+        let token = st[sp];
+        sp += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                let &b = st.get(sp)?;
+                sp += 1;
+                lit_len += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if out.len() + lit_len > max {
+            return None;
+        }
+        // A token may carry no literals at all (a match straight after a match);
+        // flagging that run would invent a literal position that does not exist.
+        if lit_len > 0 {
+            out.push(1);
+            for _ in 1..lit_len {
+                out.push(0);
+            }
+        }
+        if sp >= st.len() {
+            break;
+        }
+        let end = sp.checked_add(2)?;
+        st.get(sp..end)?;
+        sp = end;
+        if sp >= st.len() {
+            break;
+        }
+        if token & 0x0F == 15 {
+            loop {
+                let &b = st.get(sp)?;
+                sp += 1;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 fn wrap_rans(inner: Vec<u8>) -> Vec<u8> {
@@ -935,7 +1058,12 @@ fn decode_at(
     if depth >= 1
         && matches!(
             method,
-            METHOD_TOKENS_HUFF | METHOD_TOKENS_RANS | METHOD_TOKENS_RANS4 | METHOD_TOKENS_SPLIT_RANS4
+            METHOD_TOKENS_HUFF
+                | METHOD_TOKENS_RANS
+                | METHOD_TOKENS_RANS4
+                | METHOD_TOKENS_SPLIT_RANS4
+                | METHOD_TOKENS_SPLIT_RANS4_CODED
+                | METHOD_TOKENS_SPLIT_RANS4_O2
         )
     {
         return Err(Error::Corrupt("nested entropy wrapper payload"));
@@ -945,14 +1073,30 @@ fn decode_at(
         crate::huff::decode(&payload[1..], &mut inner, expected_len)?;
         return decode_at(&inner, out, expected_len, depth + 1);
     }
-    if method == METHOD_TOKENS_SPLIT_RANS4 {
+    if matches!(
+        method,
+        METHOD_TOKENS_SPLIT_RANS4 | METHOD_TOKENS_SPLIT_RANS4_CODED | METHOD_TOKENS_SPLIT_RANS4_O2
+    ) {
         let mut at = 1usize;
         let prefix_len = crate::varint::read_varint(payload, &mut at)? as usize;
         let prefix_end = at.checked_add(prefix_len).ok_or(Error::Truncated)?;
         let prefix = payload.get(at..prefix_end).ok_or(Error::Truncated)?;
         let mut st = Vec::new();
         let mut lit = Vec::new();
-        crate::rans::decode4_pair(&payload[prefix_end..], &mut st, &mut lit, expected_len)?;
+        let body = &payload[prefix_end..];
+        match method {
+            METHOD_TOKENS_SPLIT_RANS4 => {
+                crate::rans::decode4_pair(body, &mut st, &mut lit, expected_len)?
+            }
+            METHOD_TOKENS_SPLIT_RANS4_CODED => {
+                crate::rans::decode4_pair_coded(body, &mut st, &mut lit, expected_len)?
+            }
+            // Method 14 carries two literal rules; the context count byte says which.
+            _ => match body.first() {
+                Some(&24) => crate::rans::decode4_pair_state(body, &mut st, &mut lit, expected_len)?,
+                _ => crate::rans::decode4_pair_o2(body, &mut st, &mut lit, expected_len)?,
+            },
+        }
         let merged =
             merge_token_stream(&st, &lit).ok_or(Error::Corrupt("fast split stream malformed"))?;
         let mut inner = Vec::with_capacity(prefix.len() + merged.len());
@@ -1088,6 +1232,8 @@ mod tests {
             METHOD_TOKENS_RANS,
             METHOD_TOKENS_RANS4,
             METHOD_TOKENS_SPLIT_RANS4,
+            METHOD_TOKENS_SPLIT_RANS4_CODED,
+            METHOD_TOKENS_SPLIT_RANS4_O2,
         ] {
             let payload = [method];
             let mut out = Vec::new();
@@ -1223,6 +1369,91 @@ mod tests {
         }
     }
 
+    /// Method 14 round-trips through the real block path, and the literal state map it
+    /// decodes is the one the encoder built - the property that makes the context
+    /// derivable rather than carried.
+    #[test]
+    fn order2_literal_model_round_trips_and_derives_its_state() {
+        let mut text = Vec::new();
+        let mut x = 0x51ed_270bu32;
+        while text.len() < 400 << 10 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Word salad with runs of plain letters: literal runs of every length, so
+            // the first-of-run bit is exercised in both states.
+            text.extend_from_slice(format!("w{x:x} alpha beta gamma {x:04x} delta. ").as_bytes());
+        }
+        let p = FastParams::fast();
+        let inner = encode_block_raw(&text, &p);
+        let at = plain_token_body(&inner).expect("plain token body");
+        let (mut st, mut lit) = (Vec::new(), Vec::new());
+        split_token_stream(&inner[at..], &mut st, &mut lit);
+        let unbounded = lit_run_flags(&st, usize::MAX).expect("unbounded walk");
+        assert_eq!(
+            unbounded.len(),
+            lit.len(),
+            "the walk wants {} flags for {} literal bytes (st {} bytes)",
+            unbounded.len(),
+            lit.len(),
+            st.len()
+        );
+        let flags = lit_run_flags(&st, lit.len()).expect("flags");
+        assert_eq!(flags.len(), lit.len(), "one flag per literal byte");
+        assert_eq!(flags.iter().filter(|&&f| f == 1).count(), st_literal_runs(&st));
+        let coded = crate::rans::encode4_pair_o2(&st, &lit, &flags).expect("o2 should code");
+        let mut ga = Vec::new();
+        let mut gb = Vec::new();
+        crate::rans::decode4_pair_o2(&coded, &mut ga, &mut gb, st.len() + lit.len())
+            .expect("decode 14");
+        assert_eq!(ga, st, "the structure half must come back byte for byte");
+        assert_eq!(gb, lit, "the literal half must come back byte for byte");
+        // And through the block path, whichever id the encoder chose is decodable.
+        let enc = encode_block(&text, &p);
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, text.len()).expect("decode block");
+        assert_eq!(out, text);
+    }
+
+    /// Count of literal runs in a structure stream, for the flag test above.
+    fn st_literal_runs(st: &[u8]) -> usize {
+        let mut runs = 0usize;
+        let mut sp = 0usize;
+        while sp < st.len() {
+            let token = st[sp];
+            sp += 1;
+            let mut lit_len = (token >> 4) as usize;
+            if lit_len == 15 {
+                loop {
+                    let b = st[sp];
+                    sp += 1;
+                    lit_len += b as usize;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+            if lit_len > 0 {
+                runs += 1;
+            }
+            if sp >= st.len() {
+                break;
+            }
+            sp += 2;
+            if sp >= st.len() {
+                break;
+            }
+            if token & 0x0F == 15 {
+                loop {
+                    let b = st[sp];
+                    sp += 1;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+        }
+        runs
+    }
+
     /// The paired coder and the split payload round-trip end to end, and the split
     /// payload is smaller than the interleaved one on text.
     #[test]
@@ -1242,7 +1473,16 @@ mod tests {
         off.split = false;
         let a = encode_block(&text, &on);
         let b = encode_block(&text, &off);
-        assert_eq!(a[0], METHOD_TOKENS_SPLIT_RANS4, "the split id must be written");
+        assert!(
+            matches!(
+                a[0],
+                METHOD_TOKENS_SPLIT_RANS4
+                    | METHOD_TOKENS_SPLIT_RANS4_CODED
+                    | METHOD_TOKENS_SPLIT_RANS4_O2
+            ),
+            "a split id must be written, got {}",
+            a[0]
+        );
         assert!(
             a.len() < b.len(),
             "split {} should beat interleaved {}",
