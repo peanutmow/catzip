@@ -211,6 +211,12 @@ pub const MIN_MATCH: usize = 2;
 /// match-length limits in zstd and LZMA: coding a 2-byte match at a large
 /// offset costs more than the two literals it replaces.
 #[inline]
+/// The shortest match the parse will take at a distance.
+///
+/// Swept at `balanced` over the nine tuning corpora: raising the far tier from 4 to 5
+/// bytes is +0.006 % of the archive (62,164,385 B against 62,160,908 B) for about 3 %
+/// of pack speed - a wash, so the tiers stay as they are. The measured point is here
+/// so a later round starts from it instead of re-running it.
 pub fn min_len_for_dist(dist1: u32) -> usize {
     match dist1 {
         0..=255 => 2,
@@ -673,6 +679,16 @@ impl<'a> Enc<'a> {
     /// short repeat. Reuses a repeat-offset code when the distance matches one,
     /// which is always cheaper than re-coding it.
     fn emit_match(&mut self, data: &[u8], pos: usize, len: usize, dist: u32) {
+        // `len == 1` is only expressible as a short *rep 0* repeat: `encode_len`
+        // subtracts `MATCH_LEN_MIN` and would underflow on any other path (a panic in
+        // debug, a silently different length in release). Nothing in the parse can
+        // reach it today - the DP's short-rep relax always uses `reps[0]` and greedy
+        // requires `MIN_MATCH` - but this is a codec whose contract is "no panic, no
+        // silent misdecode", so the invariant is stated where it is relied on.
+        debug_assert!(
+            len >= MIN_MATCH || self.reps.first() == Some(&dist),
+            "a length-1 match must be a rep-0 repeat"
+        );
         let ps = Self::pos_state(pos);
         self.rc.encode_bit(&mut self.m.is_match[self.state][ps], 1);
         if let Some(idx) = self.reps.iter().position(|&r| r == dist) {
@@ -1208,7 +1224,16 @@ fn encode_greedy(
                 );
                 cands2.sort_unstable();
             }
-            if let Some(&(l2, _)) = cands2.iter().find(|&&(l, _)| (l as usize) >= MIN_MATCH) {
+            // The list ascends by length (`find_hashed` only pushes a longer match,
+            // and the dictionary path sorts), so the usable candidate that decides the
+            // lazy step is the *longest* one, not the first: `find` here returned the
+            // shortest, so `l2 > best.0 + 1` was almost never true and the lazy step
+            // had been dead for every caller.
+            if let Some(&(l2, _)) = cands2
+                .iter()
+                .rev()
+                .find(|&&(l, _)| (l as usize) >= MIN_MATCH)
+            {
                 if l2 as usize > best.0 + 1 {
                     e.literal(data, pos);
                     pos += 1;

@@ -162,11 +162,19 @@ mod hostile_filter_tests {
 }
 
 /// XOR `data` against `reference` (self-inverse, so encode and decode are the same
-/// call). The caller guarantees `reference.len() >= data.len()`.
-pub fn prev_xor(reference: &[u8], data: &mut [u8]) {
+/// call). Returns `false`, changing nothing, when `reference` is shorter than `data`:
+/// a partial XOR leaves the tail as filtered bytes, which is the one outcome the format specification
+/// §5.2 forbids. Both callers check the length first, so this is the belt to their
+/// braces - but a `pub` function whose failure mode is a half-inverted block is a trap.
+#[must_use]
+pub fn prev_xor(reference: &[u8], data: &mut [u8]) -> bool {
+    if reference.len() < data.len() {
+        return false;
+    }
     for (slot, &r) in data.iter_mut().zip(reference.iter()) {
         *slot ^= r;
     }
+    true
 }
 
 /// Whether a filter changes the length of the data (so in-place decode is wrong).

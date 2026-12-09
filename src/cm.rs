@@ -713,6 +713,7 @@ pub fn encode_experiment(data: &[u8], mem: &CmParams, exp: u16, exp2: u16) -> Ve
     p.sharp_apm = true;
     p.exp = exp;
     p.exp2 = exp2;
+    p.mem_bits = mem_bits;
     let mut out = Vec::with_capacity(data.len() / 3 + 32);
     out.push(METHOD_CM_EXPERIMENT);
     crate::varint::write_varint(&mut out, exp as u64);
@@ -739,6 +740,10 @@ pub fn encode_record_apm_with(data: &[u8], mem: &CmParams, record: usize) -> Vec
         out.extend_from_slice(data);
         return out;
     }
+    // The decoder refuses a record above `RECORD_MAX`, so an encoder that emitted one
+    // would produce a payload nothing can read. Clamp rather than panic: the record
+    // length is a knob, and a caller asking for a larger one wants a valid block.
+    let record = record.clamp(1, RECORD_MAX);
     // The byte names the rates and the model; only the record length travels.
     let mut p = encoder_params(METHOD_CM_RECORD_V10, mem.mem_bits);
     debug_assert_eq!(p.model, Model::V10);
@@ -3808,13 +3813,11 @@ fn params_for_method(method: u8) -> Option<CmParams> {
         t.sse_weights = CmParams::BLEND;
         Some(t)
     } else if tuned_method {
-        let mut t = CmParams::tuned();
-        Some(t)
+        Some(CmParams::tuned())
     } else if slow_method {
-        let mut t = CmParams::slow();
-        Some(t)
+        Some(CmParams::slow())
     } else if wide_method {
-        let mut t = CmParams::wide();
+        let t = CmParams::wide();
         Some(t)
     } else if matches!(
         method,
@@ -3822,7 +3825,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
     ) {
         // Fixed default pair, like the other fixed-rate methods: the method byte
         // is the whole parameter set.
-        let mut t = CmParams::max();
+        let t = CmParams::max();
         Some(t)
     } else if matches!(
         method,
@@ -3837,7 +3840,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
         // every probability different, the right number of wrong bytes, and `Ok`.
         // Freezing them here is what makes the "a 1.5 reader reads 1.0 archives" claim
         // in the format specification §2.1 true.
-        let mut t = CmParams::max();
+        let t = CmParams::max();
         Some(t)
     } else {
         None

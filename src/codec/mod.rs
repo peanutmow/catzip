@@ -543,7 +543,7 @@ pub fn encode_with_history(
     if let Some((_id, hist)) = history {
         if prev_delta_wins(data, hist) {
             let mut delta = data.to_vec();
-            filters::prev_xor(hist, &mut delta);
+            debug_assert!(filters::prev_xor(hist, &mut delta), "history too short");
             // The delta is a transform, not a coder choice: it follows the same
             // profile ladder as an ordinary block, so a fast run stays fast.
             let (mut payload, mut codec, mut reason) = if profile == Profile::Fast {
@@ -1640,7 +1640,10 @@ fn prev_delta_wins(data: &[u8], history: &[u8]) -> bool {
     let start = (data.len() - n) / 2;
     let raw = &data[start..start + n];
     let mut delta = raw.to_vec();
-    filters::prev_xor(&history[start..], &mut delta);
+    debug_assert!(
+        filters::prev_xor(&history[start..], &mut delta),
+        "history slice shorter than the sample"
+    );
     let plain = fast::encode_block(raw, &fast::FastParams::fast());
     let with = fast::encode_block(&delta, &fast::FastParams::fast());
     with.len().saturating_mul(2) < plain.len()
@@ -1840,7 +1843,12 @@ pub fn decode_with_dict(
                 return Err(Error::Corrupt("prev filter reference too short"));
             }
             out.truncate(start + expected_len);
-            filters::prev_xor(reference, &mut out[start..]);
+            // The length was checked above, so this cannot fail; the assert is what
+            // keeps that true if the check ever moves.
+            debug_assert!(
+                filters::prev_xor(reference, &mut out[start..]),
+                "reference longer than the block"
+            );
         }
         FILTER_RECORDS => {
             let decoded = records::decode(&out[start..], expected_len)?;

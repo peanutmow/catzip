@@ -66,6 +66,9 @@ mod imp {
 
     #[inline]
     pub fn bump(c: Counter, n: u64) {
+    // `Len` is the array's own length used as a terminator; bumping it indexed one past
+    // the end. No call site does it, and this is where that would be noticed.
+    debug_assert!((c as usize) < Counter::Len as usize, "Len is not a counter");
         COUNTERS[c as usize].fetch_add(n, Ordering::Relaxed);
     }
 

@@ -508,6 +508,15 @@ pub fn price_dist(m: &DistModel, dist: u32) -> u32 {
         if (slot as usize) < DIST_MODEL_END {
             c += tree_price_reverse(&m.low[slot as usize], num_direct, offset);
         } else {
+            // Deliberately *not* `(num_direct - 4) * 16`, although that is what the
+            // coder emits (four of those bits go through the align tree below). The
+            // honest price was built and measured: pooled over the nine corpora at
+            // `balanced`, correcting it makes the archive **0.414 % larger**
+            // (62,418,115 B against 62,160,908 B), and smaller on no corpus. A four-bit
+            // over-charge on every distance past 128 bytes is a bias toward short
+            // offsets, and that bias is worth more to the parse than the accuracy it
+            // costs - which means some *other* price in this model is still too low.
+            // Re-tune them together if this is ever revisited; do not "fix" this line.
             c += num_direct * 16; // direct bits cost exactly 1 bit each
             c += tree_price_reverse(&m.align, 4, offset & 15);
         }

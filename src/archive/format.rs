@@ -1,4 +1,4 @@
-//! CAT format 1.0: header, footer, records, block headers.
+//! CAT format 1.7: header, footer, records, block headers.
 //!
 //! The layout is in `the format specification`; this module is the single place where its byte
 //! offsets live. Nothing here trusts a length or an offset it read: every field
@@ -54,9 +54,10 @@ pub const BLOCK_HEADER_BYTES: usize = 32;
 /// sets a bit here, and an unknown bit is a refusal, not a guess.
 pub mod features {
     pub const NONE: u32 = 0;
-    /// Reserved for the v1.1 content-defined-cut index. Not written by v1.0.
+    /// The archive carries a chunk map (minor 5), so its blocks hold the unique
+    /// chunks and every entry's offsets index the logical stream.
     pub const CDC: u32 = 1 << 0;
-    /// Reserved for a v1.1 cross-block history dictionary.
+    /// At least one block decodes against another block's raw bytes (minor 1).
     pub const HISTORY: u32 = 1 << 1;
     /// A block carries codec 4, the PAQ-class model. A reader that does not know
     /// codec 4 must refuse the archive rather than guess, and this bit is what makes
