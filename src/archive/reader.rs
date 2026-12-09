@@ -1829,7 +1829,6 @@ impl Archive {
         }
 
         let wanted: Vec<usize> = per_block.keys().copied().collect();
-<<<<<<< HEAD
         // One block per worker, not two. The pipeline below keeps the next chunk decoding
         // while the current one is written, so the number of decoded blocks held at once
         // stays `2 * threads` - the same peak this loop had when the two phases were
@@ -1842,10 +1841,23 @@ impl Archive {
         // smaller chunk, which is what makes the pipeline pay where the two phases used to
         // serialise.
         let chained_archive = self.header.required_features & format::features::HISTORY != 0;
+        // How many blocks a chunk may hold *decoded* at once. The count alone is not a
+        // bound on memory: at 64 MiB blocks and 16 threads it keeps 32 decoded blocks -
+        // 2 GiB of raw output - alive on top of the counter tables the budget already
+        // bounds. A quarter of the budget, expressed in bytes, stays above the number of
+        // blocks that can be *decoding* at once (`read_blocks_parallel` caps those by the
+        // declared table memory), so it bounds the peak without serialising the pipeline.
+        let widest = wanted
+            .iter()
+            .map(|&k| self.index.blocks[k].raw_len as u64)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let by_bytes = ((self.budget.0 / 4) / widest).max(1) as usize;
         let window = if chained_archive {
-            threads.max(1) * 2
+            (threads.max(1) * 2).min(by_bytes).max(1)
         } else {
-            threads.max(1)
+            threads.max(1).min(by_bytes).max(1)
         };
         let chunk_at = |i: usize| -> Vec<usize> { wanted[i..(i + window).min(wanted.len())].to_vec() };
         std::thread::scope(|scope| -> Result<()> {
@@ -1864,106 +1876,6 @@ impl Archive {
                     report.blocks_decoded += 1;
                     if desc.codec == codec::CODEC_STORE {
                         report.stored_blocks += 1;
-=======
-        // How many blocks a chunk may hold *decoded* at once. This used to be a count
-        // (`threads * 2`) regardless of block size, so extracting a 64 MiB-block `ultra`
-        // archive with 16 threads kept 32 decoded blocks - 2 GiB of raw output - alive on
-        // top of the counters that the budget below is supposed to bound. The budget is
-        // the promise, so it caps the retention by bytes as well: a quarter of it, which
-        // stays above the number of blocks that can be *decoding* at once
-        // (`read_blocks_parallel` caps those by the declared table memory), so this
-        // bounds the peak without serialising anything.
-        let widest = wanted
-            .iter()
-            .map(|&k| self.index.blocks[k].raw_len as u64)
-            .max()
-            .unwrap_or(0)
-            .max(1);
-        let by_bytes = ((self.budget.0 / 4) / widest).max(1) as usize;
-        let window = (threads.max(1) * 2).min(by_bytes).max(1);
-        let mut idx = 0usize;
-        while idx < wanted.len() {
-            let chunk: Vec<usize> = wanted[idx..(idx + window).min(wanted.len())].to_vec();
-            let raw = self.read_blocks_parallel(&chunk, threads, self.budget.0)?;
-            for &k in &chunk {
-                let desc = &self.index.blocks[k];
-                report.blocks_decoded += 1;
-                if desc.codec == codec::CODEC_STORE {
-                    report.stored_blocks += 1;
-                }
-            }
-            let mut err: Option<Error> = None;
-            std::thread::scope(|s| {
-                let mut hs = Vec::new();
-                for (w, shard) in shards.iter_mut().enumerate() {
-                    let chunk = &chunk;
-                    let raw = &raw;
-                    let per_block = &per_block;
-                    hs.push(s.spawn(move || -> Result<()> {
-                        for (k, block) in chunk.iter().copied().zip(raw.iter()) {
-                            let slices = match per_block.get(&k) {
-                                Some(v) => v,
-                                None => continue,
-                            };
-                            for sl in slices {
-                                if sl.entry % nshards != w {
-                                    continue;
-                                }
-                                let a = sl.block_off as usize;
-                                let z = a + sl.len as usize;
-                                if z > block.len() {
-                                    return Err(Error::Corrupt("slice outside decoded block"));
-                                }
-                                if let Some(h) = shard.hashers.get_mut(&sl.entry) {
-                                    h.update(&block[a..z]);
-                                }
-                                if verify_only {
-                                    continue;
-                                }
-                                // Reuse the open handle only when the slice continues
-                                // exactly where the last one stopped; otherwise open and
-                                // seek. Archive order is file-offset order, so the common
-                                // case is a plain append.
-                                let mut f = match shard.cached.remove(&sl.entry) {
-                                    Some((f, pos)) if pos == sl.file_off => f,
-                                    _ => {
-                                        let e = &self.entries[sl.entry];
-                                        let dest = pathsafe::destination(outdir, &e.path)?;
-                                        OpenOptions::new()
-                                            .write(true)
-                                            .open(&dest)
-                                            .map_err(|err| {
-                                                Error::Io(format!(
-                                                    "open {}: {err}",
-                                                    dest.display()
-                                                ))
-                                            })?
-                                    }
-                                };
-                                if sl.file_off != 0 {
-                                    f.seek(SeekFrom::Start(sl.file_off))
-                                        .map_err(|err| Error::Io(format!("seek: {err}")))?;
-                                }
-                                f.write_all(&block[a..z])
-                                    .map_err(|err| Error::Io(format!("write: {err}")))?;
-                                shard
-                                    .cached
-                                    .insert(sl.entry, (f, sl.file_off + sl.len));
-                            }
-                        }
-                        // Handles are bounded: a 100k-file tree cannot exhaust the
-                        // process limit, and a file that no longer fits is reopened
-                        // when its next slice arrives.
-                        if shard.cached.len() > cache_cap {
-                            shard.cached.clear();
-                        }
-                        Ok(())
-                    }));
-                }
-                for h in hs {
-                    if let Err(e) = h.join().unwrap() {
-                        err = Some(e);
->>>>>>> 9281637 (memory(2): the decoder's budget prices the model it actually builds)
                     }
                 }
                 idx += window;
@@ -2114,7 +2026,7 @@ impl Archive {
         // Half the budget, not all of it: the cache holds decoded blocks *while* other
         // threads decode, and the decoding threads' counter tables come out of the same
         // promise. Giving the cache the whole budget meant a chunk-mapped archive could
-        // hold 2 GiB of blocks and still decode against the full 2 GiB of tables.
+        // hold 2 GiB of blocks and still decode against the full budget of tables.
         let cache = Mutex::new(BlockCache::new((self.budget.0 / 2) as usize));
         std::thread::scope(|s| -> Result<()> {
             let mut hs = Vec::new();

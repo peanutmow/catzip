@@ -155,6 +155,9 @@ impl Options {
             hash_bits: self.hash_bits,
             depth: self.depth,
             level: self.level,
+            // All candidates at once; `flush_window` overwrites it with the plan's
+            // allowance, which is the same value whenever the budget can hold the wave.
+            cm_tables: 0,
         }
     }
 }
@@ -937,6 +940,7 @@ fn seal_block(
     threads: usize,
     window: usize,
     block_size: usize,
+    cm_tables: usize,
 ) -> Result<()> {
     let target = buf.len();
     let mut estimate = per_block as u64;
@@ -950,7 +954,7 @@ fn seal_block(
         estimate = pq + (target as u64) * 3;
     }
     if !pending.is_empty() && (*pending_mem + estimate > opts.memory || pending.len() >= window) {
-        dw.flush_window(pending, opts, threads)?;
+        dw.flush_window(pending, opts, threads, cm_tables)?;
         *pending_mem = 0;
     }
     pending.push((target as u32, std::mem::take(buf)));
@@ -1113,7 +1117,13 @@ impl<'a> DataWriter<'a> {
         Ok(())
     }
 
-    fn flush_window(&mut self, pending: &mut Vec<(u32, Vec<u8>)>, opts: &Options, threads: usize) -> Result<()> {
+    fn flush_window(
+        &mut self,
+        pending: &mut Vec<(u32, Vec<u8>)>,
+        opts: &Options,
+        threads: usize,
+        cm_tables: usize,
+    ) -> Result<()> {
         if pending.is_empty() {
             return Ok(());
         }
@@ -1159,7 +1169,9 @@ impl<'a> DataWriter<'a> {
             .or(anchor_from_items)
             .filter(|a| !a.is_empty())
             .map(|a| (0u32, a));
-        let encoded = encode_window(&items, first_index, opts.profile, threads, tail, anchor, words, opts.knobs());
+        let mut knobs = opts.knobs();
+        knobs.cm_tables = cm_tables;
+        let encoded = encode_window(&items, first_index, opts.profile, threads, tail, anchor, words, knobs);
         self.anchor_tail = anchor_buf.take();
         for ((raw_len, raw), enc) in items.into_iter().zip(encoded.into_iter()) {
             let index = self.blocks.len() as u32;
@@ -2269,7 +2281,6 @@ fn write_archive(
             (threads.saturating_mul(2).min(by_memory).max(1), plan.cm_tables)
         }
     };
-    let window = threads.saturating_mul(2).min(by_memory).max(1);
 
     let mut dw = DataWriter {
         w,
@@ -2290,6 +2301,10 @@ fn write_archive(
         blocks: Vec::with_capacity(block_raw.len()),
         per_codec: [0; 5],
     };
+    // For the `CAT_POOL_TRACE` diagnostic: how many blocks of the charge above fit in the
+    // pool's budget. For the ratio lanes this is after `plan_pool` set the charge, so the
+    // number the trace prints is the one the pool actually ran with.
+    let by_memory = (pool_memory as usize / per_block.max(1)).max(1);
     let mut pending: Vec<(u32, Vec<u8>)> = Vec::with_capacity(window);
     // What the blocks already in `pending` will allocate, so the budget below bounds real
     // memory rather than an average: the PAQ lane's 512 MiB per prose block is charged to
@@ -2321,6 +2336,7 @@ fn write_archive(
                     threads,
                     window,
                     block_size,
+                    cm_tables,
                 )?;
             }
         }
@@ -2356,6 +2372,7 @@ fn write_archive(
                             threads,
                             window,
                             block_size,
+                            cm_tables,
                         )?;
                     }
                 }
@@ -2391,6 +2408,7 @@ fn write_archive(
                             threads,
                             window,
                             block_size,
+                            cm_tables,
                         )?;
                     }
                 }
@@ -2403,7 +2421,7 @@ fn write_archive(
             )));
         }
     }
-    dw.flush_window(&mut pending, opts, threads)?;
+    dw.flush_window(&mut pending, opts, threads, cm_tables)?;
     if std::env::var_os("CAT_POOL_TRACE").is_some() {
         eprintln!(
             "pool: profile={} threads={} block={}MiB per_block={}MiB by_memory={} window={} \

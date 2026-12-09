@@ -1632,6 +1632,25 @@ fn model_bytes(p: &CmParams) -> u64 {
 /// most, and too fiddly to reproduce term by term - a ceiling is what a budget wants.
 const MIXER_BYTES_MAX: u64 = 4 << 20;
 
+/// Bytes one CM candidate holds at `mem_bits`, which is what the writer's pool has to
+/// reserve before it starts a pass.
+///
+/// `pairs` picks the lane family: `true` is the 32-bit `t_pair` layout the winning
+/// V20/V24/layer lanes use (4 B per slot), `false` the 2-byte probability table of the
+/// V11 lanes. Both are exact, so a caller that knows which candidates it will run can
+/// sum them instead of taking the wider one for all of them.
+pub fn candidate_bytes(mem_bits: u32, big_match: bool, pairs: bool) -> u64 {
+    let mut p = CmParams::max();
+    p.mem_bits = mem_bits;
+    p.big_match = big_match;
+    if pairs {
+        // `state_mode && exp bit 6` is `pair_mode`: one 32-bit slot per context, which is
+        // the layout `t_pair` allocates and the reason a pair lane costs twice a V11.
+        p.exp = 16 | 64;
+    }
+    model_bytes(&p)
+}
+
 /// Bytes of decoder memory a CM payload declares, or 0 for a non-CM payload.
 ///
 /// The reader uses this to bound how many blocks it decodes at once: the figure
