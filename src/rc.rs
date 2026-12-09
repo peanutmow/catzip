@@ -329,6 +329,23 @@ impl Prices {
         self.0[(p >> 4) as usize & 127] as u32
     }
 
+    /// Price of coding `bit` with a **12-bit** probability, the scale
+    /// [`RangeEncoder::encode_bit_prob`] and the literal mixture take.
+    ///
+    /// The table is built on the 11-bit scale at four bits of precision, and the
+    /// two scales differ by exactly the factor the bucket width absorbs: bucket `j`
+    /// stands for the probability `j / 128` of the total on both scales, so the same
+    /// 128 entries price a 12-bit probability indexed by `p >> 5`. No second table,
+    /// and no precision lost relative to the 11-bit path.
+    pub fn price12(&self, prob: u32, bit: u32) -> u32 {
+        let p = if bit == 0 {
+            prob.clamp(1, 4095)
+        } else {
+            (4096 - prob.clamp(0, 4095)).max(1)
+        };
+        self.0[(p >> 5) as usize & 127] as u32
+    }
+
     /// Price of coding `symbol` through an MSB-first bit tree.
     pub fn price_tree(&self, tree: &[Prob], nbits: u32, symbol: u32) -> u32 {
         let mut m = 1usize;

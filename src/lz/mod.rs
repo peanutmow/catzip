@@ -346,20 +346,25 @@ pub struct LzParams {
     /// Percent multiplier on the literal price the optimal parse uses, in
     /// hundredths of the model's own price.
     ///
-    /// This is an empirical calibration, not a model: with the price the model
-    /// reports, the parse picks slightly worse matches than it could. Scaling the
-    /// literal price up makes it prefer a match over literals at the margins, and
-    /// the archive gets smaller on every content type tried. The plateau is wide
-    /// (110-125 all beat 100), and the mechanism is *not* established - the
-    /// mixed-literal coder and the per-chunk snapshot are both suspects - so the
-    /// constant stays a constant with its sweep written down next to it. Measured on a
+    /// This was an empirical calibration, and the mechanism it guessed at has since
+    /// been found and fixed: the parser priced one literal table while the coder
+    /// emitted a blend of three plus an APM ([`LiteralCoder`]), so the price was
+    /// wrong by the mixture's gain and a global multiplier papered over it. With the
+    /// coder priced exactly, the multiplier is nearly inert: on the ten tuning
+    /// corpora at the shipped `balanced` point, 100 and 120 give byte-identical
+    /// archives (measured), while on a 100 KB synthetic text sample 120 is 0.5 %
+    /// smaller than 100. With no measured gain from moving it, 120 stays - the fudge
+    /// is now a second-order term rather than the thing holding the parse together,
+    /// and the knob remains the documented place to re-tune the literal model.
+    ///
+    /// The original sweep, taken when the price came from one table: on a
     /// 5.77 MB managed assembly, one 8 MiB block: 100 -> 1,030,312 B,
     /// 110 -> 1,020,623, 120 -> 1,012,741, 125 -> 1,015,244, 135 -> 1,020,xxx,
     /// 150 -> 1,026,255. On a native DLL: 1,154,831 -> 1,145,656 at 120. On the
     /// 61-file benchmark tree (the number that decides, because that is the
     /// archive people ship): 100 -> 8,280,000 B, 110 -> 8,259,917,
-    /// **120 -> 8,241,718**, 125 -> 8,244,883, 135 -> 8,257,557. 120 is the
-    /// shipped point.
+    /// **120 -> 8,241,718**, 125 -> 8,244,883, 135 -> 8,257,557. 120 was the
+    /// shipped point until the price became exact.
     pub literal_price_percent: u32,
     /// DP slots per position: 1 is the historical single-node parser, 2 tracks
     /// "arrived after a match" and "arrived after a literal" separately.
@@ -1294,6 +1299,70 @@ impl Node {
 /// not by arithmetic: the candidate lengths overlap, so each position re-reads the
 /// same few kilobytes of node array once per candidate.
 ///
+/// The literal coder a lane actually runs, as the *parser* needs it.
+///
+/// `Enc::literal` picks one of three coders per literal: the plain bit tree on `lit`
+/// (after a match), the two-table `mix` (the historical "mixed literals"), or the
+/// learned blend of `lit`/`lit2`/`lit3` refined by the APM. The parser used to price
+/// the first one in every case, which is why a global `literal_price_percent` fudge
+/// was needed to make the parse behave: it was compensating for a coder it could not
+/// see. This carries the tables and the read-only coder state into the price
+/// snapshot, so the parse prices what the decoder decodes.
+#[derive(Clone, Copy)]
+struct LiteralCoder<'a> {
+    mixed_literals: bool,
+    lit_mix: bool,
+    lit_mix_inputs: u8,
+    lit_sse: bool,
+    lit2: &'a [Prob],
+    lit3: &'a [Prob],
+    pmix: &'a crate::lz::models::ProbMix,
+    apm: &'a crate::lz::models::Apm,
+}
+
+impl<'a> LiteralCoder<'a> {
+    /// Read the coder off the `Enc`, not off the parameters: the dictionary path
+    /// builds an `Enc` with mixed literals forced off whatever `LzParams` says
+    /// (`encode_dict_window`), so a coder derived from `p` would price tables that
+    /// `Enc::new` never allocated.
+    fn of(e: &'a Enc<'_>) -> Self {
+        Self {
+            mixed_literals: e.mixed_literals,
+            lit_mix: e.lit_mix,
+            lit_mix_inputs: e.pmix.n as u8,
+            lit_sse: e.lit_sse,
+            lit2: &e.m.lit2,
+            lit3: &e.m.lit3,
+            pmix: &e.pmix,
+            apm: &e.apm,
+        }
+    }
+
+    /// Price of a literal coded with no matched-literal predictor - the case the DP
+    /// shares across every slot in a state below 7, which is why it is priced once
+    /// per position rather than once per slot. `m1` is the order-1 table slice for
+    /// this position, already resolved by the caller.
+    fn bare_price(&self, m1: &[Prob], prev: u8, prev2: u8, byte: u8) -> u32 {
+        if self.lit_mix {
+            let b2 = LzModels::lit2_offset(prev2);
+            let b3 = crate::lz::models::joint_offset(prev, prev2);
+            let apm = if self.lit_sse { Some(self.apm) } else { None };
+            let m2 = &self.lit2[b2..b2 + LIT_SIZE];
+            let m3 = &self.lit3[b3..b3 + LIT_SIZE];
+            if self.lit_mix_inputs >= 3 {
+                crate::lz::models::price_literal_pmix::<3>(m1, m2, m3, self.pmix, apm, byte)
+            } else {
+                crate::lz::models::price_literal_pmix::<2>(m1, m2, m3, self.pmix, apm, byte)
+            }
+        } else if self.mixed_literals {
+            let b2 = LzModels::lit2_offset(prev2);
+            crate::lz::models::price_literal_mixed(m1, &self.lit2[b2..b2 + LIT_SIZE], byte)
+        } else {
+            price_literal(m1, None, byte)
+        }
+    }
+}
+
 /// Price snapshot of the live models, taken at chunk boundaries.
 #[derive(Clone)]
 struct Snapshot<'a> {
@@ -1309,6 +1378,9 @@ struct Snapshot<'a> {
     /// is encoded after the parse, where the model is mutated), so a borrow is
     /// enough.
     lit: &'a [Prob],
+    /// The two further literal tables and the coder state that turn `lit` into the
+    /// literal the decoder will actually decode ([`LiteralCoder`]).
+    coder: LiteralCoder<'a>,
     is_match: [[Prob; POS_STATES]; NUM_STATES],
     is_rep: [Prob; NUM_STATES],
     is_rep_g0: [Prob; NUM_STATES],
@@ -1346,7 +1418,7 @@ impl<'a> Snapshot<'a> {
         ((pctx | lc_ctx) as usize) * LIT_SIZE
     }
 
-    fn take(m: &'a LzModels, literal_price_percent: u32) -> Self {
+    fn take(m: &'a LzModels, coder: LiteralCoder<'a>, literal_price_percent: u32) -> Self {
         let mut len_price = [[0u32; MATCH_LEN_MAX + 1]; POS_STATES];
         let mut rep_len_price = [[0u32; MATCH_LEN_MAX + 1]; POS_STATES];
         for pos_state in 0..POS_STATES {
@@ -1360,6 +1432,7 @@ impl<'a> Snapshot<'a> {
             lit_pos_bits: m.lit_pos_bits,
             literal_price_percent,
             lit: &m.lit,
+            coder,
             is_match: m.is_match,
             is_rep: m.is_rep,
             is_rep_g0: m.is_rep_g0,
@@ -1517,7 +1590,17 @@ impl<'a> Snapshot<'a> {
         } else {
             None
         };
-        let bare = price_literal(&self.lit[ctx..ctx + LIT_SIZE], match_byte, data[pos]);
+        // With a matched-literal predictor the coder falls back to the plain bit tree
+        // (`Enc::literal`'s last arm), so the price must too; without one it runs
+        // whichever mixture the lane was built with.
+        let table = &self.lit[ctx..ctx + LIT_SIZE];
+        let bare = match match_byte {
+            Some(_) => price_literal(table, match_byte, data[pos]),
+            None => {
+                let prev2 = if pos > 1 { data[pos - 2] } else { 0 };
+                self.coder.bare_price(table, prev, prev2, data[pos])
+            }
+        };
         p.price(self.is_match[state][pos_state], 0) + bare * self.literal_price_percent / 100
     }
 
@@ -1532,8 +1615,10 @@ impl<'a> Snapshot<'a> {
     /// the slot loop is exact, not an approximation.
     fn bare_literal_at(&self, data: &[u8], pos: usize) -> u32 {
         let prev = if pos > 0 { data[pos - 1] } else { 0 };
+        let prev2 = if pos > 1 { data[pos - 2] } else { 0 };
         let ctx = self.lit_offset(prev, pos);
-        price_literal(&self.lit[ctx..ctx + LIT_SIZE], None, data[pos])
+        self.coder
+            .bare_price(&self.lit[ctx..ctx + LIT_SIZE], prev, prev2, data[pos])
     }
 
     /// The [`Snapshot::price_literal_at`] total for a `bare` already computed by
@@ -2048,7 +2133,7 @@ fn encode_optimal(
     let mut start = base;
     while start < n {
         let end = (start + chunk).min(n);
-        let snap = Snapshot::take(&e.m, p.literal_price_percent);
+        let snap = Snapshot::take(&e.m, LiteralCoder::of(e), p.literal_price_percent);
         let reps = e.reps;
         let ops = dp_chunk(
             data,
@@ -2621,7 +2706,19 @@ mod tests {
         for (i, p) in m.rep_len.high.iter_mut().enumerate() {
             *p = 500 + (i as u16 * 59) % 1400;
         }
-        let snap = Snapshot::take(&m, 100);
+        let pmix = ProbMix::default();
+        let apm = Apm::default();
+        let coder = LiteralCoder {
+            mixed_literals: false,
+            lit_mix: false,
+            lit_mix_inputs: 0,
+            lit_sse: false,
+            lit2: &m.lit2,
+            lit3: &m.lit3,
+            pmix: &pmix,
+            apm: &apm,
+        };
+        let snap = Snapshot::take(&m, coder, 100);
         for st in 0..NUM_STATES {
             for ps in 0..POS_STATES {
                 for dist in [0u32, 1, 3, 4, 17, 4095, 65_535] {
@@ -3033,6 +3130,23 @@ mod tests {
             pos += len;
         }
         assert_eq!(pos, text.len());
+    }
+
+    /// The parser prices the literal the coder emits, so the parse is a function of
+    /// all three literal tables plus the distance term. This pins the archive length
+    /// the shipped balanced point produces on the in-file corpus: a price change that
+    /// moves the parse has to be justified with a measurement across the tuning
+    /// corpora, not re-blessed here.
+    #[test]
+    fn exact_literal_price_pins_the_balanced_parse() {
+        let text = corpus();
+        let enc = encode_block(&text, &LzParams::balanced());
+        assert_eq!(
+            enc.len(),
+            3_102,
+            "the balanced parse moved: {} bytes",
+            enc.len()
+        );
     }
 
     #[test]
