@@ -1118,26 +1118,48 @@ pub fn encode_with_history(
             // `max` offers the PAQ lane where it is measured to win: source trees. On
             // 2 MiB slices at 2^26 pq is -2.79 % against the best CM lane on the tree
             // corpus, and +0.6 to +9.0 % on enwik8, json, binaries and silesia - so it is
-            // the line-structured signal (`line_trial_worth_it`, already paid for by this
-            // profile's second candidate) that decides, and the comparison by size that
+            // the line-structured signal that decides, and the comparison by size that
             // protects the rest.
-            // Two gates, cheapest first: `line_dense_sample` costs one pass over 64 KiB and
-            // fires only on short-line text (newlines per KiB: tree 24.3, smallfiles 26.8,
-            // versioned 17.3, silesia 15.8, enwik8 11.0, json 3.8), and only then does the
-            // three-encode pq trial run. Without the first gate the trial alone measured
-            // +7-10 % of pack at `max` on enwik8, json and binaries for no archive change.
             //
-            // The three-encode trial itself used to run *here*, on this thread, before the
-            // ladder started - up to 0.3 s of pure serial latency in front of every
-            // line-dense `max` block, and the one part of the decision machinery that was
-            // never overlapped with anything (the earlier notes). It is a
-            // pure function of `filtered` and its only reader is the worker that would
-            // encode the pass, so it now runs inside that worker and shares the ladder's
-            // wall clock. `line_dense_sample` stays out here: it is one pass over 64 KiB,
-            // and a block that fails it must not pay for a thread.
-            let pq_line_dense = profile == Profile::Max && line_dense_sample(&filtered);
-            let pq_candidate = (profile == Profile::Ultra && data.len() >= (4 << 20))
-                || pq_line_dense;
+            // The decision has two halves and they live in different places. The cheap half,
+            // `line_dense_sample`, is one pass over 64 KiB and stays on this thread: a block
+            // that fails it must not pay for a worker. The expensive half, the three-encode
+            // `pq_trial_worth_it`, used to run *here*, before the ladder started - up to 0.3 s
+            // of pure serial latency in front of every line-dense `max` block, and the one
+            // part of the decision machinery never overlapped with anything
+            // (the earlier notes). It is a pure function of `filtered` and its
+            // only reader is the worker that would encode the pass, so it now runs inside
+            // that worker and shares the ladder's wall clock.
+            //
+            // Where the PAQ lane is measured to win outright it *replaces* the CM trial
+            // rather than following it. Running both and keeping the smaller is what the
+            // first version did, and it cost the sum of the two models per block: a 100 MB
+            // enwik8 archive took 141 s against 141 s of model time and came out at
+            // 0.71 MB/s, when the whole point was that this lane is also the faster one on
+            // a big text block. The `best.payload` comparison below still protects LZ wins,
+            // so nothing regresses where the model is the wrong choice.
+            let pq_replaces =
+                profile == Profile::Ultra && data.len() >= (8 << 20) && prose_like(data);
+            // `ultra` used to offer the lane on every block of 4 MiB or more, which spent a
+            // full 1 GiB pass on json, csv, binaries, silesia, logs and versioned - the
+            // corpora where this lane loses by +0.7 to +11.8 % (the measurement log §2.41) - for an
+            // archive that could not change: ~40 % of a 4-16 MiB block's pack on the ratio
+            // profile that is already the slowest. It now asks the same cheap question `max`
+            // asks first, and nothing else.
+            //
+            // `ultra` must *not* also pay the three-encode trial, which is why the worker
+            // below asks it only for `max`. That trial decides at 2^20 on a 64 KiB slice,
+            // and pq's advantage is its 2^29 tables: on `smallfiles` it rejects the lane
+            // although pq is the smaller payload on the real block, and gating on it grew
+            // that archive 511,617 -> 517,900 B (+1.23 %).
+            //
+            // Gating can only ever *suppress* a winner, never change a payload: a block the
+            // gate lets through is still compared by size below, so running pq is always
+            // size-safe and skipping it is the only way to lose ratio. Hence the narrowest
+            // gate that carries evidence, and `pq_replaces` unconditional above.
+            let pq_line_dense = line_dense_sample(&filtered);
+            let pq_candidate = pq_replaces
+                || (matches!(profile, Profile::Max | Profile::Ultra) && pq_line_dense);
             // Measured and parked, and an earlier sweep found out why the PAQ half of that
             // measurement was meaningless: `encode_block_primed` started its loop at the
             // body, so the prefix never trained anything and a "primed" payload differed
@@ -1264,26 +1286,15 @@ pub fn encode_with_history(
             // corpus held 2.758 at 104 s before this guard and 151 s with the
             // wider V5 model, for byte-identical output.
             let lz_is_hopeless = best.payload.len().saturating_mul(100) >= data.len() * 98;
-            // Where the PAQ lane is measured to win outright it *replaces* the CM
-            // trial rather than following it. Running both and keeping the smaller is
-            // what the first version did, and it cost the sum of the two models per
-            // block: a 100 MB enwik8 archive took 141 s against 141 s of model time and
-            // came out at 0.71 MB/s, when the whole point was that this lane is also the
-            // faster one on a big text block. The `best.payload` comparison below still
-            // protects LZ wins, so nothing regresses where the model is the wrong
-            // choice.
-            let pq_replaces =
-                profile == Profile::Ultra && data.len() >= (8 << 20) && prose_like(data);
             // Everywhere else the lane is *added* as one more candidate, because the
             // content gate that decides `pq_replaces` is a proxy and a proxy can be
             // wrong: it excludes Silesia's mixed blocks, every source tree, and every
             // BCJ-filtered executable - and CM+BCJ beats the LZ path on every executable
             // measured. As a candidate it can only help: the smaller payload wins, and a
             // block keeps its CM result when the PAQ lane is worse on it.
-            let pq_extra = ((profile == Profile::Ultra
+            let pq_extra = matches!(profile, Profile::Max | Profile::Ultra)
+                && pq_line_dense
                 && !pq_replaces
-                && data.len() >= (4 << 20))
-                || (profile == Profile::Max && pq_line_dense))
                 && !lz_is_decisive
                 && !lz_is_hopeless;
             if cm_payload.is_none() && cm_possible && !lz_is_decisive && !lz_is_hopeless
