@@ -86,6 +86,38 @@ pub const FILTER_COLUMN: u8 = 7;
 /// filter layer can derive the transposed length as `raw_len + COLUMN_HEADER`.
 pub const COLUMN_HEADER: usize = 9;
 
+/// The column transform plus a per-column decimal delta (format extension).
+///
+/// Id 7 alone reorders a table; it never touches the *values* in a column. For a column
+/// of timestamps, dates or counters that is what is left on the table: the transposed
+/// column is a run of literals that differ in a few digits, and LZ spends a match plus a
+/// literal tail on every one of them. Subtracting the previous field's digit value -
+/// modulo `10^digits`, so the arithmetic is exact and bounded - turns that column into a
+/// run of leading zeros.
+///
+/// Eligibility is derived, never stored: a column is delta-able when every field has the
+/// same width, digits in the same positions and the *same bytes* everywhere else (an ISO
+/// timestamp's `-`, `T`, `:` and `Z`; a decimal point). The decoder reads that layout back
+/// off the first field of the column, so the only extra state is one bit per column in a
+/// `u64` mask. Up to 18 digits keep every value and every modulus inside a `u64`, and a
+/// delta field is exactly as wide as the field it replaces, so the transform is
+/// length-preserving: `raw_len + COLUMN_DELTA_HEADER`, fixed.
+///
+/// A block that names it must pass the same size gate as id 7, priced on the bytes that
+/// actually differ (`codec::column_choice`).
+pub const FILTER_COLUMN_DELTA: u8 = 8;
+
+/// `COLUMN_HEADER` plus the eight-byte `u64` column mask of [`FILTER_COLUMN_DELTA`].
+pub const COLUMN_DELTA_HEADER: usize = COLUMN_HEADER + 8;
+
+/// Widest digit run a delta column may carry: `10^18` and `2*10^18` both fit in a `u64`.
+const COLUMN_DIGITS_MAX: usize = 18;
+
+/// Columns the mask may name. Wider tables are not delta-coded: the decision is taken per
+/// column from a sample, and past a handful of columns the sample cost stops paying for
+/// itself on a 1 MiB block. A writer MUST clear every bit above this one.
+pub const COLUMN_DELTA_MAX_COLUMNS: usize = 16;
+
 pub fn is_known(id: u8) -> bool {
     matches!(
         id,
@@ -97,6 +129,7 @@ pub fn is_known(id: u8) -> bool {
             | FILTER_UP
             | FILTER_PREV
             | FILTER_COLUMN
+            | FILTER_COLUMN_DELTA
     )
 }
 
@@ -179,7 +212,7 @@ pub fn prev_xor(reference: &[u8], data: &mut [u8]) -> bool {
 
 /// Whether a filter changes the length of the data (so in-place decode is wrong).
 pub fn is_expanding(id: u8) -> bool {
-    id == FILTER_WORDS || id == FILTER_COLUMN
+    id == FILTER_WORDS || id == FILTER_COLUMN || id == FILTER_COLUMN_DELTA
 }
 
 /// Fraction of `sample` (permille) made up of ASCII letters inside runs of three
@@ -1137,83 +1170,303 @@ pub fn x86_bcj(data: &mut [u8], decode: bool) {
     }
 }
 
-/// Reorder a fixed-schema table column by column, or decline.
+/// A table split into rows, or `None` when the block is not a table.
 ///
-/// The result is `[ncol][varint nrows]` followed by every column: each of its `nrows`
-/// fields terminated by a comma. The trailing rows that do not fit the schema (a
-/// truncated last line, a ragged record) are appended verbatim after the columns, so a
-/// single stray row cannot make the whole table decline - which is exactly what the
-/// 2 MiB csv slice does: 18,864 uniform rows and one ragged one.
-///
-/// Reversible by construction: no field can contain a comma (that is what the uniform
-/// comma count guarantees) and none can contain a newline (the input is split on them),
-/// so the decoder can walk `nrows` fields per column and hand back the remainder.
-/// Reorder a fixed-schema table column by column, or decline.
-///
-/// The result is `[ncol][varint nrows][varint prefix]` then the leading fragment (the
-/// partial row a block boundary usually starts on), then every column: each of its
-/// `nrows` fields terminated by a newline, so each field is a "line" to the line model.
-/// The rows after the uniform run - a truncated last line, a ragged record, a second
-/// schema - are appended verbatim.
-///
-/// Reversible by construction: a field can hold neither a comma (that is what the
-/// uniform comma count guarantees) nor a newline (the input is split on them), and the
-/// header carries every length the decoder cannot derive.
-pub fn column_encode(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 512 {
-        return None;
-    }
-    // A block boundary lands in the middle of a row: the leading fragment cannot be
-    // part of the schema, so it travels verbatim in front of the columns.
-    let first_nl = data.iter().position(|&b| b == b'\n')? + 1;
-    // The schema comes from the first *complete* line: the fragment in front of it may
-    // have been cut anywhere, so its comma count says nothing.
-    let second_nl = data[first_nl..].iter().position(|&b| b == b'\n')? + first_nl + 1;
-    let prefix = &data[..first_nl];
-    let ncol = data[first_nl..second_nl - 1].iter().filter(|&&b| b == b',').count() + 1;
-    if !(2..=64).contains(&ncol) {
-        return None;
-    }
-    let mut rows: Vec<&[u8]> = Vec::with_capacity(1024);
-    let mut at = first_nl;
-    while at < data.len() {
-        let Some(end) = data[at..].iter().position(|&b| b == b'\n').map(|p| at + p + 1) else {
-            break;
-        };
-        let line = &data[at..end - 1];
-        if line.iter().filter(|&&b| b == b',').count() + 1 != ncol {
-            break;
+/// Shared by [`column_encode`] and [`column_delta_encode`], so the two ids cannot drift
+/// apart on what they consider a table.
+struct ColumnSplit<'a> {
+    ncol: usize,
+    rows: Vec<&'a [u8]>,
+    prefix: &'a [u8],
+    tail: &'a [u8],
+}
+
+impl<'a> ColumnSplit<'a> {
+    fn split(data: &'a [u8]) -> Option<Self> {
+        if data.len() < 512 {
+            return None;
         }
-        rows.push(line);
-        at = end;
+        // A block boundary lands in the middle of a row: the leading fragment cannot be
+        // part of the schema, so it travels verbatim in front of the columns.
+        let first_nl = data.iter().position(|&b| b == b'\n')? + 1;
+        // The schema comes from the first *complete* line: the fragment in front of it
+        // may have been cut anywhere, so its comma count says nothing.
+        let second_nl = data[first_nl..].iter().position(|&b| b == b'\n')? + first_nl + 1;
+        let prefix = &data[..first_nl];
+        let ncol = data[first_nl..second_nl - 1].iter().filter(|&&b| b == b',').count() + 1;
+        if !(2..=64).contains(&ncol) {
+            return None;
+        }
+        let mut rows: Vec<&[u8]> = Vec::with_capacity(1024);
+        let mut at = first_nl;
+        while at < data.len() {
+            let Some(end) = data[at..].iter().position(|&b| b == b'\n').map(|p| at + p + 1) else {
+                break;
+            };
+            let line = &data[at..end - 1];
+            if line.iter().filter(|&&b| b == b',').count() + 1 != ncol {
+                break;
+            }
+            rows.push(line);
+            at = end;
+        }
+        if rows.len() < 8 {
+            return None;
+        }
+        Some(ColumnSplit {
+            ncol,
+            rows,
+            prefix,
+            tail: &data[at..],
+        })
     }
-    if rows.len() < 8 {
-        return None;
+
+    fn column(&self, c: usize) -> Option<Vec<&'a [u8]>> {
+        let mut col = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            col.push(row.split(|&b| b == b',').nth(c)?);
+        }
+        Some(col)
     }
-    let tail = &data[at..];
+
+    /// The body both ids share: `[ncol][nrows u32][prefix u32]`, the `u64` mask when
+    /// `delta`, the leading fragment, every column with a newline after each of its
+    /// fields, and the ragged tail verbatim. Masked columns are written as decimal
+    /// deltas. Returns the mask it wrote.
+    fn write(&self, only: u64, out: &mut Vec<u8>) -> Option<u64> {
+        let delta = only != 0;
+        let cols: Vec<Vec<&'a [u8]>> = if delta {
+            (0..self.ncol).map(|c| self.column(c)).collect::<Option<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        // A column is delta-able when every field has one width, digits in the same
+        // positions and the same separators *and* the caller asked for it - the choice is
+        // per column (`codec::column_delta_mask`), never "every column that fits".
+        let layouts: Vec<Option<usize>> = cols.iter().map(|c| column_digit_count(c)).collect();
+        let mut mask = 0u64;
+        for (c, l) in layouts.iter().enumerate() {
+            if l.is_some() && (only >> c) & 1 == 1 {
+                mask |= 1 << c;
+            }
+        }
+        out.push(self.ncol as u8);
+        out.extend_from_slice(&(self.rows.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.prefix.len() as u32).to_le_bytes());
+        if delta {
+            out.extend_from_slice(&mask.to_le_bytes());
+        }
+        out.extend_from_slice(self.prefix);
+        for c in 0..self.ncol {
+            match layouts.get(c).copied().flatten() {
+                Some(ndig) => column_delta_write(&cols[c], ndig, out)?,
+                None => {
+                    for row in &self.rows {
+                        let mut f = row.split(|&b| b == b',');
+                        let field = f.nth(c)?;
+                        out.extend_from_slice(field);
+                        out.push(b'\n');
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(self.tail);
+        Some(mask)
+    }
+}
+
+/// Reorder a fixed-schema table column by column, or decline (filter id 7).
+///
+/// The result is `[ncol][nrows u32][prefix u32]` then the leading fragment (the partial
+/// row a block boundary usually starts on), then every column: each of its `nrows` fields
+/// terminated by a newline, so each field is a "line" to the line model. The rows after
+/// the uniform run - a truncated last line, a ragged record, a second schema - are
+/// appended verbatim, which is what keeps a single stray row from making the whole table
+/// decline (the 2 MiB csv slice is 18,864 uniform rows and one ragged one).
+///
+/// Reversible by construction: a field can hold neither a comma (that is what the uniform
+/// comma count guarantees) nor a newline (the input is split on them), and the header
+/// carries every length the decoder cannot derive.
+pub fn column_encode(data: &[u8]) -> Option<Vec<u8>> {
+    let split = ColumnSplit::split(data)?;
     // Fixed nine-byte header, not varints: the block-filter layer has to know the
     // transposed length before it can decode (it derives it as `raw_len + header`),
     // and a fixed size is what makes that possible without a new block-header field.
     let mut out = Vec::with_capacity(data.len() + COLUMN_HEADER);
-    out.push(ncol as u8);
-    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(prefix.len() as u32).to_le_bytes());
-    out.extend_from_slice(prefix);
-    for c in 0..ncol {
-        for row in &rows {
-            let mut f = row.split(|&b| b == b',');
-            let field = f.nth(c)?;
-            out.extend_from_slice(field);
-            out.push(b'\n');
+    split.write(0, &mut out)?;
+    Some(out)
+}
+
+/// [`column_encode`] plus a per-column decimal delta (filter id 8).
+///
+/// Same body, seventeen-byte header (`ncol`, `nrows`, `prefix`, then a `u64` column
+/// mask). Every column whose mask bit is set is written as `(value - previous value) mod
+/// 10^digits`, in the same digit positions and with the same separators, so the payload
+/// length is unchanged. `None` when the block is not a table or no column is delta-able:
+/// a transform that cannot differ from id 7 must not be recorded.
+pub fn column_delta_encode(data: &[u8], only: u64) -> Option<Vec<u8>> {
+    let split = ColumnSplit::split(data)?;
+    let mut out = Vec::with_capacity(data.len() + COLUMN_DELTA_HEADER);
+    let mask = split.write(only, &mut out)?;
+    if mask == 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Digit count of a column whose fields all share one layout, `None` when they do not.
+fn column_digit_count(col: &[&[u8]]) -> Option<usize> {
+    let first = col.first().copied()?;
+    if first.is_empty() {
+        return None;
+    }
+    let ndig = first.iter().filter(|b| b.is_ascii_digit()).count();
+    if ndig == 0 || ndig > COLUMN_DIGITS_MAX {
+        return None;
+    }
+    for f in col {
+        if !same_layout(first, f) {
+            return None;
         }
     }
-    out.extend_from_slice(tail);
-    Some(out)
+    Some(ndig)
+}
+
+/// Same width, digits in the same positions, identical bytes everywhere else.
+fn same_layout(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(&x, &y)| {
+            if x.is_ascii_digit() {
+                y.is_ascii_digit()
+            } else {
+                x == y
+            }
+        })
+}
+
+/// The decimal value of a field's digits, in order (`"2024-10-27"` -> 20241027).
+fn field_digits(f: &[u8]) -> Option<u64> {
+    let mut v = 0u64;
+    for &b in f {
+        if b.is_ascii_digit() {
+            v = v.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+        }
+    }
+    Some(v)
+}
+
+/// Write `v` zero-padded into `template`'s digit positions, keeping its separators.
+fn write_field(out: &mut Vec<u8>, template: &[u8], v: u64) {
+    let mut digits = [b'0'; COLUMN_DIGITS_MAX];
+    let mut x = v;
+    for slot in digits.iter_mut().rev() {
+        *slot = b'0' + (x % 10) as u8;
+        x /= 10;
+    }
+    let ndig = template.iter().filter(|b| b.is_ascii_digit()).count();
+    let mut k = COLUMN_DIGITS_MAX - ndig;
+    for &b in template {
+        if b.is_ascii_digit() {
+            out.push(digits[k]);
+            k += 1;
+        } else {
+            out.push(b);
+        }
+    }
+}
+
+/// Per column, the first `cap` bytes of the column and the same bytes delta-coded - the
+/// only part of the two payloads that differs.
+///
+/// A column is offered only when its *sample* is monotone: a delta of a random column has
+/// the same entropy as the column (`id`, `amount_cents` and `score` on the csv corpus are
+/// exactly that) and masking them is what took `fast` from 3,563,341 to 3,646,186 B when
+/// this decision was taken once per block. Monotone in 90 % of the steps, because a
+/// timestamp wraps at midnight and a counter restarts.
+pub fn column_delta_samples(data: &[u8], cap: usize) -> Option<Vec<(usize, Vec<u8>, Vec<u8>)>> {
+    let split = ColumnSplit::split(data)?;
+    if split.ncol > COLUMN_DELTA_MAX_COLUMNS {
+        return None;
+    }
+    let mut out = Vec::new();
+    for c in 0..split.ncol {
+        let col = split.column(c)?;
+        let Some(ndig) = column_digit_count(&col) else {
+            continue;
+        };
+        let w = col.first()?.len();
+        let take = (cap / w).max(1).min(col.len());
+        let sample = &col[..take];
+        let values: Vec<u64> = sample.iter().filter_map(|f| field_digits(f)).collect();
+        if values.len() != sample.len() || !monotone(&values) {
+            continue;
+        }
+        let mut plain = Vec::with_capacity(take * w);
+        for f in sample {
+            plain.extend_from_slice(f);
+            plain.push(b'\n');
+        }
+        let mut delta = Vec::with_capacity(take * w);
+        column_delta_write(sample, ndig, &mut delta)?;
+        out.push((c, plain, delta));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Are the sample's values ordered - 90 % of the steps in one direction, ties allowed?
+fn monotone(values: &[u64]) -> bool {
+    if values.len() < 8 {
+        return false;
+    }
+    let (mut up, mut down) = (0usize, 0usize);
+    for w in values.windows(2) {
+        if w[1] > w[0] {
+            up += 1;
+        } else if w[1] < w[0] {
+            down += 1;
+        }
+    }
+    let steps = values.len() - 1;
+    up * 10 >= steps * 9 || down * 10 >= steps * 9
+}
+
+fn column_delta_write(col: &[&[u8]], ndig: usize, out: &mut Vec<u8>) -> Option<()> {
+    let template = col.first().copied()?;
+    let modulus = 10u64.pow(ndig as u32);
+    let mut prev = 0u64;
+    for f in col {
+        let v = field_digits(f)?;
+        // `v + modulus` cannot overflow: both are below 10^18.
+        let d = (v + modulus - prev) % modulus;
+        write_field(out, template, d);
+        out.push(b'\n');
+        prev = v;
+    }
+    Some(())
 }
 
 /// Undo [`column_encode`]. `None` means the stream is not a transposed table.
 pub fn column_decode(encoded: &[u8]) -> Option<Vec<u8>> {
-    if encoded.len() < COLUMN_HEADER {
+    column_inverse(encoded, COLUMN_HEADER, 0)
+}
+
+/// Undo [`column_delta_encode`].
+pub fn column_delta_decode(encoded: &[u8]) -> Option<Vec<u8>> {
+    if encoded.len() < COLUMN_DELTA_HEADER {
+        return None;
+    }
+    let mask = u64::from_le_bytes(encoded[COLUMN_HEADER..COLUMN_DELTA_HEADER].try_into().ok()?);
+    column_inverse(encoded, COLUMN_DELTA_HEADER, mask)
+}
+
+/// The one inverse both ids share. `mask` names the columns written as decimal deltas; id
+/// 7 passes 0 and every column takes the plain arm, so the two cannot drift apart.
+fn column_inverse(encoded: &[u8], header: usize, mask: u64) -> Option<Vec<u8>> {
+    if encoded.len() < header {
         return None;
     }
     let ncol = encoded[0] as usize;
@@ -1222,10 +1475,16 @@ pub fn column_decode(encoded: &[u8]) -> Option<Vec<u8>> {
     }
     let nrows = u32::from_le_bytes(encoded[1..5].try_into().ok()?) as usize;
     let prefix = u32::from_le_bytes(encoded[5..9].try_into().ok()?) as usize;
-    if nrows < 8 || prefix > encoded.len().saturating_sub(COLUMN_HEADER) {
+    // A mask bit above the column count names a column the payload does not have. A
+    // writer never sets one, so refuse it: ignoring it would decode a delta stream as
+    // plain text and surface at the block digest instead of here.
+    if mask >> ncol != 0 {
         return None;
     }
-    let rest = &encoded[COLUMN_HEADER..];
+    if nrows < 8 || prefix > encoded.len().saturating_sub(header) {
+        return None;
+    }
+    let rest = &encoded[header..];
     // Every field of every row is at least one byte of the stream, so the shape has
     // to fit inside `rest` before anything reserves for it. `nrows` is a `u32` read
     // straight out of the payload: unguarded, a nine-byte header asked for 4 GiB
@@ -1234,10 +1493,7 @@ pub fn column_decode(encoded: &[u8]) -> Option<Vec<u8>> {
     if nrows.checked_mul(ncol)? > rest.len() {
         return None;
     }
-    let mut at = 0usize;
-    let mut out = Vec::with_capacity(encoded.len() + nrows);
-    out.extend_from_slice(&rest[..prefix]);
-    at += prefix;
+    let mut at = prefix;
     let mut cols: Vec<Vec<&[u8]>> = Vec::with_capacity(ncol);
     for _ in 0..ncol {
         let mut col: Vec<&[u8]> = Vec::with_capacity(nrows);
@@ -1248,9 +1504,24 @@ pub fn column_decode(encoded: &[u8]) -> Option<Vec<u8>> {
         }
         cols.push(col);
     }
+    // Undo the deltas first: a masked column becomes its real bytes, all of one width.
+    let mut plain: Vec<Option<Vec<u8>>> = vec![None; ncol];
+    for (c, col) in cols.iter().enumerate() {
+        if mask >> c & 1 == 1 {
+            plain[c] = Some(column_delta_read(col)?);
+        }
+    }
+    let mut out = Vec::with_capacity(encoded.len() + nrows);
+    out.extend_from_slice(&rest[..prefix]);
     for r in 0..nrows {
-        for (c, col) in cols.iter().enumerate() {
-            out.extend_from_slice(col[r]);
+        for c in 0..ncol {
+            match &plain[c] {
+                Some(buf) => {
+                    let w = cols[c][r].len();
+                    out.extend_from_slice(&buf[r * w..(r + 1) * w]);
+                }
+                None => out.extend_from_slice(cols[c][r]),
+            }
             out.push(if c + 1 == ncol { b'\n' } else { b',' });
         }
     }
@@ -1258,6 +1529,32 @@ pub fn column_decode(encoded: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Undo one delta column, returning its fields concatenated: all of one width, so field
+/// `r` is `buf[r*w..(r+1)*w]`.
+fn column_delta_read(col: &[&[u8]]) -> Option<Vec<u8>> {
+    let first = col.first().copied()?;
+    let w = first.len();
+    let ndig = first.iter().filter(|b| b.is_ascii_digit()).count();
+    if w == 0 || ndig == 0 || ndig > COLUMN_DIGITS_MAX {
+        return None;
+    }
+    let modulus = 10u64.pow(ndig as u32);
+    let mut buf = Vec::with_capacity(col.len() * w);
+    let mut prev = 0u64;
+    for f in col {
+        // A crafted payload can vary the layout inside a column; every field must have
+        // the first one's shape or the value would be written into a template it does not
+        // belong to.
+        if !same_layout(first, f) {
+            return None;
+        }
+        let d = field_digits(f)?;
+        let v = (prev + d) % modulus;
+        write_field(&mut buf, first, v);
+        prev = v;
+    }
+    Some(buf)
+}
 
 /// Apply a filter before compression. `FILTER_WORDS` goes through
 /// [`words_encode`]; the in-place filters keep their `to_vec` path.
@@ -1289,6 +1586,8 @@ fn apply_in_place(id: u8, data: &mut [u8], decode: bool) {
         FILTER_PREV => {}
         // Expanding and declining: callers use `column_encode`/`column_decode`.
         FILTER_COLUMN => {}
+        // Same: expanding, declining, and length-changing (`column_delta_encode`).
+        FILTER_COLUMN_DELTA => {}
         FILTER_X86 => x86_bcj(data, decode),
         other => {
             if let Some(stride) = delta_stride(other) {
@@ -2069,6 +2368,77 @@ mod word_tests {
             up_decode(&mut v, stride);
             assert_eq!(v, src, "stride {stride}");
         }
+    }
+
+    /// A table of ISO timestamps, counters and a name column: the shape a real export has
+    /// and the shape id 8 exists for.
+    fn stamp_table(rows: usize) -> Vec<u8> {
+        let mut s = String::from("id,created_at,name,amount\n");
+        let mut t = 0u32;
+        for i in 0..rows {
+            t += 7 + (i as u32 % 5) * 13;
+            s.push_str(&format!(
+                "{},{:02}:{:02}:{:02},user{},{}\n",
+                100000 + i * 3,
+                t / 3600,
+                (t / 60) % 60,
+                t % 60,
+                i % 17,
+                1000 + i * 7
+            ));
+        }
+        s.into_bytes()
+    }
+
+    #[test]
+    fn column_delta_round_trips_and_marks_only_the_digit_columns() {
+        let data = stamp_table(600);
+        let plain = column_encode(&data).expect("a table");
+        // The caller's mask: this table's `id`, `created_at` and `amount` columns.
+        let delta = column_delta_encode(&data, 0b1011).expect("a table with digit columns");
+        assert_eq!(plain.len(), data.len() + COLUMN_HEADER);
+        // Length-preserving: a delta field is as wide as the field it replaces.
+        assert_eq!(delta.len(), data.len() + COLUMN_DELTA_HEADER);
+        assert_eq!(column_decode(&plain).unwrap(), data);
+        assert_eq!(column_delta_decode(&delta).unwrap(), data);
+        // Columns: id (digits), created_at (digits + `:`), name (no digits in the layout
+        // template - `userN` ends in a digit but not at a fixed position), amount (digits).
+        let mask = u64::from_le_bytes(delta[COLUMN_HEADER..COLUMN_DELTA_HEADER].try_into().unwrap());
+        assert_eq!(mask & 1, 1, "id is all digits");
+        assert_eq!(mask >> 1 & 1, 1, "created_at is digits and fixed separators");
+        assert_eq!(mask >> 2 & 1, 0, "the name column has no fixed digit layout");
+        assert_eq!(mask >> 3 & 1, 1, "amount is all digits");
+        assert_eq!(mask >> 4, 0, "no bit above ncol");
+    }
+
+    #[test]
+    fn column_delta_declines_when_no_column_can_be_delta_coded() {
+        // Over the 512-byte floor of `column_split` and the `nrows >= 8` floor, so the
+        // plain transform exists and only the delta has to decline.
+        let mut s = String::from("name,word\n");
+        for i in 0..60 {
+            s.push_str(&format!("alpha{0},beta{0}\n", i));
+        }
+        let data = s.into_bytes();
+        assert!(data.len() > 512);
+        assert!(column_encode(&data).is_some());
+        // `alpha0`..`alpha59` are not one width, so neither column has a layout.
+        assert!(column_delta_samples(&data, 16 << 10).is_none(), "no column is offered");
+        assert!(column_delta_encode(&data, 0b11).is_none(), "a dead transform must not be recorded");
+    }
+
+    #[test]
+    fn column_delta_refuses_a_mask_bit_above_the_columns() {
+        let data = stamp_table(40);
+        let mut delta = column_delta_encode(&data, 0b1011).expect("a table");
+        // ncol is the first byte; a bit at or above it names a column that is not there.
+        let ncol = delta[0] as u32;
+        let mut mask = u64::from_le_bytes(delta[COLUMN_HEADER..COLUMN_DELTA_HEADER].try_into().unwrap());
+        mask |= 1 << ncol;
+        delta[COLUMN_HEADER..COLUMN_DELTA_HEADER].copy_from_slice(&mask.to_le_bytes());
+        assert!(column_delta_decode(&delta).is_none());
+        // And a truncated payload is refused rather than zero-filled.
+        assert!(column_delta_decode(&delta[..COLUMN_DELTA_HEADER + 3]).is_none());
     }
 
     #[test]

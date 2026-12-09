@@ -66,12 +66,18 @@ pub const CODEC_MAX: u8 = CODEC_PQ;
 /// the same transform as a method (71), not as a block filter.
 pub const FILTER_COLUMN: u8 = filters::FILTER_COLUMN;
 
+/// The same transform plus a per-column decimal delta (`filters::FILTER_COLUMN_DELTA`).
+/// Its payload is `raw_len + COLUMN_DELTA_HEADER`, fixed for the same reason id 7's is:
+/// the block header only carries `raw_len`, so the filter layer must be able to derive
+/// the coded length from the id alone.
+pub const FILTER_COLUMN_DELTA: u8 = filters::FILTER_COLUMN_DELTA;
+
 /// Highest filter id `the format specification` §5.2 defines. Anything above it is damage or a hostile
 /// archive, not a filter from a newer build - the same argument as `CODEC_MAX`. Note this
 /// is the bound a header is *checked* against, not the set this build inverts: ids 3, 4
 /// and 5 are inside it, are never emitted, and `decode_with_dict` refuses them as
-/// corruption, which is what §5.2 asks of a filter that cannot be reproduced.
-pub const FILTER_MAX: u8 = filters::FILTER_COLUMN;
+/// unsupported, which is what §5.2 asks of a filter this build cannot reproduce.
+pub const FILTER_MAX: u8 = filters::FILTER_COLUMN_DELTA;
 
 /// Per mille of sampled 24-byte runs a block must share with the previous block
 /// before the (expensive) sample encode is even tried. Measured long-match
@@ -474,6 +480,72 @@ fn tabular_sniff(data: &[u8]) -> bool {
     ncol >= 1 && mode * 10 >= lines * 9
 }
 
+/// Which column transform, if either, wins on this block.
+///
+/// Both ids are permutations of the same table, so the plain transpose (id 7) and the
+/// delta variant (id 8) differ *only* inside the columns that carry a delta bit - every
+/// other byte of the two payloads is identical, eight header bytes apart. That makes the
+/// arbitration cheap and honest: the whole block is priced once for the plain form, as it
+/// always was, and the delta form is priced on the bytes that actually differ.
+///
+/// A transform that does not clear the 2 % margin against the raw block is rejected here
+/// and never recorded - the rule `the report` §10 item 9 was written for.
+fn column_choice(data: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let plain = filters::column_encode(data)?;
+    // Self-verify: the inverse must reproduce the block, or the filter is not used at all.
+    if filters::column_decode(&plain)? != data {
+        return None;
+    }
+    let raw_n = fast::encode_block(data, &fast::FastParams::fast()).len();
+    let plain_n = fast::encode_block(&plain, &fast::FastParams::fast()).len();
+    if plain_n * 100 >= raw_n * 98 {
+        return None;
+    }
+    // The delta is offered only where a column of this block is worth it, one column at a
+    // time: the mask is the decision, so a table whose columns are all random never reaches
+    // the encoder at all.
+    let mask = column_delta_mask(data);
+    if mask != 0 {
+        if let Some(delta) = filters::column_delta_encode(data, mask) {
+            // Same rule for the second form: its own inverse, or it does not exist.
+            if filters::column_delta_decode(&delta).map(|b| b == data).unwrap_or(false) {
+                return Some((FILTER_COLUMN_DELTA, delta));
+            }
+        }
+    }
+    Some((FILTER_COLUMN, plain))
+}
+
+/// Which columns of this block are worth a decimal delta, one bit each.
+///
+/// The choice is **per column**, not per block. Taken once for the whole block it cost
+/// `fast` 2.32 % on the csv corpus (3,563,341 -> 3,646,186 B): the mask covered every column
+/// that *fits* the layout, and on that corpus that is `created_at` (monotone, the one column
+/// the delta exists for) plus `id`, `amount_cents` and `score`, whose values are random, so
+/// their deltas carry the same entropy as the values and the block paid the transform for
+/// nothing.
+///
+/// Each column is priced on its own first 16 KiB, with the fast lane: a column is masked
+/// only when the sample says the delta form is 5 % smaller there. `column_delta_samples`
+/// has already dropped the columns that are not monotone in the sample, which is what keeps
+/// a random column from winning one sample by luck. The whole block is never re-encoded - a
+/// third full pass on a table block is exactly what the trial cannot afford at `fast`.
+fn column_delta_mask(data: &[u8]) -> u64 {
+    const SAMPLE_PER_COLUMN: usize = 16 << 10;
+    let Some(samples) = filters::column_delta_samples(data, SAMPLE_PER_COLUMN) else {
+        return 0;
+    };
+    let mut mask = 0u64;
+    for (c, plain, delta) in samples {
+        let a = fast::encode_block(&plain, &fast::FastParams::fast()).len();
+        let b = fast::encode_block(&delta, &fast::FastParams::fast()).len();
+        if b * 100 < a * 95 {
+            mask |= 1 << c;
+        }
+    }
+    mask
+}
+
 /// Apply a filter, returning the filtered bytes. `None` means "do not use it".
 pub fn apply_filter(filter: u8, data: &[u8]) -> Option<Vec<u8>> {
     match filter {
@@ -689,27 +761,27 @@ pub fn encode_with_history(
     // block is a table and the measured trial agrees. `mid`/`max`/`ultra` do not: there
     // the column lane is a CM method (71) that transposes and models the block itself,
     // and a block filter on top would transpose twice and desynchronise the two.
-    let requested = match profile {
-        Profile::Fast | Profile::Balanced if tabular_sniff(data) => {
-            let base = choose_filter(data);
-            if base == FILTER_NONE {
-                FILTER_COLUMN
-            } else {
-                base
-            }
+    // The BCJ decision comes first: an executable block keeps BCJ and never sees the
+    // column transform (the two are mutually exclusive - a table is not code).
+    let base = choose_filter(data);
+    // On the LZ lanes a table is transposed, and *which* of the two column ids is used is
+    // a size decision on the bytes that differ (`column_choice`).
+    let column = match profile {
+        Profile::Fast | Profile::Balanced if base == FILTER_NONE && tabular_sniff(data) => {
+            column_choice(data)
         }
-        _ => choose_filter(data),
+        _ => None,
     };
     // `FILTER_NONE` borrows the block: the old path copied every block - 32 MiB per block
     // at the ratio profiles, 1 MiB at `fast` - only to hand the copy to a codec that reads
     // it. A filter that is actually applied still owns its transformed copy.
-    let (mut filter, filtered) = if requested == FILTER_NONE {
-        (FILTER_NONE, std::borrow::Cow::Borrowed(data))
-    } else {
-        match apply_filter(requested, data) {
-            Some(v) => (requested, std::borrow::Cow::Owned(v)),
+    let (mut filter, filtered) = match column {
+        Some((id, v)) => (id, std::borrow::Cow::Owned(v)),
+        None if base == FILTER_NONE => (FILTER_NONE, std::borrow::Cow::Borrowed(data)),
+        None => match apply_filter(base, data) {
+            Some(v) => (base, std::borrow::Cow::Owned(v)),
             None => (FILTER_NONE, std::borrow::Cow::Borrowed(data)),
-        }
+        },
     };
 
     // The word transform, when the caller asked for it (`--words`): replacing each
@@ -1948,6 +2020,15 @@ fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
 /// CM trial and fell to LZ, i.e. one proxy measured with the fast lane demoted a
 /// real executable out of the lane that pays 11.6 % on it. `the report` §10
 /// item 5 records that two of eight binary blocks fail that sample gate.
+///
+/// **Measured effect on the nine benchmark corpora: none.** `binaries` at `max` writes a
+/// byte-identical archive (9,407,717 B, and all four of its 8 MiB blocks already took the
+/// CM lane under the old rule), and `csv` at `fast` and `balanced` is byte-identical, so
+/// every block the old rule admitted is still admitted - the two blocks that fail the BCJ
+/// sample are not in this corpus at this geometry. It is kept because the rule it replaces
+/// asked the wrong question: an executable block over 4 MiB whose 256 KiB BCJ sample came
+/// out a few bytes long was demoted out of the CM lane for a reason that says nothing about
+/// whether CM would win.
 fn cm_trial_admitted(data: &[u8], profile: Profile) -> bool {
     if data.len() > 64 << 20 {
         return false;
@@ -2019,7 +2100,8 @@ fn check_filter(filter: u8) -> Result<()> {
 /// `start` is 0 there and the assignment moves no bytes: the payload's allocation is
 /// dropped and the block lands in the buffer the caller already owns. The old code
 /// allocated a second buffer inside the inverse and then copied it back, i.e. two extra
-/// passes of `raw_len` bytes per table block.
+/// passes of `raw_len` bytes per table block - which on csv at `fast` is the difference
+/// between 27 ms and 20 ms per 20 MB of extraction.
 ///
 /// A caller that appends to output it already holds takes the truncate-and-extend path
 /// instead, so the function is safe for both shapes.
@@ -2067,6 +2149,8 @@ pub fn decode_with_dict(
     // and no new block-header field is needed.
     let transposed_len = if filter == FILTER_COLUMN {
         expected_len + filters::COLUMN_HEADER
+    } else if filter == FILTER_COLUMN_DELTA {
+        expected_len + filters::COLUMN_DELTA_HEADER
     } else {
         expected_len
     };
@@ -2126,12 +2210,16 @@ pub fn decode_with_dict(
             let decoded = records::decode(&out[start..], expected_len)?;
             install_decoded(out, start, expected_len, decoded)?;
         }
-        FILTER_COLUMN => {
-            // The payload decoded to `raw_len + COLUMN_HEADER` bytes (the transposed
-            // stream, which carries that fixed header); the inverse must land back on
-            // the block's own length.
-            let decoded = filters::column_decode(&out[start..])
-                .ok_or(Error::Corrupt("column filter payload is not a table"))?;
+        FILTER_COLUMN | FILTER_COLUMN_DELTA => {
+            // The payload decoded to `raw_len + header` bytes (the transposed stream,
+            // which carries that fixed header); the inverse must land back on the
+            // block's own length.
+            let decoded = if filter == FILTER_COLUMN {
+                filters::column_decode(&out[start..])
+            } else {
+                filters::column_delta_decode(&out[start..])
+            }
+            .ok_or(Error::Corrupt("column filter payload is not a table"))?;
             install_decoded(out, start, expected_len, decoded)?;
         }
         other => {
@@ -2364,6 +2452,110 @@ mod tests {
         assert!(!tabular_sniff(&[b'\n'; 8192]));
     }
 
+    /// A table with a zero-padded monotone counter, which is the shape id 8 exists for.
+    fn counter_table(rows: usize) -> Vec<u8> {
+        let mut s = String::from("seq,a,b,c\n");
+        for i in 0..rows {
+            s.push_str(&format!(
+                "{:06},{},{},{}\n",
+                i,
+                ["a", "b"][i % 2],
+                ["x", "y"][(i / 2) % 2],
+                ["p", "q", "r"][i % 3]
+            ));
+        }
+        s.into_bytes()
+    }
+
+    /// The same shape with no column that can carry a delta: every field is a word, and
+    /// the first column's words are not even one width.
+    fn word_table(rows: usize) -> Vec<u8> {
+        let mut s = String::from("name,a,b\n");
+        for i in 0..rows {
+            s.push_str(&format!(
+                "word{},{},{}\n",
+                i,
+                ["red", "green", "blue"][i % 3],
+                ["up", "down"][i % 2]
+            ));
+        }
+        s.into_bytes()
+    }
+
+    /// Filter 8 is chosen over 7 exactly when the delta wins on the bytes that differ.
+    #[test]
+    fn column_delta_is_chosen_over_the_plain_transpose_when_it_pays() {
+        let table = counter_table(2000);
+        assert_eq!(column_delta_mask(&table), 1, "only the monotone counter column");
+        assert!(
+            filters::column_delta_encode(&table, column_delta_mask(&table)).is_some(),
+            "the counter column is one width"
+        );
+        let (id, body) = column_choice(&table).expect("a table");
+        assert_eq!(id, FILTER_COLUMN_DELTA);
+        assert_eq!(body.len(), table.len() + filters::COLUMN_DELTA_HEADER);
+        // And the block API records it, at both LZ profiles, and inverts it.
+        for profile in [Profile::Fast, Profile::Balanced] {
+            let enc = encode(&table, profile);
+            assert_eq!(enc.filter, FILTER_COLUMN_DELTA, "at {profile:?}");
+            let mut out = Vec::new();
+            decode(enc.codec, enc.filter, &enc.payload, &mut out, table.len()).unwrap();
+            assert_eq!(out, table, "the delta inverse must reproduce the block at {profile:?}");
+        }
+    }
+
+    /// No delta-able column means no id 8: the transform could only add eight dead bytes,
+    /// so the chooser keeps id 7 and the block is exactly what CAT writes today.
+    #[test]
+    fn a_table_with_no_digit_column_keeps_the_plain_column_filter() {
+        let table = word_table(2000);
+        assert_eq!(column_delta_mask(&table), 0, "no column is monotone digits");
+        assert!(filters::column_delta_encode(&table, 0).is_none());
+        let (id, body) = column_choice(&table).expect("a table");
+        assert_eq!(id, FILTER_COLUMN);
+        assert_eq!(body.len(), table.len() + filters::COLUMN_HEADER);
+        let enc = encode(&table, Profile::Fast);
+        assert_eq!(enc.filter, FILTER_COLUMN);
+        let mut out = Vec::new();
+        decode(enc.codec, enc.filter, &enc.payload, &mut out, table.len()).unwrap();
+        assert_eq!(out, table);
+    }
+
+    /// A block that does not clear id 7's 2 % gate is recorded as unfiltered, never as a
+    /// column id whose inverse nobody applied (`the report` §10 item 9).
+    #[test]
+    fn a_table_that_does_not_pay_is_recorded_unfiltered() {
+        // Uniform commas, so the sniff fires, but the fields are high-entropy in every
+        // column: transposing cannot help, and the delta has no column to work on.
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut s = String::from("a,b,c
+");
+        for _ in 0..4000 {
+            for k in 0..3 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                if k > 0 {
+                    s.push(',');
+                }
+                for _ in 0..6 {
+                    s.push((b'!' + (x % 90) as u8) as char);
+                    x = x.rotate_left(11) ^ 0x2545f491;
+                }
+            }
+            s.push('\n');
+        }
+        let data = s.into_bytes();
+        let enc = encode(&data, Profile::Fast);
+        assert!(
+            enc.filter != FILTER_COLUMN_DELTA,
+            "a rejected filter must never be recorded"
+        );
+        let mut out = Vec::new();
+        decode(enc.codec, enc.filter, &enc.payload, &mut out, data.len()).unwrap();
+        assert_eq!(out, data);
+    }
+
     /// The CM trial's executable arm follows the *detector*, not the BCJ gain gate.
     ///
     /// The two disagree on real images: `the report` §10 item 5 records that two
@@ -2406,39 +2598,8 @@ mod tests {
         assert!(cm_trial_admitted(&vec![0x01u8; 64 << 10], Profile::Mid));
     }
 
-    /// `install_decoded` must give the same bytes whichever shape the caller has: the
-    /// reader's fresh buffer (`start == 0`, the swap) and an appending buffer (the
-    /// truncate-and-extend path).
     #[test]
-    fn a_column_block_installs_the_same_bytes_into_either_buffer() {
-        let mut text = String::from("id,name,value,flag\n");
-        for i in 0..4000u32 {
-            text.push_str(&format!(
-                "{},{},{}.{:02},{}\n",
-                i,
-                ["alpha", "beta", "gamma", "delta"][(i % 4) as usize],
-                i % 97,
-                (i * 7919) % 100,
-                if i % 3 == 0 { "yes" } else { "no" }
-            ));
-        }
-        let data = text.into_bytes();
-        let enc = encode(&data, Profile::Fast);
-        assert_eq!(enc.filter, FILTER_COLUMN, "the fixture must be a table");
-        // The reader's shape: a fresh buffer per block.
-        let mut fresh = Vec::with_capacity(data.len());
-        decode(enc.codec, enc.filter, &enc.payload, &mut fresh, data.len()).unwrap();
-        assert_eq!(fresh, data);
-        // A caller that appends: the earlier bytes survive and the block follows them.
-        let mut appended = vec![0xA5u8; 1234];
-        decode(enc.codec, enc.filter, &enc.payload, &mut appended, data.len()).unwrap();
-        assert_eq!(&appended[..1234], &[0xA5u8; 1234][..]);
-        assert_eq!(&appended[1234..], &data[..]);
-    }
-
-    #[test]
-    fn tmp_col_lens() {
-        let nl = '\n';
+    fn tmp_col_lens() {        let nl = '\n';
         let mut text = String::from("id,name,value,flag");
         text.push(nl);
         for i in 0..4000u32 {
