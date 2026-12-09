@@ -1924,10 +1924,23 @@ impl Archive {
         // smaller chunk, which is what makes the pipeline pay where the two phases used to
         // serialise.
         let chained_archive = self.header.required_features & format::features::HISTORY != 0;
+        // How many blocks a chunk may hold *decoded* at once. The count alone is not a
+        // bound on memory: at 64 MiB blocks and 16 threads it keeps 32 decoded blocks -
+        // 2 GiB of raw output - alive on top of the counter tables the budget already
+        // bounds. A quarter of the budget, expressed in bytes, stays above the number of
+        // blocks that can be *decoding* at once (`read_blocks_parallel` caps those by the
+        // declared table memory), so it bounds the peak without serialising the pipeline.
+        let widest = wanted
+            .iter()
+            .map(|&k| self.index.blocks[k].raw_len as u64)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let by_bytes = ((self.budget.0 / 4) / widest).max(1) as usize;
         let window = if chained_archive {
-            threads.max(1) * 2
+            (threads.max(1) * 2).min(by_bytes).max(1)
         } else {
-            threads.max(1)
+            threads.max(1).min(by_bytes).max(1)
         };
         let chunk_at = |i: usize| -> Vec<usize> { wanted[i..(i + window).min(wanted.len())].to_vec() };
         std::thread::scope(|scope| -> Result<()> {
@@ -2093,7 +2106,11 @@ impl Archive {
             report.bytes += self.entries[i].size;
         }
         let nshards = threads.max(1).min(files.len().max(1));
-        let cache = Mutex::new(BlockCache::new(self.budget.0 as usize));
+        // Half the budget, not all of it: the cache holds decoded blocks *while* other
+        // threads decode, and the decoding threads' counter tables come out of the same
+        // promise. Giving the cache the whole budget meant a chunk-mapped archive could
+        // hold 2 GiB of blocks and still decode against the full budget of tables.
+        let cache = Mutex::new(BlockCache::new((self.budget.0 / 2) as usize));
         std::thread::scope(|s| -> Result<()> {
             let mut hs = Vec::new();
             for w in 0..nshards {

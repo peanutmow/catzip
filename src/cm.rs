@@ -1553,6 +1553,104 @@ fn mem_bits_from_declared(declared: u64, model: Model, big_match: bool) -> u32 {
     bits.clamp(16, 27)
 }
 
+/// The `exp`/`exp2` feature words a method byte *is*, for the lanes that carry their
+/// switches in the byte instead of in the payload.
+///
+/// One table, used by `decode_inner` (so a payload decodes) and by
+/// `declared_memory`/`model_bytes` (so its memory is priced). `None` means "the byte
+/// carries no switches": either the model's own flags are the switches, or the payload
+/// carries them (`METHOD_CM_EXPERIMENT`, which is refused before this is asked).
+fn method_switches(method: u8) -> Option<(u16, u16)> {
+    match method {
+        METHOD_CM_TUNED_V24_STATE_PAIR | METHOD_CM_TUNED_V24_PAIR_BM => Some((V24_EXP, 0)),
+        METHOD_CM_TUNED_V25_STATE_PAIR | METHOD_CM_TUNED_V25_PAIR_BM_STATE => {
+            Some((V24_EXP | SELECTOR_EXP, 0))
+        }
+        METHOD_CM_TUNED_V25_LINE => Some((SELECTOR_EXP, 0)),
+        METHOD_CM_SECOND_LAYER | METHOD_CM_SECOND_LAYER_BM => Some((LAYER_EXP, LAYER_EXP2)),
+        METHOD_CM_LINE_LAYER | METHOD_CM_LINE_LAYER_BM => Some((SELECTOR_EXP, LAYER_EXP2)),
+        METHOD_CM_PAIR_LAYER | METHOD_CM_PAIR_LAYER_BM => Some((0, LAYER_EXP2)),
+        METHOD_CM_V27_INDIRECT => Some((0, 0x10)),
+        METHOD_CM_LINE_IND | METHOD_CM_COLUMN => Some((SELECTOR_EXP, 0x10)),
+        _ => None,
+    }
+}
+
+/// Bytes of tables `CmModel::new` allocates for `p`, which is what the reader's budget
+/// has to divide.
+///
+/// The payload's own figure is *not* this number: it is `decoder_mem_bytes`, which prices
+/// the counter table from the *model's* slot width. Three shipped lanes keep a wider slot
+/// than their model says - `t_pair` is a `u32` per slot (4 B) on every `pair_mode` lane
+/// (`V20`, and `V11` carrying `exp` bit 6), and `state_mode` with ISSE keeps a 2-byte
+/// probability table *and* a 1-byte history table - so the declared figure under-priced
+/// them by 1.5-1.6x and the reader admitted that many more blocks than the budget allows.
+/// Counting what is allocated, in one place, is the only version of this that cannot
+/// drift from `CmModel::new`.
+fn model_bytes(p: &CmParams) -> u64 {
+    let p = p.clamped();
+    let size = 1u64 << p.mem_bits;
+    let state_mode = p.model.state_counters() || p.exp & 16 != 0;
+    let pair_mode = p.model.pair_counters() || (state_mode && p.exp & 64 != 0);
+    let isse = !pair_mode && state_mode && p.exp & 32 != 0;
+    let t8 = p.exp2 & 0x400 != 0 && !pair_mode && !state_mode;
+    let mut bytes = 0u64;
+    // Exactly the predicates `CmModel::new` uses, in the same order, so one of these
+    // four tables exists and the others are empty vectors.
+    if !(pair_mode || (state_mode && !isse) || ((p.exp2 & 0x400 != 0) && !state_mode && !isse)) {
+        bytes += size * 2; // t: Vec<u16>
+    }
+    if t8 {
+        bytes += size; // t8: Vec<u8>
+    }
+    if state_mode && !pair_mode {
+        bytes += size; // t_state: Vec<u8>, allocated beside `t` when `isse` is set
+    }
+    if pair_mode {
+        bytes += size * 4; // t_pair: Vec<u32>
+    }
+    bytes += (SM_GROUPS * 256 * 2) as u64; // sm
+    bytes += (SM_GROUPS * 2 * 4) as u64; // w_isse
+    if p.exp2 & 0x10 != 0 {
+        bytes += 1 << 16; // ind
+    }
+    if p.exp2 & 0x100 != 0 {
+        bytes += 2 << 16; // ind16
+    }
+    if p.exp2 & 0x4000 != 0 {
+        bytes += 1 << 16; // ind_word
+    }
+    if p.exp2 & 0x2000 != 0 {
+        bytes += 16 * 2 * 8 * 2; // sm_match
+    }
+    // Both match tables are allocated unconditionally, and `match_bits_for` follows the
+    // clamped table size rather than the declared figure.
+    bytes + 2 * 4 * (1u64 << match_bits_for(&p)) + MIXER_BYTES_MAX
+}
+
+/// Mixers and APM stages: bounded by 32768 context sets of `n_in` weights, a few MiB at
+/// most, and too fiddly to reproduce term by term - a ceiling is what a budget wants.
+const MIXER_BYTES_MAX: u64 = 4 << 20;
+
+/// Bytes one CM candidate holds at `mem_bits`, which is what the writer's pool has to
+/// reserve before it starts a pass.
+///
+/// `pairs` picks the lane family: `true` is the 32-bit `t_pair` layout the winning
+/// V20/V24/layer lanes use (4 B per slot), `false` the 2-byte probability table of the
+/// V11 lanes. Both are exact, so a caller that knows which candidates it will run can
+/// sum them instead of taking the wider one for all of them.
+pub fn candidate_bytes(mem_bits: u32, big_match: bool, pairs: bool) -> u64 {
+    let mut p = CmParams::max();
+    p.mem_bits = mem_bits;
+    p.big_match = big_match;
+    if pairs {
+        // `state_mode && exp bit 6` is `pair_mode`: one 32-bit slot per context, which is
+        // the layout `t_pair` allocates and the reason a pair lane costs twice a V11.
+        p.exp = 16 | 64;
+    }
+    model_bytes(&p)
+}
+
 /// Bytes of decoder memory a CM payload declares, or 0 for a non-CM payload.
 ///
 /// The reader uses this to bound how many blocks it decodes at once: the figure
@@ -1588,10 +1686,35 @@ pub fn declared_memory(payload: &[u8]) -> u64 {
             Err(_) => return u64::MAX,
         }
     }
-    match crate::varint::read_varint(payload, &mut hpos) {
-        Ok(v) => v,
-        Err(_) => u64::MAX,
+    let Ok(declared) = crate::varint::read_varint(payload, &mut hpos) else {
+        return u64::MAX;
+    };
+    // The *allocation*, not the payload's self-declaration: at a small table size the
+    // declared figure prices 2^20 match slots whatever `match_bits_for` will build
+    // (8 MiB against 0.5 MiB at 2^18), so it is not a usable upper bound at either end.
+    // `mem_bits` is clamped to 16..=27 by `mem_bits_from_declared`, so a forged figure
+    // still prices a real, bounded model.
+    match payload_params(method, declared) {
+        Some(p) => model_bytes(&p),
+        None => u64::MAX,
     }
+}
+
+/// The parameters `decode_inner` will build for `method` whose payload declared
+/// `declared` bytes. One derivation, so the figure the reader divides its budget by is
+/// the model the decoder actually builds.
+fn payload_params(method: u8, declared: u64) -> Option<CmParams> {
+    let model = model_for_method(method).ok()?;
+    let big_match = method_big_match(method);
+    let mut p = params_for_method(method).unwrap_or_else(CmParams::max);
+    p.model = model;
+    p.big_match = big_match;
+    p.mem_bits = mem_bits_from_declared(declared, model, big_match);
+    if let Some((exp, exp2)) = method_switches(method) {
+        p.exp = exp;
+        p.exp2 = exp2;
+    }
+    Some(p)
 }
 
 // --------------------------------------------------------------- log/stretch
@@ -1977,6 +2100,24 @@ fn match_bits_for(p: &CmParams) -> u32 {
 }
 
 impl CmModel {
+    /// Bytes the model's tables hold, summed from the vectors themselves. `model_bytes`
+    /// predicts this from the parameters; the two are asserted equal in the tests, which
+    /// is what keeps the reader's budget honest as lanes are added.
+    pub fn bytes_allocated(&self) -> u64 {
+        (self.t.len() * 2
+            + self.t_state.len()
+            + self.t8.len()
+            + self.t_pair.len() * 4
+            + self.sm.len() * 2
+            + self.w_isse.len() * 4
+            + self.ind.len()
+            + self.ind16.len() * 2
+            + self.ind_word.len()
+            + self.sm_match.len() * 2
+            + self.match_h.len() * 4
+            + self.match2_h.len() * 4) as u64
+    }
+
     pub fn new(p: &CmParams) -> Self {
         // One clamp, applied before anything reads `mem_bits`. `size` used to clamp
         // and `match_bits_for` did not, so a caller asking for `mem_bits = 14` got a
@@ -4256,35 +4397,13 @@ fn decode_inner(
             params.model = Model::V6;
         }
     }
-    // The promoted probe configuration: the method byte *is* the feature word, so
-    // the switches need not travel and cannot be forged above 2^26 either.
-    if method == METHOD_CM_TUNED_V24_STATE_PAIR || method == METHOD_CM_TUNED_V24_PAIR_BM {
-        params.exp = V24_EXP;
-    }
-    // The V25 lanes are their V20/V24 counterparts plus one switch, so the method byte
-    // still carries the whole feature word: no payload field, nothing to forge.
-    if method == METHOD_CM_TUNED_V25_STATE_PAIR || method == METHOD_CM_TUNED_V25_PAIR_BM_STATE {
-        params.exp = V24_EXP | SELECTOR_EXP;
-    } else if method == METHOD_CM_TUNED_V25_LINE {
-        params.exp = SELECTOR_EXP;
-    } else if method == METHOD_CM_SECOND_LAYER || method == METHOD_CM_SECOND_LAYER_BM {
-        params.exp = LAYER_EXP;
-        params.exp2 = LAYER_EXP2;
-    } else if method == METHOD_CM_LINE_LAYER || method == METHOD_CM_LINE_LAYER_BM {
-        params.exp = SELECTOR_EXP;
-        params.exp2 = LAYER_EXP2;
-    } else if method == METHOD_CM_PAIR_LAYER || method == METHOD_CM_PAIR_LAYER_BM {
-        // No `exp` feature word on this lane: the model's own pair counters are the
-        // switches, and the second layer is the only thing `exp2` carries.
-        params.exp2 = LAYER_EXP2;
-    } else if method == METHOD_CM_V27_INDIRECT {
-        params.exp2 = 0x10;
-    } else if method == METHOD_CM_LINE_IND {
-        params.exp = SELECTOR_EXP;
-        params.exp2 = 0x10;
-    } else if method == METHOD_CM_COLUMN {
-        params.exp = SELECTOR_EXP;
-        params.exp2 = 0x10;
+    // The method byte *is* the feature word for the lanes that carry switches there, and
+    // one table holds it so the encoder, the decoder and the memory price cannot disagree
+    // (`method_switches`). The probe method is not in it: its switches travel in the
+    // payload, handled above.
+    if let Some((exp, exp2)) = method_switches(method) {
+        params.exp = exp;
+        params.exp2 = exp2;
     }
     // The two big-match methods carry their table size in the byte, and the declared
     // memory follows from it, so the decoder rebuilds the same tables the encoder used.
@@ -4981,6 +5100,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The figure the reader divides its budget by must be what `CmModel::new` allocates,
+    /// not what the payload says it used. The pair lanes were the hole: `t_pair` is a
+    /// `u32` per slot while `decoder_mem_bytes` prices the table from the *model's*
+    /// 2-byte slot, so `ultra` declared 396 MiB and allocated 640.
+    #[test]
+    fn declared_memory_is_the_model_it_builds() {
+        let data: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        let mut mem = CmParams::max();
+        mem.mem_bits = 18;
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("v11", encode_tuned_v11_apm_block(&data, &mem)),
+            ("v20 pair", encode_tuned_v20_pair_block(&data, &mem)),
+            ("v24 state pair", encode_tuned_v24_state_pair_block(&data, &mem)),
+            ("second layer", encode_second_layer_block(&data, &mem, false)),
+            ("line ind", encode_line_ind_block(&data, &mem)),
+            ("pair layer", encode_pair_layer_block(&data, &mem)),
+            ("wide", encode_wide_best(&data, &mem, true)),
+        ];
+        for (name, payload) in cases {
+            let method = payload[0];
+            let mut hpos = 1usize;
+            if matches!(method, METHOD_CM_DICT | METHOD_CM_DICT_PAIR) {
+                crate::varint::read_varint(&payload, &mut hpos).unwrap();
+                crate::varint::read_varint(&payload, &mut hpos).unwrap();
+            }
+            let declared = crate::varint::read_varint(&payload, &mut hpos).unwrap();
+            let p = payload_params(method, declared).expect(name);
+            let model = CmModel::new(&p);
+            let real = model.bytes_allocated();
+            let priced = declared_memory(&payload);
+            assert!(
+                priced >= real,
+                "{name}: priced {priced} but allocates {real}"
+            );
+            assert!(
+                priced <= real + MIXER_BYTES_MAX + (1 << 20),
+                "{name}: priced {priced}, allocates {real} - over-charging starves the pool"
+            );
+        }
+        // And the pair lane really is the wider slot: its table alone is 4 B/slot.
+        let pair = encode_tuned_v24_state_pair_block(&data, &mem);
+        let mut hpos = 1usize;
+        let declared = crate::varint::read_varint(&pair, &mut hpos).unwrap();
+        let p = payload_params(pair[0], declared).unwrap();
+        let model = CmModel::new(&p);
+        assert!(model.t_pair.len() * 4 >= (1 << 18) * 4);
+        assert!(model.t.is_empty() && model.t_state.is_empty());
     }
 
     #[test]

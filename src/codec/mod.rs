@@ -45,9 +45,29 @@ const PQ_MEM_BITS: u32 = 29;
 /// will not run. The writer's pool budget is sized from this per block, because charging
 /// the lane's 1 GiB for every block of the profile would run one worker on corpora where
 /// the lane never fires (media) and cost 5x the wall time for no ratio.
-pub fn pq_block_memory(profile: Profile, len: usize) -> u64 {
-    if profile == Profile::Ultra && len >= (4 << 20) {
-        (1u64 << PQ_MEM_BITS) * 2 + (2 * (1u64 << PQ_MEM_BITS.min(20)) * 4)
+/// The figure is `pq::declared_bytes`, the same function the reader uses, so the charge
+/// the writer pays and the memory the model allocates cannot drift: it counts the 1 GiB
+/// of counters, the 32 MiB block-tag array and the two match tables.
+///
+/// Whether the lane runs is decided by the *same* gate the chooser uses
+/// (`pq_candidate` below): `ultra` runs it on every block of 4 MiB or more and nothing
+/// else, so that test is exact. It used to be charged on `prose_like` alone, which is a
+/// *narrower* test than the one that starts the lane - so a binaries or media block at
+/// `ultra` held a gigabyte the pool had not been told about.
+///
+/// `max`'s trial is the one case the writer cannot price: the chooser asks
+/// `line_dense_sample` *and* `pq_trial_worth_it`, and the second is three sample encodes
+/// over the *filtered* block (64 KiB, ~0.1 s). Repeating that here would double it, and
+/// deciding on the raw block instead would move which blocks take the trial - i.e. change
+/// archives. Charging on the cheap gate alone is worse than not charging: `tree`,
+/// `smallfiles` and `versioned` all clear 20 newlines/KiB, so `max` would go from a
+/// 12-block window to 2 for a lane that mostly declines. The measured `max` overrun
+/// (`an earlier benchmark`, 5149 MB) is the CM wave, not this lane, and that is
+/// what the per-block charge below fixes.
+pub fn pq_block_memory(profile: Profile, data: &[u8]) -> u64 {
+    let runs = profile == Profile::Ultra && data.len() >= (4 << 20);
+    if runs {
+        crate::pq::declared_bytes(PQ_MEM_BITS, data.len() as u64)
     } else {
         0
     }
@@ -652,6 +672,11 @@ pub struct Knobs {
     /// clock of `-p mid -l 9` and only compressed worse, because the candidate set was
     /// unconditional.
     pub level: Option<u32>,
+    /// How many CM candidate passes may run *at once* for one block. `0` means "all of
+    /// them", which is what every run did before the budget had a say: the five candidates
+    /// are pure functions of the block compared by length, so serialising them into
+    /// batches changes no byte of the archive - only how much table memory is live.
+    pub cm_tables: usize,
 }
 
 /// came before it as a dictionary.
@@ -1171,7 +1196,7 @@ pub fn encode_with_history(
                         let mut cmp = cm::CmParams::max();
                         cmp.mem_bits = cm_mem_bits(profile, data.len());
                         let (cm_try, cm_warm, cm_anch) =
-                            cm_dense_payload(profile, data, &filtered, &cmp, history, knobs.level);
+                            cm_dense_payload(profile, data, &filtered, &cmp, history, knobs.level, knobs.cm_tables);
                         cm_primed |= cm_warm;
                         // CM has to be ahead by more than the DP parse can recover
                         // (the same 10 % the greedy pre-pass is built around, plus a
@@ -1278,7 +1303,7 @@ pub fn encode_with_history(
                 let mut cmp = cm::CmParams::max();
                 cmp.mem_bits = cm_mem_bits(profile, data.len());
                 let (try_payload, try_warm, try_anch) =
-                    cm_dense_payload(profile, data, &filtered, &cmp, history, knobs.level);
+                    cm_dense_payload(profile, data, &filtered, &cmp, history, knobs.level, knobs.cm_tables);
                 cm_primed |= try_warm;
                 cm_anchor = try_anch;
                 cm_payload = Some(try_payload);
@@ -1369,6 +1394,105 @@ pub(crate) const PRIME_TAIL_MAX: usize = 16 << 20;
 /// blocks independent and gets the feature only when the caller asks for blocks this size.
 const PRIME_MIN_BLOCK: usize = 32 << 20;
 
+/// Bytes the non-CM parts of one block in flight hold: the fixed engine cost, the raw
+/// block and its filtered copy. Same figure the writer charged before, kept as one
+/// constant so the plan and `seal_block` cannot drift.
+pub const BLOCK_FIXED_BYTES: u64 = 136 << 20;
+
+/// Bytes one CM candidate holds for a block of `len` at `profile`'s table size.
+pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
+    let bits = cm_mem_bits(profile, len);
+    let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
+    cm::candidate_bytes(bits, big, true)
+}
+
+/// How many CM candidates the profile offers per block, and what they hold together.
+///
+/// `ultra` runs five (three `t_pair` lanes and two 2-byte ones, `cm_dense_payload`);
+/// `max`/`mid` run two (`cm_dense_payload`'s shorter arm), the primary lane being a pair
+/// lane whenever the block looks dense. The counts are the *candidate set*, not the peak
+/// concurrency - that is the planner's job.
+fn cm_candidate_count(profile: Profile) -> usize {
+    match profile {
+        Profile::Ultra => 5,
+        Profile::Max | Profile::Mid => 2,
+        _ => 1,
+    }
+}
+
+fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
+    let bits = cm_mem_bits(profile, len);
+    let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
+    match cm_candidate_count(profile) {
+        // The five: V20-pair, V11, V24-pair, second layer, line-indirect.
+        5 => 3 * cm::candidate_bytes(bits, big, true) + 2 * cm::candidate_bytes(bits, big, false),
+        2 => cm::candidate_bytes(bits, big, true) + cm::candidate_bytes(bits, big, false),
+        _ => cm::candidate_bytes(bits, big, false),
+    }
+}
+
+/// What the pool may run at once: how many blocks in flight, how many candidate passes
+/// each, and what one block therefore costs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolPlan {
+    pub window: usize,
+    pub cm_tables: usize,
+    pub per_block: u64,
+}
+
+/// Divide `budget` between blocks in flight and CM candidates, for the profiles that
+/// offer more than one candidate.
+///
+/// The old charge per block was a constant that priced the candidate set at 2 bytes per
+/// slot; the shipped pair lanes allocate four, and `ultra` runs five candidates where the
+/// constant counted four, so the pool admitted 2-3x the memory the budget named. This
+/// picks the (window, allow) pair that maximises the number of candidate passes actually
+/// in flight - `window * allow`, capped by `slots` and by the thread count - subject to
+/// `window * per_block <= budget`, and charges exactly what that plan can hold.
+///
+/// It is pure and deterministic, so the archive cannot depend on it: every candidate is
+/// still run and compared by length.
+pub fn plan_pool(profile: Profile, block_size: usize, threads: usize, budget: u64) -> PoolPlan {
+    let fixed = BLOCK_FIXED_BYTES + 2 * block_size as u64;
+    let max_c = cm_candidate_count(profile);
+    let one = cm_one_bytes(profile, block_size).max(1);
+    if max_c <= 1 {
+        // Nothing to serialise: one candidate, so the window is the whole story.
+        return PoolPlan {
+            window: ((budget / (fixed + cm_wave_bytes(profile, block_size)).max(1)) as usize)
+                .max(1)
+                .min(threads.saturating_mul(2).max(1)),
+            cm_tables: 1,
+            per_block: fixed + cm_wave_bytes(profile, block_size),
+        };
+    }
+    // A block must be able to hold at least one candidate, or the window would be sized
+    // for a plan that cannot run.
+    let widest = (budget / (fixed + one).max(1)).max(1) as usize;
+    let w_max = widest.min(threads.saturating_mul(2).max(1)).max(1);
+    let mut best = PoolPlan {
+        window: 1,
+        cm_tables: 1,
+        per_block: fixed + one,
+    };
+    let mut best_in_flight = 0usize;
+    for w in 1..=w_max {
+        let room = budget.saturating_sub(w as u64 * fixed);
+        let slots = (room / one) as usize;
+        let allow = (slots / w).clamp(1, max_c);
+        let in_flight = (w * allow).min(slots.max(1)).min(threads.max(1));
+        if in_flight > best_in_flight {
+            best_in_flight = in_flight;
+            best = PoolPlan {
+                window: w,
+                cm_tables: allow,
+                per_block: fixed + allow as u64 * one,
+            };
+        }
+    }
+    best
+}
+
 /// How much of the CM candidate set a level asks for.
 ///
 /// The ratio lanes used to run the whole set on every block whatever the level said, so
@@ -1383,6 +1507,28 @@ fn cm_effort(level: Option<u32>) -> u8 {
     }
 }
 
+/// Run candidate closures in batches of `allow` (`0` = all at once) and return their
+/// outputs **in the order given**.
+///
+/// The candidates are pure functions of the block and the caller compares them by length
+/// in a fixed order, so batching cannot change a byte of the archive - it only bounds how
+/// many counter tables are live while the block is being coded.
+fn run_wave(jobs: &[&(dyn Fn() -> Vec<u8> + Sync)], allow: usize) -> Vec<Vec<u8>> {
+    let step = if allow == 0 { jobs.len().max(1) } else { allow.max(1) };
+    let mut out = Vec::with_capacity(jobs.len());
+    let mut i = 0;
+    while i < jobs.len() {
+        let end = (i + step).min(jobs.len());
+        let part: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let handles: Vec<_> = jobs[i..end].iter().map(|f| s.spawn(f)).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        out.extend(part);
+        i = end;
+    }
+    out
+}
+
 fn cm_dense_payload(
     profile: Profile,
     data: &[u8],
@@ -1390,6 +1536,7 @@ fn cm_dense_payload(
     cmp: &cm::CmParams,
     dict: Option<(u32, &[u8])>,
     level: Option<u32>,
+    cm_tables: usize,
 ) -> (Vec<u8>, bool, bool) {
     if !cm_candidate(data) {
         let mut wide = cm::CmParams::wide();
@@ -1506,11 +1653,19 @@ fn cm_dense_payload(
         // and the same 0.3 MB/s on a 4 MiB one, i.e. linear in bytes - so a cheaper
         // sample would not rescue the idea either. What does pay is not running the
         // second candidate at all, which is `cm_effort` (the level knob): 41.2 -> 26.4 s.
-        let (cold, second) = std::thread::scope(|s| {
-            let h = (effort >= 2).then(|| s.spawn(|| alt(filtered)));
-            let here = primary(filtered, dense_text);
-            (here, h.map(|h| h.join().ok()).flatten())
-        });
+        // Same batched runner as the five-candidate wave above: two passes on two threads
+        // when the budget allows it, two in series when it does not, and the same bytes
+        // either way.
+        let here_job = || primary(filtered, dense_text);
+        let alt_job = || alt(filtered);
+        let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(2);
+        jobs.push(&here_job);
+        if effort >= 2 {
+            jobs.push(&alt_job);
+        }
+        let mut results = run_wave(&jobs, cm_tables).into_iter();
+        let cold = results.next().expect("primary lane");
+        let second = (effort >= 2).then(|| results.next().expect("alternative lane"));
         // `ultra` primes unconditionally: it exists to spend whatever a ratio point costs.
         // `max` primes only once a block is big enough that an archive cannot be a long
         // chain of them. Measured at `max`'s 8 MiB default on 100 MB of enwik8, priming is
@@ -1583,42 +1738,38 @@ fn cm_dense_payload(
     // cannot change a payload and is not paid for. Same boolean wherever it is read;
     // `ultra` at its default (no level, effort 3) is unchanged.
     let line_worth = effort >= 3 && line_trial_worth_it(filtered);
-    let (here, other, third, sel, ind) = std::thread::scope(|s| {
-        let other = (effort >= 2).then(|| s.spawn(|| primary(filtered, !dense_text)));
-        let third = (effort >= 2).then(|| {
-            s.spawn(|| {
-                if big_match {
-                    cm::encode_tuned_v24_pair_bm_block(filtered, cmp)
-                } else {
-                    cm::encode_tuned_v24_state_pair_block(filtered, cmp)
-                }
-            })
-        });
-        // The selector on the state-pair lane, compared by size: one switch that measured
-        // 0.8-1.3 % on 4 MiB slices (the measurement log §2.61). A comparison can only keep the
-        // smaller payload, so `ultra` cannot grow.
-        //
-        // It is a full pass like the other three, so it runs *beside* them instead of after
-        // them: same payloads, same comparison, byte-identical archive, and the block stops
-        // paying for four passes in series. Measured interleaved against the serial order
-        // on `csv` at `ultra` - 318.6 s -> 254.2 s, -20.2 %, archive identical - and
-        // unchanged on canterbury, whose 2.8 MB block fits the pool either way
-        // (the measurement log §2.73).
-        let sel = (effort >= 3).then(|| s.spawn(|| third_sel(filtered)));
-        // The indirect line lane (method 70) is a fifth candidate. It is a different lane
-        // rather than a better one - -0.81 % json, -0.83 % a source tree, a tie on csv at
-        // 2 MiB and 2^26 - so it is compared by size like the others and a block it does
-        // not improve keeps the payload it had.
-        let ind = (effort >= 3).then(|| s.spawn(|| cm::encode_line_ind_block(filtered, cmp)));
-        let here = primary(filtered, dense_text);
-        (
-            here,
-            other.map(|h| h.join().ok()).flatten(),
-            third.map(|h| h.join().ok()).flatten(),
-            sel.map(|h| h.join().ok()).flatten(),
-            ind.map(|h| h.join().ok()).flatten(),
-        )
-    });
+    let here_job = || primary(filtered, dense_text);
+    let other_job = || primary(filtered, !dense_text);
+    let third_job = || {
+        if big_match {
+            cm::encode_tuned_v24_pair_bm_block(filtered, cmp)
+        } else {
+            cm::encode_tuned_v24_state_pair_block(filtered, cmp)
+        }
+    };
+    let sel_job = || third_sel(filtered);
+    let ind_job = || cm::encode_line_ind_block(filtered, cmp);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(5);
+    jobs.push(&here_job);
+    if effort >= 2 {
+        jobs.push(&other_job);
+        jobs.push(&third_job);
+    }
+    if effort >= 3 {
+        jobs.push(&sel_job);
+        jobs.push(&ind_job);
+    }
+    let mut results = run_wave(&jobs, cm_tables).into_iter();
+    let here = results.next().expect("primary lane");
+    let other = (effort >= 2).then(|| results.next().expect("alt primary"));
+    let third = (effort >= 2).then(|| results.next().expect("v24 pair"));
+    let sel = (effort >= 3).then(|| results.next().expect("second layer"));
+    let ind = (effort >= 3).then(|| results.next().expect("line indirect"));
+    // The candidates above are the same five, compared in the same order: the selector on
+    // the state-pair lane (0.8-1.3 % on 4 MiB slices, the measurement log §2.61) and the indirect
+    // line lane (method 70: -0.81 % json, -0.83 % a source tree). `run_wave` runs them in
+    // batches of `knobs.cm_tables`, so a small budget serialises the passes instead of
+    // multiplying the memory they hold; a large one is the single wave it always was.
     let mut best = match other {
         Some(b) if b.len() < here.len() => b,
         _ => here,
@@ -2317,6 +2468,103 @@ pub fn stored_digest(payload: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pool plan is the promise: whatever it admits must fit the budget it was given,
+    /// and it must never ask for less than one block and one candidate (a budget too small
+    /// for even that degrades to serial, it does not refuse).
+    #[test]
+    fn the_pool_plan_never_admits_more_than_the_budget() {
+        // 2 MiB rather than 256 KiB so the CM table floor (2^16 slots) is the real cost.
+        let block_sizes = [1usize << 20, 8 << 20, 32 << 20, 64 << 20];
+        let budgets = [
+            16u64 << 20,
+            128 << 20,
+            512 << 20,
+            1 << 30,
+            4 << 30,
+            16 << 30,
+        ];
+        for profile in [
+            Profile::Fast,
+            Profile::Balanced,
+            Profile::Mid,
+            Profile::Max,
+            Profile::Ultra,
+        ] {
+            for &block in &block_sizes {
+                for threads in [1usize, 4, 16, 24] {
+                    for &budget in &budgets {
+                        let plan = plan_pool(profile, block, threads, budget);
+                        assert!(plan.window >= 1, "{profile:?} {block} {budget}");
+                        assert!(
+                            (1..=5).contains(&plan.cm_tables),
+                            "{profile:?} {block} {budget}: {} tables",
+                            plan.cm_tables
+                        );
+                        let fits = (plan.window as u64) * plan.per_block <= budget;
+                        let one_block_alone =
+                            BLOCK_FIXED_BYTES + 2 * block as u64 + cm_one_bytes(profile, block);
+                        assert!(
+                            fits || budget < one_block_alone,
+                            "{profile:?} block {block} threads {threads} budget {budget}:                              window {} x {} does not fit",
+                            plan.window,
+                            plan.per_block
+                        );
+                        // The plan may never ask for more simultaneous passes than the
+                        // profile offers, whatever the budget: past that, the rest run in
+                        // the next batch (a candidate slack of 0 would mean "all at once").
+                        assert!(
+                            plan.cm_tables <= cm_candidate_count(profile),
+                            "{profile:?}: {} passes for a {}-candidate profile",
+                            plan.cm_tables,
+                            cm_candidate_count(profile)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The writer's charge for the PAQ lane has to be the memory the lane allocates, and
+    /// it has to be paid on exactly the blocks the lane starts on. Both halves were wrong:
+    /// the figure omitted the 32 MiB block-tag array, and the gate was `prose_like`, which
+    /// is narrower than `pq_candidate` - so `ultra` on binaries and media held a gigabyte
+    /// the pool was never told about, and `max`'s trial held it for free.
+    #[test]
+    fn pq_charge_is_the_allocation_and_follows_the_lane_that_runs() {
+        let below = vec![b'x'; (4 << 20) - 1];
+        assert_eq!(pq_block_memory(Profile::Ultra, &below), 0);
+        assert_eq!(pq_block_memory(Profile::Max, &below), 0);
+
+        // Not prose, but `ultra` runs the lane on every block this big.
+        let binary: Vec<u8> = (0..(8usize << 20)).map(|i| (i.wrapping_mul(37) % 251) as u8).collect();
+        assert!(!prose_like(&binary));
+        let charged = pq_block_memory(Profile::Ultra, &binary);
+        assert_eq!(charged, crate::pq::declared_bytes(PQ_MEM_BITS, binary.len() as u64));
+        // The same figure the *reader* divides its budget by for such a payload, which is
+        // what ties the writer's charge to the decoder's promise: both call
+        // `pq::declared_bytes`, the writer with this block's length and the reader with
+        // the `raw_len` the payload carries.
+        let mut payload = vec![50u8, PQ_MEM_BITS as u8];
+        crate::varint::write_varint(&mut payload, binary.len() as u64);
+        assert_eq!(charged, crate::pq::declared_memory(&payload));
+        // 1 GiB of counters plus the tag and match arrays: a gigabyte is not optional.
+        assert!(charged >= (1 << 30) && charged <= (1100u64 << 20), "charged {charged}");
+
+        let mut prose = b"the quick brown fox jumps over the lazy dog
+".repeat(200_000);
+        prose.truncate(8 << 20);
+        assert!(line_dense_sample(&prose));
+        // `max`'s trial carries two sample encodes on the *filtered* block, which the
+        // writer cannot repeat without doubling them, so it stays unpriced here - the
+        // comment on `pq_block_memory` says why charging the cheap gate instead would be
+        // worse (a 6x smaller window on every line-dense corpus). Asserted so that a
+        // later change to this has to be deliberate.
+        for profile in [Profile::Fast, Profile::Balanced, Profile::Mid, Profile::Max] {
+            assert_eq!(pq_block_memory(profile, &prose), 0, "{profile:?}");
+            assert_eq!(pq_block_memory(profile, &binary), 0, "{profile:?}");
+        }
+    }
 
     #[test]
     fn prose_gate_separates_text_from_records() {

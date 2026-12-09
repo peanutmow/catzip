@@ -595,7 +595,11 @@ pub fn declared_memory(payload: &[u8]) -> u64 {
 /// charged at two bytes each; the mixer's weight table was missing entirely; and the two
 /// block-sized working vectors were not charged at all. The values here are pinned against
 /// the real `Pq` fields by `declared_bytes_is_what_the_model_allocates`.
-fn declared_bytes(mem_bits: u32, held: u64) -> u64 {
+///
+/// `pub(crate)` so the *writer's* charge (`codec::pq_block_memory`) prices the lane with
+/// this function rather than a second copy of the arithmetic: one figure for the pool and
+/// for the decoder's budget.
+pub(crate) fn declared_bytes(mem_bits: u32, held: u64) -> u64 {
     let per = (1usize << mem_bits) / NCTX;
     let bits = (per.max(1 << 12)).next_power_of_two().trailing_zeros() as usize;
     let n = 1u64 << bits;
