@@ -31,6 +31,13 @@ pub struct MatchFinder {
     nice_len: usize,
     max_dist: usize,
     inserted: usize,
+    /// Buckets for the position after the last one searched, so the three head
+    /// loads of the next search are issued during this one (see `prefetch`).
+    ///
+    /// A cache and nothing else: the value is a pure function of the position, never
+    /// of the tables, so a stale entry can only cost a recomputation - `buckets()` is
+    /// called whenever the position does not match.
+    ahead: Option<(usize, (Option<usize>, Option<usize>, Option<usize>))>,
     /// Window offset of the first indexable byte. Chains are indexed by
     /// `pos - origin`, so a block that follows a dictionary does not allocate or
     /// clear arrays sized by the dictionary: `origin` is the dictionary length in
@@ -96,6 +103,7 @@ impl MatchFinder {
             nice_len,
             max_dist: window,
             inserted: origin,
+            ahead: None,
             origin,
             #[cfg(feature = "probe-stats")]
             probes: std::cell::Cell::new(0),
@@ -114,6 +122,57 @@ impl MatchFinder {
     #[cfg(feature = "probe-stats")]
     pub fn short_hit_count(&self) -> u64 {
         self.short_hits.get()
+    }
+
+    /// The next node of the 4-byte chain, or `NO_POS` at the end of it.
+    ///
+    /// `get` rather than `[]`: a chain link is the one index in this file that comes
+    /// from a previous *load*, and `link` only ever stores positions at or above
+    /// `origin`, so the fallback here is a guard on an invariant rather than a
+    /// behaviour - but this codec's contract is no panic, and an underflowing
+    /// subtraction is exactly how that would be lost.
+    #[inline]
+    fn prev_of(&self, cand: u32) -> u32 {
+        let i = cand as usize;
+        if i < self.origin {
+            return NO_POS;
+        }
+        self.prev.get(i - self.origin).copied().unwrap_or(NO_POS)
+    }
+
+    /// The next node of the 8-byte chain (see `prev_of`).
+    #[inline]
+    fn prev_long_of(&self, cand: u32) -> u32 {
+        let i = cand as usize;
+        if i < self.origin {
+            return NO_POS;
+        }
+        self.prev_long.get(i - self.origin).copied().unwrap_or(NO_POS)
+    }
+
+    /// Issue the three table reads the *next* search will make.
+    ///
+    /// Why: at the shipped depths a chain walk is 2-8 nodes, so a search costs about
+    /// ten dependent cache misses and very little arithmetic - the head loads come
+    /// before anything else can start and each waits out a full miss. Reading them a
+    /// position early puts those misses under this position's work instead.
+    ///
+    /// `black_box` is load-bearing: the result is deliberately unobserved, and the
+    /// optimiser would otherwise delete the read. It is also the only prefetch
+    /// available in this crate - `_mm_prefetch` needs `unsafe`, which `src/lib.rs`
+    /// forbids.
+    #[inline]
+    fn prefetch(&self, buckets: (Option<usize>, Option<usize>, Option<usize>)) {
+        let (h2, h8, h4) = buckets;
+        if let Some(h) = h2 {
+            std::hint::black_box(self.short[h]);
+        }
+        if let Some(h) = h8 {
+            std::hint::black_box(self.head_long[h]);
+        }
+        if let Some(h) = h4 {
+            std::hint::black_box(self.head[h]);
+        }
     }
 
     #[inline]
@@ -281,10 +340,21 @@ impl MatchFinder {
             out.clear();
             return;
         }
-        let buckets = self.buckets(data, pos);
+        let buckets = match self.ahead.take() {
+            Some((ahead, b)) if ahead == pos => b,
+            _ => self.buckets(data, pos),
+        };
         self.find_hashed(data, pos, max_len, out, buckets);
         self.link(pos, buckets);
         self.inserted = self.inserted.max(pos + 1);
+        // Hoist the next position's hashes and warm its three heads. The parser calls
+        // this once per position in increasing order, so `pos + 1` is the next search
+        // whenever nothing was skipped; after a skip the cache simply misses.
+        if pos + 1 < data.len() {
+            let next = self.buckets(data, pos + 1);
+            self.prefetch(next);
+            self.ahead = Some((pos + 1, next));
+        }
     }
 
     /// The search itself, over bucket indices the caller already computed.
@@ -340,6 +410,14 @@ impl MatchFinder {
         if let Some(h) = h8 {
             let mut cand = self.head_long[h];
             let mut remaining = self.long_depth;
+            // The link for node k+1 is read before node k is compared, so its miss is
+            // in flight under the comparison instead of after it. `prev_long` is
+            // read-only here, so this observes exactly what the old order did.
+            let mut link = if cand != NO_POS {
+                self.prev_long_of(cand)
+            } else {
+                NO_POS
+            };
             while cand != NO_POS && remaining > 0 {
                 #[cfg(feature = "probe-stats")]
                 {
@@ -363,7 +441,12 @@ impl MatchFinder {
                         }
                     }
                 }
-                cand = self.prev_long[c - self.origin];
+                cand = link;
+                link = if cand != NO_POS {
+                    self.prev_long_of(cand)
+                } else {
+                    NO_POS
+                };
                 remaining -= 1;
             }
         }
@@ -373,6 +456,11 @@ impl MatchFinder {
         };
         let mut cand = self.head[h4];
         let mut remaining = self.depth;
+        let mut link = if cand != NO_POS {
+            self.prev_of(cand)
+        } else {
+            NO_POS
+        };
         while cand != NO_POS && remaining > 0 {
             #[cfg(feature = "probe-stats")]
             {
@@ -399,7 +487,12 @@ impl MatchFinder {
                     }
                 }
             }
-            cand = self.prev[c - self.origin];
+            cand = link;
+            link = if cand != NO_POS {
+                self.prev_of(cand)
+            } else {
+                NO_POS
+            };
             remaining -= 1;
         }
     }
@@ -755,5 +848,48 @@ mod tests {
                 "every position with a candidate here is served by the 2-byte table"
             );
         }
+    }
+
+    /// The pipelined walk and the `ahead` cache change no candidate.
+    ///
+    /// `find` + `insert` is the un-pipelined path: it hashes twice and reads every
+    /// link at the bottom of its loop. `find_and_insert` is what the DP calls, and
+    /// what this change gave a one-node-ahead link load and a hoisted bucket
+    /// computation. The two must produce the same frontier at every position, which is
+    /// the whole reason the change can be claimed byte-identical.
+    ///
+    /// The middle of the walk inserts a run of positions without searching them - what
+    /// the parser's skip does - so the cached buckets no longer describe the next
+    /// position. A cache trusted one position past its own would show up here.
+    #[test]
+    fn pipelined_search_is_the_same_search() {
+        let mut data = Vec::new();
+        while data.len() < 4096 {
+            data.extend_from_slice(b"the quick brown fox jumps over the lazy dog. ");
+            let n = data.len();
+            data.extend_from_slice(&[b'0' + (n % 7) as u8, b' ']);
+        }
+        let data = &data[..];
+        let mut plain = MatchFinder::new(data.len(), 1 << 16, 64, 273);
+        let mut piped = MatchFinder::new(data.len(), 1 << 16, 64, 273);
+        let (mut fa, mut fb) = (Vec::new(), Vec::new());
+        let mut pos = 0usize;
+        while pos < data.len() {
+            if pos == 2000 {
+                for skipped in 2001..2006 {
+                    plain.insert(data, skipped);
+                    piped.insert(data, skipped);
+                }
+                pos = 2006;
+                continue;
+            }
+            let limit = 273.min(data.len() - pos);
+            plain.find(data, pos, limit, &mut fa);
+            plain.insert(data, pos);
+            piped.find_and_insert(data, pos, limit, &mut fb);
+            assert_eq!(fa, fb, "frontier differs at {pos}");
+            pos += 1;
+        }
+        assert_eq!(plain.inserted(), piped.inserted());
     }
 }
