@@ -33,7 +33,8 @@ pub struct Options {
     pub threads: usize,
     pub memory: u64,
     pub dedupe: bool,
-    /// `Some(0)` means store only; the CLI maps other levels to a profile.
+    /// A level pins the block geometry (`-l 1..3` is 1 MiB, `0` is 4 MiB, `8..9` is
+    /// 8 MiB); the profile is chosen by the CLI, and no level forces `store`.
     pub level: Option<u32>,
     /// Blocks per recovery group. `Some(n)` writes one XOR parity record per n
     /// blocks, so any single 16 KiB shard of that group can be rebuilt by
@@ -46,10 +47,10 @@ pub struct Options {
     /// series, a rotated log directory or a source tree with vendored copies shares
     /// most of its *chunks* while differing in a few hundred bytes, and a chunk map
     /// recovers that: measured on this project's corpora it is worth 40-49 % of the
-    /// archive at `balanced` and at `ultra` on anything larger than one block. Off by
-    /// default because it changes the archive layout (a reader must rebuild the
-    /// logical stream), and because the map costs bytes when there is nothing to
-    /// dedupe - the writer declines those archives by itself.
+    /// archive at `balanced` and at `ultra` on anything larger than one block. Asks for
+    /// it at every profile; `balanced` already turns it on by itself (see
+    /// [`Options::no_dedupe_chunks`]), and the writer declines an archive whose map
+    /// would cost more than it saves, so this cannot make one larger.
     pub dedupe_chunks: bool,
     /// Put the fast lane's token stream through the Huffman stage (CLI `--huff`).
     pub huff: bool,

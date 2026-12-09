@@ -31,7 +31,7 @@ use crate::cm::{tables, P_MAX};
 use crate::error::{Error, Result};
 use crate::rc::{RangeDecoder, RangeEncoder};
 
-/// Method byte for a PAQ-class payload: `[50][uvar mem_bits][stream]`.
+/// Method byte for a PAQ-class payload: `[50][uvar mem_bits][uvar raw_len][stream]`.
 ///
 /// Frozen once written: a decoder that meets 50 decodes it exactly this way, so
 /// any model change needs a new byte, as with every method in `cm`.

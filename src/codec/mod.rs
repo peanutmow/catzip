@@ -3,7 +3,8 @@
 //!
 //! Engine lineage: `fast` and `lz` and `cm` are the original engine's engines (see `NOTICE.md`).
 //! The choice logic, the profile table and the filter policy are new, and follow
-//! the measurements in `the design notes` §6 and `the design notes` §2 and §6.
+//! the measurements in the merge analysis `the design notes` §6 (root, not
+//! the earlier notes) and `the design notes` §2 and §6.
 //!
 //! # Block payload contract
 //!

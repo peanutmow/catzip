@@ -21,7 +21,14 @@ cat extract backup.cat -C /restore projects/src/main.rs   # one member, only its
 cat list backup.cat --long
 cat test backup.cat
 cat info backup.cat
+cat repair backup.cat                    # check parity: list the damaged blocks
+cat repair backup.cat -o fixed.cat       # rebuild one damaged shard per group into a copy
+cat compress guarded.cat ~/projects --recovery 32   # one XOR parity record per 32 blocks
 ```
+
+`--huff`, `--wide`, `--rans`, `--depth`, `--hash-bits` and `--blocks` exist for
+measurement and are off by default; `cat --help` lists every flag and its measured
+cost.
 
 ## CAT Studio — the desktop app
 
@@ -61,17 +68,18 @@ only and `#![forbid(unsafe_code)]`; `cargo build` there still resolves nothing.
 |---|---|
 | Container | 24-byte header, metadata before data, 32-byte block headers, footer index (72 bytes), the notes |
 | Integrity | XXH64 of every block's **stored** bytes, checked before decode; XXH64 per entry; CRC32C on every header/footer; XXH64 over metadata and index |
-| Codecs | 0 store, 1 fast token stream, 2 LZ77 + optimal parse + range coder, 3 context mixing (mid and max profiles), 4 PAQ-class model (`ultra` profile, prose blocks of 8 MiB or more) |
-| Filters | x86 BCJ (self-verified, sample-gated); CSV columnar transform implemented but not selected — it did not pay (see the report) |
-| Dedupe | whole-file, by size + XXH64; opt-in content-defined chunk dedupe (`--dedupe-chunks`, format 1.5) stores each repeated stretch once — measured −38.9 % on a version series, −3.0 % on a 412 MB `media` corpus, and byte-identical to no flag when the duplication is under 5 % of the stream (a plain source tree removes 0.5 % and used to *gain* 0.8 % of size, the measurement log §2.32) |
+| Codecs | 0 store, 1 fast token stream, 2 LZ77 + optimal parse + range coder, 3 context mixing (`mid`, `max` and `ultra`), 4 PAQ-class model (`ultra` on every block of 4 MiB or more, and `max` on a line-dense text trial) |
+| Filters | x86 BCJ (self-verified, sample-gated) and the snapshot XOR (id 6) on near-copy blocks at every ratio profile; the CSV columnar transform (id 7) on tabular blocks at `fast`/`balanced`; delta-2/4 and `up` are implemented and gated but no probe selects them |
+| Dedupe | whole-file, by size + XXH64; content-defined chunk dedupe (`--dedupe-chunks`, format 1.5) stores each repeated stretch once and is **on by default at `balanced`** (`--no-dedupe-chunks` turns it off, `--dedupe-chunks` forces it on everywhere) — measured −38.9 % on a version series, −3.0 % on a 412 MB `media` corpus, and byte-identical to no flag when the duplication is under 5 % of the stream (a plain source tree removes 0.5 % and used to *gain* 0.8 % of size, the earlier notes §2.32) |
 | History | ratio profiles (`mid`, `max`, `ultra`): a block may decode against its predecessor as a dictionary (format 1.1, `HISTORY` feature); blocks that do not pay stay independent |
 | Metadata | front-coded entry records (1.3), the whole region packed as one codec payload when that is smaller (1.4), and an optional unpacked copy (`--meta-copy`) so a damaged region does not lose the listing |
-| Block plan | one block per member when a mixed file set has big members (median ≥ 4 MiB), otherwise solid blocks of the profile's size; `--group-by-type` lays the payload out by member type instead of by path (re-measured: −1.0 % on Canterbury, −0.3 % on a 1,554-file tree at `balanced`, but +2.2 % on a binaries corpus at `max`, so it stays off) |
-| Word transform | `--words` replaces each repeated word with a one- or two-byte code in front of the `fast` and `balanced` lanes and keeps the smaller payload, so it cannot lose ratio: at `fast` −12.0 % on logs, −10.8 % on csv, −7.6 % on json, −4.6 % on a many-file tree, −3.6 % on enwik8, −2.1 % on Canterbury; at `balanced` −13.5 % on csv, −10.9 % on logs, −8.5 % on json. Costs +86 to +154 % pack time on text, which is why it is off by default |
-| Profiles | `fast` (1 MiB blocks), `balanced` (8 MiB), `mid` (8 MiB, speed-first), `max` (32 MiB, ratio-first: the CM lane also takes executable blocks, which is worth +11.6 % on a binaries corpus), `ultra` (`max` plus 64 MiB blocks, and - when the geometry is left automatic and the input is above 8 MiB and at most 128 MiB - a second pack at 8 MiB with the smaller archive kept: that pass is worth 33.0 % on a version series and nothing measurable on a single framing file, and the two passes run concurrently (`-b` fixes one geometry and one pass); the PAQ lane runs beside the CM lane on prose and executables) |
+| Block plan | one block per member only when at most 64 members carry a mixed file set with a median of 1 MiB or more, and only at `mid`/`max`/`ultra`; otherwise solid blocks of the profile's size; `--group-by-type` lays the payload out by member type instead of by path (re-measured: −1.0 % on Canterbury, −0.3 % on a 1,554-file tree at `balanced`, but +2.2 % on a binaries corpus at `max`, so it stays off) |
+| Word transform | `--words` replaces each repeated word with a one- or two-byte code in front of the `fast` and `balanced` lanes and keeps the smaller payload, so it cannot lose ratio: at `fast` −12.0 % on logs, −10.8 % on csv, −7.6 % on json, −4.6 % on a many-file tree, −3.6 % on enwik8, −2.1 % on Canterbury; at `balanced` −13.5 % on csv, −10.9 % on logs, −8.5 % on json. It is **on by default** — every block at `fast`, the blocks it collapses at `balanced` — costing +80 to +180 % pack time on text, and `--no-words` turns it off |
+| Profiles | `fast` (1 MiB blocks), `balanced` (8 MiB), `mid` (8 MiB, speed-first), `max` (32 MiB ceiling, 8 MiB in practice: the writer's speed floor holds it there on every corpus, ratio-first: the CM lane also takes executable blocks, which is worth +11.6 % on a binaries corpus), `ultra` (`max` plus 64 MiB blocks, and - when the geometry is left automatic and the input is above 8 MiB and at most 128 MiB - a second pack at 8 MiB with the smaller archive kept: that pass is worth 33.0 % on a version series and nothing measurable on a single framing file, and the two passes run concurrently (`-b` fixes one geometry and one pass); the PAQ lane runs beside the CM lane on prose and executables) |
 | Threads | block pool for compression and decompression; archives byte-identical at any thread count |
 | Extraction disk | output only: no temp copy of the archive, no second copy of the output |
 | Random access | footer → index → entry's block run; `list` reads metadata only |
+| Recovery | `--recovery N` writes one XOR parity record per N blocks, so one damaged 16 KiB shard per group can be rebuilt; `cat repair` lists the damaged blocks and `cat repair -o` rebuilds them into a copy (the one path that writes a second archive) |
 | Dependencies | none: `std` only, `#![forbid(unsafe_code)]` |
 | Platform | Windows and POSIX; symlinks need Developer Mode on Windows |
 
@@ -79,7 +87,7 @@ only and `#![forbid(unsafe_code)]`; `cargo build` there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 183 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 245 tests: unit + round-trip + corruption + fuzz smoke
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 ```
 
@@ -108,10 +116,12 @@ measured.
 
 ## Status, honestly
 
-This is a research-grade format, not a product. The container is at 1.1: 1.0 plus
-an optional cross-block history on the `max` lane, which took the snapshot corpus
-from 27.554 to 48.814 and is refused by a 1.0 reader rather than misread. There is
-no encryption, no in-place update and no content-defined cut.
+This is a research-grade format, not a product. The container is at **1.7**: 1.0 plus
+the PAQ lane (1.2), front-coded metadata (1.3), a packed metadata region (1.4), the
+chunk map (1.5), anchor history (1.6) and Windows device names (1.7). Every one of
+those is declared by a feature bit, so an older reader refuses such an archive at the
+header instead of misreading it — the cross-block history of 1.1 alone took the
+snapshot corpus from 27.554 to 48.814. There is no encryption and no in-place update.
 The codec engines are adapted from the original engine (see the notes). The fast
 profile is the competitive lane: it is the fastest compressing tool on 9 of 12
 benchmark corpora and the fastest extractor on 10. `--profile max` is the ratio

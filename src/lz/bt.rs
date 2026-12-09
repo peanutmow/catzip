@@ -9,7 +9,7 @@
 //! suffix order, which is exactly the order that keeps long matches.
 //!
 //! The algorithm is LZMA's `GetMatchesSpec1` (Igor Pavlov, LZMA SDK; see
-//! `the bibliography`) split into a read-only [`BtFinder::find`] and a
+//! the original engine's `the bibliography`) split into a read-only [`BtFinder::find`] and a
 //! separate [`BtFinder::insert`], because this codec's parser searches at a
 //! position before deciding whether to insert it (the DP looks ahead).
 //!

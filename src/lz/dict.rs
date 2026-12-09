@@ -18,7 +18,7 @@
 //! where dictionary training is a batch job, and hashing keeps this module small
 //! enough to audit. Credit: Zstandard's dictionary builder (`ZDICT_trainFromBuffer`,
 //! Yann Collet), which in turn follows the "dictionary selection" literature; see
-//! `the bibliography`.
+//! the original engine's `the bibliography`.
 //!
 //! Determinism matters because a dictionary is *shared state*: the same samples and
 //! size must give byte-identical bytes on every machine, or an archive written on

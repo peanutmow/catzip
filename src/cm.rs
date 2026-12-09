@@ -3927,7 +3927,7 @@ fn decode_inner(
     // self-describing: the decoder derives `mem_bits` from it instead of trusting
     // whatever the caller passed. Payloads written by our encoder declare exactly
     // what they used, so this changes no existing archive; a hand-built payload
-    // with a bogus figure is clamped rather than believed (the contract §1 wants
+    // with a bogus figure is clamped rather than believed (the original engine's `the contract` §1 wants
     // the figure in the stream, and a decoder that ignores it cannot honour it).
     // `decoder_mem_bytes` models the shipped lanes; the probe method changes the
     // match-table size with its own switches, so it declares the table size itself.

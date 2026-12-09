@@ -14,7 +14,7 @@
 //!
 //! Decode is a straight copy loop: no entropy stage, no per-block allocation
 //! beyond the caller's output buffer, which is what keeps extraction well above
-//! the 200 MB/s floor in the contract §7.
+//! the 200 MB/s floor in the original engine's `the contract` §7.
 
 use crate::error::{Error, Result};
 

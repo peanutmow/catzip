@@ -17,6 +17,16 @@ Why these engines: they are the only ones of the three formats that beat the bes
 mainstream tool on any corpus (text 4.278 vs 7-Zip's 4.032, CSV 8.596 vs xz's
 5.980, JSON 10.186 vs xz's 8.001), and the measurements are in `the design notes`.
 
+## Documents the adapted code cites
+
+The engines came with citations to the original engine's own documents, which are **not** in this
+repository and are named as the original engine's wherever they appear in a comment: `the contract`
+(the decoder contract - bounded reads, a platform-independent choice, method-byte
+stability, the decode-speed floor), `notes` (the original engine's round log),
+`the profile notes`, `the report` and `the bibliography`. A citation to one of
+those points at the vendored commit `2940d9f`, not at a missing file here; the
+measurement *this* repository owns is in the earlier notes.
+
 ## Ideas carried over, no code
 
 From the earlier format: BCJ as a self-verified pre-filter; the columnar CSV transform (the idea
