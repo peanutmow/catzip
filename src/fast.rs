@@ -300,6 +300,12 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
             0u8,
         );
         if !state.is_empty() {
+            // Three rules, three full walks of the token stream per block: 14 % of the
+            // `versioned` pack at `fast` (adv/hunter). They stay, because the 32-context
+            // rule does win bytes now that the filter and header changes moved the
+            // streams under it (+0.03 % versioned, +0.1..0.5 % on canterbury, tree, json
+            // and logs; `csv` unchanged). The cost belongs in one fused walk, not in a
+            // dropped plan - see the earlier notes.
             for (cost, plan) in [
                 (
                     crate::rans::pair_cost::<crate::rans::StateCtx>(&st, &lit, state),

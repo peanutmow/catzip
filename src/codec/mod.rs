@@ -800,7 +800,7 @@ pub fn encode_with_history(
     // `FILTER_NONE` borrows the block: the old path copied every block - 32 MiB per block
     // at the ratio profiles, 1 MiB at `fast` - only to hand the copy to a codec that reads
     // it. A filter that is actually applied still owns its transformed copy.
-    let (mut filter, filtered) = match column {
+    let (filter, filtered) = match column {
         Some((id, v)) => (id, std::borrow::Cow::Owned(v)),
         None if base == FILTER_NONE => (FILTER_NONE, std::borrow::Cow::Borrowed(data)),
         None => match apply_filter(base, data) {
@@ -928,24 +928,15 @@ pub fn encode_with_history(
                 best = t;
             }
         }
-        // `fast` only: the gate that accepts or rejects a column transform prices both
-        // forms with the token lane *before* its entropy stage (`FastParams::fast()` has
-        // `rans: false`), while the block is coded with the stage on. A table the gate
-        // turned down therefore gets one chance through the real payload. It costs one
-        // encode, only on a block `tabular_sniff` already called a table, and it keeps the
-        // smaller of the two forms, so it cannot lose ratio.
-        if profile == Profile::Fast && filter == FILTER_NONE && tabular_sniff(data) {
-            crate::stats::bump(crate::stats::Counter::ColumnSecondChance, 1);
-            if let Some(plain) = filters::column_encode(data) {
-                if filters::column_decode(&plain).map(|b| b == data).unwrap_or(false) {
-                    let t = fast::encode_block(&plain, &fp);
-                    if t.len() < best.len() {
-                        best = t;
-                        filter = FILTER_COLUMN;
-                    }
-                }
-            }
-        }
+        // `fast` used to re-encode a table the column gate had already refused here, on
+        // the theory that the gate prices both forms with `rans` off while the payload
+        // codes with it on, so the gate could turn down a form the payload would have
+        // taken. It cost a full encode plus a transposition round-trip on every table
+        // block - and it bought nothing that could be measured: on the `versioned`
+        // corpus at `--profile fast` the archive is byte-identical with and without it,
+        // and across the six quick corpora the same. A second chance is only worth
+        // paying for when the gate's two prices were close (`column_choice` rejects at
+        // 2 %); that is a margin plumbed out of the gate, not an unconditional encode.
         best
     };
     let fast_wins = fast_payload.len() + 1 < data.len();
