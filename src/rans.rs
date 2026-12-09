@@ -863,6 +863,14 @@ pub fn decode4(payload: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usiz
 /// Context count for the paired coder: eight for each of the two streams.
 pub const CTX_PAIR: usize = 16;
 
+/// Context count of method 14's state-only literal form: eight for the structure
+/// half plus 16 for the literal half.
+pub const CTX_PAIR_STATE: usize = 8 + 16;
+
+/// Context count of method 14's order-2/state literal form: eight for the structure
+/// half plus 32 for the literal half.
+pub const CTX_PAIR_O2: usize = 8 + 32;
+
 /// How a paired payload writes its model.
 ///
 /// `Legacy` is method 12's sparse form, frozen at format 1.6 and still decoded byte
@@ -1109,8 +1117,11 @@ fn read_model_coded(data: &[u8], at: &mut usize, contexts: usize) -> Result<Vec<
 
 /// Context rule of the paired coder, over the concatenation `a ++ b`.
 ///
-/// `ClassCtx` is the historical rule: one order-1 model over the concatenation, split
-/// only by class. It is method 12's and method 13's.
+/// Two exist. `ClassCtx` is the historical rule — one order-1 model over the
+/// concatenation, split only by class — and is method 12's and 13's. `Order2Ctx` gives
+/// the literal half two bytes of its own history plus the token state, which the
+/// historical rule cannot express because it sees literals and structure bytes as one
+/// sequence.
 pub trait PairCtx {
     /// Contexts in the literal half.
     const LIT: usize;
@@ -1144,6 +1155,93 @@ impl PairCtx for ClassCtx {
     fn prepare(_st: &[u8], _max: usize) -> Option<Vec<u8>> {
         Some(Vec::new())
     }
+}
+
+/// Literal-half rule of method 14, cheap form: `8 | (prev1 >> 5) | (first-of-run <<
+/// 3)`, i.e. the token state and one byte of history, 16 contexts.
+///
+/// The state bit is the part that is new information; a second history byte doubles the
+/// table again, which a *static* model pays for and an adaptive one does not - the table
+/// is transmitted, so every extra context multiplies the header by the symbols it uses.
+/// The encoder prices both rules and takes the cheaper, so a block that cannot afford
+/// the bigger table simply keeps this one or method 13.
+pub struct StateCtx;
+
+impl PairCtx for StateCtx {
+    const LIT: usize = 16;
+    const N: usize = CTX_PAIR_STATE;
+
+    #[inline]
+    fn ctx(a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8]) -> usize {
+        if i < split {
+            let prev = if i == 0 { 0 } else { a[i - 1] };
+            return (prev >> 5) as usize;
+        }
+        let j = i - split;
+        let p1 = if j == 0 { 0 } else { b[j - 1] };
+        let st = if j < first.len() { first[j] as usize } else { 0 };
+        8 | (p1 >> 5) as usize | st << 3
+    }
+
+    fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>> {
+        crate::fast::lit_run_flags(st, max)
+    }
+}
+
+/// Literal-half rule of method 14: `8 | (prev1 >> 5) | ((prev2 >> 7) << 3) |
+/// (first-of-run << 4)`.
+///
+/// The literal half is a sequence of literal runs, and the byte that opens a run is the
+/// one that follows a match — LZMA's "correction" position, whose distribution is not
+/// the distribution of the text inside the run. `prev1`/`prev2` are the literal
+/// stream's own two previous bytes, so this is order-2 over literals rather than over
+/// the interleaved sequence.
+pub struct Order2Ctx;
+
+impl PairCtx for Order2Ctx {
+    const LIT: usize = 32;
+    const N: usize = CTX_PAIR_O2;
+
+    #[inline]
+    fn ctx(a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8]) -> usize {
+        if i < split {
+            let prev = if i == 0 { 0 } else { a[i - 1] };
+            return (prev >> 5) as usize;
+        }
+        let j = i - split;
+        let p1 = if j == 0 { 0 } else { b[j - 1] };
+        let p2 = if j < 2 { 0 } else { b[j - 2] };
+        let st = if j < first.len() { first[j] as usize } else { 0 };
+        8 | (p1 >> 5) as usize | ((p2 >> 7) as usize) << 3 | st << 4
+    }
+
+    fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>> {
+        crate::fast::lit_run_flags(st, max)
+    }
+}
+
+/// Estimated payload cost of a pair under context rule `C`, in 1/16 bits.
+///
+/// The same arithmetic `encode_pair` uses to choose its header forms, so the encoder can
+/// pick between two context rules without coding the body twice. Returns `u64::MAX` for
+/// an input the coder would refuse.
+pub fn pair_cost<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8]) -> u64 {
+    let split = a.len();
+    let n = split + b.len();
+    if n < MIN_INPUT {
+        return u64::MAX;
+    }
+    let mut counts = vec![[0u32; 256]; C::N];
+    for i in 0..n {
+        let sym = if i < split { a[i] } else { b[i - split] };
+        counts[C::ctx(a, b, i, split, first)][sym as usize] += 1;
+    }
+    let mut total = 0u64;
+    for c in counts.iter() {
+        let (f, mode) = choose_context_model(c);
+        total += body_cost(c, &f) + header_bytes(&f, mode) as u64 * BYTE_Q16;
+    }
+    total
 }
 
 /// Encode `a ++ b` over [`ILV`] interleaved states under context rule `C`.
@@ -1321,6 +1419,16 @@ pub fn encode4_pair_coded(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
     encode_pair::<ClassCtx>(a, b, &[], ModelCoding::Coded)
 }
 
+/// The same body as [`encode4_pair_coded`] with method 14's literal contexts.
+pub fn encode4_pair_o2(a: &[u8], b: &[u8], first: &[u8]) -> Option<Vec<u8>> {
+    encode_pair::<Order2Ctx>(a, b, first, ModelCoding::Coded)
+}
+
+/// Method 14's cheap literal form: the token state plus one history byte.
+pub fn encode4_pair_state(a: &[u8], b: &[u8], first: &[u8]) -> Option<Vec<u8>> {
+    encode_pair::<StateCtx>(a, b, first, ModelCoding::Coded)
+}
+
 /// Decoder counterpart of [`encode4_pair`] (method 12).
 pub fn decode4_pair(payload: &[u8], a: &mut Vec<u8>, b: &mut Vec<u8>, max_out: usize) -> Result<()> {
     decode_pair::<ClassCtx>(payload, a, b, max_out, ModelCoding::Legacy)
@@ -1334,4 +1442,24 @@ pub fn decode4_pair_coded(
     max_out: usize,
 ) -> Result<()> {
     decode_pair::<ClassCtx>(payload, a, b, max_out, ModelCoding::Coded)
+}
+
+/// Decoder counterpart of [`encode4_pair_state`] (method 14, 24 contexts).
+pub fn decode4_pair_state(
+    payload: &[u8],
+    a: &mut Vec<u8>,
+    b: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<()> {
+    decode_pair::<StateCtx>(payload, a, b, max_out, ModelCoding::Coded)
+}
+
+/// Decoder counterpart of [`encode4_pair_o2`] (method 14, 40 contexts).
+pub fn decode4_pair_o2(
+    payload: &[u8],
+    a: &mut Vec<u8>,
+    b: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<()> {
+    decode_pair::<Order2Ctx>(payload, a, b, max_out, ModelCoding::Coded)
 }
