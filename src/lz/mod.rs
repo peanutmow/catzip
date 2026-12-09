@@ -77,9 +77,11 @@ pub const METHOD_LZ_WORDS_1B: u8 = 7;
 /// the original engine's `the container specification` §13 promises: an old archive keeps decoding, and the
 /// codec may evolve its model behind one extra byte.
 ///
-/// `params` bit layout: bits 0..=3 literal context bits (`lc`, 0..=8), bits
-/// 4..=7 reserved and must be zero; a decoder rejects a non-zero reserved nibble
-/// rather than silently decoding with a setting it does not understand.
+/// `params` bit layout, and the same table is in `the format specification` 5.1.2: bits 0..=3 are the
+/// literal context bits (`lc`), bits 4..=5 the literal *position* bits (`lp`, which
+/// nothing writes yet), bit 6 the literal mixture (methods 27-30 only: a decoder
+/// rejects it on 26, and rejects it without bit 7 because the mixture reads the
+/// tables only bit 7 allocates), and bit 7 the mixed-literal model.
 ///
 /// The id is 26 because the low ids are taken: 0-1 and 3, 5, 6 are LZ, 2 and 4
 /// and 7-25 are the context-mixing lane (7 is `cm::METHOD_CM_DICT`), so anything
