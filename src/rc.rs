@@ -342,6 +342,16 @@ impl Prices {
     }
 }
 
+/// Price of one symbol of frequency `p` in a 2048-slot table, in 1/16 bits.
+///
+/// `rans.rs` uses this to choose between model-header forms per context: the cost
+/// of a candidate model is `Σ count·freq_price(f)` plus its own header bytes, and
+/// integer-only arithmetic keeps that choice bit-identical on every platform. It is
+/// the same table the optimal parser prices with, so the two agree by construction.
+pub fn freq_price(p: u32) -> u32 {
+    log2_price(p) as u32
+}
+
 /// `round(16 * log2(2048 / p))` for `p` in `1..=2048`, integer-only.
 ///
 /// Constant-cost bits are priced by repeated squaring on the *full* mantissa:

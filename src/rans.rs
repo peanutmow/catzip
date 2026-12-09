@@ -142,8 +142,8 @@ struct Tables {
     cum: Vec<[u32; 256]>,
 }
 
-fn build_tables<const C: usize>(counts: &[[u32; 256]; C]) -> Tables {
-    let mut freq = Vec::with_capacity(C);
+fn build_tables(counts: &[[u32; 256]]) -> Tables {
+    let mut freq = Vec::with_capacity(counts.len());
     for count in counts.iter() {
         freq.push(normalise(count));
     }
@@ -205,41 +205,6 @@ fn write_model(out: &mut Vec<u8>, freq: &[[u32; 256]]) {
 /// next one's row on any other) — all from a payload of a few dozen bytes. The
 /// invariant the encoder maintains is exact: every context it emits is either empty
 /// (no symbol it can produce) or sums to `TOT`, so the reader can check it.
-fn read_model<const C: usize>(data: &[u8], at: &mut usize) -> Result<[[u32; 256]; C]> {
-    let mut counts = [[0u32; 256]; C];
-    for c in 0..C {
-        let n = crate::varint::read_varint(data, at)? as usize;
-        if n > 256 {
-            return Err(Error::Corrupt("rans: model too wide"));
-        }
-        let mut total: u64 = 0;
-        for _ in 0..n {
-            if *at >= data.len() {
-                return Err(Error::Corrupt("rans: truncated model"));
-            }
-            let s = data[*at] as usize;
-            *at += 1;
-            let f = crate::varint::read_varint(data, at)?;
-            if f == 0 || f > TOT as u64 {
-                return Err(Error::Corrupt("rans: impossible frequency"));
-            }
-            if counts[c][s] != 0 {
-                return Err(Error::Corrupt("rans: symbol listed twice"));
-            }
-            counts[c][s] = f as u32;
-            total += f;
-        }
-        // Empty is legal (a context no symbol fell into); anything else has to be
-        // exactly one table's worth, which is also what makes `PROB_BITS` a checked
-        // parameter rather than a shared constant: change it and every payload
-        // fails here instead of decoding to something else.
-        if total != 0 && total != TOT as u64 {
-            return Err(Error::Corrupt("rans: model does not sum to its total"));
-        }
-    }
-    Ok(counts)
-}
-
 /// Entropy-code `data`. Returns `None` when the model cannot pay for itself, so
 /// the caller can keep the plain token stream.
 pub fn encode(data: &[u8]) -> Option<Vec<u8>> {
@@ -301,7 +266,7 @@ pub fn encode(data: &[u8]) -> Option<Vec<u8>> {
 pub fn decode(payload: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usize> {
     let mut state = read_u32(payload, 0)?;
     let mut at = 4;
-    let carried = read_model::<CTX>(payload, &mut at)?;
+    let carried = read_model(payload, &mut at, CTX)?;
     let tables = tables_from_freq(&carried);
     let symbols = crate::varint::read_varint(payload, &mut at)? as usize;
     if symbols > max_out {
@@ -568,6 +533,170 @@ mod tests {
     fn refuses_tiny_blocks() {
         assert!(encode(&vec![7u8; 100]).is_none());
     }
+
+    // ------------------------------------------------- coded model header (13/14)
+
+    /// A hand-built model of three contexts: empty, uniform over the whole alphabet,
+    /// skewed. The coded header must reproduce every frequency exactly, because the
+    /// decoder indexes a `TOT`-slot table straight from it.
+    #[test]
+    fn coded_model_header_round_trips_exactly() {
+        let mut counts = vec![[0u32; 256]; 3];
+        // context 0: empty (no symbol the encoder can emit)
+        // context 1: uniform over all 256, the offset-byte shape
+        for c in counts[1].iter_mut() {
+            *c = 37;
+        }
+        // context 2: skewed, so the sparse form has to win there
+        counts[2][b'e' as usize] = 900;
+        counts[2][b't' as usize] = 400;
+        counts[2][b' ' as usize] = 250;
+        counts[2][b'\n' as usize] = 1;
+
+        let mut body = Vec::new();
+        let mut freq = vec![[0u32; 256]; 3];
+        write_model_coded(&mut body, &counts, &mut freq);
+        // The empty context and the uniform one must both avoid the sparse form.
+        assert_eq!(body[0], M_EMPTY, "an empty context is one byte");
+        assert_eq!(body[1], M_FLAT, "a uniform full alphabet is one byte");
+        assert_eq!(body[2], M_EXPLICIT, "a skewed context stays sparse");
+
+        let mut at = 0usize;
+        let back = read_model_coded(&body, &mut at, 3).expect("model should read");
+        assert_eq!(at, body.len(), "the reader must consume the header exactly");
+        for c in 0..3 {
+            assert_eq!(back[c], freq[c], "context {c} must round-trip byte for byte");
+            let total: u64 = back[c].iter().map(|&v| v as u64).sum();
+            assert!(total == 0 || total == TOT as u64, "context {c} total {total}");
+        }
+    }
+
+    /// The whole point of the coded form: a context near-uniform over 256 symbols
+    /// costs one byte instead of the sparse form's ~514.
+    #[test]
+    fn coded_header_is_far_smaller_on_a_uniform_context() {
+        let mut counts = vec![[0u32; 256]; 1];
+        for c in counts[0].iter_mut() {
+            *c = 64;
+        }
+        let sparse = build_tables(&counts);
+        let mut legacy = Vec::new();
+        write_model(&mut legacy, &sparse.freq);
+        let mut coded = Vec::new();
+        let mut freq = vec![[0u32; 256]; 1];
+        write_model_coded(&mut coded, &counts, &mut freq);
+        assert!(
+            coded.len() * 100 < legacy.len(),
+            "coded {} should be under a hundredth of sparse {}",
+            coded.len(),
+            legacy.len()
+        );
+    }
+
+    /// Random models: frequencies that sum to `TOT`, no duplicate symbols, a mix of
+    /// alphabets from one symbol to all 256. Every one has to come back exactly, and
+    /// whatever mode the chooser picks has to be one the reader implements.
+    #[test]
+    fn coded_model_header_survives_random_models() {
+        let mut x = 0x243f_6a88_85a3_08d3u64;
+        let mut next = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        for round in 0..64 {
+            let contexts = 1 + next(6) as usize;
+            let mut counts = vec![[0u32; 256]; contexts];
+            let mut freq = vec![[0u32; 256]; contexts];
+            for c in counts.iter_mut() {
+                // A random alphabet size, then random counts over it.
+                let n = 1 + next(256) as usize;
+                let mut pool: Vec<usize> = (0..256).collect();
+                for k in 0..n {
+                    let j = k + next((256 - k) as u64) as usize;
+                    pool.swap(k, j);
+                }
+                for &s in pool.iter().take(n) {
+                    c[s] = 1 + next(2000) as u32;
+                }
+            }
+            let mut body = Vec::new();
+            write_model_coded(&mut body, &counts, &mut freq);
+            let mut at = 0usize;
+            let back = read_model_coded(&body, &mut at, contexts).expect("model should read");
+            assert_eq!(at, body.len(), "round {round}: header not consumed exactly");
+            for c in 0..contexts {
+                assert_eq!(back[c], freq[c], "round {round} context {c}");
+            }
+        }
+    }
+
+    /// A mode byte the reader does not implement, and a bitmap that names nothing,
+    /// are refusals rather than reads.
+    #[test]
+    fn coded_model_header_refuses_what_it_cannot_rebuild() {
+        let mut at = 0usize;
+        let err = read_model_coded(&[9u8], &mut at, 1).unwrap_err();
+        assert!(matches!(err, Error::Corrupt("rans: unknown model mode")), "{err:?}");
+
+        let mut at = 0usize;
+        let mut zero_bitmap = vec![M_BITMAP_FLAT];
+        zero_bitmap.extend_from_slice(&[0u8; BITMAP_BYTES]);
+        let err = read_model_coded(&zero_bitmap, &mut at, 1).unwrap_err();
+        assert!(
+            matches!(err, Error::Corrupt("rans: bitmap names no symbol")),
+            "{err:?}"
+        );
+
+        // A bitmap whose flat model cannot sum to TOT is not constructible, and a
+        // truncated bitmap is an error rather than a short read.
+        let mut at = 0usize;
+        let err = read_model_coded(&[M_BITMAP_FLAT, 0xff], &mut at, 1).unwrap_err();
+        assert!(matches!(err, Error::Corrupt("rans: truncated bitmap")), "{err:?}");
+    }
+
+    /// Method 13's body is the method 12 body under the decoded table, so the pair
+    /// coder must round-trip on data with no grammar at all (`ClassCtx` reads nothing
+    /// but the bytes themselves).
+    #[test]
+    fn coded_pair_round_trips() {
+        let mut x = 0x853c_49e6_748f_ea9bu64;
+        let mut st = Vec::new();
+        let mut lit = Vec::new();
+        for i in 0..40000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if i % 3 == 0 {
+                st.push((x & 0xff) as u8);
+            } else {
+                lit.push(b"the quick brown fox "[(x % 20) as usize]);
+            }
+        }
+        let empty: Vec<u8> = Vec::new();
+        for (a, b) in [(st.as_slice(), lit.as_slice()), (lit.as_slice(), st.as_slice()), (empty.as_slice(), lit.as_slice())] {
+            let legacy = encode4_pair(a, b).expect("legacy should code");
+            let coded = encode4_pair_coded(a, b).expect("coded should code");
+            assert!(
+                coded.len() <= legacy.len() + 64,
+                "coded {} against legacy {}",
+                coded.len(),
+                legacy.len()
+            );
+            let mut ga = Vec::new();
+            let mut gb = Vec::new();
+            decode4_pair_coded(&coded, &mut ga, &mut gb, a.len() + b.len()).expect("decode 13");
+            assert_eq!(ga, a);
+            assert_eq!(gb, b);
+            // And the legacy payload still decodes, which is the back-compat claim.
+            let mut ha = Vec::new();
+            let mut hb = Vec::new();
+            decode4_pair(&legacy, &mut ha, &mut hb, a.len() + b.len()).expect("decode 12");
+            assert_eq!(ha, a);
+            assert_eq!(hb, b);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -667,7 +796,7 @@ pub fn decode4(payload: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usiz
     for len in lens.iter_mut() {
         *len = crate::varint::read_varint(payload, &mut at)? as usize;
     }
-    let carried = read_model::<CTX>(payload, &mut at)?;
+    let carried = read_model(payload, &mut at, CTX)?;
     let tables = tables_from_freq(&carried);
     let symbols = crate::varint::read_varint(payload, &mut at)? as usize;
     if symbols > max_out {
@@ -734,46 +863,323 @@ pub fn decode4(payload: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usiz
 /// Context count for the paired coder: eight for each of the two streams.
 pub const CTX_PAIR: usize = 16;
 
-/// Two streams, one model: context `(stream << 3) | (previous byte >> 5)`.
+/// How a paired payload writes its model.
 ///
-/// A token stream carries two alphabets at once - literal bytes, and the structure
-/// bytes (token nibbles, length extensions, offsets) - and an order-1 model over the
-/// interleaved sequence learns both in the same eight tables, so each pollutes the
-/// other's statistics. Measured on the nine tuning corpora, a *finer* context on the
-/// interleaved stream is worth 0.066 % (the work log item 6); separating the alphabets
-/// is the part that matters, and it needs no second model header: one table set, split
-/// by the class bit, so a 1 MiB block pays what it paid before.
+/// `Legacy` is method 12's sparse form, frozen at format 1.6 and still decoded byte
+/// for byte. `Coded` (methods 13 and 14) picks the cheapest of four header forms per
+/// context, which is where a token stream's structure half was expensive: a context
+/// near-uniform over the 256 byte values costs 514 bytes written sparsely and one
+/// byte written flat.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ModelCoding {
+    Legacy,
+    Coded,
+}
+
+/// Header form of one context, written as one byte. Payload semantics: frozen.
+const M_EMPTY: u8 = 0;
+/// All 256 symbols, `TOT / 256` slots each.
+const M_FLAT: u8 = 1;
+/// A 256-bit presence bitmap, then a uniform model over the present symbols.
+const M_BITMAP_FLAT: u8 = 2;
+/// The sparse `(count, (symbol, frequency)*)` form method 12 always uses.
+const M_EXPLICIT: u8 = 3;
+/// One presence bit per byte value.
+const BITMAP_BYTES: usize = 32;
+/// One header byte, in the 1/16-bit units `rc::freq_price` returns.
+const BYTE_Q16: u64 = 8 * 16;
+
+fn varint_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 128 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+fn used_symbols(f: &[u32; 256]) -> Vec<u8> {
+    (0..256).filter(|&i| f[i] > 0).map(|i| i as u8).collect()
+}
+
+/// `TOT / n` slots for each of `used` (ascending symbol ids), the remainder to the
+/// first ones. Both sides derive this from the bitmap, so it is never carried.
+fn flat_model(used: &[u8]) -> [u32; 256] {
+    let mut f = [0u32; 256];
+    let n = used.len();
+    if n == 0 {
+        return f;
+    }
+    let base = TOT as usize / n;
+    let rem = TOT as usize - base * n;
+    for (k, &s) in used.iter().enumerate() {
+        f[s as usize] = (base + if k < rem { 1 } else { 0 }) as u32;
+    }
+    f
+}
+
+/// Modelled body cost of one context under `f`, in 1/16 bits.
 ///
-/// The encoder walks the concatenation `a ++ b` backwards (rANS is a stack), and the
-/// decoder walks it forwards, switching class at `a.len()`, which the header states.
-pub fn encode4_pair(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+/// This is the same integer price the optimal parser uses (`rc::freq_price`), so the
+/// choice between header forms is bit-identical on every platform and needs no
+/// floating point in the encoder.
+fn body_cost(counts: &[u32; 256], f: &[u32; 256]) -> u64 {
+    let mut c = 0u64;
+    for i in 0..256 {
+        if counts[i] != 0 {
+            c += counts[i] as u64 * crate::rc::freq_price(f[i]) as u64;
+        }
+    }
+    c
+}
+
+/// Header bytes `f` costs in the given form, including the mode byte.
+fn header_bytes(f: &[u32; 256], mode: u8) -> usize {
+    match mode {
+        M_BITMAP_FLAT => 1 + BITMAP_BYTES,
+        M_FLAT | M_EMPTY => 1,
+        _ => {
+            let used = used_symbols(f);
+            1 + varint_len(used.len() as u64)
+                + used
+                    .iter()
+                    .map(|&s| 1 + varint_len(f[s as usize] as u64))
+                    .sum::<usize>()
+        }
+    }
+}
+
+/// Cheapest header form for one context, and the model the body must be coded with.
+///
+/// The candidates are the legacy sparse form, the full-alphabet flat model, and the
+/// bitmap flat model. Every one of the three is a pure function of the counts or of
+/// the bitmap, so the reader rebuilds exactly the table the writer used.
+fn choose_context_model(counts: &[u32; 256]) -> ([u32; 256], u8) {
+    let explicit = normalise(counts);
+    let used = used_symbols(&explicit);
+    if used.is_empty() {
+        return ([0u32; 256], M_EMPTY);
+    }
+    let mut best = (
+        body_cost(counts, &explicit) + header_bytes(&explicit, M_EXPLICIT) as u64 * BYTE_Q16,
+        explicit,
+        M_EXPLICIT,
+    );
+    if used.len() == 256 {
+        let mut f = [0u32; 256];
+        for v in f.iter_mut() {
+            *v = TOT / 256;
+        }
+        let c = body_cost(counts, &f) + BYTE_Q16;
+        if c < best.0 {
+            best = (c, f, M_FLAT);
+        }
+    }
+    let f = flat_model(&used);
+    let c = body_cost(counts, &f) + header_bytes(&f, M_BITMAP_FLAT) as u64 * BYTE_Q16;
+    if c < best.0 {
+        best = (c, f, M_BITMAP_FLAT);
+    }
+    (best.1, best.2)
+}
+
+/// Serialise the model in the coded form, writing the chosen frequencies into `freq`
+/// because the body has to be coded with exactly them.
+fn write_model_coded(out: &mut Vec<u8>, counts: &[[u32; 256]], freq: &mut [[u32; 256]]) {
+    for c in 0..counts.len() {
+        let (f, mode) = choose_context_model(&counts[c]);
+        out.push(mode);
+        match mode {
+            M_BITMAP_FLAT => {
+                let mut bm = [0u8; BITMAP_BYTES];
+                for (i, &v) in f.iter().enumerate() {
+                    if v > 0 {
+                        bm[i >> 3] |= 1 << (i & 7);
+                    }
+                }
+                out.extend_from_slice(&bm);
+            }
+            M_EXPLICIT => {
+                let used = used_symbols(&f);
+                crate::varint::write_varint(out, used.len() as u64);
+                for s in used {
+                    out.push(s);
+                    crate::varint::write_varint(out, f[s as usize] as u64);
+                }
+            }
+            _ => {}
+        }
+        freq[c] = f;
+    }
+}
+
+/// Read one context's sparse model, proving it is a model.
+///
+/// The decoder indexes a `TOT`-slot table per context straight from these
+/// frequencies, so a context whose frequencies sum to more than `TOT` writes past the
+/// end of its own row (a panic on the last context, silent corruption of the next
+/// one's row on any other) — all from a payload of a few dozen bytes.
+fn read_sparse(data: &[u8], at: &mut usize) -> Result<[u32; 256]> {
+    let mut f = [0u32; 256];
+    let n = crate::varint::read_varint(data, at)? as usize;
+    if n > 256 {
+        return Err(Error::Corrupt("rans: model too wide"));
+    }
+    for _ in 0..n {
+        if *at >= data.len() {
+            return Err(Error::Corrupt("rans: truncated model"));
+        }
+        let s = data[*at] as usize;
+        *at += 1;
+        let v = crate::varint::read_varint(data, at)?;
+        if v == 0 || v > TOT as u64 {
+            return Err(Error::Corrupt("rans: impossible frequency"));
+        }
+        if f[s] != 0 {
+            return Err(Error::Corrupt("rans: symbol listed twice"));
+        }
+        f[s] = v as u32;
+    }
+    Ok(f)
+}
+
+/// Read the sparse model a payload carries: one sparse context after another.
+fn read_model(data: &[u8], at: &mut usize, contexts: usize) -> Result<Vec<[u32; 256]>> {
+    let mut out = Vec::with_capacity(contexts);
+    for _ in 0..contexts {
+        let f = read_sparse(data, at)?;
+        let total: u64 = f.iter().map(|&v| v as u64).sum();
+        // Empty is legal (a context no symbol fell into); anything else has to be
+        // exactly one table's worth, which is also what makes `PROB_BITS` a checked
+        // parameter rather than a shared constant: change it and every payload fails
+        // here instead of decoding to something else.
+        if total != 0 && total != TOT as u64 {
+            return Err(Error::Corrupt("rans: model does not sum to its total"));
+        }
+        out.push(f);
+    }
+    Ok(out)
+}
+
+/// Read the model in the coded form: one mode byte per context, then its payload.
+fn read_model_coded(data: &[u8], at: &mut usize, contexts: usize) -> Result<Vec<[u32; 256]>> {
+    let mut out = Vec::with_capacity(contexts);
+    for _ in 0..contexts {
+        let mode = match data.get(*at) {
+            Some(&m) => m,
+            None => return Err(Error::Corrupt("rans: truncated model")),
+        };
+        *at += 1;
+        let f = match mode {
+            M_EMPTY => [0u32; 256],
+            M_FLAT => {
+                let mut f = [0u32; 256];
+                for v in f.iter_mut() {
+                    *v = TOT / 256;
+                }
+                f
+            }
+            M_BITMAP_FLAT => {
+                let end = at.saturating_add(BITMAP_BYTES);
+                let bm = match data.get(*at..end) {
+                    Some(b) => b,
+                    None => return Err(Error::Corrupt("rans: truncated bitmap")),
+                };
+                *at = end;
+                let used: Vec<u8> = (0..256)
+                    .filter(|&i| (bm[i >> 3] >> (i & 7)) & 1 == 1)
+                    .map(|i| i as u8)
+                    .collect();
+                if used.is_empty() {
+                    return Err(Error::Corrupt("rans: bitmap names no symbol"));
+                }
+                flat_model(&used)
+            }
+            M_EXPLICIT => read_sparse(data, at)?,
+            _ => return Err(Error::Corrupt("rans: unknown model mode")),
+        };
+        let total: u64 = f.iter().map(|&v| v as u64).sum();
+        if total != 0 && total != TOT as u64 {
+            return Err(Error::Corrupt("rans: model does not sum to its total"));
+        }
+        out.push(f);
+    }
+    Ok(out)
+}
+
+/// Context rule of the paired coder, over the concatenation `a ++ b`.
+///
+/// `ClassCtx` is the historical rule: one order-1 model over the concatenation, split
+/// only by class. It is method 12's and method 13's.
+pub trait PairCtx {
+    /// Contexts in the literal half.
+    const LIT: usize;
+    /// Total contexts (structure half plus literal half).
+    const N: usize;
+    /// Context of concatenated symbol `i`; `first` is the literal-half state map.
+    fn ctx(a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8]) -> usize;
+    /// Derive the literal-half state map from the decoded structure half.
+    fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>>;
+}
+
+/// Historical rule: `(class << 3) | (previous byte >> 5)`.
+pub struct ClassCtx;
+
+impl PairCtx for ClassCtx {
+    const LIT: usize = 8;
+    const N: usize = CTX_PAIR;
+
+    #[inline]
+    fn ctx(a: &[u8], b: &[u8], i: usize, split: usize, _first: &[u8]) -> usize {
+        let prev = if i == 0 {
+            0
+        } else if i <= split {
+            a[i - 1]
+        } else {
+            b[i - split - 1]
+        };
+        (if i >= split { 8 } else { 0 }) | (prev >> 5) as usize
+    }
+
+    fn prepare(_st: &[u8], _max: usize) -> Option<Vec<u8>> {
+        Some(Vec::new())
+    }
+}
+
+/// Encode `a ++ b` over [`ILV`] interleaved states under context rule `C`.
+fn encode_pair<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8], coding: ModelCoding) -> Option<Vec<u8>> {
     let split = a.len();
     let n = split + b.len();
     if n < MIN_INPUT {
         return None;
     }
-    let byte = |i: usize| -> u8 {
-        if i < split {
-            a[i]
-        } else {
-            b[i - split]
+    let mut counts = vec![[0u32; 256]; C::N];
+    for i in 0..n {
+        let sym = if i < split { a[i] } else { b[i - split] };
+        counts[C::ctx(a, b, i, split, first)][sym as usize] += 1;
+    }
+    let mut model = Vec::new();
+    let tables = match coding {
+        ModelCoding::Legacy => {
+            let t = build_tables(&counts);
+            write_model(&mut model, &t.freq);
+            t
+        }
+        ModelCoding::Coded => {
+            let mut freq = vec![[0u32; 256]; C::N];
+            write_model_coded(&mut model, &counts, &mut freq);
+            tables_from_freq(&freq)
         }
     };
-    let ctx = |i: usize| -> usize {
-        let prev = if i == 0 { 0 } else { byte(i - 1) };
-        (if i >= split { 8 } else { 0 }) | (prev >> 5) as usize
-    };
-    let mut counts = [[0u32; 256]; CTX_PAIR];
-    for i in 0..n {
-        counts[ctx(i)][byte(i) as usize] += 1;
-    }
-    let tables = build_tables(&counts);
+    // Encoder-side reciprocals for this rule's table: the counts and the table are built
+    // above, per `ModelCoding`, so the reciprocal has to be taken from whichever table
+    // the body is actually coded with.
     let div = div_table(&tables.freq);
     let mut states = [RANS_L; ILV];
     let mut bodies: [Vec<u8>; ILV] = std::array::from_fn(|_| Vec::with_capacity(n / ILV + 16));
     for i in (0..n).rev() {
-        let sym = byte(i);
-        let c = ctx(i);
+        let sym = if i < split { a[i] } else { b[i - split] };
+        let c = C::ctx(a, b, i, split, first);
         let f = tables.freq[c][sym as usize];
         if f == 0 {
             return None;
@@ -793,14 +1199,14 @@ pub fn encode4_pair(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
         body.reverse();
     }
     let mut out = Vec::with_capacity(n + 8192);
-    out.push(CTX_PAIR as u8);
+    out.push(C::N as u8);
     for state in states {
         write_u32(&mut out, state);
     }
     for body in &bodies {
         crate::varint::write_varint(&mut out, body.len() as u64);
     }
-    write_model(&mut out, &tables.freq);
+    out.extend_from_slice(&model);
     crate::varint::write_varint(&mut out, split as u64);
     crate::varint::write_varint(&mut out, n as u64);
     for body in &bodies {
@@ -812,17 +1218,17 @@ pub fn encode4_pair(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decoder counterpart of [`encode4_pair`]: fills `a` with the first `split` symbols
-/// and `b` with the rest.
-pub fn decode4_pair(
+/// Decoder counterpart of [`encode_pair`], under the same context rule.
+fn decode_pair<C: PairCtx>(
     payload: &[u8],
     a: &mut Vec<u8>,
     b: &mut Vec<u8>,
     max_out: usize,
+    coding: ModelCoding,
 ) -> Result<()> {
     let ctx = *payload.first().ok_or(Error::Truncated)? as usize;
-    if ctx != CTX_PAIR {
-        return Err(Error::Corrupt("rans4_pair: unsupported context count"));
+    if ctx != C::N {
+        return Err(Error::Corrupt("rans pair: unsupported context count"));
     }
     let mut at = 1usize;
     let mut states = [RANS_L; ILV];
@@ -834,12 +1240,15 @@ pub fn decode4_pair(
     for len in lens.iter_mut() {
         *len = crate::varint::read_varint(payload, &mut at)? as usize;
     }
-    let carried = read_model::<CTX_PAIR>(payload, &mut at)?;
+    let carried = match coding {
+        ModelCoding::Legacy => read_model(payload, &mut at, C::N)?,
+        ModelCoding::Coded => read_model_coded(payload, &mut at, C::N)?,
+    };
     let tables = tables_from_freq(&carried);
     let split = crate::varint::read_varint(payload, &mut at)? as usize;
     let n = crate::varint::read_varint(payload, &mut at)? as usize;
     if n > max_out || split > n {
-        return Err(Error::Corrupt("rans4_pair: declared length out of range"));
+        return Err(Error::Corrupt("rans pair: declared length out of range"));
     }
     let mut bodies: [&[u8]; ILV] = [&[]; ILV];
     for (k, len) in lens.iter().enumerate() {
@@ -848,15 +1257,16 @@ pub fn decode4_pair(
         at = end;
     }
     if at != payload.len() {
-        return Err(Error::Corrupt("rans4_pair: trailing bytes"));
+        return Err(Error::Corrupt("rans pair: trailing bytes"));
     }
     let mut pulled = [0usize; ILV];
     a.reserve_exact(split);
     b.reserve_exact(n - split);
-    let mut prev = 0u8;
+    let mut first: Vec<u8> = Vec::new();
+    let mut prepared = false;
     macro_rules! step {
         ($k:expr, $i:expr) => {{
-            let c = (if $i >= split { 8 } else { 0 }) | (prev >> 5) as usize;
+            let c = C::ctx(&a[..], &b[..], $i, split, &first);
             let slot = (states[$k] & (TOT - 1)) as usize;
             let packed = tables.dec[c * TOT as usize + slot];
             let sym = (packed >> SLOT_SYM_SHIFT) as u8;
@@ -866,7 +1276,7 @@ pub fn decode4_pair(
             while states[$k] < RANS_L {
                 let byte = match bodies[$k].get(pulled[$k]) {
                     Some(&b) => b,
-                    None => return Err(Error::Corrupt("rans4_pair: body underrun")),
+                    None => return Err(Error::Corrupt("rans pair: body underrun")),
                 };
                 pulled[$k] += 1;
                 states[$k] = (states[$k] << 8) | byte as u32;
@@ -876,18 +1286,20 @@ pub fn decode4_pair(
             } else {
                 b.push(sym);
             }
-            prev = sym;
         }};
     }
     let mut i = 0usize;
-    while i + ILV <= n {
-        step!(0, i);
-        step!(1, i + 1);
-        step!(2, i + 2);
-        step!(3, i + 3);
-        i += ILV;
-    }
     while i < n {
+        if C::LIT > 8 && !prepared && i >= split {
+            first = match C::prepare(&a[..], n - split) {
+                Some(f) => f,
+                None => return Err(Error::Corrupt("rans pair: literal state map malformed")),
+            };
+            if first.len() != n - split {
+                return Err(Error::Corrupt("rans pair: literal state map length"));
+            }
+            prepared = true;
+        }
         match i % ILV {
             0 => step!(0, i),
             1 => step!(1, i),
@@ -897,4 +1309,29 @@ pub fn decode4_pair(
         i += 1;
     }
     Ok(())
+}
+
+/// Encode two streams under one model, method 12's historical shape.
+pub fn encode4_pair(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    encode_pair::<ClassCtx>(a, b, &[], ModelCoding::Legacy)
+}
+
+/// The same body as [`encode4_pair`] with the coded model header (method 13).
+pub fn encode4_pair_coded(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    encode_pair::<ClassCtx>(a, b, &[], ModelCoding::Coded)
+}
+
+/// Decoder counterpart of [`encode4_pair`] (method 12).
+pub fn decode4_pair(payload: &[u8], a: &mut Vec<u8>, b: &mut Vec<u8>, max_out: usize) -> Result<()> {
+    decode_pair::<ClassCtx>(payload, a, b, max_out, ModelCoding::Legacy)
+}
+
+/// Decoder counterpart of [`encode4_pair_coded`] (method 13).
+pub fn decode4_pair_coded(
+    payload: &[u8],
+    a: &mut Vec<u8>,
+    b: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<()> {
+    decode_pair::<ClassCtx>(payload, a, b, max_out, ModelCoding::Coded)
 }

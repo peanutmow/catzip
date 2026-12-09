@@ -74,6 +74,17 @@ pub const METHOD_TOKENS_RANS4: u8 = 10;
 /// prefix verbatim and states its length.
 pub const METHOD_TOKENS_SPLIT_RANS4: u8 = 12;
 
+/// Method 12's payload with the model header coded instead of written sparsely
+/// ([`crate::rans::encode4_pair_coded`]).
+///
+/// The body is byte-identical to method 12's for the same model; only the table's own
+/// serialisation changes, and the table is where a token stream's structure half was
+/// expensive: a context near-uniform over the 256 byte values cost 514 bytes written
+/// sparsely and costs one byte written flat. A reader that does not know the id
+/// refuses the payload rather than misreading it.
+pub const METHOD_TOKENS_SPLIT_RANS4_CODED: u8 = 13;
+
+
 /// Longest match distance the wide escape names: just under 1 MiB, so the chain
 /// ring that has to hold it stays a power of two (the escape itself could address
 /// 16 MiB, but the ring is memory every worker pays for).
@@ -243,14 +254,16 @@ fn plain_token_body(inner: &[u8]) -> Option<usize> {
     Some(at)
 }
 
-/// Pack the token stream's two alphabets separately, behind the paired coder.
+/// Pack the token stream's two alphabets separately, behind the paired coder with the
+/// coded model header (method 13).
 ///
 /// The prefix (method byte and declared memory) stays verbatim: it is a handful of
 /// bytes and parsing it out of the token stream would need a per-method grammar.
 /// `Ok(split payload)` when the paired coder wins, `Err(inner)` with the stream handed
 /// straight back when it does not - `inner` by value rather than a clone, because the
 /// caller needs it again in exactly that case and the default `fast` configuration has
-/// no second stage to compare against.
+/// no second stage to compare against. The two streams come from the per-worker scratch
+/// pool and go straight back, so the split costs the coder's own work and no allocation.
 fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
     let Some(at) = plain_token_body(&inner) else {
         return Err(inner);
@@ -258,7 +271,7 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
     let coded = {
         let (mut st, mut lit) = take_split_streams();
         split_token_stream(&inner[at..], &mut st, &mut lit);
-        let coded = crate::rans::encode4_pair(&st, &lit);
+        let coded = crate::rans::encode4_pair_coded(&st, &lit);
         give_split_streams(st, lit);
         let Some(coded) = coded else {
             return Err(inner);
@@ -266,7 +279,7 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
         coded
     };
     let mut out = Vec::with_capacity(coded.len() + at + 4);
-    out.push(METHOD_TOKENS_SPLIT_RANS4);
+    out.push(METHOD_TOKENS_SPLIT_RANS4_CODED);
     crate::varint::write_varint(&mut out, at as u64);
     out.extend_from_slice(&inner[..at]);
     out.extend_from_slice(&coded);
@@ -935,7 +948,11 @@ fn decode_at(
     if depth >= 1
         && matches!(
             method,
-            METHOD_TOKENS_HUFF | METHOD_TOKENS_RANS | METHOD_TOKENS_RANS4 | METHOD_TOKENS_SPLIT_RANS4
+            METHOD_TOKENS_HUFF
+                | METHOD_TOKENS_RANS
+                | METHOD_TOKENS_RANS4
+                | METHOD_TOKENS_SPLIT_RANS4
+                | METHOD_TOKENS_SPLIT_RANS4_CODED
         )
     {
         return Err(Error::Corrupt("nested entropy wrapper payload"));
@@ -945,14 +962,20 @@ fn decode_at(
         crate::huff::decode(&payload[1..], &mut inner, expected_len)?;
         return decode_at(&inner, out, expected_len, depth + 1);
     }
-    if method == METHOD_TOKENS_SPLIT_RANS4 {
+    if matches!(method, METHOD_TOKENS_SPLIT_RANS4 | METHOD_TOKENS_SPLIT_RANS4_CODED) {
         let mut at = 1usize;
         let prefix_len = crate::varint::read_varint(payload, &mut at)? as usize;
         let prefix_end = at.checked_add(prefix_len).ok_or(Error::Truncated)?;
         let prefix = payload.get(at..prefix_end).ok_or(Error::Truncated)?;
         let mut st = Vec::new();
         let mut lit = Vec::new();
-        crate::rans::decode4_pair(&payload[prefix_end..], &mut st, &mut lit, expected_len)?;
+        let body = &payload[prefix_end..];
+        match method {
+            METHOD_TOKENS_SPLIT_RANS4 => {
+                crate::rans::decode4_pair(body, &mut st, &mut lit, expected_len)?
+            }
+            _ => crate::rans::decode4_pair_coded(body, &mut st, &mut lit, expected_len)?,
+        }
         let merged =
             merge_token_stream(&st, &lit).ok_or(Error::Corrupt("fast split stream malformed"))?;
         let mut inner = Vec::with_capacity(prefix.len() + merged.len());
@@ -1088,6 +1111,7 @@ mod tests {
             METHOD_TOKENS_RANS,
             METHOD_TOKENS_RANS4,
             METHOD_TOKENS_SPLIT_RANS4,
+            METHOD_TOKENS_SPLIT_RANS4_CODED,
         ] {
             let payload = [method];
             let mut out = Vec::new();
@@ -1242,7 +1266,14 @@ mod tests {
         off.split = false;
         let a = encode_block(&text, &on);
         let b = encode_block(&text, &off);
-        assert_eq!(a[0], METHOD_TOKENS_SPLIT_RANS4, "the split id must be written");
+        assert!(
+            matches!(
+                a[0],
+                METHOD_TOKENS_SPLIT_RANS4 | METHOD_TOKENS_SPLIT_RANS4_CODED
+            ),
+            "a split id must be written, got {}",
+            a[0]
+        );
         assert!(
             a.len() < b.len(),
             "split {} should beat interleaved {}",
