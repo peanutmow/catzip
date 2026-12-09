@@ -322,7 +322,13 @@ fn unpack_meta_pack(mb: Vec<u8>) -> Result<Vec<u8>> {
     if raw_len > format::MAX_META_BYTES || raw_len > (1 << 30) {
         return Err(Error::Corrupt("packed metadata declares too much"));
     }
-    let mut inner = Vec::with_capacity(raw_len as usize);
+    // The declared length above is a *ceiling*, not a measurement: nothing has been
+    // decoded yet, so reserving it is how a 157-byte archive made `open` ask the
+    // allocator for one gigabyte before failing with `LengthMismatch`. The decoder
+    // appends what it actually produces and errors when the payload runs out, so the
+    // buffer grows with the real output and `expected_len` still enforces the declared
+    // size exactly.
+    let mut inner = Vec::new();
     crate::codec::decode(
         codec_id,
         crate::codec::FILTER_NONE,
@@ -1716,6 +1722,16 @@ impl Archive {
     ) -> Result<ExtractReport> {
         let t0 = Instant::now();
         let selected = self.select(selectors);
+        // the format specification §4 invariant I5 is enforced for *identical* paths in `open`; a
+        // case-insensitive destination collapses names that differ only in case into one
+        // file, and the second member silently overwrote the first while both digests
+        // verified. Decide it before anything is created, so a refusal leaves no partial
+        // tree behind.
+        if pathsafe::default_case_insensitive() && !verify_only {
+            pathsafe::refuse_case_collisions(
+                selected.iter().map(|&i| self.entries[i].path.as_str()),
+            )?;
+        }
         let mut report = ExtractReport {
             entries: selected.len(),
             ..Default::default()

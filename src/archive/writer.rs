@@ -326,7 +326,79 @@ fn is_own_output(path: &Path, outputs: &[PathBuf]) -> bool {
     // `Path` equality, not `OsStr`: on Windows `read_dir` yields backslash
     // separators while the caller's archive path has whatever it was typed with, and
     // `Path` compares component by component.
-    outputs.iter().any(|o| path == o)
+    if outputs.iter().any(|o| path == o) {
+        return true;
+    }
+    // Equality of *spelling* is not identity, and the walk spells paths the way the
+    // caller's inputs were spelled. `cat compress /abs/d/out.cat d` on Windows listed
+    // `d/out.cat.part` as a member - the writer's own staging file, a handle it was
+    // still appending to - and `cat compress d/OUT.CAT d` did the same; the second run
+    // of either then embedded the first archive *and* grew, so every run added one
+    // archive's worth of bytes. Both sides are resolved to the same form and compared
+    // only when the file names can match, so an ordinary tree pays two string compares
+    // per member and a syscall only for the handful of names this run writes.
+    if !outputs.iter().any(|o| same_file_name(o, path)) {
+        return false;
+    }
+    match resolve_identity(path) {
+        Some(identity) => outputs
+            .iter()
+            .any(|o| resolve_identity(o).as_deref() == Some(identity.as_path())),
+        None => false,
+    }
+}
+
+/// Would these two paths name the same file, judging by the name alone?
+///
+/// A case-insensitive filesystem makes `OUT.CAT.part` and `out.cat.part` one file, and
+/// `read_dir` reports the name it was created with while the caller typed another.
+fn same_file_name(a: &Path, b: &Path) -> bool {
+    let (Some(a), Some(b)) = (a.file_name(), b.file_name()) else {
+        return false;
+    };
+    if a == b {
+        return true;
+    }
+    if !cfg!(windows) {
+        return false;
+    }
+    a.to_str()
+        .zip(b.to_str())
+        .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+/// Refuse an input this run *writes*.
+///
+/// A directory that happens to hold the archive is the ordinary case and its children
+/// are skipped by the walk (see [`own_outputs`]); a file the caller names explicitly is
+/// a mistake, and the old behaviour was to archive its previous bytes, so
+/// `cat compress a.cat a.cat` succeeded and grew the archive on every run.
+fn refuse_self_input(inputs: &[PathBuf], outputs: &[PathBuf]) -> Result<()> {
+    for input in inputs {
+        let is_file = fs::symlink_metadata(input)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        if is_file && is_own_output(input, outputs) {
+            return Err(Error::InvalidInput(
+                "the archive cannot be one of its own inputs: it would contain its own bytes",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A path that may not exist yet, expressed absolutely: its parent resolved, its own
+/// name kept as given.
+///
+/// `fs::canonicalize` fails on a file that does not exist, which the archive and its
+/// staging file usually do not at the time of the walk.
+fn resolve_identity(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Some(fs::canonicalize(parent).ok()?.join(name))
 }
 
 fn walk_one(root: &Path, outputs: &[PathBuf]) -> Result<WalkNode> {
@@ -1359,10 +1431,12 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     // that was already there. The rename is on the same filesystem and therefore
     // atomic. A `--recovery` archive is written the same way; nothing reads the file
     // while it is being produced.
+    let outputs = own_outputs(archive);
+    // Before the staging file exists: a refused run must not leave one behind.
+    refuse_self_input(inputs, &outputs)?;
     let mut part = archive.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
-    let outputs = own_outputs(archive);
     let written = {
         let mut f = File::create(&part)
             .map_err(|e| Error::Io(format!("create {}: {e}", part.display())))?;
@@ -1570,6 +1644,7 @@ fn write_archive(
     if inputs.is_empty() {
         return Err(Error::InvalidInput("no input paths"));
     }
+    refuse_self_input(inputs, outputs)?;
     let streaming = archive.is_none();
 
     let mut scanned: Vec<Scanned> = walk_parallel(inputs, outputs, opts.threads)?;

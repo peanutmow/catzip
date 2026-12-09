@@ -190,6 +190,40 @@ pub fn destination(root: &Path, stored: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// True when this platform's usual filesystem cannot tell two paths apart that
+/// differ only in case.
+///
+/// Windows and macOS both answer `true` by default, and on both a member `a.txt`
+/// and a member `A.TXT` are one file: extraction creates it twice and the second
+/// `File::create` truncates what the first wrote. The per-entry digest still
+/// verifies - it hashes the bytes on their way out, not the file that survives -
+/// so the loss is silent, which is why it is refused instead.
+pub fn default_case_insensitive() -> bool {
+    cfg!(windows) || cfg!(target_os = "macos")
+}
+
+/// Refuse two member paths that a case-insensitive filesystem would collapse into
+/// one.
+///
+/// the format specification §4 invariant I5 forbids two entries with the same `path`; this is the
+/// platform half of it, next to the Windows device-name rule, and it is decided at
+/// extraction for the same reason: the archive is sound, this *filesystem* cannot
+/// hold both members. `list`, `test` and `info` are unaffected.
+pub fn refuse_case_collisions<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
+    let mut folded: std::collections::HashMap<String, &'a str> = std::collections::HashMap::new();
+    for path in paths {
+        match folded.insert(path.to_lowercase(), path) {
+            Some(first) if first != path => {
+                return Err(Error::Corrupt(
+                    "two members differ only in case: a case-insensitive filesystem would make them one file",
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// True when `p` contains no `..` and is relative.
 pub fn is_simple_relative(p: &Path) -> bool {
     p.components()
