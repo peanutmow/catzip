@@ -1953,6 +1953,17 @@ pub struct CmModel {
     /// `(state << 16) | (p12 << 4) | count`.
     t_pair: Vec<u32>,
     mask: usize,
+    /// Index of the counter each *predict* probe used, by context group.
+    ///
+    /// `update` has to bump exactly the slots `predict` read, and the index is
+    /// `(hash ^ c0 * K) & mask` with a `c0` that does not change between the two
+    /// calls (`update` shifts `c0` at its very end). Recomputing it therefore does
+    /// the same twelve 32-bit multiplies per coded bit twice; this array carries the
+    /// answer across instead. Only groups up to `nord + 5` are cached (the orders,
+    /// the two word contexts, order-0, sparse and the two stride contexts - the
+    /// twelve probes the shipped V11/V20/V23 lanes make); every later group keeps
+    /// recomputing, so a probe-only family cannot read a stale slot.
+    probe_idx: [usize; MAXINPUTS],
     h: [u32; MAXORDERS],
     h_sparse: u32,
     /// V5 contexts: bytes at (-8, -16) and at (-1, -4).
@@ -2207,6 +2218,7 @@ impl CmModel {
                 Vec::new()
             },
             mask: size - 1,
+            probe_idx: [0; MAXINPUTS],
             h: [0; MAXORDERS],
             h_sparse: 0,
             h_stride: 0,
@@ -2637,19 +2649,24 @@ impl CmModel {
         let idx_skip = nord + NWORD + 6;
         for i in 0..nord {
             let idx = ((self.h[i] ^ c0.wrapping_mul(0x9E37_79B1)) as usize) & self.mask;
+            self.probe_idx[i] = idx;
             let v = self.tb.stretch(R::read(self, idx, i));
             self.mixer.inputs[i] = v;
         }
-        for (k, h) in [self.word_hash, self.word_pair].iter().enumerate() {
+        let words = [self.word_hash, self.word_pair];
+        for (k, h) in words.iter().enumerate() {
             let idx = ((*h ^ c0.wrapping_mul(0x85EB_CA6B)) as usize) & self.mask;
+            self.probe_idx[nord + k] = idx;
             let v = self.tb.stretch(R::read(self, idx, nord + k));
             self.mixer.inputs[nord + k] = v;
         }
         let idx0 = (c0.wrapping_mul(0x2545_F491) as usize) & self.mask;
+        self.probe_idx[nord + 2] = idx0;
         let v0 = self.tb.stretch(R::read(self, idx0, nord + 2));
         self.mixer.inputs[idx_order0] = v0;
         if self.model.has_sparse() {
             let idxs = ((self.h_sparse ^ c0.wrapping_mul(0xC2B2_AE35)) as usize) & self.mask;
+            self.probe_idx[nord + 3] = idxs;
             let v = self.tb.stretch(R::read(self, idxs, nord + 3));
             self.mixer.inputs[idx_sparse] = v;
         } else {
@@ -2657,9 +2674,11 @@ impl CmModel {
         }
         if self.model.has_stride() {
             let i1 = (self.h_stride ^ c0.wrapping_mul(0x9E37_79B1)) as usize & self.mask;
+            self.probe_idx[nord + 4] = i1;
             let v1 = self.tb.stretch(R::read(self, i1, nord + 4));
             self.mixer.inputs[idx_stride] = v1;
             let i2 = (self.h_skip ^ c0.wrapping_mul(0x85EB_CA6B)) as usize & self.mask;
+            self.probe_idx[nord + 5] = i2;
             let v2 = self.tb.stretch(R::read(self, i2, nord + 5));
             self.mixer.inputs[idx_skip] = v2;
             if self.model.has_line() {
@@ -3074,26 +3093,24 @@ impl CmModel {
 
     #[inline]
     fn train<W: SlotWrite>(&mut self, bit: u32, nord: usize) {
+        // The same twelve slots `feed` just read, at the same indices: `c0` has not moved
+        // since (it shifts at the end of `update`), so re-hashing here is pure work and
+        // `probe_idx` carries the answer across. The slots themselves are still read and
+        // written by `W`, because two contexts can hash to one slot in the same bit and
+        // the later write must observe the earlier one.
         for i in 0..self.model.orders().len() {
-            let idx = ((self.h[i] ^ self.c0.wrapping_mul(0x9E37_79B1)) as usize) & self.mask;
-            W::write(self, idx, bit, i);
+            W::write(self, self.probe_idx[i], bit, i);
         }
         for k in 0..NWORD {
-            let h = if k == 0 { self.word_hash } else { self.word_pair };
-            let idx = ((h ^ self.c0.wrapping_mul(0x85EB_CA6B)) as usize) & self.mask;
-            W::write(self, idx, bit, nord + k);
+            W::write(self, self.probe_idx[nord + k], bit, nord + k);
         }
-        let idx0 = (self.c0.wrapping_mul(0x2545_F491) as usize) & self.mask;
-        W::write(self, idx0, bit, nord + 2);
+        W::write(self, self.probe_idx[nord + 2], bit, nord + 2);
         if self.model.has_sparse() {
-            let idxs = ((self.h_sparse ^ self.c0.wrapping_mul(0xC2B2_AE35)) as usize) & self.mask;
-            W::write(self, idxs, bit, nord + 3);
+            W::write(self, self.probe_idx[nord + 3], bit, nord + 3);
         }
         if self.model.has_stride() {
-            let i1 = (self.h_stride ^ self.c0.wrapping_mul(0x9E37_79B1)) as usize & self.mask;
-            W::write(self, i1, bit, nord + 4);
-            let i2 = (self.h_skip ^ self.c0.wrapping_mul(0x85EB_CA6B)) as usize & self.mask;
-            W::write(self, i2, bit, nord + 5);
+            W::write(self, self.probe_idx[nord + 4], bit, nord + 4);
+            W::write(self, self.probe_idx[nord + 5], bit, nord + 5);
             for k in 0..self.n_extra {
                 let h = self.h_extra[k];
                 let i = (h ^ self.c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask;
@@ -5679,6 +5696,107 @@ mod dict_tests {
             );
         }
         v
+    }
+
+    /// The index `predict` stores must be the index `update` would have recomputed, at
+    /// every bit of a real stream. If the two ever disagree the model bumps a slot it did
+    /// not read, which is a different payload - so this pins the invariant itself, not
+    /// just its effect on a round trip.
+    #[test]
+    fn probe_cache_matches_the_recomputed_index() {
+        for model in [Model::V11, Model::V20, Model::V23] {
+            let mut p = CmParams::max();
+            p.mem_bits = 16;
+            p.model = model;
+            p.adaptive = true;
+            let mut m = CmModel::new(&p);
+            let data: Vec<u8> = (0..1024u32).map(|i| ((i * 37 + i / 7) % 251) as u8).collect();
+            for pos in 0..data.len() {
+                m.new_byte(&data, pos);
+                for j in (0..8).rev() {
+                    let bit = ((data[pos] >> j) & 1) as u32;
+                    let _ = m.predict();
+                    // `predict` reads `c0` and `update` shifts it only at its end, so the
+                    // hash inputs are the same on both sides of the call.
+                    let c0 = m.c0;
+                    let nord = m.model.orders().len();
+                    for i in 0..nord {
+                        let want = ((m.h[i] ^ c0.wrapping_mul(0x9E37_79B1)) as usize) & m.mask;
+                        assert_eq!(m.probe_idx[i], want, "{model:?} order {i}");
+                    }
+                    let words = [m.word_hash, m.word_pair];
+                    for k in 0..NWORD {
+                        let want = ((words[k] ^ c0.wrapping_mul(0x85EB_CA6B)) as usize) & m.mask;
+                        assert_eq!(m.probe_idx[nord + k], want, "{model:?} word {k}");
+                    }
+                    let want0 = (c0.wrapping_mul(0x2545_F491) as usize) & m.mask;
+                    assert_eq!(m.probe_idx[nord + 2], want0, "{model:?} order-0");
+                    if m.model.has_sparse() {
+                        let want = ((m.h_sparse ^ c0.wrapping_mul(0xC2B2_AE35)) as usize) & m.mask;
+                        assert_eq!(m.probe_idx[nord + 3], want, "{model:?} sparse");
+                    }
+                    if m.model.has_stride() {
+                        let w1 = (m.h_stride ^ c0.wrapping_mul(0x9E37_79B1)) as usize & m.mask;
+                        let w2 = (m.h_skip ^ c0.wrapping_mul(0x85EB_CA6B)) as usize & m.mask;
+                        assert_eq!(m.probe_idx[nord + 4], w1, "{model:?} stride");
+                        assert_eq!(m.probe_idx[nord + 5], w2, "{model:?} skip");
+                    }
+                    m.update(bit);
+                }
+            }
+        }
+    }
+
+    /// Why the counter *value* is not carried across the same boundary, only its index:
+    /// the twelve contexts share one table, so two of them can land on the same slot in
+    /// the same bit. `update` bumps the groups in order, which means a later group must
+    /// observe a slot an earlier group has just written - the second load is not
+    /// redundant, and caching the value would change the prediction on every alias. This
+    /// test fails if the table stops aliasing (or the arithmetic changes), which is the
+    /// signal that the reload could be reconsidered.
+    #[test]
+    fn context_indices_alias_so_the_slot_reload_stays() {
+        let mut p = CmParams::max();
+        p.mem_bits = 16;
+        p.model = Model::V20;
+        p.adaptive = true;
+        let p = p.clamped();
+        let mut m = CmModel::new(&p);
+        let data: Vec<u8> = (0..2048u32).map(|i| ((i * 91 + i / 13) % 251) as u8).collect();
+        let mut aliases = 0usize;
+        let mut bits = 0usize;
+        for pos in 0..data.len() {
+            m.new_byte(&data, pos);
+            for j in (0..8).rev() {
+                let bit = ((data[pos] >> j) & 1) as u32;
+                let _ = m.predict();
+                let nord = m.model.orders().len();
+                // Every group the cache covers, in the order `update` bumps them.
+                let mut groups: Vec<usize> = (0..nord + NWORD).collect();
+                groups.push(nord + 2);
+                if m.model.has_sparse() {
+                    groups.push(nord + 3);
+                }
+                if m.model.has_stride() {
+                    groups.push(nord + 4);
+                    groups.push(nord + 5);
+                }
+                let mut seen: Vec<usize> = Vec::with_capacity(groups.len());
+                for g in groups {
+                    let idx = m.probe_idx[g];
+                    if seen.contains(&idx) {
+                        aliases += 1;
+                    }
+                    seen.push(idx);
+                }
+                bits += 1;
+                m.update(bit);
+            }
+        }
+        assert!(
+            aliases > 0,
+            "no aliasing in {bits} bits: the reload of t_pair could then be cached"
+        );
     }
 
     #[test]
