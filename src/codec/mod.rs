@@ -510,7 +510,13 @@ fn tabular_sniff(data: &[u8]) -> bool {
 ///
 /// A transform that does not clear the 2 % margin against the raw block is rejected here
 /// and never recorded - the rule `the report` §10 item 9 was written for.
+///
+/// [`column_trial_admitted`] runs first and costs one 64 KiB window: a block whose sample
+/// says the trial cannot pay must not pay for it.
 fn column_choice(data: &[u8]) -> Option<(u8, Vec<u8>)> {
+    if !column_trial_admitted(data) {
+        return None;
+    }
     let plain = filters::column_encode(data)?;
     // Self-verify: the inverse must reproduce the block, or the filter is not used at all.
     if filters::column_decode(&plain)? != data {
@@ -534,6 +540,45 @@ fn column_choice(data: &[u8]) -> Option<(u8, Vec<u8>)> {
         }
     }
     Some((FILTER_COLUMN, plain))
+}
+
+/// Does a 64 KiB sample say the column trial is worth the whole block?
+///
+/// `column_choice` used to open with a whole-block transposition, a whole-block
+/// self-verify and two whole-block fast-lane passes, and only then ask whether the
+/// transform paid. On a CSV whose schema is four commas on every line the answer is *no*
+/// on every block, so `versioned`/`fast` paid four full passes per block for a filter that
+/// never fired - 34.7 % of that profile's wall clock.
+///
+/// The sample is asked exactly what the block will be asked. First, would any column take
+/// the decimal delta: the same 16 KiB per column and the same 5 % margin as
+/// [`column_delta_mask`], which is the one question a window this size answers reliably,
+/// because monotonicity is a local property. Second, and only if nothing is monotone, is
+/// the plain transpose at least not *clearly* worse than the raw block on the same window?
+/// That second question is deliberately loose. A 64 KiB window cannot see the long-range
+/// repetition a 1-2 MiB transposed table wins on - [`column_gain_ok`] measured four 16 KiB
+/// windows favouring the raw block by 12.9 % while the whole block transposed is 21 %
+/// smaller - so the sample may only reject a block the transpose already loses on by 5 %
+/// *at that scale*. A block the sample rejects runs no whole-block pass at all.
+fn column_trial_admitted(data: &[u8]) -> bool {
+    /// One window, so a wide table still gives each column a usable 16 KiB.
+    const SAMPLE: usize = 64 << 10;
+    let head = &data[..data.len().min(SAMPLE)];
+    if let Some(samples) = filters::column_delta_samples(head, 16 << 10) {
+        for (_col, plain, delta) in samples {
+            let a = fast::encode_block(&plain, &fast::FastParams::fast()).len();
+            let b = fast::encode_block(&delta, &fast::FastParams::fast()).len();
+            if b * 100 < a * 95 {
+                return true;
+            }
+        }
+    }
+    let Some(transposed) = filters::column_encode(head) else {
+        return false;
+    };
+    let raw_n = fast::encode_block(head, &fast::FastParams::fast()).len();
+    let plain_n = fast::encode_block(&transposed, &fast::FastParams::fast()).len();
+    plain_n * 100 < raw_n * 105
 }
 
 /// Which columns of this block are worth a decimal delta, one bit each.
