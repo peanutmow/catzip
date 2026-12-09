@@ -472,6 +472,23 @@ impl Archive {
             pathsafe::validate_for_extract_with(&e.path, true)?;
             e.digest = index.digests[i];
         }
+        // The other half of the `EXOTIC_PATHS` rule (the format specification §6): the bit is a permission,
+        // not an assertion. A member that needs it while the header does not carry it makes
+        // the archive contradict itself - the one thing a reader must not paper over, since
+        // an extractor decides from the bit whether a name is safe to create. The converse
+        // (the bit set, no member needing it) is legal and does nothing: a writer may store
+        // a batch of trees and declare up front, and refusing that would break a reader for
+        // no gain. Both directions are tested.
+        let declares_exotic = header.required_features & format::features::EXOTIC_PATHS != 0;
+        if !declares_exotic {
+            for e in &entries {
+                if e.path.split('/').any(pathsafe::is_device_component) {
+                    return Err(Error::Corrupt(
+                        "a member names a Windows device but the archive does not declare EXOTIC_PATHS",
+                    ));
+                }
+            }
+        }
 
         // A 1.5 archive stores the unique chunks and keeps every entry offset in the
         // logical stream, so the map has to be there whenever the feature is on.
