@@ -961,11 +961,18 @@ pub fn encode_with_history(
             // versioned 17.3, silesia 15.8, enwik8 11.0, json 3.8), and only then does the
             // three-encode pq trial run. Without the first gate the trial alone measured
             // +7-10 % of pack at `max` on enwik8, json and binaries for no archive change.
-            let pq_trial = profile == Profile::Max
-                && line_dense_sample(&filtered)
-                && pq_trial_worth_it(&filtered);
+            //
+            // The three-encode trial itself used to run *here*, on this thread, before the
+            // ladder started - up to 0.3 s of pure serial latency in front of every
+            // line-dense `max` block, and the one part of the decision machinery that was
+            // never overlapped with anything (the earlier notes). It is a
+            // pure function of `filtered` and its only reader is the worker that would
+            // encode the pass, so it now runs inside that worker and shares the ladder's
+            // wall clock. `line_dense_sample` stays out here: it is one pass over 64 KiB,
+            // and a block that fails it must not pay for a thread.
+            let pq_line_dense = profile == Profile::Max && line_dense_sample(&filtered);
             let pq_candidate = (profile == Profile::Ultra && data.len() >= (4 << 20))
-                || (profile == Profile::Max && pq_trial);
+                || pq_line_dense;
             // Measured and parked, and an earlier sweep found out why the PAQ half of that
             // measurement was meaningless: `encode_block_primed` started its loop at the
             // body, so the prefix never trained anything and a "primed" payload differed
@@ -988,17 +995,26 @@ pub fn encode_with_history(
             let (lz_payload, lz_history, pq_payload) = std::thread::scope(|s| {
                 let pq_join = if pq_candidate {
                     Some(s.spawn(|| {
+                        // The trial that decides whether this pass is worth running, now
+                        // on the thread that would run it. `ultra` never paid for it (the
+                        // old `&&` short-circuited on the profile first, `pq_candidate`
+                        // never consulted it), so it still does not: only `max` asks.
+                        // `None` is exactly what `pq_candidate == false` used to produce,
+                        // so the set of payloads that reach the comparison is unchanged.
+                        if profile == Profile::Max && !pq_trial_worth_it(&filtered) {
+                            return None;
+                        }
                         let cold = pq::encode_block(&filtered, PQ_MEM_BITS);
                         match pq_prime {
                             Some(hist) => {
                                 let warm = pq::encode_block_primed(&filtered, PQ_MEM_BITS, hist);
                                 if warm.len() < cold.len() {
-                                    (warm, true)
+                                    Some((warm, true))
                                 } else {
-                                    (cold, false)
+                                    Some((cold, false))
                                 }
                             }
-                            None => (cold, false),
+                            None => Some((cold, false)),
                         }
                     }))
                 } else {
@@ -1038,7 +1054,7 @@ pub fn encode_with_history(
                 }
                 None => (Some(lz::encode_block(&filtered, &lz_max())), false),
             };
-                let pqv = pq_join.and_then(|j| j.join().ok());
+                let pqv = pq_join.and_then(|j| j.join().ok()).flatten();
                 (lz, hist, pqv)
             });
             let lz_payload = lz_payload.unwrap_or_default();
@@ -1102,7 +1118,7 @@ pub fn encode_with_history(
             let pq_extra = ((profile == Profile::Ultra
                 && !pq_replaces
                 && data.len() >= (4 << 20))
-                || (profile == Profile::Max && pq_trial))
+                || (profile == Profile::Max && pq_line_dense))
                 && !lz_is_decisive
                 && !lz_is_hopeless;
             if cm_payload.is_none() && cm_possible && !lz_is_decisive && !lz_is_hopeless
@@ -1319,15 +1335,36 @@ fn cm_dense_payload(
         // on the bytes, so both decisions are made before either pass runs and the two
         // passes share the block's wall clock instead of queueing behind each other. Same
         // payloads, same comparisons, byte-identical archive (the measurement log §2.74).
-        let second_kind = line_trial_worth_it(filtered);
-        let column_worth = column_trial_worth_it(filtered);
+        //
+        // The two slice trials that make those decisions are independent pure functions of
+        // the same bytes and used to run one after the other on this thread - 0.05-0.2 s of
+        // serial latency before either candidate pass could start. One scope, same two
+        // booleans, same payloads, byte-identical archive (the earlier notes).
+        //
+        // They are also skipped outright when `cm_effort` will not spawn the candidate they
+        // select: `alt` below is gated on `effort >= 2`, and `second_kind` / `column_worth`
+        // are read nowhere else (both readers sit inside `if let Some(second)`, which is
+        // `None` at effort 1). So at `-l <= 4` this was 0.05-0.2 s per block spent choosing
+        // a payload that was then discarded.
+        let effort = cm_effort(level);
+        let (second_kind, column_worth) = if effort >= 2 {
+            std::thread::scope(|s| {
+                let line = s.spawn(|| line_trial_worth_it(filtered));
+                let column = s.spawn(|| column_trial_worth_it(filtered));
+                (
+                    line.join().unwrap_or(false),
+                    column.join().unwrap_or(false),
+                )
+            })
+        } else {
+            (false, false)
+        };
         // `max` offers the *second-layer* lane (method 65) beside the lane it would otherwise
         // run: same counters, same contexts, a learned combination where the shipped lane
         // averages with fixed weights. Measured on 2 MiB slices at 2^26 it is -0.56 % csv,
         // -1.20 % binaries, -1.57 % versioned, -0.32 % json and +0.19 % / +0.16 % on tree and
         // enwik8, so it is offered as a candidate and compared by size: the blocks it does not
         // help keep the payload they had, and the archive cannot grow.
-        let effort = cm_effort(level);
         let alt = |d: &[u8]| {
             if column_worth {
                 cm::encode_column_block(d, cmp)
@@ -1424,8 +1461,11 @@ fn cm_dense_payload(
     // where it loses keeps the payload it already had; the cost is one more table live per
     // block and nothing on the wall clock, because it runs beside the others.
     let dict_ok = dict.filter(|(_, h)| !h.is_empty());
-    let line_worth = line_trial_worth_it(filtered);
     let effort = cm_effort(level);
+    // Read only by the two `effort >= 3` candidates below, so at a lower level the trial
+    // cannot change a payload and is not paid for. Same boolean wherever it is read;
+    // `ultra` at its default (no level, effort 3) is unchanged.
+    let line_worth = effort >= 3 && line_trial_worth_it(filtered);
     let (here, other, third, sel, ind) = std::thread::scope(|s| {
         let other = (effort >= 2).then(|| s.spawn(|| primary(filtered, !dense_text)));
         let third = (effort >= 2).then(|| {
