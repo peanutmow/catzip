@@ -39,6 +39,10 @@ pub const VERSION_MINOR_ANCHOR: u16 = 6;
 /// outcome, and with it a reader accepts the member and decides by platform whether
 /// it can create it.
 pub const VERSION_MINOR_EXOTIC: u16 = 7;
+/// 1.8: the index carries one content digest per **file** member, not one per entry. A
+/// directory and a symlink have no bytes of their own, so their slot was a constant
+/// zero that no reader ever compared against anything.
+pub const VERSION_MINOR_SPARSE_DIGESTS: u16 = 8;
 
 /// 1.4: the metadata region may be a single `META_PACK` record whose body is one
 /// codec payload. A reader that does not know kind 6 stops (it is a *required*
@@ -68,7 +72,11 @@ pub mod features {
     /// device on Windows, so a Windows extractor must refuse that member instead of
     /// opening the device. Archives without one are byte-identical to 1.6.
     pub const EXOTIC_PATHS: u32 = 1 << 3;
-    pub const KNOWN: u32 = CDC | HISTORY | PQ | EXOTIC_PATHS;
+    /// The index's digest table has one slot per file member instead of one per entry.
+    /// A reader that assumed one slot per entry would read a table that is too short,
+    /// so this has to be a required bit and not a silent convention.
+    pub const SPARSE_DIGESTS: u32 = 1 << 4;
+    pub const KNOWN: u32 = CDC | HISTORY | PQ | EXOTIC_PATHS | SPARSE_DIGESTS;
 }
 
 /// Record kinds. 0x00..0x7f are required: a reader that does not know one must

@@ -334,7 +334,15 @@ fn unpack_meta_pack(mb: Vec<u8>) -> Result<Vec<u8>> {
 }
 
 /// Walk a metadata region into entries, verifying the region digest at `META_END`.
-fn walk_metadata(mb: &[u8], entry_count: u64) -> Result<Vec<Entry>> {
+/// Walk a metadata region into entries.
+///
+/// `expected` is the entry count an *outside* structure claims (`Some`) or `None` when
+/// the caller has to take the region's own count - which is what a 1.8 archive does,
+/// because its digest table holds one slot per file and so no longer implies the entry
+/// count. `META_END` carries the count under the region digest either way, so nothing
+/// is taken on trust: the returned count is covered by the same XXH64 that covers every
+/// path in the region.
+fn walk_metadata(mb: &[u8], expected: Option<u64>) -> Result<(Vec<Entry>, u64)> {
     let mut entries: Vec<Entry> = Vec::new();
     // 1.3 entries are coded against their predecessor, so the walk carries it.
     let mut prev_path = String::new();
@@ -362,8 +370,17 @@ fn walk_metadata(mb: &[u8], entry_count: u64) -> Result<Vec<Entry>> {
             kinds::META_END => {
                 let mut q = start;
                 let count = crate::varint::read_varint(mb, &mut q)?;
-                if count != entry_count {
-                    return Err(Error::Corrupt("metadata end count mismatch"));
+                if let Some(want) = expected {
+                    if count != want {
+                        return Err(Error::Corrupt("metadata end count mismatch"));
+                    }
+                }
+                // The region states its own entry count, and it is inside the digest
+                // below, so it can be checked against the records it just described.
+                if count != entries.len() as u64 {
+                    return Err(Error::Corrupt(
+                        "metadata end count does not match its records",
+                    ));
                 }
                 let want = u64::from_le_bytes(
                     mb.get(q..q + 8).ok_or(Error::Truncated)?.try_into().unwrap(),
@@ -384,7 +401,8 @@ fn walk_metadata(mb: &[u8], entry_count: u64) -> Result<Vec<Entry>> {
     if !saw_end {
         return Err(Error::Corrupt("metadata has no end record"));
     }
-    Ok(entries)
+    let count = entries.len() as u64;
+    Ok((entries, count))
 }
 
 /// What [`Archive::repair`] found and did.
@@ -553,9 +571,6 @@ impl Archive {
             return Err(Error::Corrupt("index record has the wrong kind"));
         }
         let index = Index::decode(&ib[rstart..rstart + rlen])?;
-        if index.digests.len() as u64 != footer.entry_count {
-            return Err(Error::Corrupt("index digest count does not match footer"));
-        }
         if index.blocks.len() as u64 != footer.block_count {
             return Err(Error::Corrupt("index block count does not match footer"));
         }
@@ -568,6 +583,17 @@ impl Archive {
         // wave, `repair`). Bound every offset once, here, so all five share it.
         check_block_offsets(&index, end_meta, footer.index_off)?;
 
+        // 1.8 stores one digest per *file* member; every earlier version stores one per
+        // entry, so the two agree only by accident and the feature bit decides which is
+        // meant. A sparse table no longer implies the entry count, and `META_END` (under
+        // the region digest) is where that count comes from instead.
+        let sparse = header.required_features & format::features::SPARSE_DIGESTS != 0;
+        let expected = if sparse {
+            None
+        } else {
+            Some(footer.entry_count)
+        };
+
         // metadata
         f.seek(SeekFrom::Start(footer.meta_off))
             .map_err(|e| Error::Io(format!("seek: {e}")))?;
@@ -575,15 +601,31 @@ impl Archive {
         f.read_exact(&mut mb).map_err(|_| Error::Truncated)?;
         let copy = find_meta_copy(&mb);
         let primary = unpack_meta_pack(mb)?;
-        let mut entries: Vec<Entry> = match walk_metadata(&primary, footer.entry_count) {
+        let (mut entries, meta_entries): (Vec<Entry>, u64) = match walk_metadata(&primary, expected)
+        {
             Ok(e) => e,
             Err(primary_err) => match copy {
-                Some(c) => walk_metadata(&c, footer.entry_count)?,
+                Some(c) => walk_metadata(&c, expected)?,
                 None => return Err(primary_err),
             },
         };
-        if entries.len() as u64 != footer.entry_count {
+        if entries.len() as u64 != meta_entries {
             return Err(Error::Corrupt("metadata entry count does not match footer"));
+        }
+        // The table is exactly the members that have content (1.8) or exactly the
+        // entries (before it). Either way a short or long table is a refusal.
+        let file_members = entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::File)
+            .count() as u64;
+        if sparse {
+            if index.digests.len() as u64 != file_members {
+                return Err(Error::Corrupt(
+                    "index digest count does not match the file members",
+                ));
+            }
+        } else if index.digests.len() as u64 != meta_entries {
+            return Err(Error::Corrupt("index digest count does not match footer"));
         }
         if entries.len() as u64 > format::MAX_ENTRIES {
             return Err(Error::Corrupt("too many entries"));
@@ -595,9 +637,27 @@ impl Archive {
         // listing, testing and verifying such an archive are all sound, because nothing
         // is created. The refusal belongs where a file would be created, which is
         // `pathsafe::destination` - it is a platform rule, not a format one.
+        // A 1.8 table is walked alongside the entries: a file takes the next slot, a
+        // directory or symlink has none and keeps the empty digest it always had. An
+        // earlier table has one slot per entry, including the directories, and has to be
+        // indexed by position - mixing the two rules shifts every digest after the first
+        // directory, which the content check then reports as corruption on a good file.
+        let mut slot = 0usize;
         for (i, e) in entries.iter_mut().enumerate() {
             pathsafe::validate_for_extract_with(&e.path, true)?;
-            e.digest = index.digests[i];
+            if sparse {
+                if e.kind == EntryKind::File {
+                    e.digest = *index.digests.get(slot).ok_or(Error::Corrupt(
+                        "digest table shorter than the file members",
+                    ))?;
+                    slot += 1;
+                }
+            } else {
+                e.digest = *index
+                    .digests
+                    .get(i)
+                    .ok_or(Error::Corrupt("digest table shorter than the entry count"))?;
+            }
         }
         // The other half of the `EXOTIC_PATHS` rule (the format specification §6): the bit is a permission,
         // not an assertion. A member that needs it while the header does not carry it makes
@@ -674,20 +734,24 @@ impl Archive {
                 logical = Vec::with_capacity(entries.len());
                 let mut cur = 0u64;
                 let mut by_content: HashMap<(u64, u64), u64> = HashMap::new();
-                for (i, e) in entries.iter().enumerate() {
+                for e in entries.iter() {
                     if e.kind != EntryKind::File || e.size == 0 {
                         logical.push(cur);
                         continue;
                     }
+                    // `e.digest` is the entry's own content hash, filled in above by
+                    // walking the table over the file members. Indexing the table by the
+                    // *entry* index was the pre-1.8 assumption and is off by the number
+                    // of directories as soon as one precedes the member.
                     if e.dedup {
                         let s = by_content
-                            .get(&(e.size, index.digests[i]))
+                            .get(&(e.size, e.digest))
                             .copied()
                             .ok_or(Error::Corrupt("duplicate member without its original"))?;
                         logical.push(s);
                         continue;
                     }
-                    by_content.insert((e.size, index.digests[i]), cur);
+                    by_content.insert((e.size, e.digest), cur);
                     logical.push(cur);
                     cur = cur
                         .checked_add(e.size)

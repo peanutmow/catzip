@@ -1025,8 +1025,8 @@ impl<'a> DataWriter<'a> {
         self.w.flush().map_err(io)?;
         let header = format::Header {
             major: format::VERSION_MAJOR,
-            minor,
-            required_features: required,
+            minor: minor.max(format::VERSION_MINOR_SPARSE_DIGESTS),
+            required_features: required | features::SPARSE_DIGESTS,
             header_bytes: format::HEADER_BYTES as u32,
         };
         let end = self.pos;
@@ -1970,7 +1970,14 @@ fn write_archive(
             }
         }
         e.digest = digest;
-        digests.push(digest);
+        // Only a member with content has a content digest. A directory's slot was a
+        // constant zero - 8 bytes of nothing per directory, 1,352 B on the 1,554-member
+        // tree - and nothing ever read it: every verification compares a file's hash,
+        // and `list --long` printed the zero verbatim. The entry count that the table
+        // no longer implies is in `META_END`, under the region digest.
+        if s.kind == EntryKind::File {
+            digests.push(digest);
+        }
         entries.push(e);
     }
     if cur > 0 {
@@ -2096,7 +2103,8 @@ fn write_archive(
     let mut w = BufWriter::with_capacity(1 << 20, sink);
     // A stream declares now what a file can patch later (see `create_stream`).
     let (head_minor, head_features) = if streaming {
-        let mut feats = features::NONE;
+        // A stream declares now what a file can patch later.
+        let mut feats = features::SPARSE_DIGESTS;
         // 1.3: the metadata uses the front-coded entry record below, so the minor
         // version has to say so even for a stream that cannot be patched later.
         let mut minor = format::VERSION_MINOR_COMPACT;
@@ -2110,9 +2118,9 @@ fn write_archive(
             // A stream cannot patch its header, so it declares the anchor flag up front.
             minor = minor.max(format::VERSION_MINOR_ANCHOR);
         }
-        (minor, feats)
+        (minor.max(format::VERSION_MINOR_SPARSE_DIGESTS), feats)
     } else {
-        (format::VERSION_MINOR_COMPACT, features::NONE)
+        (format::VERSION_MINOR_SPARSE_DIGESTS, features::SPARSE_DIGESTS)
     };
     // The region is built before the header so that packing it can raise the minor
     // version: a stream cannot seek back to patch a field it got wrong.
@@ -2202,6 +2210,11 @@ fn write_archive(
         head_features |= features::EXOTIC_PATHS;
         head_minor = head_minor.max(format::VERSION_MINOR_EXOTIC);
     }
+    // The sparse digest table is what this writer always emits, so the bit is always
+    // set: a 1.7 reader has to refuse the archive at the header rather than read a
+    // digest table one entry too short.
+    head_features |= features::SPARSE_DIGESTS;
+    head_minor = head_minor.max(format::VERSION_MINOR_SPARSE_DIGESTS);
     let header = format::Header {
         major: format::VERSION_MAJOR,
         minor: head_minor,
