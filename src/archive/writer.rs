@@ -670,6 +670,59 @@ impl DupProbe {
 /// Read up to `cap` bytes of the files that will be encoded and report how much
 /// of it repeats at a distance of at least 4 MiB.
 
+/// Bytes of encoder state the writer charges per block in flight.
+///
+/// The pool is `--memory / per_block` blocks, so an estimate that is too high runs
+/// fewer blocks than the machine has cores and one that is too low overcommits the
+/// budget. This is a policy constant, not a measurement of the call; each arm carries
+/// the arithmetic behind its number.
+fn per_block_bytes(profile: Profile, block_size: usize) -> usize {
+    match profile {
+        Profile::Fast => block_size * 4 + (1 << 20),
+        // `balanced` runs one `fast` pass and one LZ pass per block on the block's own
+        // thread, so its footprint is the finder's: `prev` + `prev_long` at one u32 per
+        // input byte each, plus a `head`/`head_long` pair that stops growing at 2^22 and
+        // 2^21 entries (`src/lz/finder.rs:65-80`). That is 8 B per input byte and 24.25 MiB
+        // fixed, and the paths that hold two buffers at once (`filtered`, `tokenised`,
+        // the greedy payload) add at most 5 B per byte, so 13 B/byte plus 32 MiB covers
+        // an 8 MiB block at 136 MiB and a 32 MiB block at 448 MiB.
+        //
+        // The old figure was 36 B/input byte + 1 MiB, taken from the the original engine engine's
+        // level-8 tables; it charged an 8 MiB block 289 MiB for ~112 MiB of allocation.
+        // The pool is `4 GiB / per_block` blocks in flight, so that held `balanced` to
+        // 14 of a 24-thread pool on any corpus above 192 MB - and to 3 blocks, 2 in
+        // flight, on a version series, which is the one shape `balanced` gives a 32 MiB
+        // block (measured with `CAT_POOL_TRACE=1`: versioned, -T 24, 2 workers of 24).
+        Profile::Balanced => (32 << 20) + block_size * 13,
+        // `Ultra` also pays the PAQ lane's charge per block, only for the blocks that will
+        // actually run it (`codec::pq_block_memory`, below). Charging 1 GiB to every block
+        // of the profile instead would size this window at one and run silesia - where the
+        // lane loses - 37 % slower for an identical archive.
+        //
+        // It holds *three* CM counter tables per block: the four candidate passes are
+        // trialled concurrently (3 x 256 MiB at 2^27 - the two counter schemes, the V24
+        // pair lane and the selector lane), which is byte-identical and faster, and the
+        // charge has to say so or the pool admits more footprint than it was given.
+        // Measured before the fix: 4,518 MiB peak on canterbury against a 4 GiB budget.
+        // ... and the indirect line lane (method 70) makes it a fourth 2^27 table.
+        Profile::Ultra => (136 << 20) + (1024 << 20) + block_size * 2,
+        // `max` and `mid` also hold two: the block's first candidate and the second one
+        // (line model or selector lane) are trialled concurrently, which is byte-identical
+        // and faster (the measurement log §2.74). 2 x 2^26 counters is 2 x 128 MiB.
+        Profile::Max | Profile::Mid => (136 << 20) + (128 << 20) + block_size * 2,
+    }
+}
+
+/// Pool instrumentation, printed by `write_archive` when `CAT_POOL_TRACE` is set.
+///
+/// A starved pool is invisible in wall time - it looks like a slow codec - so the
+/// scheduler is measured directly: workers spawned per window, blocks per window,
+/// windows, and the largest number of blocks encoded at the same instant.
+static POOL_MAX_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+static POOL_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static POOL_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static POOL_WINDOWS: AtomicUsize = AtomicUsize::new(0);
+
 fn encode_window(
     blocks: &[(u32, Vec<u8>)],
     first_index: u32,
@@ -720,15 +773,26 @@ fn encode_window(
     }
     let next = AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<codec::Encoded>>> = Mutex::new((0..n).map(|_| None).collect());
+    // Pool instrumentation (`CAT_POOL_TRACE=1`): how many blocks of this window are
+    // actually being encoded at the same time. Wall time cannot tell a pool that runs
+    // 16 of 24 workers from one that runs 24 - a starved pool just looks like a slow
+    // codec - so the number is counted here and reported by `write_archive`.
+    let inflight = AtomicUsize::new(0);
+    POOL_WORKERS.fetch_max(threads.min(n), Ordering::Relaxed);
+    POOL_WINDOW.fetch_max(n, Ordering::Relaxed);
+    POOL_WINDOWS.fetch_add(1, Ordering::Relaxed);
     std::thread::scope(|s| {
         for _ in 0..threads.min(n) {
+            let inflight = &inflight;
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= n {
                     break;
                 }
+                POOL_MAX_INFLIGHT.fetch_max(inflight.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
                 let enc =
                     codec::encode_with_history(&blocks[i].1, profile, history_for(i), words, knobs);
+                inflight.fetch_sub(1, Ordering::Relaxed);
                 slots.lock().unwrap()[i] = Some(enc);
             });
         }
@@ -2099,26 +2163,7 @@ fn write_archive(
     // the fixed figure is 136 MiB plus the block's raw and filtered copies. That is
     // what makes `--profile mid -T 24` reach its full pool (silesia 64.9 s -> 47.6 s,
     // identical archive).
-    let per_block: usize = match opts.profile {
-        Profile::Fast => block_size * 4 + (1 << 20),
-        Profile::Balanced => block_size * 36 + (1 << 20),
-        // `Ultra` also pays the PAQ lane's charge per block, only for the blocks that will
-        // actually run it (`codec::pq_block_memory`, below). Charging 1 GiB to every block
-        // of the profile instead would size this window at one and run silesia - where the
-        // lane loses - 37 % slower for an identical archive.
-        //
-        // It holds *three* CM counter tables per block: the four candidate passes are
-        // trialled concurrently (3 x 256 MiB at 2^27 - the two counter schemes, the V24
-        // pair lane and the selector lane), which is byte-identical and faster, and the
-        // charge has to say so or the pool admits more footprint than it was given.
-        // Measured before the fix: 4,518 MiB peak on canterbury against a 4 GiB budget.
-        // ... and the indirect line lane (method 70) makes it a fourth 2^27 table.
-        Profile::Ultra => (136 << 20) + (1024 << 20) + block_size * 2,
-        // `max` and `mid` also hold two: the block's first candidate and the second one
-        // (line model or selector lane) are trialled concurrently, which is byte-identical
-        // and faster (the measurement log §2.74). 2 x 2^26 counters is 2 x 128 MiB.
-        Profile::Max | Profile::Mid => (136 << 20) + (128 << 20) + block_size * 2,
-    };
+    let per_block = per_block_bytes(opts.profile, block_size);
     let by_memory = (opts.memory as usize / per_block.max(1)).max(1);
     let window = threads.saturating_mul(2).min(by_memory).max(1);
 
@@ -2254,6 +2299,22 @@ fn write_archive(
         }
     }
     dw.flush_window(&mut pending, opts, threads)?;
+    if std::env::var_os("CAT_POOL_TRACE").is_some() {
+        eprintln!(
+            "pool: profile={} threads={} block={}MiB per_block={}MiB by_memory={} window={} \
+             windows={} blocks_per_window<={} workers<={} max_inflight={}",
+            opts.profile.name(),
+            threads,
+            block_size / (1 << 20),
+            per_block / (1 << 20),
+            by_memory,
+            window,
+            POOL_WINDOWS.load(Ordering::Relaxed),
+            POOL_WINDOW.load(Ordering::Relaxed),
+            POOL_WORKERS.load(Ordering::Relaxed),
+            POOL_MAX_INFLIGHT.load(Ordering::Relaxed),
+        );
+    }
     dw.patch_header_features()?;
     if !buf.is_empty() || block_id != block_raw.len() {
         return Err(Error::Io(
@@ -2321,6 +2382,54 @@ fn write_archive(
 
 fn io(e: std::io::Error) -> Error {
     Error::Io(format!("write: {e}"))
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::per_block_bytes;
+    use crate::codec::Profile;
+
+    /// The pool is `--memory / per_block` blocks in flight, so a charge that is too high
+    /// runs fewer blocks than the machine has cores. At the 4 GiB default `balanced` must
+    /// admit one block per worker at every geometry the profile itself can produce (2 MiB
+    /// floor, 8 MiB profile).
+    #[test]
+    fn balanced_admits_a_block_per_worker() {
+        let budget = 4usize << 30;
+        for block in [2 << 20, 4 << 20, 6 << 20, 8 << 20] {
+            let slots = budget / per_block_bytes(Profile::Balanced, block);
+            assert!(
+                slots >= 24,
+                "a {block} B block leaves `balanced` {slots} slots in 4 GiB, fewer than 24 workers"
+            );
+        }
+    }
+
+    /// ... and a version series is the one shape that takes a 32 MiB block (`balanced` is
+    /// otherwise capped at 8 MiB). The old 36 B/input byte put that at 3 slots; 8 is the
+    /// floor that keeps a series pack from running two blocks at a time on a 24-core box.
+    #[test]
+    fn balanced_series_block_still_fills_part_of_the_pool() {
+        let slots = (4usize << 30) / per_block_bytes(Profile::Balanced, 32 << 20);
+        assert!(slots >= 8, "a 32 MiB block leaves {slots} slots, want >= 8");
+    }
+
+    /// The other direction: the charge has to *cover* what the block allocates or the
+    /// budget is a fiction. The finder is `prev` + `prev_long` at one u32 per input byte
+    /// each plus `head`/`head_long` capped at 2^22 and 2^21 entries (`src/lz/finder.rs:65-80`)
+    /// - 8 B/input byte and 24.25 MiB fixed - and the block, its filtered copy and the two
+    /// candidate payloads add up to 4 B more.
+    #[test]
+    fn balanced_charge_covers_the_finder_and_the_copies() {
+        for block in [2 << 20, 8 << 20, 32 << 20] {
+            let allocated = (24 << 20) + block * 8 + block * 4;
+            let charged = per_block_bytes(Profile::Balanced, block);
+            assert!(
+                charged >= allocated,
+                "a {block} B block is charged {charged} B for at least {allocated} B of allocation"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
