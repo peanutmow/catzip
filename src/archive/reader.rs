@@ -12,7 +12,7 @@ use crate::archive::pathsafe;
 use crate::codec;
 use crate::error::{Error, Result};
 use crate::xxh64::Xxh64;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -252,6 +252,31 @@ fn find_cdc_map(region: &[u8]) -> Result<Option<CdcMap>> {
     Ok(None)
 }
 
+/// Every block's 32-byte header plus its stored payload must lie inside the data
+/// region, `[data_start, data_end)`.
+///
+/// `record_offset` names the first byte of the block header; the payload follows it
+/// (`decode_payload`) and its length is the index's own `stored_len`, checked here
+/// against the same region. Before this, `record_offset` was trusted: a crafted
+/// index whose XXH64 was recomputed could send a seek to `u64::MAX`, into the
+/// metadata, or into the index itself, and the only thing between it and a decode
+/// was a 32-byte header CRC at whatever happened to be there.
+fn check_block_offsets(index: &Index, data_start: u64, data_end: u64) -> Result<()> {
+    for d in &index.blocks {
+        let header_end = d
+            .record_offset
+            .checked_add(format::BLOCK_HEADER_BYTES as u64)
+            .ok_or(Error::Corrupt("block record offset overflows the file"))?;
+        let record_end = header_end
+            .checked_add(d.stored_len as u64)
+            .ok_or(Error::Corrupt("block record length overflows the file"))?;
+        if d.record_offset < data_start || record_end > data_end {
+            return Err(Error::Corrupt("block record lies outside the data region"));
+        }
+    }
+    Ok(())
+}
+
 /// Unpack a `META_PACK` region (format 1.4); anything else is returned as-is.
 fn unpack_meta_pack(mb: Vec<u8>) -> Result<Vec<u8>> {
     if mb.first() != Some(&format::kinds::META_PACK) {
@@ -440,6 +465,14 @@ impl Archive {
         if index.blocks.len() as u64 != footer.block_count {
             return Err(Error::Corrupt("index block count does not match footer"));
         }
+        // The data region is the only place a block may live (the format specification §2: header,
+        // metadata, data, index, footer, in that order), and `end_meta`/`index_off`
+        // are where it starts and ends. Nothing checked a block's `record_offset`
+        // against them: a re-signed index could name a byte anywhere in the file -
+        // or an offset past its end - and five read paths seek straight to it
+        // (`block_header_at`, `verify_stored`, `read_blocks_parallel`, the anchor
+        // wave, `repair`). Bound every offset once, here, so all five share it.
+        check_block_offsets(&index, end_meta, footer.index_off)?;
 
         // metadata
         f.seek(SeekFrom::Start(footer.meta_off))
@@ -471,6 +504,21 @@ impl Archive {
         for (i, e) in entries.iter_mut().enumerate() {
             pathsafe::validate_for_extract_with(&e.path, true)?;
             e.digest = index.digests[i];
+        }
+
+        // Two members with one name would make extraction order-dependent: the second
+        // `File::create` truncates what the first wrote, and both of them overwrite
+        // whatever was already at that path. the format specification §4 invariant I5 forbids it ("two
+        // entries MUST NOT have the same `path`"), and `writer.rs` refuses the input,
+        // so no archive this crate wrote can reach here - a hand-built, third-party or
+        // re-signed one can, and the member path is an instruction to write a file.
+        // The check belongs in `open`, not in `extract`: `list`, `test` and `info` must
+        // not present an archive that cannot be extracted safely.
+        let mut names: HashSet<&str> = HashSet::with_capacity(entries.len());
+        for e in &entries {
+            if !names.insert(e.path.as_str()) {
+                return Err(Error::Corrupt("duplicate member path"));
+            }
         }
 
         // A 1.5 archive stores the unique chunks and keeps every entry offset in the
