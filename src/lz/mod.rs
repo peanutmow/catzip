@@ -2213,6 +2213,62 @@ pub fn decode_block_with_dicts<'a>(
     Ok(())
 }
 
+/// Common prefix of `x` and `y` from `start`, capped at `max`: four `u64` words a round.
+///
+/// The one-word form (`x ^ y != 0`, then `trailing_zeros`) is what this replaced, and it
+/// was already a large win over a byte loop; what is left in it is one test and one
+/// branch per eight bytes, on a loop whose whole job is to answer "do these two runs
+/// agree" for runs that are usually far shorter than 32 bytes. Four words a round cuts
+/// the number of tests and branches by four and the loop bookkeeping with it, and ORing
+/// the four differences is cheaper than the three branches it removes. On x86-64 a
+/// `u64` load is one instruction and `trailing_zeros` is `tzcnt`, so nothing here needs
+/// `unsafe` or an intrinsic - which is what keeps it inside this crate's policy.
+///
+/// The answer is exactly the scalar loop's, so a caller's token stream cannot move:
+/// `tests::swar_matches_byte_loop` pins it over every length up to 64 and every offset.
+#[inline]
+pub(crate) fn common_prefix_from(x: &[u8], y: &[u8], start: usize, max: usize) -> usize {
+    debug_assert!(start <= max);
+    debug_assert!(x.len() >= max && y.len() >= max);
+    let mut n = start;
+    while n + 32 <= max {
+        let d0 = u64::from_le_bytes(x[n..n + 8].try_into().unwrap())
+            ^ u64::from_le_bytes(y[n..n + 8].try_into().unwrap());
+        let d1 = u64::from_le_bytes(x[n + 8..n + 16].try_into().unwrap())
+            ^ u64::from_le_bytes(y[n + 8..n + 16].try_into().unwrap());
+        let d2 = u64::from_le_bytes(x[n + 16..n + 24].try_into().unwrap())
+            ^ u64::from_le_bytes(y[n + 16..n + 24].try_into().unwrap());
+        let d3 = u64::from_le_bytes(x[n + 24..n + 32].try_into().unwrap())
+            ^ u64::from_le_bytes(y[n + 24..n + 32].try_into().unwrap());
+        if (d0 | d1 | d2 | d3) != 0 {
+            // Find which word differs first; the others are irrelevant.
+            let (word, base) = if d0 != 0 {
+                (d0, n)
+            } else if d1 != 0 {
+                (d1, n + 8)
+            } else if d2 != 0 {
+                (d2, n + 16)
+            } else {
+                (d3, n + 24)
+            };
+            return base + (word.trailing_zeros() >> 3) as usize;
+        }
+        n += 32;
+    }
+    while n + 8 <= max {
+        let d = u64::from_le_bytes(x[n..n + 8].try_into().unwrap())
+            ^ u64::from_le_bytes(y[n..n + 8].try_into().unwrap());
+        if d != 0 {
+            return n + (d.trailing_zeros() >> 3) as usize;
+        }
+        n += 8;
+    }
+    while n < max && x[n] == y[n] {
+        n += 1;
+    }
+    n
+}
+
 /// Append `len` bytes of match data from `dist` bytes back.
 ///
 /// The old loop pushed one byte at a time with a bounds check on both the load
@@ -3178,6 +3234,74 @@ mod tests {
         );
         assert!(dec_ms < 20_000, "decode too slow: {dec_ms} ms");
     }
+
+    /// The four-word compare must answer exactly what the byte loop answers, for every
+    /// length and every alignment: this is the whole safety argument for replacing three
+    /// hand-written loops with it, because a caller's token stream keys on the number.
+    #[test]
+    fn swar_matches_byte_loop() {
+        // Every length 0..=64 against a byte loop, at every start, for data that
+        // matches to a chosen depth and then differs - and for data that matches all
+        // the way to `max`, where the answer is `max` itself.
+        for max in 0..=64usize {
+            for start in 0..=max {
+                for same in 0..=max {
+                    let mut x = vec![0xAAu8; max + 40];
+                    let mut y = vec![0xAAu8; max + 40];
+                    // Make y agree on [0, same) and differ at `same` when it exists.
+                    if same < max {
+                        y[same] = 0x55;
+                    }
+                    // A difference before `start` must not be seen.
+                    for i in 0..start {
+                        y[i] = x[i];
+                        x[i] = 0x11;
+                        y[i] = 0x11;
+                    }
+                    let want = {
+                        let mut n = start;
+                        while n < max && x[n] == y[n] {
+                            n += 1;
+                        }
+                        n
+                    };
+                    assert_eq!(
+                        super::common_prefix_from(&x, &y, start, max),
+                        want,
+                        "max {max} start {start} same {same}"
+                    );
+                }
+            }
+        }
+        // And the real shape: two overlapping windows of a pseudo-random buffer, which
+        // is what the finder and the binary tree actually compare.
+        let mut buf = vec![0u8; 4096];
+        let mut s = 12345u64;
+        for b in buf.iter_mut() {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *b = (s >> 24) as u8;
+        }
+        for a in 0..64usize {
+            for b in (a + 1)..96usize {
+                for max in 0..=200usize.min(buf.len() - b) {
+                    let want = {
+                        let mut n = 0;
+                        while n < max && buf[a + n] == buf[b + n] {
+                            n += 1;
+                        }
+                        n
+                    };
+                    assert_eq!(
+                        super::common_prefix_from(&buf[a..], &buf[b..], 0, max),
+                        want,
+                        "a {a} b {b} max {max}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3296,4 +3420,5 @@ mod dict_tests {
         let mut out = Vec::new();
         assert!(decode_block_with_dicts(&enc, &mut out, block.len(), &|_| Some(short)).is_err());
     }
+
 }

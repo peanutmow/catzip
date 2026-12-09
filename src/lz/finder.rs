@@ -166,31 +166,15 @@ impl MatchFinder {
 
     #[inline]
     pub(crate) fn match_len(data: &[u8], a: usize, b: usize, limit: usize) -> usize {
-        // `a < b`; both start at their own offsets, compare forward.
+        // `a < b`; both start at their own offsets, compare forward. The chain walk
+        // visits ~45 nodes per position on repetitive input and every one that clears
+        // the length check compares a whole match (46 bytes on average), so this is one
+        // of the parser's larger costs. [`common_prefix_from`] answers it four `u64`
+        // words a round; the answer is identical, so the token stream cannot move.
+        // Bounds hold because `a < b` and the slice is capped at `data.len() - b`.
         let max = limit.min(data.len() - b);
-        // Eight bytes at a time. The chain walk visits ~45 nodes per position on
-        // repetitive input and every one that clears the length check compares a
-        // whole match (46 bytes on average), so the byte-at-a-time loop was
-        // thousands of comparisons per position - the largest single cost in the
-        // parser, and pure waste: the answer is identical either way. A `u64`
-        // XOR plus a trailing-zero count finds the first differing byte in one
-        // step. Bounds hold because `a < b` and the slice is capped at
-        // `data.len() - b`.
-        let mut n = 0;
-        while n + 8 <= max {
-            let x = u64::from_le_bytes(data[a + n..a + n + 8].try_into().unwrap())
-                ^ u64::from_le_bytes(data[b + n..b + n + 8].try_into().unwrap());
-            if x != 0 {
-                return n + (x.trailing_zeros() / 8) as usize;
-            }
-            n += 8;
-        }
-        while n < max && data[a + n] == data[b + n] {
-            n += 1;
-        }
-        n
+        crate::lz::common_prefix_from(&data[a..], &data[b..], 0, max)
     }
-
     /// Hash buckets for `pos` in all three tables, or `None` where the position is
     /// too close to the end to be indexed.
     #[inline]

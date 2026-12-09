@@ -104,20 +104,7 @@ impl BtFinder {
     #[inline]
     fn common_prefix(data: &[u8], a: usize, b: usize, start: usize, end: usize) -> usize {
         let end = end.min(data.len().saturating_sub(a.max(b)));
-        let mut n = start.min(end);
-        while n + 8 <= end {
-            let x = u64::from_le_bytes(data[a + n..a + n + 8].try_into().unwrap());
-            let y = u64::from_le_bytes(data[b + n..b + n + 8].try_into().unwrap());
-            let d = x ^ y;
-            if d != 0 {
-                return n + ((d.trailing_zeros() >> 3) as usize);
-            }
-            n += 8;
-        }
-        while n < end && data[a + n] == data[b + n] {
-            n += 1;
-        }
-        n
+        crate::lz::common_prefix_from(&data[a..], &data[b..], start.min(end), end)
     }
 
     /// Re-measure a match length from `start` down to ensure the bytes really agree

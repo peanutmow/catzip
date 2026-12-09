@@ -88,6 +88,53 @@ fn slot_pack(sym: u8, start: u32, freq: u32) -> u32 {
     ((sym as u32) << SLOT_SYM_SHIFT) | (start << SLOT_START_SHIFT) | freq
 }
 
+/// Exact `n / f` and `n % f` from one 64-bit multiply, for the encoder's inner loop.
+///
+/// `state / f` is on the encoder's serial `state -> state` chain, once per symbol, and
+/// on x86-64 a 32-bit divide is ~20-26 cycles that no other work can overlap. `f` is a
+/// table entry (1..=2048, `PROB_BITS = 11`) fixed for the whole block, so the division
+/// can be replaced by a reciprocal computed once per (context, symbol).
+///
+/// `m = floor(2^32 / f) + 1` and `q = mulhi(n, m)`. Writing `m = (2^32 + e) / f` with
+/// `1 <= e <= f`, `n * m / 2^32 = n/f + n*e/(f*2^32)` and the correction term is below
+/// 1 for every `n < 2^32`, so `q` is `n/f` or one more; a remainder that wrapped is the
+/// tell, and subtracting `f` from it once fixes both. Exact - not approximate - and
+/// tests::reciprocal_matches_exact_division pins it against `/` and `%` for every
+/// frequency the model can emit.
+#[inline]
+fn div_mod_exact(n: u32, f: u32, m: u64) -> (u32, u32) {
+    let q = ((n as u64 * m) >> 32) as u32;
+    let r = n.wrapping_sub(q.wrapping_mul(f));
+    // `over` is 0 or all-ones: a remainder with the sign bit set means `q` overshot.
+    let over = ((r as i32) >> 31) as u32;
+    (q.wrapping_sub(over & 1), r.wrapping_add(over & f))
+}
+
+/// The reciprocal of one frequency: `floor(2^32 / f) + 1`, or 0 for a symbol the
+/// context never emits. The largest product `n * m` is `(2^32-1) * (2^32+1) = 2^64-1`,
+/// so the multiply cannot overflow for any state the coder can hold.
+#[inline]
+fn recip_of(f: u32) -> u64 {
+    if f == 0 {
+        0
+    } else {
+        (1u64 << 32) / f as u64 + 1
+    }
+}
+
+/// One reciprocal per (context, symbol), encoder-side only: the decoder never divides.
+fn div_table(freq: &[[u32; 256]]) -> Vec<[u64; 256]> {
+    freq.iter()
+        .map(|row| {
+            let mut out = [0u64; 256];
+            for (s, &f) in row.iter().enumerate() {
+                out[s] = recip_of(f);
+            }
+            out
+        })
+        .collect()
+}
+
 struct Tables {
     /// `TOT`-sized packed decode table per context, see [`slot_pack`].
     dec: Vec<u32>,
@@ -206,6 +253,7 @@ pub fn encode(data: &[u8]) -> Option<Vec<u8>> {
         prev = b;
     }
     let tables = build_tables(&counts);
+    let div = div_table(&tables.freq);
     let mut body = Vec::with_capacity(data.len());
     let mut state: u32 = RANS_L;
     // rANS is a stack: the decoder pops symbols in the order the encoder pushed
@@ -228,7 +276,8 @@ pub fn encode(data: &[u8]) -> Option<Vec<u8>> {
             body.push((state & 0xff) as u8);
             state >>= 8;
         }
-        state = ((state / f) << PROB_BITS) + (state % f) + start;
+        let (q, r) = div_mod_exact(state, f, div[c][b as usize]);
+        state = (q << PROB_BITS) + r + start;
     }
     let mut out = Vec::with_capacity(body.len() + 4096);
     write_u32(&mut out, state);
@@ -295,6 +344,70 @@ pub fn decode(payload: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The encoder replaced `state / f` with a reciprocal, so the reciprocal has to be
+    /// exact for every frequency the model can emit and every state the coder can hold
+    /// - not "usually right": one wrong quotient moves a byte and the payload stops
+    /// being the same archive.
+    ///
+    /// The proof is in `div_mod_exact`'s doc comment (`q` overshoots by at most one, and
+    /// a wrapped remainder is the tell); this test is the machine check. For each `f` it
+    /// sweeps every small `n`, every multiple of `f` and its neighbours (the only places
+    /// a reciprocal can disagree), the top of the range, and a spread of random states.
+    #[test]
+    fn reciprocal_matches_exact_division() {
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for f in 1..=TOT {
+            let m = recip_of(f);
+            // The widest product the coder can present must not wrap the u64 multiply.
+            assert!(
+                (u32::MAX as u64).checked_mul(m).is_some(),
+                "reciprocal for f={f} overflows the multiply"
+            );
+            let check = |n: u32| {
+                assert_eq!(
+                    div_mod_exact(n, f, m),
+                    (n / f, n % f),
+                    "reciprocal disagrees with / and % at f={f} n={n}"
+                );
+            };
+            for n in 0..2_000u32 {
+                check(n);
+            }
+            let mut k = 1u64;
+            while k * f as u64 <= u32::MAX as u64 && k < 5_000 {
+                let base = k * f as u64;
+                for d in [-1i64, 0, 1] {
+                    let n = base as i64 + d;
+                    if (0..=u32::MAX as i64).contains(&n) {
+                        check(n as u32);
+                    }
+                }
+                k += 1;
+            }
+            for n in [
+                u32::MAX,
+                u32::MAX - 1,
+                u32::MAX - 2,
+                1 << 31,
+                (1 << 31) - 1,
+                (1 << 31) + 1,
+                0,
+                1,
+            ] {
+                check(n);
+            }
+            for _ in 0..200 {
+                check(rnd() as u32);
+            }
+        }
+    }
 
     /// The decode table is indexed straight from the payload's frequencies, so a
     /// model whose context sums past `TOT` used to write into the next context's row
@@ -490,6 +603,7 @@ pub fn encode4(data: &[u8]) -> Option<Vec<u8>> {
         prev = b;
     }
     let tables = build_tables(&counts);
+    let div = div_table(&tables.freq);
     let mut states = [RANS_L; ILV];
     let mut bodies: [Vec<u8>; ILV] = std::array::from_fn(|_| Vec::with_capacity(data.len() / ILV + 16));
     for i in (0..data.len()).rev() {
@@ -508,7 +622,8 @@ pub fn encode4(data: &[u8]) -> Option<Vec<u8>> {
             bodies[k].push((state & 0xff) as u8);
             state >>= 8;
         }
-        states[k] = ((state / f) << PROB_BITS) + (state % f) + start;
+        let (q, r) = div_mod_exact(state, f, div[c][b as usize]);
+        states[k] = (q << PROB_BITS) + r + start;
     }
     for body in bodies.iter_mut() {
         body.reverse();
@@ -653,6 +768,7 @@ pub fn encode4_pair(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
         counts[ctx(i)][byte(i) as usize] += 1;
     }
     let tables = build_tables(&counts);
+    let div = div_table(&tables.freq);
     let mut states = [RANS_L; ILV];
     let mut bodies: [Vec<u8>; ILV] = std::array::from_fn(|_| Vec::with_capacity(n / ILV + 16));
     for i in (0..n).rev() {
@@ -670,7 +786,8 @@ pub fn encode4_pair(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
             bodies[k].push((state & 0xff) as u8);
             state >>= 8;
         }
-        states[k] = ((state / f) << PROB_BITS) + (state % f) + start;
+        let (q, r) = div_mod_exact(state, f, div[c][sym as usize]);
+        states[k] = (q << PROB_BITS) + r + start;
     }
     for body in bodies.iter_mut() {
         body.reverse();
