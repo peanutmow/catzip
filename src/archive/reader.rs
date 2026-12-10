@@ -202,8 +202,13 @@ struct Span {
 }
 
 /// Decoded blocks kept for reuse while extracting an archive with a chunk map.
-/// Bounded by the decoder budget; a block that no longer fits is dropped and decoded
-/// again if a later member needs it.
+///
+/// Bounded in **bytes** by the share of the decoder budget that is left once every
+/// worker's own live block is paid for. The limit used to be `budget / 2` with a 4 MiB
+/// floor and no charge at all for the workers, so a chunk-mapped archive held one decoded
+/// block per thread *plus* a cached one. Measured on the fixture in
+/// `a regression test`:
+/// 237.9 MiB live at `--memory 128M -T 8` on 64 MiB blocks.
 #[derive(Default)]
 struct BlockCache {
     map: HashMap<usize, Arc<Vec<u8>>>,
@@ -220,9 +225,12 @@ struct BlockCache {
 }
 
 impl BlockCache {
-    fn new(budget: usize) -> Self {
+    /// `limit` is the bytes this cache may hold, derived by the caller from the decoder
+    /// budget minus what the workers hold. It is not floored here: a floor would be the
+    /// cache overruling the budget it was handed, which is the defect this replaced.
+    fn new(limit: usize) -> Self {
         Self {
-            budget: budget.max(1 << 22),
+            budget: limit,
             ..Default::default()
         }
     }
@@ -241,6 +249,14 @@ impl BlockCache {
         if stored {
             self.stored += 1;
         }
+        // Evict oldest-first while the block does not fit, and **keep the last one**: a
+        // member whose runs jump around one 64 MiB block asks for that block once per run,
+        // so a cache that refuses to hold a block bigger than its share re-decodes it
+        // thousands of times. Measured: a 120 MiB chunk-mapped archive that extracted in
+        // seconds under the old half-budget cache did not finish in two minutes once the
+        // oversized block was refused instead of kept. One block is the working set; the
+        // limit governs everything beyond it, which is what the shard count pays for
+        // (`extract_chunked` reserves one block before it reserves a worker).
         while self.bytes + bytes.len() > self.budget {
             match self.order.pop_front() {
                 Some(old) => {
@@ -2358,6 +2374,30 @@ impl Archive {
         Ok(report)
     }
 
+    /// The widest (decoded, stored) payload in the archive, in bytes.
+    ///
+    /// What one worker's live set costs at its worst, and what a decode slot has to be
+    /// charged before a thread count or a chunk map can multiply it. Both lengths come
+    /// from the index, which `open` has already checked against the format ceilings, so a
+    /// crafted index cannot claim more than 64 MiB of either.
+    fn widest_block(&self) -> (u64, u64) {
+        let raw = self
+            .index
+            .blocks
+            .iter()
+            .map(|b| u64::from(b.raw_len))
+            .max()
+            .unwrap_or(0);
+        let stored = self
+            .index
+            .blocks
+            .iter()
+            .map(|b| u64::from(b.stored_len))
+            .max()
+            .unwrap_or(0);
+        (raw.max(1), stored)
+    }
+
     /// Member-major extraction for an archive with a chunk map.
     ///
     /// Every member is walked in content order, so its digest is checked over the
@@ -2386,11 +2426,29 @@ impl Archive {
             report.bytes += self.entries[i].size;
         }
         let nshards = threads.max(1).min(files.len().max(1));
-        // Half the budget, not all of it: the cache holds decoded blocks *while* other
-        // threads decode, and the decoding threads' counter tables come out of the same
-        // promise. Giving the cache the whole budget meant a chunk-mapped archive could
-        // hold 2 GiB of blocks and still decode against the full budget of tables.
-        let cache = Mutex::new(BlockCache::new((self.budget.0 / 2) as usize));
+        // What one worker holds while it copies a span out: the decoded block, and the
+        // payload buffer that block was decoded from. Both are sized by the archive (up to
+        // 64 MiB each, `format::MAX_BLOCK_RAW` / `MAX_BLOCK_STORED`) and both are alive at
+        // the same time, so the budget has to buy them before it buys a worker. Otherwise
+        // `-T 8` on 64 MiB blocks holds eight blocks nobody paid for, which is what
+        // `a regression test`
+        // measures. The widest block in the archive is the honest unit for this: a chunk map
+        // may point any member at any block, so no smaller slice of the index is a bound.
+        let (widest_raw, widest_stored) = self.widest_block();
+        let slot = widest_raw.saturating_add(widest_stored);
+        // Never fewer than one worker: one block is the floor every extraction has always
+        // had, and it is what `--memory 4M` on 64 MiB blocks is allowed to spend. What it
+        // no longer buys is a *second* worker per thread count. The cache's own floor (one
+        // block, see `BlockCache::put`) is reserved first, because a chunk map that keeps
+        // asking for the same block needs it to be held, not re-decoded.
+        let spare = self.budget.0.saturating_sub(widest_raw);
+        let nshards = nshards.min(((spare / slot).max(1)) as usize);
+        // Everything the workers left is the cache's, and never more than half the budget:
+        // the cache had half of it before this arithmetic existed, and a larger share
+        // would be a memory increase no measurement asked for.
+        let cache_bytes =
+            (self.budget.0 / 2).min(self.budget.0.saturating_sub(nshards as u64 * slot));
+        let cache = Mutex::new(BlockCache::new(cache_bytes as usize));
         std::thread::scope(|s| -> Result<()> {
             let mut hs = Vec::new();
             for w in 0..nshards {
