@@ -3169,13 +3169,22 @@ mod tests {
     /// the shipped balanced point produces on the in-file corpus: a price change that
     /// moves the parse has to be justified with a measurement across the tuning
     /// corpora, not re-blessed here.
+    ///
+    /// 3,012, and the number it replaced is the point of the pin. `3392d86` shipped this
+    /// parse with the *honest* distance term, `(num_direct - 4) * 16`, and the archive
+    /// here was 3,102. On the harness quick-tier slices that term cost +0.229 % enwik8,
+    /// +0.372 % silesia, +0.244 % versioned and +0.054 % json at `balanced` against the
+    /// frozen baseline - the whole round-3 `balanced` regression - because the coder's own
+    /// price is not the price the parse wants while the model is still low elsewhere (see
+    /// the comment on `price_dist`). With the four-bit over-charge back this corpus
+    /// encodes 90 bytes (2.9 %) smaller.
     #[test]
     fn exact_literal_price_pins_the_balanced_parse() {
         let text = corpus();
         let enc = encode_block(&text, &LzParams::balanced());
         assert_eq!(
             enc.len(),
-            3_102,
+            3_012,
             "the balanced parse moved: {} bytes",
             enc.len()
         );
