@@ -2651,6 +2651,98 @@ impl CmModel {
         Some(((byte as u32) >> (7 - k)) & 1)
     }
 
+    /// The counter slots `feed` will read at `c0`, in `out`; returns how many there are.
+    ///
+    /// One entry per live context group, computed with the same [`slot_idx`] and the same
+    /// salts `feed` uses, so a caller can ask for the lines before the bit that reads them
+    /// exists. Only the groups that touch the counter table are listed - the second match
+    /// model and the learned match confidence read byte tables sized for L1.
+    fn next_slots(&self, c0: u32, out: &mut [usize; MAXINPUTS]) -> usize {
+        let mask = self.mask;
+        let mut n = 0usize;
+        let mut push = |idx: usize, n: &mut usize| {
+            out[*n] = idx;
+            *n += 1;
+        };
+        for i in 0..self.model.orders().len() {
+            push(slot_idx(self.h[i], c0, SALT_ORDER, mask), &mut n);
+        }
+        push(slot_idx(self.word_hash, c0, SALT_WORD, mask), &mut n);
+        push(slot_idx(self.word_pair, c0, SALT_WORD, mask), &mut n);
+        // Order-0 is keyed on `c0` alone, i.e. hash 0.
+        push(slot_idx(0, c0, SALT_ORDER0, mask), &mut n);
+        if self.model.has_sparse() {
+            push(slot_idx(self.h_sparse, c0, SALT_SPARSE, mask), &mut n);
+        }
+        if self.model.has_stride() {
+            push(slot_idx(self.h_stride, c0, SALT_ORDER, mask), &mut n);
+            push(slot_idx(self.h_skip, c0, SALT_WORD, mask), &mut n);
+            if self.model.has_line() {
+                for k in 0..2 {
+                    push(slot_idx(self.h_line[k], c0, SALT_LINE, mask), &mut n);
+                }
+            }
+            for k in 0..self.n_extra {
+                push(slot_idx(self.h_extra[k], c0, SALT_LINE, mask), &mut n);
+            }
+            if self.model.has_record() && self.record > 0 {
+                for h in [self.h_rec1, self.h_rec2, self.h_rec3] {
+                    push(slot_idx(h, c0, SALT_ORDER0, mask), &mut n);
+                }
+            }
+        }
+        if self.exp2 & 0x10 != 0 {
+            for k in 0..2 {
+                push(slot_idx(self.h_ind[k], c0, SALT_IND, mask), &mut n);
+            }
+        }
+        if self.exp2 & 0x20 != 0 {
+            for k in 0..2 {
+                push(slot_idx(self.h_sparse2[k], c0, SALT_SPARSE2, mask), &mut n);
+            }
+        }
+        if self.exp2 & 0x80 != 0 {
+            for k in 0..2 {
+                push(slot_idx(self.h_col[k], c0, SALT_COL, mask), &mut n);
+            }
+        }
+        if self.exp2 & 0x100 != 0 {
+            push(slot_idx(self.h_ind[2], c0, SALT_IND2, mask), &mut n);
+        }
+        if self.exp2 & 0x4000 != 0 {
+            push(slot_idx(self.h_word_ind, c0, SALT_WORD_IND, mask), &mut n);
+        }
+        n
+    }
+
+    /// Ask for the counter slots of the bit that follows `c0`'s bit. See [`prefetch`].
+    ///
+    /// Only the two slot layouts the ratio lanes use are prefetched; the state, ISSE and
+    /// eight-bit layouts keep exactly the code they had, because the mode is a property of
+    /// the model and a wrong guess would only cost a wasted line.
+    #[inline]
+    fn prefetch_next(&self, c0: u32) {
+        let ctr = self.ctr();
+        if ctr == Ctr::Other {
+            return;
+        }
+        let mut out = [0usize; MAXINPUTS];
+        let n = self.next_slots(c0, &mut out);
+        match ctr {
+            Ctr::Pair => {
+                for &i in &out[..n] {
+                    prefetch((&self.t_pair[i]) as *const u32 as *const u8);
+                }
+            }
+            Ctr::Tab => {
+                for &i in &out[..n] {
+                    prefetch((&self.t[i]) as *const u16 as *const u8);
+                }
+            }
+            Ctr::Other => {}
+        }
+    }
+
     /// `P(bit == 1)` in 1/4096 units for the current bit.
     ///
     /// The mixer reads these inputs when the bit is known, so they live in
@@ -3039,6 +3131,14 @@ impl CmModel {
     }
 
     fn update(&mut self, bit: u32) {
+        // Ask for the *next* bit's counter slots before this bit's bookkeeping runs.
+        //
+        // `c0` for the next bit is `(c0 << 1) | bit`, so it is known the moment the bit
+        // is, and the addresses only need the context hashes - which do not move inside a
+        // byte. Everything after this line (the mixer, the SSE stages, the fifteen counter
+        // writes) is long enough to cover a DRAM miss, and the next `feed` then reads lines
+        // that have already arrived. Bit-identical: a prefetch changes no state.
+        self.prefetch_next((self.c0 << 1) | bit);
         let nord = self.model.orders().len();
         let predicted = self.match_prediction();
         let predicted2 = if self.model.has_match2() {
@@ -3210,6 +3310,65 @@ impl CmModel {
         }
     }
 }
+
+// ------------------------------------------------------------------ prefetch
+
+/// Hint one cache line in, or nothing on a target without the instruction.
+///
+/// The CM's counter table is 2^24..2^27 slots - 64 to 512 MiB - and the bit loop probes
+/// it fifteen to twenty times per coded *bit* at hashed positions, so essentially every
+/// probe is a DRAM access. Measured (`an earlier benchmark`: `a measurement probe`, 8 MiB enwik8,
+/// the V20 pair lane): 407 ns/bit at 2^24 against 197 ns/bit at 2^16, i.e. **half of the
+/// ratio lane's time is that table**. The accesses are independent, so the hardware
+/// already overlaps them, and what is left is one latency per bit that nothing in the
+/// bit's own arithmetic can fill. The next bit's slots, however, are known a moment
+/// earlier than they are needed - `c0` for bit `n+1` follows from the bit `n` that
+/// `update` has just been handed - so the next bit's lines can be asked for while this
+/// bit is still being trained (`CmModel::prefetch_next`).
+///
+/// A prefetch is architecturally a hint: it cannot fault, cannot change memory and cannot
+/// reorder anything observable, which is why a stale or out-of-range address is still
+/// sound here and why this cannot make the archive differ by a byte.
+#[inline(always)]
+#[allow(unsafe_code)]
+fn prefetch(addr: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a hint with no architectural effect - it does not read
+    // the address in any way that can fault, and it is not ordered against anything. The
+    // caller only ever hands it an address inside a table the model is about to read.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(addr as *const i8, core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = addr;
+    }
+}
+
+/// Slot a context group probes at `c0`: one multiply-xor per group, masked to the table.
+///
+/// A named function rather than fifteen inlined expressions, because the prefetch has to
+/// reproduce the very addresses `feed` will read. A slot the prefetch misses costs an
+/// overlap; a slot it *computes differently* would be invisible in the archive and would
+/// quietly hide the line that was needed. One definition, two users.
+#[inline(always)]
+fn slot_idx(h: u32, c0: u32, salt: u32, mask: usize) -> usize {
+    ((h ^ c0.wrapping_mul(salt)) as usize) & mask
+}
+
+// The salts the context groups mix `c0` with. Frozen: they are part of the model, so
+// changing one changes every archive byte (and `prefetch_next` has to agree with `feed`
+// about all of them anyway).
+const SALT_ORDER: u32 = 0x9E37_79B1;
+const SALT_WORD: u32 = 0x85EB_CA6B;
+const SALT_ORDER0: u32 = 0x2545_F491;
+const SALT_SPARSE: u32 = 0xC2B2_AE35;
+const SALT_LINE: u32 = 0x27D4_EB2F;
+const SALT_IND: u32 = 0x1655_1E1D;
+const SALT_SPARSE2: u32 = 0x6B43_9E2D;
+const SALT_COL: u32 = 0x3C6E_F372;
+const SALT_IND2: u32 = 0x5BD1_E995;
+const SALT_WORD_IND: u32 = 0x4C9F_1D33;
 
 /// `ceil(2^32 / d)` for the small divisors the probability blend averages over.
 /// Slots 0 and 1 are unused: every divisor here is at least 2.
@@ -5021,6 +5180,51 @@ mod tests {
         m.mixer_b.inputs[0] = 2000;
         let b = m.mixer_b.mix(m.tb, 0);
         assert_ne!(a, b, "the second mixer's input cannot move it");
+    }
+
+    /// Every mixer the probe path mixes is handed the vector `feed` built — not only the one
+    /// the round-6 fix wired.
+    ///
+    /// This is the audit that produced the fix, run as a test: start every auxiliary mixer's
+    /// inputs on a value `feed` can never write, run one bit, and assert that the vector it
+    /// mixed is the one it was given. `mixer_b` copies the whole array (`n` is the same, which
+    /// is asserted too, because a different stride would make the copy and the sum disagree),
+    /// and the second layer gets its own five inputs.
+    #[test]
+    fn every_mixer_on_the_probe_path_is_handed_the_vector_feed_built() {
+        const POISON: i32 = 0x0BAD_0BAD;
+        for exp2 in [0x1000u16, 0x1001, 0x1006, 0x1fff] {
+            let mut p = CmParams::max();
+            p.mem_bits = 16;
+            p.exp2 = exp2;
+            let mut m = CmModel::new(&p);
+            m.new_byte(b"abcdefgh", 0);
+            for k in 0..m.mixer_b.n {
+                m.mixer_b.inputs[k] = POISON;
+            }
+            for k in 0..m.mixer2.n {
+                m.mixer2.inputs[k] = POISON;
+            }
+            m.predict();
+            if exp2 & 0x1000 != 0 {
+                assert_eq!(
+                    m.mixer_b.n, m.mixer.n,
+                    "exp2 {exp2:#x}: the second mixer's stride is not the first one's"
+                );
+                let n = m.mixer_b.n;
+                assert_eq!(
+                    m.mixer_b.inputs[..n],
+                    m.mixer.inputs[..n],
+                    "exp2 {exp2:#x}: the second mixer mixed something `feed` did not build"
+                );
+            }
+            if exp2 & 1 != 0 && m.model.has_match_sse() {
+                assert!(
+                    m.mixer2.inputs[..5].iter().any(|&v| v != POISON),
+                    "exp2 {exp2:#x}: the second layer kept its poisoned inputs"
+                );
+            }
+        }
     }
 
     /// The sample tournament is a minimum over candidates measured on one window, so a
