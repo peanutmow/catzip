@@ -1514,12 +1514,6 @@ pub fn decoder_mem_bytes(p: &CmParams) -> u64 {
         + 64 * 1024
 }
 
-/// Recover the counter-table size from the declared decoder memory.
-///
-/// `decoder_mem_bytes` is `2 * 2^mem_bits + 4 MiB + 64 KiB`, so the table size is
-/// the declared figure minus those constants, halved. The result is clamped to
-/// `16..=26` bits: a hostile header cannot make the decoder allocate more than
-/// 128 MiB of counters, and a truncated one cannot make it allocate nothing.
 /// Does this method byte carry the 2^24 match tables?
 ///
 /// It has to be one function: the decoder reads the declared memory *before* it can
@@ -1539,6 +1533,13 @@ fn method_big_match(method: u8) -> bool {
     )
 }
 
+/// Recover the counter-table size from the declared decoder memory.
+///
+/// `decoder_mem_bytes` is `slot_bytes(model) * 2^mem_bits` plus a constant term
+/// (`4 * match_tables(model) * match slots` and 64 KiB), so the table size is the
+/// declared figure minus those constants divided by the slot width. The result is
+/// clamped to `16..=27` bits: a hostile header cannot make the decoder allocate more
+/// than 256 MiB of counters, and a truncated one cannot make it allocate nothing.
 fn mem_bits_from_declared(declared: u64, model: Model, big_match: bool) -> u32 {
     let slots: u64 = if big_match { 1 << 24 } else { 1 << 20 };
     let fixed: u64 = slots * 4 * model.match_tables() + 64 * 1024;
@@ -2173,9 +2174,15 @@ impl CmModel {
         // how many there are: two for the indirect model, two for the wider sparse
         // family, two for the column pair. `Mixer`'s weight stride follows this.
         let mut n_in = p.model.n_inputs();
-        if p.exp2 & 0x1f0 != 0 {
-            // The switch inputs share one fixed ten-slot window, so each keeps its own
-            // offset whatever the others are set to.
+        // The switch inputs share one fixed ten-slot window, so each keeps its own
+        // offset whatever the others are set to.
+        //
+        // Bits 4 (indirect), 5 (wider sparse), 7 (column) and 8 (two-byte indirect) use
+        // slots 0..7 and bit 14 (indirect word) uses slot 8, so *every* switch that
+        // writes into the window has to widen the mixer: bit 14 was missing from this
+        // mask, and its input was then read, trained and written at `base + 8` while the
+        // mixer's stride still stopped at `base` - a feature that measured nothing.
+        if p.exp2 & (0x1f0 | 0x4000) != 0 {
             n_in += 10;
         }
         Self {
@@ -3054,11 +3061,16 @@ impl CmModel {
                 self.apm5.update(bit);
             }
         }
-        if self.exp2 & 0x2000 != 0 && self.mixer.inputs[self.model.orders().len() + NWORD + 1] != 0
-        {
-            // Train the learned match confidence on the bit that actually arrived. The
-            // input is non-zero exactly when the match model produced a live prediction
-            // this bit, which is when the slot was read.
+        if self.exp2 & 0x2000 != 0 && predicted.is_some() {
+            // Train the learned match confidence on the bit that actually arrived.
+            //
+            // The guard is `predicted`, not the input slot: the slot holds
+            // `stretch(p)` of the learned probability, and the table starts every slot
+            // at p = 1/2 (`32768 >> 4 == 2048`), whose stretch is *zero*. Reading the
+            // slot -- "non-zero exactly when the match model produced a live
+            // prediction" -- was therefore false on the first visit of every slot and
+            // stayed false, because the only writer was behind it: the whole `exp2`
+            // bit 13 feature sat at 1/2 for the life of the block and measured nothing.
             let slot = self.sm_match_idx;
             let v = self.sm_match[slot];
             let p = (v >> 4) as i32;
@@ -3564,39 +3576,12 @@ fn method_for(p: &CmParams, filter: Option<u8>) -> u8 {
 }
 
 pub fn encode_block(data: &[u8], p: &CmParams) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() / 3 + 32);
-    if data.len() < 32 {
-        out.push(crate::lz::METHOD_STORED);
-        out.extend_from_slice(data);
-        return out;
-    }
     let method = method_for(p, None);
-    let p = encoder_params(method, p.mem_bits);
-    out.push(method);
-    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
-    let body_start = out.len();
-    {
-        let mut m = CmModel::new(&p);
-        let mut rc = RangeEncoder::new(&mut out);
-        for pos in 0..data.len() {
-            m.new_byte(data, pos);
-            let byte = data[pos];
-            for j in (0..8).rev() {
-                let bit = ((byte >> j) & 1) as u32;
-                let p1 = m.predict();
-                rc.encode_bit_prob(P_MAX - p1, bit);
-                m.update(bit);
-            }
-        }
-        rc.finish();
-    }
-    if out.len() - body_start >= data.len() {
-        let mut stored = Vec::with_capacity(data.len() + 1);
-        stored.push(crate::lz::METHOD_STORED);
-        stored.extend_from_slice(data);
-        return stored;
-    }
-    out
+    // One writer for the `[method][uvar mem][stream]` header. The body used to be
+    // inline here *and* in `encode_body`, which is how the shape check that keeps the
+    // probe byte out (it carries three switch words ahead of the figure) came to live in
+    // only one of the two: `encode_block` still emitted `[41][uvar mem][stream]`.
+    encode_body(data, &encoder_params(method, p.mem_bits), method)
 }
 
 /// Encode with the tuned counters (method 8), no pre-filter.
@@ -3628,38 +3613,7 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V26 => METHOD_CM_EXPERIMENT,
         Model::V28 => METHOD_CM_V27_INDIRECT,
     };
-    let p = encoder_params(method, mem.mem_bits);
-    let mut out = Vec::with_capacity(data.len() / 3 + 32);
-    if data.len() < 32 {
-        out.push(crate::lz::METHOD_STORED);
-        out.extend_from_slice(data);
-        return out;
-    }
-    out.push(method);
-    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
-    let body_start = out.len();
-    {
-        let mut m = CmModel::new(&p);
-        let mut rc = RangeEncoder::new(&mut out);
-        for pos in 0..data.len() {
-            m.new_byte(data, pos);
-            let byte = data[pos];
-            for j in (0..8).rev() {
-                let bit = ((byte >> j) & 1) as u32;
-                let p1 = m.predict();
-                rc.encode_bit_prob(P_MAX - p1, bit);
-                m.update(bit);
-            }
-        }
-        rc.finish();
-    }
-    if out.len() - body_start >= data.len() {
-        let mut stored = Vec::with_capacity(data.len() + 1);
-        stored.push(crate::lz::METHOD_STORED);
-        stored.extend_from_slice(data);
-        return stored;
-    }
-    out
+    encode_body(data, &encoder_params(method, mem.mem_bits), method)
 }
 
 /// Encode with the slow-mixer rates (method 12).
@@ -3669,38 +3623,7 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 /// use, so the two variants cost one payload byte each and stay independent.
 pub fn encode_slow_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     let method = METHOD_CM_SLOW_V2;
-    let p = encoder_params(method, mem.mem_bits);
-    let mut out = Vec::with_capacity(data.len() / 3 + 32);
-    if data.len() < 32 {
-        out.push(crate::lz::METHOD_STORED);
-        out.extend_from_slice(data);
-        return out;
-    }
-    out.push(method);
-    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
-    let body_start = out.len();
-    {
-        let mut m = CmModel::new(&p);
-        let mut rc = RangeEncoder::new(&mut out);
-        for pos in 0..data.len() {
-            m.new_byte(data, pos);
-            let byte = data[pos];
-            for j in (0..8).rev() {
-                let bit = ((byte >> j) & 1) as u32;
-                let p1 = m.predict();
-                rc.encode_bit_prob(P_MAX - p1, bit);
-                m.update(bit);
-            }
-        }
-        rc.finish();
-    }
-    if out.len() - body_start >= data.len() {
-        let mut stored = Vec::with_capacity(data.len() + 1);
-        stored.push(crate::lz::METHOD_STORED);
-        stored.extend_from_slice(data);
-        return stored;
-    }
-    out
+    encode_body(data, &encoder_params(method, mem.mem_bits), method)
 }
 
 /// Encode with the wide counters (method 13): the current default candidate for
@@ -3717,38 +3640,7 @@ pub fn encode_wide_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V10 => METHOD_CM_RECORD_V10,
         _ => METHOD_CM_WIDE_V2,
     };
-    let p = encoder_params(method, mem.mem_bits);
-    let mut out = Vec::with_capacity(data.len() / 3 + 32);
-    if data.len() < 32 {
-        out.push(crate::lz::METHOD_STORED);
-        out.extend_from_slice(data);
-        return out;
-    }
-    out.push(method);
-    crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
-    let body_start = out.len();
-    {
-        let mut m = CmModel::new(&p);
-        let mut rc = RangeEncoder::new(&mut out);
-        for pos in 0..data.len() {
-            m.new_byte(data, pos);
-            let byte = data[pos];
-            for j in (0..8).rev() {
-                let bit = ((byte >> j) & 1) as u32;
-                let p1 = m.predict();
-                rc.encode_bit_prob(P_MAX - p1, bit);
-                m.update(bit);
-            }
-        }
-        rc.finish();
-    }
-    if out.len() - body_start >= data.len() {
-        let mut stored = Vec::with_capacity(data.len() + 1);
-        stored.push(crate::lz::METHOD_STORED);
-        stored.extend_from_slice(data);
-        return stored;
-    }
-    out
+    encode_body(data, &encoder_params(method, mem.mem_bits), method)
 }
 
 /// Adaptive-counter parameters shared by methods 24/25: counts drive the rate, so
@@ -3802,6 +3694,20 @@ pub fn encode_wide_v7_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 /// window is encoded with both and the smaller full pass wins. The sample costs
 /// 2 x 64 KiB of CM work instead of a second full pass.
 ///
+/// Keep the smaller of two sample sizes, together with the candidate that produced it.
+///
+/// The tournament is a minimum over candidates measured on the *same* window, so a
+/// candidate that wins has to become the threshold the next one is compared against.
+/// The V16 arm used to set `choice` and leave `best` alone, which made the following
+/// V21 check accept a sample size that was larger than the incumbent's.
+fn keep_smallest(best: usize, choice: u8, size: usize, cand: u8) -> (usize, u8) {
+    if size < best {
+        (size, cand)
+    } else {
+        (best, choice)
+    }
+}
+
 /// `stride_trial` additionally asks for the record models on a stride *found by trial*
 /// when `detect_record` found none, and only judged from two disjoint windows. It is
 /// what the ratio profiles buy: `detect_record` returns 0 on every corpus file, so the
@@ -3818,11 +3724,7 @@ pub fn encode_wide_best(data: &[u8], mem: &CmParams, stride_trial: bool) -> Vec<
         let start = (mid - SAMPLE / 4).min(data.len() - SAMPLE);
         let sample = &data[start..start + SAMPLE];
         let mut best = encode_wide_v6_apm_block(sample, mem).len();
-        let v7 = encode_wide_v7_apm_block(sample, mem).len();
-        if v7 < best {
-            best = v7;
-            choice = 7;
-        }
+        (best, choice) = keep_smallest(best, choice, encode_wide_v7_apm_block(sample, mem).len(), 7);
         // The state-counter variants were never in this tournament, and on a 4 MB
         // slice of `cargo.exe` V18 beats both apm candidates by 3.1 % (3.427
         // against 3.376 for V7-apm and 3.324 for V6-apm): the counter scheme is
@@ -3855,15 +3757,18 @@ pub fn encode_wide_best(data: &[u8], mem: &CmParams, stride_trial: bool) -> Vec<
             }
         }
         if record > 0 {
-            let v10 = encode_record_apm_with(sample, mem, record).len();
-            if v10 < best {
-                best = v10;
-                choice = 10;
-            }
-            // V16's warm-up, kept for the record blocks it wins.
-            if encode_record_v16_apm_with(sample, mem, record).len() < best {
-                choice = 16;
-            }
+            (best, choice) =
+                keep_smallest(best, choice, encode_record_apm_with(sample, mem, record).len(), 10);
+            // V16's warm-up, kept for the record blocks it wins. It has to displace
+            // `best` as well as `choice`: leaving the size behind meant the V21 check
+            // below compared against a threshold V16 had already beaten, so a candidate
+            // that measured *larger* on this window than the incumbent could replace it.
+            (best, choice) = keep_smallest(
+                best,
+                choice,
+                encode_record_v16_apm_with(sample, mem, record).len(),
+                16,
+            );
             // V21: V7's depth plus the same record contexts. Measured on
             // `kennedy.xls` at 2^26 with the true stride 13: 19,404 bytes against
             // 22,488 for V19 and 21,198 for the wide lane this tournament used to
@@ -3960,6 +3865,16 @@ pub fn encode_wide_blend_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 /// Shared body of the fixed-parameter encoders: a stored block for tiny inputs,
 /// otherwise the method byte, the declared memory and the range-coded stream.
 fn encode_body(data: &[u8], p: &CmParams, method: u8) -> Vec<u8> {
+    // `encode_body` writes `[method][uvar mem][stream]`. The probe byte is the one
+    // method whose header is not that shape - it carries three switch words ahead of the
+    // figure - and `method_for` maps model V26 onto it, so `encode_block` or
+    // `encode_tuned_block` with a V26 parameter set wrote a header whose switch words the
+    // reader parsed out of this figure and the first stream bytes: a payload nothing
+    // could read, from a public entry point. `encode_experiment3` is the writer for it.
+    assert_ne!(
+        method, METHOD_CM_EXPERIMENT,
+        "the probe lane writes its own header: use `encode_experiment3`"
+    );
     // The payload declares `decoder_mem_bytes(p)` and the decoder recovers the table
     // size from that figure, clamped to 16..=27. Encoding above the ceiling therefore
     // used to build a larger model than the one the decoder could reconstruct, and the
@@ -4016,6 +3931,23 @@ pub fn encode_filtered_block(data: &[u8], p: &CmParams, filter: u8) -> Vec<u8> {
     }
     let filtered = crate::filters::encode(filter, data);
     let method = method_for(p, Some(filter));
+    // Only the four filtered bytes carry `[filter id]` between the method byte and the
+    // memory figure. Every other model maps onto a byte with a *different* header -
+    // V26/V28 land on the probe and indirect lanes, whose next three fields are the
+    // switch words - so writing this filter byte under them produced a payload whose own
+    // decoder read the filter id as `exp` and the table size as `exp2` and refused it.
+    assert!(
+        matches!(
+            method,
+            METHOD_CM_FILTERED
+                | METHOD_CM_V2_FILTERED
+                | METHOD_CM_V3_FILTERED
+                | METHOD_CM_V4_FILTERED
+        ),
+        "model {:?} has no filtered method byte: `method_for` picked {method}, which does not \
+         carry a filter id",
+        p.model
+    );
     // The byte names the rates, so the body is coded with the byte's own record.
     let p = &encoder_params(method, p.mem_bits);
     let mut out = Vec::with_capacity(filtered.len() / 3 + 32);
@@ -4601,10 +4533,17 @@ pub fn decode_block_with_dicts<'a>(
     // / mixer_lr 10 and came back as the right number of wrong bytes.
     let owned;
     let p: &CmParams = if method == METHOD_CM_DICT_PAIR {
+        // The payload declares the table it was coded with, and nothing about it may
+        // come from the caller: `encode_dict_pair_block` builds its model with
+        // `adaptive_params(Model::V20, _)`, which starts from `max()` and therefore has
+        // `big_match = false` whatever the caller passed, and it declares exactly the
+        // counter table it used. Clamping the derived size to the caller's figure undid
+        // that - a payload written at 2^18 and read by a caller holding `wide()`
+        // (2^24) rebuilt a 2^24 table and returned `Truncated` instead of the block.
         let mut t = adaptive_params(Model::V20, p);
         t.sharp_apm = true;
-        t.mem_bits =
-            mem_bits_from_declared(mem, t.model, p.big_match).clamp(p.mem_bits.min(27), 27);
+        t.big_match = false;
+        t.mem_bits = mem_bits_from_declared(mem, t.model, t.big_match);
         owned = t;
         &owned
     } else {
@@ -4943,6 +4882,188 @@ mod tests {
         }
     }
 
+    /// A primed pair payload declares the counter table it was coded with, so the
+    /// caller's `CmParams` may not move it.
+    ///
+    /// The decoder derived the size from the declaration and then clamped it to the
+    /// caller's `mem_bits`, which is what `codec` passes as `CmParams::wide()`
+    /// (2^24) on every extraction: a method-56 block written at 2^18 rebuilt a 2^24
+    /// table and came back `Err(Truncated)` - the block was unreadable although its own
+    /// header named the table exactly. Same invariant the method-7 branch below it
+    /// already had, and the same one `payload_params` enforces for every other method.
+    #[test]
+    fn a_primed_pair_payload_decodes_at_the_table_it_declares() {
+        let dict: Vec<u8> = (0..900)
+            .flat_map(|i| {
+                format!("<row n=\"{i}\" field=\"alpha beta gamma\" value=\"{}\"/>\n", i % 13)
+                    .into_bytes()
+            })
+            .collect();
+        let data = &dict[6000..6000 + 3000];
+        let mut small = CmParams::max();
+        small.mem_bits = 18;
+        let enc = encode_dict_pair_block(data, &small, &dict, 7);
+        assert_eq!(enc[0], METHOD_CM_DICT_PAIR, "expected a primed payload");
+        for mem_bits in [16u32, 18, 24, 27] {
+            let mut p = CmParams::wide();
+            p.mem_bits = mem_bits;
+            let mut out = Vec::new();
+            decode_block_with_dicts(&enc, &mut out, data.len(), &p, &|_| Some(&dict))
+                .unwrap_or_else(|e| panic!("decode with a caller at 2^{mem_bits}: {e:?}"));
+            assert!(out == data, "caller mem_bits {mem_bits} decoded wrong bytes");
+        }
+    }
+
+    /// The learned match confidence (`exp2` bit 13) has to learn.
+    ///
+    /// Its update was gated on the input slot being non-zero, and that slot holds
+    /// `stretch(p)` of the learned probability - which is *zero* while the slot sits at
+    /// even odds, the value `CmModel::new` fills it with. The first visit to every slot
+    /// therefore skipped the only code that could ever have changed it, and the whole
+    /// switch measured nothing: the feature was a constant 0 input that the mixer learns
+    /// to ignore, and every probe run reported it as worthless.
+    #[test]
+    fn the_learned_match_confidence_is_trained() {
+        let mut p = CmParams::max();
+        p.mem_bits = 16;
+        p.exp2 = 0x2000;
+        let mut m = CmModel::new(&p);
+        let data = b"the quick brown fox jumps over the lazy dog, and again: ".repeat(8);
+        m.prime(&data);
+        assert!(
+            m.sm_match.iter().any(|&v| v != 32768),
+            "every learned-confidence slot is still at even odds after {} primed bytes",
+            data.len()
+        );
+    }
+
+    /// Every switch that writes into the ten-slot window has to widen the mixer.
+    ///
+    /// `exp2` bit 14 (the indirect word model) writes its input at `base + 8`, but the
+    /// mask that grows `n_in` by the window only listed bits 4-8, so the mixer's weight
+    /// stride stopped at `base` and the input was computed, trained and dropped on the
+    /// floor. `Mixer::mix` reads `inputs[..n]` only, so a slot at or past `n` cannot
+    /// reach the prediction.
+    #[test]
+    fn the_indirect_word_input_reaches_the_mixer() {
+        // Every switch that owns a slot in the window, and the last slot it writes.
+        for (exp2, last) in [(0x10u16, 1usize), (0x20, 3), (0x80, 5), (0x100, 6), (0x4000, 8)] {
+            let mut p = CmParams::max();
+            p.mem_bits = 16;
+            p.exp2 = exp2;
+            let mut m = CmModel::new(&p);
+            m.new_byte(b"abcdefgh", 0);
+            m.predict();
+            let slot = m.base_exp + last;
+            assert!(
+                slot < m.mixer.n,
+                "exp2 {exp2:#x} writes input {slot} but the mixer reads only {}",
+                m.mixer.n
+            );
+            m.mixer.inputs[slot] = -2000;
+            let a = m.mixer.mix(m.tb, 0);
+            m.mixer.inputs[slot] = 2000;
+            let b = m.mixer.mix(m.tb, 0);
+            assert_ne!(a, b, "exp2 {exp2:#x}: its input cannot move the mixer");
+        }
+    }
+
+    /// The sample tournament is a minimum over candidates measured on one window, so a
+    /// candidate that wins has to become the threshold the next one is compared against.
+    ///
+    /// The V16 arm set `choice` and left `best` at the pre-V16 figure, so the V21 check
+    /// that followed accepted 950 against an incumbent of 900: the block was then coded
+    /// with the candidate that had measured *larger* on the only window it was measured
+    /// on. Pin the rule (and the tie, which keeps the earlier candidate) rather than one
+    /// corpus's sample sizes.
+    #[test]
+    fn a_sample_winner_becomes_the_threshold() {
+        assert_eq!(keep_smallest(1000, 6, 900, 16), (900, 16));
+        assert_eq!(
+            keep_smallest(900, 16, 950, 21),
+            (900, 16),
+            "950 must not displace an incumbent of 900"
+        );
+        assert_eq!(keep_smallest(900, 16, 800, 21), (800, 21));
+        assert_eq!(keep_smallest(900, 16, 900, 21), (900, 16), "a tie keeps the first");
+    }
+
+    /// A filtered body may only travel under a method byte that has a filter field.
+    ///
+    /// `method_for` maps V26/V28 onto the probe and indirect lanes regardless of the
+    /// filter, and those headers have no room for a filter id: the encoder wrote one
+    /// anyway, so the reader took the filter id for `exp` and the declaration for
+    /// `exp2` and refused the block - a payload the writer produced and nothing could
+    /// read. The refusal has to happen at the writer.
+    #[test]
+    fn a_filtered_body_refuses_a_model_with_no_filtered_method_byte() {
+        let data = b"lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(40);
+        let mut p = CmParams::max();
+        p.model = Model::V28;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            encode_filtered_block(&data, &p, crate::filters::FILTER_DELTA2)
+        }));
+        assert!(
+            r.is_err(),
+            "the encoder wrote a filter id into a header that has no room for one"
+        );
+    }
+
+    /// The probe byte's header is not `[method][mem][stream]`, so no shared writer may
+    /// emit it.
+    ///
+    /// `method_for(V26, _)` is the probe byte, which is how `encode_block` and
+    /// `encode_tuned_block` can reach `encode_body` with it: the reader then takes the
+    /// memory figure for `exp`, the first stream bytes for `exp2`/`exp3` and the rest as
+    /// the figure, and refuses the block. Both entry points are public, so the writer has
+    /// to refuse instead of emitting a payload no reader parses.
+    #[test]
+    fn a_probe_only_model_is_not_written_by_the_short_header_encoder() {
+        let data = b"lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(40);
+        let mut p = CmParams::max();
+        p.model = Model::V26;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_block(&data, &p)));
+        assert!(
+            r.is_err(),
+            "`encode_block` wrote the probe byte with a `[method][mem][stream]` header"
+        );
+    }
+
+    /// Every method byte the decoder knows, handed a forged header: the table size, the
+    /// record length and the probe's three switch words all come out of the payload, so a
+    /// hostile one must be a refusal or a bounded decode - never a panic, and never more
+    /// than `expected_len` bytes. `hostile_input_does_not_panic` covers one method (9);
+    /// this walks the whole table so a lane that indexes a table from a payload field
+    /// cannot regress unnoticed.
+    #[test]
+    fn every_method_byte_survives_a_forged_header() {
+        let mut payload = Vec::new();
+        for method in 0..=255u8 {
+            for declared in [0u64, 1, 70_000, 1 << 20] {
+                payload.clear();
+                payload.push(method);
+                payload.extend_from_slice(&[0x00, 0x00, 0x00]); // exp, exp2, exp3
+                crate::varint::write_varint(&mut payload, declared);
+                payload.extend_from_slice(&[0x55; 8]);
+                let mut out = Vec::new();
+                let _ = decode_block(&payload, &mut out, 512, &CmParams::max());
+                assert!(
+                    out.len() <= 512,
+                    "method {method} declared {declared} emitted {} bytes",
+                    out.len()
+                );
+                // The dictionary lanes parse two more fields before the figure.
+                let mut dict_payload = payload.clone();
+                dict_payload.splice(1..1, [1u8, 2]);
+                let mut out = Vec::new();
+                let _ = decode_block_with_dicts(&dict_payload, &mut out, 512, &CmParams::max(), &|_| {
+                    Some(&b"0123456789abcdef"[..])
+                });
+                assert!(out.len() <= 512, "method {method} (dict path) overran");
+            }
+        }
+    }
+
     /// The blend divides twice per coded bit by a runtime divisor; the multiply-shift
     /// replacement has to agree with `idiv` on every value it can see, or the payload
     /// changes. The reachable domain is a weighted sum of 12-bit probabilities, i.e.
@@ -4968,6 +5089,7 @@ mod tests {
         assert_eq!(div_recip(7, 0), 0);
         assert_eq!(div_recip(1 << 24, 9), (1 << 24) / 9);
     }
+
 
     /// `bump`'s pair branch trains on the estimate `predict` recorded instead of
     /// recomputing the blend from the same slot, so pin both halves of that: the
@@ -5955,3 +6077,4 @@ mod dict_tests {
         assert!(decode_block_with_dicts(&enc, &mut c, block.len(), &p, &|_| None).is_err());
     }
 }
+
