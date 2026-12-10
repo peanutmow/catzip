@@ -1897,6 +1897,10 @@ impl Mixer {
     #[inline]
     fn mix(&mut self, tb: &Tables, ctx: usize) -> u32 {
         self.base = ctx.min(self.ctxs - 1) * self.n;
+        if ablate::on(ablate::MIX) {
+            self.pr = P_MAX / 2;
+            return P_MAX / 2;
+        }
         // Four partial sums: the products are independent, so the compiler gets four
         // chains of dependent adds instead of one. The weights are i32 and the inputs
         // are stretch units (+-2047), so a product needs i64 and the sum of a hundred
@@ -1928,6 +1932,9 @@ impl Mixer {
 
     #[inline]
     fn update(&mut self, bit: u32, lr_shift: u32) {
+        if ablate::on(ablate::MIX) {
+            return;
+        }
         let err = ((bit as i32) << PROB_BITS) - self.pr as i32;
         for i in 0..self.n {
             // err is in 1/4096, inputs in stretch units, weights in Q16:
@@ -2722,6 +2729,9 @@ impl CmModel {
     /// the model and a wrong guess would only cost a wasted line.
     #[inline]
     fn prefetch_next(&self, c0: u32) {
+        if ablate::on(ablate::NOPF) {
+            return;
+        }
         let ctr = self.ctr();
         if ctr == Ctr::Other {
             return;
@@ -2993,6 +3003,9 @@ impl CmModel {
         } else {
             self.prev_byte as usize
         };
+        if ablate::on(ablate::SSE) {
+            return p;
+        }
         let a1 = self.apm1.pp(self.tb, p, apm1_ctx);
         let apm2_ctx = if self.exp & 8192 != 0 {
             (((self.prev_byte >> 4) as usize) << 8) | (c0 & 0xFF) as usize
@@ -3171,9 +3184,11 @@ impl CmModel {
         if self.exp2 & 0x1000 != 0 {
             self.mixer_b.update(bit, lr);
         }
-        self.apm1.update(bit);
-        self.apm2.update(bit);
-        self.apm3.update(bit);
+        if !ablate::on(ablate::SSE) {
+            self.apm1.update(bit);
+            self.apm2.update(bit);
+            self.apm3.update(bit);
+        }
         if self.exp & 256 != 0 && self.model.has_match_sse() {
             self.apm_mb.update(bit);
         }
@@ -3208,10 +3223,12 @@ impl CmModel {
             self.sm_match[slot] = ((np as u16) << 4) | nc;
         }
         // Same hoist as `predict`: one branch per bit, then a monomorphised body.
-        match self.ctr() {
-            Ctr::Pair => self.train::<PairWrite>(bit, nord),
-            Ctr::Tab => self.train::<TabWrite>(bit, nord),
-            Ctr::Other => self.train_generic(bit, nord),
+        if !ablate::on(ablate::TRAIN) {
+            match self.ctr() {
+                Ctr::Pair => self.train::<PairWrite>(bit, nord),
+                Ctr::Tab => self.train::<TabWrite>(bit, nord),
+                Ctr::Other => self.train_generic(bit, nord),
+            }
         }
         if let Some(pb) = predicted {
             if pb != bit {
@@ -3307,6 +3324,52 @@ impl CmModel {
             let i = (self.h_word_ind ^ self.c0.wrapping_mul(0x4C9F_1D33)) as usize & self.mask;
             W::write(self, i, bit, base + 8);
         }
+    }
+}
+
+// ------------------------------------------------ measurement-only ablations
+
+/// One stage of the bit loop, skipped on demand (`feature = "cm-ablate"`, `CM_ABLATE`).
+///
+/// Not a codec feature: with the feature off the function is a constant `false` that the
+/// optimiser deletes, and with it on the payload is deliberately *not* what the model would
+/// have coded. It exists so `a measurement probe` can produce the stage table in the round
+/// report by removing one line of work at a time instead of guessing from the outside.
+/// It is never enabled for a build that writes an archive anyone keeps.
+#[cfg(feature = "cm-ablate")]
+mod ablate {
+    use std::sync::OnceLock;
+    pub const PAIR: u32 = 1 << 0;
+    pub const MIX: u32 = 1 << 1;
+    pub const SSE: u32 = 1 << 2;
+    pub const TRAIN: u32 = 1 << 3;
+    pub const RC: u32 = 1 << 4;
+    pub const NOPF: u32 = 1 << 5;
+    #[inline(always)]
+    pub fn on(bit: u32) -> bool {
+        static M: OnceLock<u32> = OnceLock::new();
+        *M.get_or_init(|| {
+            std::env::var("CM_ABLATE")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0)
+        }) & bit
+            != 0
+    }
+}
+
+#[cfg(not(feature = "cm-ablate"))]
+mod ablate {
+    #![allow(dead_code)]
+    pub const PAIR: u32 = 1 << 0;
+    pub const MIX: u32 = 1 << 1;
+    pub const SSE: u32 = 1 << 2;
+    pub const TRAIN: u32 = 1 << 3;
+    pub const RC: u32 = 1 << 4;
+    pub const NOPF: u32 = 1 << 5;
+    #[inline(always)]
+    pub fn on(_bit: u32) -> bool {
+        false
     }
 }
 
@@ -3503,29 +3566,34 @@ impl CmModel {
     /// Counts-pair update: increment the observed side, discount the opposite one
     /// once it is stale evidence (PAQ's rule, `exp2` bit 6) or once it fills the
     /// nibble (the shipped rule, every earlier method byte).
-    #[inline]
+    ///
+    /// Branch-free, and that is the point. This runs fifteen times per coded *bit*, and
+    /// with `bit` an even split on prose every one of its three branches (`bit == 1`,
+    /// the stale test, the fill test) is a coin toss, so the loop paid a misprediction
+    /// per input per bit for arithmetic that is two adds, two shifts and a select. The
+    /// select is `mask = 0 - bit` over the two nibbles; the discount is `opp >> m` with
+    /// `m` the predicate as 0 or 1, which is the same value `/ 2` gives for `opp >= 8`
+    /// and the identity below it.
+    #[inline(always)]
     fn discount(&self, n0: u32, n1: u32, bit: u32) -> (u32, u32) {
-        let (mut a, mut b) = (n0, n1);
-        if bit == 1 {
-            b = (b + 1).min(15);
-            if self.discount_early {
-                if a > 2 {
-                    a = (a + 1) / 2;
-                }
-            } else if a >= 8 {
-                a /= 2;
-            }
+        // `bit == 1` observes `n1` and discounts `n0`; `bit == 0` the other way round.
+        let m = 0u32.wrapping_sub(bit & 1);
+        let obs = (n1 & m) | (n0 & !m);
+        let opp = (n0 & m) | (n1 & !m);
+        let obs = (obs + 1).min(15);
+        // `discount_early`: halve once the opposite count is above 2; the shipped rule
+        // halves once it has filled the nibble (8). Both as `(opp + add) >> shift`.
+        let early = self.discount_early as u32;
+        let hit = if (opp > 2) & (early != 0) {
+            1
+        } else if (opp >= 8) & (early == 0) {
+            1
         } else {
-            a = (a + 1).min(15);
-            if self.discount_early {
-                if b > 2 {
-                    b = (b + 1) / 2;
-                }
-            } else if b >= 8 {
-                b /= 2;
-            }
-        }
-        (a, b)
+            0
+        };
+        let add = hit & early;
+        let opp = (opp + add) >> hit;
+        ((obs & !m) | (opp & m), (opp & !m) | (obs & m))
     }
 
     /// The table this model's counters live in.
@@ -3595,6 +3663,11 @@ impl CmModel {
     /// no stretch/squash pair and measured no worse than the stretch-domain mix.
     #[inline]
     fn pair_mix(&self, idx: usize, g: usize) -> u32 {
+        if ablate::on(ablate::PAIR) {
+            let pr = (idx as u32 & 0xfff).clamp(1, P_MAX - 1);
+            self.pred[g & (SM_GROUPS - 1)].set(pr);
+            return pr;
+        }
         let slot = self.t_pair[idx];
         let p_tab = 4096 - (((slot & 0xFFFF) >> 4) as i32);
         let p_st = (self.sm[g * 256 + (slot >> 16) as usize] >> 4) as i32;
@@ -4098,7 +4171,9 @@ fn encode_stream(data: &[u8], p: &CmParams, out: &mut Vec<u8>) {
         for j in (0..8).rev() {
             let bit = ((byte >> j) & 1) as u32;
             let p1 = m.predict();
-            rc.encode_bit_prob(P_MAX - p1, bit);
+            if !ablate::on(ablate::RC) {
+                rc.encode_bit_prob(P_MAX - p1, bit);
+            }
             m.update(bit);
         }
     }
@@ -4579,7 +4654,11 @@ fn decode_inner(
         let mut byte = 0u8;
         for _ in 0..8 {
             let p1 = m.predict();
-            let bit = rc.decode_bit_prob(P_MAX - p1);
+            let bit = if ablate::on(ablate::RC) {
+                0
+            } else {
+                rc.decode_bit_prob(P_MAX - p1)
+            };
             m.update(bit);
             byte = (byte << 1) | bit as u8;
         }

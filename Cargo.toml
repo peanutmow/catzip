@@ -37,6 +37,9 @@ include = [
 # Diagnostics defined by the vendored the original engine sources; off in every shipped build.
 probe-stats = []
 stats = []
+# Measurement only, NEVER a shipped build: `CM_ABLATE` (a bitmask) makes the CM bit loop
+# skip one stage at a time so a probe can price it. It changes the coded bits by design.
+cm-ablate = []
 
 [profile.release]
 opt-level = 3
