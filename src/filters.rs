@@ -282,9 +282,21 @@ pub fn wordiness(sample: &[u8]) -> u32 {
 /// 1 MiB block and costs one linear pass.
 pub const WORDINESS_SAMPLE: usize = 64 * 1024;
 
-/// Minimum wordiness for which the fast lane's word transform pays. Text-like
-/// corpora measure 354+; non-text measures 28 or less.
-pub const WORDINESS_MIN: u32 = 200;
+/// Minimum wordiness at which the fast lane admits the word transform.
+///
+/// The fast lane runs the transform unconditionally on every block it does not
+/// transpose (`codec::encode_with_history`, the `forced` arm), which is a whole extra
+/// pass over the block before any candidate is compared. This test is that pass's
+/// admission, so the threshold is the one number that decides whether a block pays it.
+///
+/// Measured per block over all fourteen harness corpora at `fast`: the blocks the
+/// transform then went on to *win* score 186-697, and the blocks it lost on score
+/// 0-266. 150 sits between the winning cluster and the no-text cluster with room on
+/// both sides, so every block the transform won still takes it - the archives are
+/// byte-identical - while `media` (17-25), the generated `fixtures` (18-51) and fifteen
+/// of `binaries`' sixteen blocks (0-142) stop paying for a pass that cannot pay them
+/// back.
+pub const WORDINESS_MIN: u32 = 150;
 
 #[inline]
 fn is_word_byte(b: u8) -> bool {

@@ -991,8 +991,26 @@ pub fn encode_with_history(
         WordMode::Auto => matches!(profile, Profile::Fast | Profile::Balanced),
         WordMode::Force => true,
     };
-    // `fast` always tries it, `balanced` only where the transform collapses the block. The
-    // fast coder is cheap enough that the second pass hides in the wall clock there: forcing
+    // The word lane is the fast lane's one pass that runs before any candidate is
+    // compared, so it is the one that needs an admission test rather than a size
+    // arbitration: building the token stream is 10-20 % of a block's encode, and on a
+    // block where nothing can come of it (`binaries`, `media`) that is the whole return.
+    // Where it pays it is worth 1.5-9.7 % of the block (`enwik8`, `silesia`, `logs`,
+    // `csv`, `versioned`). `filters::wordiness` reads one 64 KiB window and separates the
+    // two clusters; the threshold and the per-block measurement behind it are on that
+    // constant.
+    //
+    // Only `Auto` is gated, and only on `fast`: `--words` is a caller naming the
+    // candidate, and `balanced`'s arm already spends the pass only where the transform
+    // collapsed the block to 80 % or less, which is a measurement rather than a proxy.
+    let word_lane_admitted = profile != Profile::Fast
+        || !matches!(words, WordMode::Auto)
+        || filters::wordiness(&filtered[..filtered.len().min(filters::WORDINESS_SAMPLE)])
+            >= filters::WORDINESS_MIN;
+    let tries_words = tries_words && word_lane_admitted;
+    // `fast` tries it on every block the sample admits, `balanced` only where the
+    // transform collapses the block. The fast coder is cheap enough that the second pass
+    // hides in the wall clock there: forcing
     // the candidate on nine corpora at `fast` measured tree -2.79 %, enwik8 -3.60 %, silesia
     // -1.13 %, canterbury -2.12 %, smallfiles -4.05 % and json/binaries/versioned unchanged,
     // for +0 to +31 % of a sub-second pack. `balanced` cannot afford that (+56 to +108 %).
@@ -2725,6 +2743,45 @@ pub fn stored_digest(payload: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fast lane spends a whole pass on the word transform before it has any
+    /// candidate to compare it against, so that pass is admitted by `wordiness` rather
+    /// than arbitrated by size (`WORDINESS_MIN`). The threshold is only defensible if the
+    /// two clusters it separates really are far apart, so this pins both ends of it: a
+    /// word-repetitive block must clear it, and dense binary - the data the transform
+    /// cannot pay on, and the reason the test exists - must not.
+    #[test]
+    fn the_fast_word_lane_is_admitted_on_text_and_refused_on_dense_binary() {
+        let mut text = Vec::new();
+        while text.len() < 256 * 1024 {
+            text.extend_from_slice(b"the compressor initialise the dictionary entries ");
+        }
+        let sample = &text[..text.len().min(filters::WORDINESS_SAMPLE)];
+        let scored = filters::wordiness(sample);
+        assert!(
+            scored >= filters::WORDINESS_MIN,
+            "text scored {scored} against a {} threshold",
+            filters::WORDINESS_MIN
+        );
+
+        // Every byte value, uniformly: no run of three letters to speak of, which is
+        // exactly `media` (17-25) and fifteen of `binaries`' sixteen blocks (0-142).
+        let mut dense = Vec::with_capacity(256 * 1024);
+        let mut x = 0x9E37_79B1u32;
+        while dense.len() < 256 * 1024 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            dense.push((x >> 7) as u8);
+        }
+        let sample = &dense[..dense.len().min(filters::WORDINESS_SAMPLE)];
+        let scored = filters::wordiness(sample);
+        assert!(
+            scored < filters::WORDINESS_MIN,
+            "dense binary scored {scored} against a {} threshold",
+            filters::WORDINESS_MIN
+        );
+    }
 
 
     /// The pool plan is the promise: whatever it admits must fit the budget it was given,
