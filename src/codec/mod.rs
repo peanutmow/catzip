@@ -2531,12 +2531,18 @@ pub fn cm_candidate(data: &[u8]) -> bool {
 /// which is why the call sits above `let start` where no arm can swallow it.
 fn check_filter(filter: u8) -> Result<()> {
     match filter {
-        FILTER_NONE
-        | FILTER_BCJ
-        | FILTER_RECORDS
-        | filters::FILTER_PREV
-        | FILTER_COLUMN
-        | FILTER_COLUMN_DELTA => Ok(()),
+        FILTER_NONE | FILTER_BCJ | filters::FILTER_PREV | FILTER_COLUMN | FILTER_COLUMN_DELTA => {
+            Ok(())
+        }
+        // Filter 2 (`records`) is reserved, not implemented. Its payload carries a
+        // variable-length `CATR` header, so a reader cannot derive how many bytes to ask
+        // the codec for from the block header - which is how this id was accepted here and
+        // then died on a length mismatch instead of decoding. No writer has ever emitted it
+        // (`choose_filter` has no arm that returns 2), so an archive that names it is
+        // damage, and the format specification §5.2 lists it with 3, 4 and 5.
+        FILTER_RECORDS => Err(Error::Corrupt(
+            "block filter 2 (RECORDS) is reserved: no writer emits it, so this is damage",
+        )),
         // `the format specification` §5.2's ids, spelled out: 3, 4 and 5. They are *not*
         // `filters::FILTER_DELTA2`/`FILTER_DELTA4`, which are the payload-internal
         // numbering (2 and 3) that `src/filters.rs:22` says disagrees with the
