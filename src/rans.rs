@@ -312,6 +312,32 @@ pub fn decode(payload: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usize
 }
 
 #[cfg(test)]
+/// A fabricated *token stream* plus the literals it claims: the only shape
+/// `crate::fast::lit_run_flags` will derive a state map from.
+///
+/// Method 14's two literal rules are gated on that map (`PairCtx::prepare`), so a unit test
+/// of either needs a real structure half. Tokens are `[lit_len << 4 | 0][dist lo][dist hi]`:
+/// a run of `run` literals then a match, with a short final run landing the total exactly on
+/// `total`. Shared by `tests` and `round8_tests`; `lit_run_flags` lives in the coder's
+/// module and is paid for by the tests that use it, not by the library.
+fn token_stream(total: usize, run: usize) -> (Vec<u8>, Vec<u8>) {
+    let lit: Vec<u8> = (0..total).map(|i| b"the quick brown fox  "[i % 20]).collect();
+    let mut st = Vec::new();
+    let mut left = total;
+    while left > 0 {
+        let take = left.min(run).min(14);
+        st.push((take as u8) << 4);
+        left -= take;
+        if left > 0 {
+            // A match straight after the run. `lit_run_flags` only skips the distance.
+            st.push(0);
+            st.push(0);
+        }
+    }
+    (st, lit)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1853,37 +1879,40 @@ mod adversarial_tests {
     /// Both method-14 rules, round-tripped with a state map that varies, so an
     /// encoder/decoder divergence in the context rule cannot pass. This is the
     /// byte-identity contract at the payload level.
+    ///
+    /// An earlier sweep: this test was a no-op. It fed `lit_run_flags` random bytes, which are not a
+    /// token stream, and `return`ed when the map came back `None` - which it always did
+    /// (measured: `None` on the round-7 data), so neither rule was ever decoded here.
+    /// `token_stream` fabricates a stream the map really derives from, and the map is now
+    /// an `expect` rather than a `return`, so this cannot quietly stop testing again.
     #[test]
     fn method_14_both_rules_round_trip() {
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let n = 60_000usize;
-        let st: Vec<u8> = (0..n / 4).map(|_| (next() & 0x77) as u8).collect();
-        let lit: Vec<u8> = (0..n / 4)
-            .map(|_| b"the quick brown fox "[(next() % 20) as usize])
-            .collect();
-        let flags = match crate::fast::lit_run_flags(&st, lit.len()) {
-            Some(f) if f.len() == lit.len() => f,
-            _ => return,
-        };
-        assert!(flags.iter().any(|&v| v == 1) && flags.iter().any(|&v| v == 0));
+        for (total, run) in [(60_000usize, 4usize), (30_000, 3), (20_000, 7)] {
+            let (st, lit) = token_stream(total, run);
+            let flags = match crate::fast::lit_run_flags(&st, lit.len()) {
+                Some(f) if f.len() == lit.len() => f,
+                other => panic!(
+                    "{total}/{run}: token_stream must yield a map, got {:?}",
+                    other.map(|v| v.len())
+                ),
+            };
+            assert!(flags.iter().any(|&v| v == 1) && flags.iter().any(|&v| v == 0));
 
-        let coded = encode4_pair_state(&st, &lit, &flags).expect("state should code");
-        let (mut a, mut b) = (Vec::new(), Vec::new());
-        decode4_pair_state(&coded, &mut a, &mut b, st.len() + lit.len()).expect("decode state");
-        assert_eq!(a, st);
-        assert_eq!(b, lit);
+            let coded = encode4_pair_state(&st, &lit, &flags).expect("state should code");
+            assert_eq!(coded[0] as usize, CTX_PAIR_STATE, "24 contexts");
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            decode4_pair_state(&coded, &mut a, &mut b, st.len() + lit.len())
+                .expect("decode state");
+            assert_eq!(a, st, "{total}/{run}: state structure half");
+            assert_eq!(b, lit, "{total}/{run}: state literal half");
 
-        let coded = encode4_pair_o2(&st, &lit, &flags).expect("o2 should code");
-        let (mut a, mut b) = (Vec::new(), Vec::new());
-        decode4_pair_o2(&coded, &mut a, &mut b, st.len() + lit.len()).expect("decode o2");
-        assert_eq!(a, st);
-        assert_eq!(b, lit);
+            let coded = encode4_pair_o2(&st, &lit, &flags).expect("o2 should code");
+            assert_eq!(coded[0] as usize, CTX_PAIR_O2, "40 contexts");
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            decode4_pair_o2(&coded, &mut a, &mut b, st.len() + lit.len()).expect("decode o2");
+            assert_eq!(a, st, "{total}/{run}: o2 structure half");
+            assert_eq!(b, lit, "{total}/{run}: o2 literal half");
+        }
     }
 
     /// The reciprocal `m = floor(2^32 / f) + 1` is exact for **every** frequency the
@@ -1925,5 +1954,365 @@ mod adversarial_tests {
                 k += 1;
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// An earlier sweep: the pair decoder's two passes, attacked from outside the loop.
+//
+// An earlier sweep rewrote `decode_pair` from one per-symbol loop that asked
+// `PairCtx::ctx` for a context into two passes - a structure half that knows its
+// rule is `prev >> 5`, then a literal half that carries its own two history bytes
+// and the run flag in registers - plus a rotation of the four interleaved chains
+// by `split % ILV`. Every claim that rewrite makes is about *ordering*, and the
+// encoder still codes with `PairCtx::ctx`, so the two rules have to agree at every
+// position of every stream.
+//
+// The tests below are the two halves of that: a reference decode that walks the
+// symbols with `PairCtx::ctx` exactly as the pre-rewrite loop did, compared byte for
+// byte against the fast one at every split residue, and the hostile side of the same
+// entry point - truncation, over-long payloads, a context count that names a rule the
+// payload was not coded with - which must return, never panic, in a build with
+// overflow checks on.
+#[cfg(test)]
+mod round8_tests {
+    use super::*;
+
+    /// The fabricator has to produce a map the coder accepts, or every test that uses it is
+    /// a no-op: assert the length, that a run opens with a one, and that run interiors
+    /// occur too (a map of all ones models nothing). This is the shape
+    /// `method_14_both_rules_round_trip` needs and does not check: it feeds random bytes to
+    /// `lit_run_flags` and `return`s when that says `None`, which on bytes that are not a
+    /// token stream is the only thing it can do.
+    #[test]
+    fn the_fabricated_token_stream_yields_a_real_state_map() {
+        for (total, run) in [(20_000usize, 6usize), (60_000, 3), (40_000, 14)] {
+            let (a, b) = token_stream(total, run);
+            let map = crate::fast::lit_run_flags(&a, b.len())
+                .unwrap_or_else(|| panic!("{total}/{run}: no map"));
+            assert_eq!(map.len(), b.len(), "{total}/{run}: map length");
+            assert_eq!(map[0], 1, "{total}/{run}: a run opens with a one");
+            assert!(map.iter().any(|&v| v == 0), "{total}/{run}: no run interior");
+            assert!(map.iter().any(|&v| v == 1), "{total}/{run}: no run opener");
+        }
+    }
+
+    /// The pre-rewrite loop: one pass, one `PairCtx::ctx` per symbol, chain `i % ILV`,
+    /// no rotation and no carried history. Deliberately the naive version - it is the
+    /// definition the encoder codes against, so if this and the fast path ever disagree,
+    /// the fast path is what is wrong.
+    fn reference_pair_decode<C: PairCtx>(
+        payload: &[u8],
+        a: &mut Vec<u8>,
+        b: &mut Vec<u8>,
+        max_out: usize,
+        coding: ModelCoding,
+    ) -> Result<()> {
+        let ctx = *payload.first().ok_or(Error::Truncated)? as usize;
+        if ctx != C::N {
+            return Err(Error::Corrupt("rans pair: unsupported context count"));
+        }
+        let mut at = 1usize;
+        let mut states = [RANS_L; ILV];
+        for state in states.iter_mut() {
+            *state = read_u32(payload, at)?;
+            at += 4;
+        }
+        let mut lens = [0usize; ILV];
+        for len in lens.iter_mut() {
+            *len = crate::varint::read_varint(payload, &mut at)? as usize;
+        }
+        let carried = match coding {
+            ModelCoding::Legacy => read_model(payload, &mut at, C::N)?,
+            ModelCoding::Coded => read_model_coded(payload, &mut at, C::N)?,
+        };
+        let tables = tables_from_freq(&carried);
+        let split = crate::varint::read_varint(payload, &mut at)? as usize;
+        let n = crate::varint::read_varint(payload, &mut at)? as usize;
+        if n > max_out || split > n {
+            return Err(Error::Corrupt("rans pair: declared length out of range"));
+        }
+        let mut bodies: [&[u8]; ILV] = [&[]; ILV];
+        for (k, len) in lens.iter().enumerate() {
+            let end = at.checked_add(*len).ok_or(Error::Truncated)?;
+            bodies[k] = payload.get(at..end).ok_or(Error::Truncated)?;
+            at = end;
+        }
+        if at != payload.len() {
+            return Err(Error::Corrupt("rans pair: trailing bytes"));
+        }
+        // The state map is derived from the *complete* structure half, so it can only be
+        // built at `i == split`. Computing it up front reads an empty `a`, which is what
+        // `lit_run_flags` answers `Some(vec![])` to - and a reference with an all-zero map
+        // disagrees with the payload two symbols later and runs a body dry. That is the
+        // failure this test exists to produce, and the first version of it produced it.
+        let mut first: Vec<u8> = Vec::new();
+        let mut prepared = C::LIT <= 8 || n == split;
+        let mut body = bodies;
+        for i in 0..n {
+            if i == split && !prepared {
+                first = C::prepare(&a[..], n - split)
+                    .ok_or(Error::Corrupt("rans pair: literal state map malformed"))?;
+                prepared = true;
+            }
+            let c = C::ctx(&a[..], &b[..], i, split, &first);
+            let k = i % ILV;
+            let s = states[k];
+            let slot = (s & (TOT - 1)) as usize;
+            let packed = tables.dec[c * TOT as usize + slot];
+            let sym = (packed >> SLOT_SYM_SHIFT) as u8;
+            let start = (packed >> SLOT_START_SHIFT) & SLOT_MASK;
+            let f = packed & SLOT_MASK;
+            let mut state = f * (s >> PROB_BITS) + (slot as u32 - start);
+            while state < RANS_L {
+                match body[k].split_first() {
+                    Some((&byte, rest)) => {
+                        body[k] = rest;
+                        state = (state << 8) | byte as u32;
+                    }
+                    None => return Err(Error::Corrupt("rans pair: body underrun")),
+                }
+            }
+            states[k] = state;
+            if i < split {
+                a.push(sym);
+            } else {
+                b.push(sym);
+            }
+        }
+        Ok(())
+    }
+
+    /// One rule, one (a, b) split: the fast decoder and the reference must both return
+    /// the input, and must agree with each other. Reports whether it ran, so a case that
+    /// the coder legitimately declines cannot make the coverage claim a lie.
+    fn agree<C: PairCtx>(a: &[u8], b: &[u8], coding: ModelCoding, tag: &str) -> bool {
+        let map = match C::LIT > 8 {
+            true => crate::fast::lit_run_flags(a, b.len()).unwrap_or_default(),
+            false => Vec::new(),
+        };
+        if C::LIT > 8 && map.len() != b.len() {
+            // The rule cannot derive a state map for this structure half, and the coder
+            // refuses exactly the same input (`state_map_fits`).
+            return false;
+        }
+        let payload = match encode_pair::<C>(a, b, &map, coding) {
+            Some(p) => p,
+            None => return false, // under the coder's own gate; nothing to compare
+        };
+        let mut fa = Vec::new();
+        let mut fb = Vec::new();
+        decode_pair::<C>(&payload, &mut fa, &mut fb, a.len() + b.len(), coding)
+            .unwrap_or_else(|e| panic!("{tag}: fast decode refused its own payload: {e}"));
+        let mut ra = Vec::new();
+        let mut rb = Vec::new();
+        reference_pair_decode::<C>(&payload, &mut ra, &mut rb, a.len() + b.len(), coding)
+            .unwrap_or_else(|e| panic!("{tag}: reference decode refused: {e}"));
+        assert_eq!(fa, a, "{tag}: structure half (fast)");
+        assert_eq!(fb, b, "{tag}: literal half (fast)");
+        assert_eq!(
+            fa, ra,
+            "{tag}: the two-pass decode disagrees with the per-symbol rule"
+        );
+        assert_eq!(fb, rb, "{tag}: literal half (reference)");
+        assert_eq!(fa.len() + fb.len(), a.len() + b.len(), "{tag}: decoded length");
+        true
+    }
+
+    /// Every split residue, both halves non-empty, under all three rules.
+    ///
+    /// `split % ILV` is what rotates the chains, so 0, 1, 2 and 3 are four different
+    /// code paths, and a split below ILV is the tail loop with no full group at all. The
+    /// coder's gate is 16 KiB, so the streams are just above it and the *split* is what
+    /// varies: 0..9, then n-0..n-3 for the literal half's residues, in both halves.
+    #[test]
+    fn the_two_pass_split_decodes_every_split_like_the_per_symbol_rule() {
+        const N: usize = 1 << 14;
+        let ramp = |len: usize, mul: usize, add: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| ((i.wrapping_mul(mul).wrapping_add(add)) & 0xff) as u8)
+                .collect()
+        };
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut noise = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x & 0xff) as u8
+                })
+                .collect()
+        };
+        let cases = [
+            ("ramp", ramp(N + 96, 37, 11), ramp(N + 96, 91, 5)),
+            ("noise", noise(N + 96), noise(N + 96)),
+        ];
+        let mut splits: Vec<usize> = (0..10).collect();
+        for d in 0..4 {
+            splits.push(N + 4 - d);
+            splits.push(N + 96 - d);
+            splits.push(N / 2 + d);
+        }
+        splits.push(N + 1);
+        splits.push(N + 2);
+        splits.push(N + 5);
+        let (mut ran12, mut ran13) = (0usize, 0usize);
+        for (tag, sa, sb) in &cases {
+            for &split in &splits {
+                let total = N + 96;
+                if split > total {
+                    continue;
+                }
+                let a = &sa[..split];
+                let b = &sb[..total - split];
+                // Method 12's legacy model header and 13's coded one: the split is the
+                // thing under test here, so it is what varies.
+                for (coding, name) in [(ModelCoding::Legacy, "12"), (ModelCoding::Coded, "13")] {
+                    if agree::<ClassCtx>(a, b, coding, &format!("{tag} method {name} split={split}"))
+                    {
+                        if name == "12" {
+                            ran12 += 1;
+                        } else {
+                            ran13 += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Method 14's two literal rules need a structure half a state map can be derived
+        // from, so the split cannot be chosen freely - `b.len()` must be the map's length.
+        // `token_stream` fabricates one, and the run length then moves the split and both
+        // halves' lengths, which is what puts the rotation and the tail loops under the
+        // same comparison for 24 and 40 contexts.
+        let mut ran14 = 0usize;
+        for run in [2usize, 3, 4, 5, 6, 7, 9, 14] {
+            let (st, lit) = token_stream(N + run, run);
+            for tag in ["state", "o2"] {
+                let ok = match tag {
+                    "state" => agree::<StateCtx>(&st, &lit, ModelCoding::Coded, &format!("state run={run}")),
+                    _ => agree::<Order2Ctx>(&st, &lit, ModelCoding::Coded, &format!("o2 run={run}")),
+                };
+                if ok {
+                    ran14 += 1;
+                }
+            }
+        }
+        // What ran, exactly. The `noise` pattern is incompressible, so the coder's own
+        // `out.len() >= n` gate declines it for both methods: 25 splits x 2 methods over
+        // `ramp`, and nothing over `noise`. Counting it keeps the coverage claim honest -
+        // a case the coder declines is not a case that was compared.
+        assert_eq!(
+            (ran12, ran13, ran14),
+            (25, 25, 16),
+            "coverage moved: methods 12/13/14 ran {ran12}/{ran13}/{ran14} of 25/25/16"
+        );
+    }
+
+    /// The context count byte is a claim about which rule the body was coded with, so a
+    /// payload naming a count its rule does not use must be refused, and never read as
+    /// another rule's table.
+    #[test]
+    fn a_payload_naming_another_rules_context_count_is_refused() {
+        let (a, b) = token_stream(60_000, 6);
+        let map = crate::fast::lit_run_flags(&a, b.len())
+            .expect("the fabricated stream is a token stream");
+        let coded = encode4_pair_coded(&a, &b).expect("coded");
+        let state = encode4_pair_state(&a, &b, &map).expect("state");
+        let o2 = encode4_pair_o2(&a, &b, &map).expect("o2");
+        assert_eq!(coded[0] as usize, CTX_PAIR);
+        assert_eq!(state[0] as usize, CTX_PAIR_STATE);
+        assert_eq!(o2[0] as usize, CTX_PAIR_O2);
+        for (payload, name) in [(&coded, "13"), (&state, "14/24"), (&o2, "14/40")] {
+            for ctx in [0u8, 8, 16, 24, 40, 41, 255] {
+                if ctx as usize == payload[0] as usize {
+                    continue;
+                }
+                let mut hostile = payload.clone();
+                hostile[0] = ctx;
+                let mut x = Vec::new();
+                let mut y = Vec::new();
+                let r = decode4_pair_coded(&hostile, &mut x, &mut y, 1 << 22);
+                assert!(
+                    r.is_err(),
+                    "method {name} body decoded under context count {ctx}"
+                );
+            }
+        }
+    }
+
+    /// Every strict prefix of a valid payload is refused, and no prefix panics.
+    ///
+    /// A truncation can only cut a varint, a declared length or a body, and all three are
+    /// read through `payload.get` or `read_varint`, so "refused" is the answer at every
+    /// length - the clean-failure half of the house rule. The same payload with bytes
+    /// appended must be refused too (`trailing bytes`), so an over-long payload cannot
+    /// smuggle a second stream past the decoder.
+    #[test]
+    fn a_truncated_or_over_long_pair_payload_is_refused_without_panicking() {
+        let (a, b) = token_stream(40_000, 5);
+        let map = crate::fast::lit_run_flags(&a, b.len())
+            .expect("the fabricated stream is a token stream");
+        let payloads = [
+            ("12", encode4_pair(&a, &b).unwrap()),
+            ("13", encode4_pair_coded(&a, &b).unwrap()),
+            ("14/24", encode4_pair_state(&a, &b, &map).unwrap()),
+            ("14/40", encode4_pair_o2(&a, &b, &map).unwrap()),
+        ];
+        for (name, payload) in &payloads {
+            let mut checked = 0usize;
+            for cut in 0..payload.len() {
+                // Every prefix below the header, then every 61st byte and the last 256,
+                // which is where the bodies end.
+                if cut > 512 && cut % 61 != 0 && cut + 256 < payload.len() {
+                    continue;
+                }
+                checked += 1;
+                let mut x = Vec::new();
+                let mut y = Vec::new();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decode4_pair_coded(&payload[..cut], &mut x, &mut y, 1 << 22)
+                }));
+                match r {
+                    Ok(Ok(())) => panic!("method {name}: prefix of {cut} bytes decoded"),
+                    Ok(Err(_)) => {}
+                    Err(_) => panic!("method {name}: prefix of {cut} bytes panicked"),
+                }
+            }
+            assert!(checked > 100, "method {name}: only {checked} prefixes checked");
+            for extra in 1..=8usize {
+                let mut long = payload.clone();
+                long.extend(std::iter::repeat(0xAAu8).take(extra));
+                let mut x = Vec::new();
+                let mut y = Vec::new();
+                assert!(
+                    decode4_pair_coded(&long, &mut x, &mut y, 1 << 22).is_err(),
+                    "method {name}: {extra} trailing bytes were accepted"
+                );
+            }
+        }
+    }
+
+    /// The caller's bound is the only thing keeping `n` from being an allocation size, and
+    /// a body length that runs past the payload must be refused rather than over-read.
+    #[test]
+    fn a_pair_payload_that_declares_more_than_its_caller_allows_is_refused() {
+        let a: Vec<u8> = (0..20_000).map(|i| (i & 0x3f) as u8).collect();
+        let b: Vec<u8> = (0..20_000).map(|i| b"0123456789abcdef"[i % 16]).collect();
+        let payload = encode4_pair_coded(&a, &b).unwrap();
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        assert!(
+            decode4_pair_coded(&payload, &mut x, &mut y, a.len() + b.len() - 1).is_err(),
+            "a payload longer than the caller's bound decoded"
+        );
+        let mut hostile = payload.clone();
+        hostile[17] = hostile[17].wrapping_add(64);
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        assert!(
+            decode4_pair_coded(&hostile, &mut x, &mut y, 1 << 22).is_err(),
+            "a body length past the payload decoded"
+        );
     }
 }

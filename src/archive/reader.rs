@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::xxh64::Xxh64;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -942,9 +942,7 @@ impl Staged {
             return self.create(i, dest, mtime);
         }
         let path = self.write_path(dest);
-        OpenOptions::new()
-            .write(true)
-            .open(&path)
+        crate::archive::open_staging_for_write(&path)
             .map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))
     }
 
