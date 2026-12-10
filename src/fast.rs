@@ -650,6 +650,9 @@ fn wrap_stage(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
 }
 
 pub fn encode_block(data: &[u8], p: &FastParams) -> Vec<u8> {
+    // One whole fast-lane block encode. Trials count too: that is the point - a block
+    // the writer encodes twice for one archive costs two of these.
+    crate::stats::bump(crate::stats::Counter::FastBlockEncodes, 1);
     let inner = encode_block_raw(data, p);
     if inner.first() != Some(&METHOD_STORED) {
         return wrap_stage_best(inner, p);
