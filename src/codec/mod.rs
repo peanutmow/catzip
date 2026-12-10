@@ -1138,7 +1138,7 @@ pub fn encode_with_history(
             let mut fast_payload = fast_payload;
             let mut codec = CODEC_FAST;
             let mut reason = Reason::FastWon;
-            if filter == FILTER_COLUMN {
+            if matches!(filter, FILTER_COLUMN | FILTER_COLUMN_DELTA) {
                 let g = lz::encode_block(&filtered, &lz::LzParams::greedy());
                 if !g.is_empty() && g.len() < fast_payload.len() {
                     fast_payload = g;
