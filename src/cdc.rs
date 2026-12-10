@@ -174,17 +174,64 @@ pub struct Builder {
     out: Chunked,
     /// digest ^ len -> index in `out.table`.
     seen: std::collections::HashMap<u64, u32>,
+    /// Ceiling on [`Builder::resident_bytes`].
+    ///
+    /// The stage holds the whole unique stream plus one table entry per distinct
+    /// chunk and one id per occurrence, all in RAM, so a caller that was given a
+    /// memory budget has to be able to bound it. Without this the only outcome for an
+    /// input larger than the budget is the allocator's, which is not an outcome a
+    /// packer can report.
+    cap: u64,
 }
 
+/// Why a bounded builder refused: the budget, not the input, is the fix.
+pub const NEEDS_MEMORY: &str = "chunk dedupe needs the input to fit a quarter of the \
+     --memory budget (the stage holds the unique stream plus a per-chunk table while \
+     it runs; raise --memory, or drop --dedupe-chunks)";
+
 impl Builder {
+    /// A builder with no ceiling. For callers that already know the input fits, and
+    /// for the in-process tests; the container uses [`Builder::with_cap`].
     pub fn new(chunker: Chunker) -> Self {
+        Self::with_cap(chunker, u64::MAX)
+    }
+
+    /// A builder that refuses with [`Error::Unsupported`] once the bytes it would
+    /// hold pass `cap`, instead of taking them and failing later.
+    pub fn with_cap(chunker: Chunker, cap: u64) -> Self {
         Self {
             chunker,
             pending: Vec::with_capacity(MAX_CHUNK),
             hash: 0,
             out: Chunked::default(),
             seen: std::collections::HashMap::new(),
+            cap,
         }
+    }
+
+    /// The bytes this builder is holding right now: the unique stream, its table, one
+    /// id per occurrence, the digest index and the chunk in flight.
+    ///
+    /// `capacity`, not `len`, because that is what the allocator was asked for and a
+    /// doubling `Vec` holds up to twice what it reports. The digest index is charged
+    /// 24 bytes per bucket - a `u64` key, a `u32` value, the control bytes and slack;
+    /// it is an estimate, and it errs high on purpose.
+    pub fn resident_bytes(&self) -> u64 {
+        let uniq = self.out.unique.capacity() as u64;
+        let table = self.out.table.capacity() as u64 * std::mem::size_of::<ChunkRef>() as u64;
+        let ids = self.out.ids.capacity() as u64 * std::mem::size_of::<u32>() as u64;
+        let seen = self.seen.capacity() as u64 * 24;
+        let pend = self.pending.capacity() as u64;
+        uniq + table + ids + seen + pend
+    }
+
+    /// Would one more distinct chunk of `len` bytes pass the ceiling?
+    fn fits(&self, len: usize) -> bool {
+        self.resident_bytes()
+            .saturating_add(len as u64)
+            .saturating_add(std::mem::size_of::<ChunkRef>() as u64)
+            .saturating_add(4)
+            <= self.cap
     }
 
     /// Add the next stretch of the logical stream.
@@ -217,6 +264,12 @@ impl Builder {
                 let id = self.out.table.len() as u32;
                 if id == u32::MAX {
                     return Err(Error::InvalidInput("too many chunks"));
+                }
+                // Checked before the `push` and the `extend_from_slice`, not after: a
+                // builder given a budget must never allocate past it and then report
+                // the overrun.
+                if !self.fits(chunk.len()) {
+                    return Err(Error::Unsupported(NEEDS_MEMORY));
                 }
                 self.out.table.push(ChunkRef {
                     offset: self.out.unique.len() as u64,
@@ -629,5 +682,38 @@ mod tests {
         );
         assert_eq!(once.unique, fed.unique);
         assert_eq!(once.ids, fed.ids);
+    }
+
+    #[test]
+    fn a_bounded_builder_refuses_instead_of_allocating_past_its_budget() {
+        // Every chunk unique, so `unique` grows with the input and nothing else bounds
+        // it. 1 MiB of headroom against 4 MiB of input: the builder has to stop with a
+        // clean error, not keep going until the allocator gives up.
+        let data = pseudo(4 << 20, 1234);
+        let mut b = Builder::with_cap(Chunker::default(), 1 << 20);
+        let err = b
+            .feed(&data)
+            .expect_err("a 4 MiB stream cannot fit a 1 MiB budget");
+        assert_eq!(err, Error::Unsupported(NEEDS_MEMORY));
+        assert_eq!(err.exit_code(), 3, "a budget refusal is not corruption");
+        // The refusal happened before the bytes were taken: what is held stays a small
+        // multiple of the budget (capacity rounding on the unique stream, the digest
+        // index, the chunk in flight), never the 4 MiB input.
+        assert!(
+            b.resident_bytes() <= 2 << 20 && b.resident_bytes() < data.len() as u64,
+            "held {} bytes for a 1 MiB budget and a 4 MiB input",
+            b.resident_bytes()
+        );
+        // The same input under a generous cap still builds, so the ceiling does not
+        // change what the stage does for a stream that fits.
+        let mut ok = Builder::with_cap(Chunker::default(), 64 << 20);
+        ok.feed(&data).expect("a 4 MiB stream fits a 64 MiB budget");
+        assert!(
+            ok.finish().expect("finish").is_none(),
+            "random data does not pay for a map"
+        );
+        // And the uncapped builder is unchanged: `new` is `with_cap(u64::MAX)`.
+        let mut free = Builder::new(Chunker::default());
+        free.feed(&data).expect("no ceiling");
     }
 }

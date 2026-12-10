@@ -276,6 +276,15 @@ pub struct Summary {
     pub per_codec: [usize; 5],
     /// Raw bytes per block in this archive, after any geometry choice.
     pub block_size: usize,
+    /// Stages the writer declined, and why: `(stage, reason)`, one line each.
+    ///
+    /// The writer declines a stage whenever running it would cost more than it saves,
+    /// and one of those declines is a *memory* decision: chunk dedupe holds the unique
+    /// stream in memory and only runs when the input fits a quarter of the budget. A
+    /// caller that shows only what ran tells the user nothing about a documented
+    /// default that did not fire, so every decline lands here and `cat` prints one
+    /// line per entry.
+    pub declined: Vec<(&'static str, String)>,
 }
 
 #[derive(Clone)]
@@ -1598,6 +1607,23 @@ fn long_range_dup_pm(scanned: &[Scanned], total: u64) -> u32 {
     best
 }
 
+/// Bytes the way the CLI's `--memory` flag spells them, so a message about a budget
+/// can be acted on without arithmetic.
+fn bytes_human(bytes: u64) -> String {
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if bytes >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Create `archive` from `inputs`. Returns what was written and how long it took.
 pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summary> {
     // `ultra` exists to maximise ratio, and its block size is a ratio knob with no right
@@ -2397,9 +2423,44 @@ fn write_archive(
     let cdc_default = matches!(opts.profile, Profile::Balanced)
         && input_bytes > 0
         && input_bytes <= opts.memory / 4;
+    // `--dedupe-chunks` used to override the gate above outright, and the stage holds
+    // the whole unique stream, so a 40 GiB input against a 4 GiB budget asked the
+    // allocator for 40 GiB and the process died with no message - the one failure mode
+    // a packer must not have. Forcing the stage now forces it *where it fits*; past
+    // that the request is refused before a byte is read, with the budget named.
+    if opts.dedupe_chunks
+        && !opts.no_dedupe_chunks
+        && !streaming
+        && input_bytes > 0
+        && input_bytes > opts.memory / 4
+    {
+        return Err(Error::Unsupported(crate::cdc::NEEDS_MEMORY));
+    }
     let want_cdc = (opts.dedupe_chunks || cdc_default) && !opts.no_dedupe_chunks;
+    // Why a documented default did not fire. `Summary` carries this to the CLI so a
+    // pack that silently lost the stage can say so; before this the only way to learn
+    // it was to read this file.
+    let mut declined: Vec<(&'static str, String)> = Vec::new();
+    if !want_cdc
+        && !opts.no_dedupe_chunks
+        && !opts.dedupe_chunks
+        && !streaming
+        && matches!(opts.profile, Profile::Balanced)
+        && input_bytes > 0
+    {
+        declined.push((
+            "chunk dedupe",
+            format!(
+                "the input ({}) is over a quarter of the --memory budget ({}); the stage \
+                 holds the unique stream in memory, so raise --memory",
+                bytes_human(input_bytes),
+                bytes_human(opts.memory / 4)
+            ),
+        ));
+    }
     if want_cdc && !streaming {
-        let mut builder = crate::cdc::Builder::new(crate::cdc::Chunker::default());
+        let mut builder =
+            crate::cdc::Builder::with_cap(crate::cdc::Chunker::default(), opts.memory.max(1));
         let mut fed: u64 = 0;
         for (idx, s) in scanned.iter().enumerate() {
             let e = &entries[idx];
@@ -2445,6 +2506,14 @@ fn write_archive(
             {
                 // Too little duplication to pay for the layout change; fall through as
                 // if `build` had declined the stream.
+                let pct = 100 - (built.unique.len() as u64) * 100 / fed;
+                declined.push((
+                    "chunk dedupe",
+                    format!(
+                        "only {pct} % of the stream is duplicated, below the \
+                         {DEDUPE_MIN_REMOVED_PCT} % the layout change has to buy back"
+                    ),
+                ));
             }
             Some(built) => {
                 // Blocks now hold the unique stream; the entry offsets above still
@@ -2464,7 +2533,10 @@ fn write_archive(
             }
             // `build` declines a stream with nothing to dedupe, and only reports a
             // map when the map itself is smaller than what it saves.
-            None => {}
+            None => declined.push((
+                "chunk dedupe",
+                "the map would have cost more than the bytes it saves".to_string(),
+            )),
         }
     }
 
@@ -2868,6 +2940,7 @@ fn write_archive(
         pack_seconds: t0.elapsed().as_secs_f64(),
         per_codec,
         block_size,
+        declined,
     })
 }
 
