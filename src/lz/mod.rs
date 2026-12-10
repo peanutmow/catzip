@@ -411,6 +411,12 @@ pub struct LzParams {
     /// live repeat offsets - which is why richer candidate sets measured *worse*
     /// than shallow ones (the original engine's `notes` an earlier sweep). Encoder-only.
     pub dp_slots: u8,
+    /// Longest distance the 4-byte hash chain is walked (`usize::MAX` = unbounded).
+    ///
+    /// Encoder-only: it bounds a search, it never moves a byte the decoder reads.
+    /// See [`crate::lz::finder::MatchFinder::h4_dist`] for why bounding it is nearly
+    /// free, and `codec::lz_balanced` for the measured point.
+    pub h4_dist: usize,
 }
 
 impl LzParams {
@@ -492,6 +498,7 @@ impl LzParams {
             // worth its ratio (see `BtFinder::new`): the two swaps interact, so
             // neither can be read off a sweep of the other.
             dp_slots: 1,
+            h4_dist: usize::MAX,
         }
     }
 
@@ -533,6 +540,7 @@ impl LzParams {
             literal_price_percent: 120,
             dist_price_bias: 64,
             dp_slots: 6,
+            h4_dist: usize::MAX,
         }
     }
     pub fn greedy() -> Self {
@@ -556,6 +564,7 @@ impl LzParams {
             literal_price_percent: 120,
             dist_price_bias: 64,
             dp_slots: 1,
+            h4_dist: usize::MAX,
         }
     }
 
@@ -1176,6 +1185,7 @@ fn build_finder_from(data: &[u8], p: &LzParams, origin: usize) -> Finder {
             if let Some(ld) = p.long_depth {
                 mf.set_long_depth(ld);
             }
+            mf.set_h4_dist(p.h4_dist);
             mf
         })
     }

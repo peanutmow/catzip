@@ -2775,6 +2775,33 @@ pub fn lz_balanced() -> lz::LzParams {
     // given input produces and changes nothing a reader can see.
     p.literal_price_percent = 100;
     p.dist_price_bias = 0;
+    // The 4-byte chain is walked only inside 64 KiB.
+    //
+    // `balanced` searches two hash chains per position: an 8-byte one (64 nodes,
+    // `long_depth`) that reaches long matches across the window, and a 4-byte one (32
+    // nodes, `depth`) for short, near ones. The 8-byte chain runs first, so by the
+    // time the 4-byte walk starts the frontier already holds whatever long match
+    // exists, and a 4-byte node can only add a candidate by beating that length - which
+    // a far 4-byte collision almost never does. Measured with the `probe-stats`
+    // counters, nodes visited per position on an 8 MiB `cargo.exe` block: 36.9
+    // unbounded, 30.9 at 64 KiB, 20.2 with the 4-byte walk reduced to one node. The
+    // frontier those nodes buy is worth 0.05 candidates per position: 1.913 unbounded
+    // against 1.859, i.e. 309 node visits per extra candidate. Archive bytes, whole
+    // quick-tier corpora, `--profile balanced`: this point costs +0.017 % pooled
+    // (`binaries` +0.079 %, `logs` +0.078 %, `enwik8` +0.069 %, `tree` +0.067 %,
+    // `smallfiles` +0.063 %, `canterbury` +0.033 %, `media` +0.002 %; `silesia`
+    // -0.052 %, `csv` -0.055 %, `versioned` -0.035 %, `json` -0.005 %). The ladder,
+    // same run: 96 KiB +0.013 %, 128 KiB +0.011 %, 256 KiB +0.010 %, 1 MiB +0.005 %,
+    // and one node +0.156 %, so 64 KiB takes most of the work saving before the cost
+    // curve turns steep.
+    //
+    // What it buys, pack wall time per corpus at `-T 24`, interleaved A/B, min of N:
+    // `versioned` -33.8 %, `logs` -27.4 %, `json` -22.6 %, `tree` -19.5 %, `silesia`
+    // -15.6 %, `canterbury` -12.0 %, `enwik8` -10.3 %, `csv` -9.7 %, `binaries`
+    // -4.1 %. Every corpus is faster, which is the point: the bound can only remove
+    // pointer chases, and the parse is what `balanced`'s pack time is made of (on an
+    // 8 MiB block the price snapshot is 0.2 % and the range coder 0.9 % of 29.8 s).
+    p.h4_dist = 64 << 10;
     p
 }
 

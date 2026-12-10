@@ -32,6 +32,15 @@ pub struct MatchFinder {
     short_bits: u32,
     depth: u32,
     long_depth: u32,
+    /// Longest distance the 4-byte chain is walked; `usize::MAX` = unbounded.
+    ///
+    /// The 4-byte chain is the *near*-match finder. A 4-byte prefix is shared by
+    /// thousands of unrelated positions in a 64 MiB window, so the far half of its
+    /// chain is mostly collisions that the cheap reject above then discards - while
+    /// every one of them costs a pointer chase. The 8-byte chain is what reaches the
+    /// far matches, and it runs first. Bounding the 4-byte walk therefore removes
+    /// work the parser barely uses; `codec::lz_balanced` measures it.
+    h4_dist: usize,
     nice_len: usize,
     max_dist: usize,
     inserted: usize,
@@ -104,6 +113,7 @@ impl MatchFinder {
             short_bits,
             depth,
             long_depth: (depth / 4).clamp(8, 64),
+            h4_dist: usize::MAX,
             nice_len,
             max_dist: window,
             inserted: origin,
@@ -243,6 +253,11 @@ impl MatchFinder {
     /// Override the sparse-chain depth (see `LzParams::long_depth`).
     pub fn set_long_depth(&mut self, long_depth: u32) {
         self.long_depth = long_depth.clamp(1, 1024);
+    }
+
+    /// Longest distance the 4-byte chain is walked (see [`Self::h4_dist`]).
+    pub fn set_h4_dist(&mut self, h4_dist: usize) {
+        self.h4_dist = h4_dist;
     }
 
     #[inline]
@@ -473,6 +488,9 @@ impl MatchFinder {
             }
             let d = pos - c;
             if d > self.max_dist {
+                break;
+            }
+            if d > self.h4_dist {
                 break;
             }
             // Cheap reject: hash collision or too short to beat the frontier.
