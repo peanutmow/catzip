@@ -72,8 +72,8 @@ const FILE_SHARE_READ: u32 = 0x0000_0001;
 pub(crate) fn take_staging(path: &std::path::Path) -> crate::Result<std::fs::File> {
     use crate::error::Error;
     use std::fs;
-    // Both failures below are the same answer - the name is not this run's - and both
-    // name the path, because the caller's next move (find it, remove it) needs it.
+    // One answer for "the name is not this run's", and it names the path, because the
+    // caller's next move (find it, remove it) needs it.
     let refused = |e: &std::io::Error| {
         Error::io(
             format!(
@@ -88,7 +88,14 @@ pub(crate) fn take_staging(path: &std::path::Path) -> crate::Result<std::fs::Fil
     match fs::symlink_metadata(path) {
         // A reparse point (symlink or junction) is removed as a link; its target is
         // never touched, let alone truncated.
-        Ok(_) => fs::remove_file(path).map_err(|e| refused(&e))?,
+        Ok(_) => match fs::remove_file(path) {
+            Ok(()) => {}
+            // It went away between the stat and the unlink: another run took it back, and
+            // the name is free again. The `create_new` below is what decides, so this is
+            // not a refusal - refusing here would report a name nobody holds.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(refused(&e)),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(Error::io(format!("stat {}: {e}", path.display()), &e)),
     }
@@ -99,7 +106,26 @@ pub(crate) fn take_staging(path: &std::path::Path) -> crate::Result<std::fs::Fil
         use std::os::windows::fs::OpenOptionsExt;
         o.share_mode(FILE_SHARE_READ);
     }
-    o.open(path).map_err(|e| refused(&e))
+    o.open(path).map_err(|e| {
+        // `refused`'s advice is "remove it and run again", which is the right next move for
+        // a name another run holds (a sharing violation) or for one that appeared between
+        // the unlink and the create (`AlreadyExists`). It is the wrong move - and a
+        // confusing one - for a *directory* that is not there: nothing has ever existed at
+        // the name, and the fix is the output path. Both surface here as one `create_new`,
+        // so the error kind is what has to tell them apart.
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error::io(
+                format!(
+                    "cannot create the staging file {}: {e}; the directory it belongs in \
+                     does not exist",
+                    path.display()
+                ),
+                &e,
+            )
+        } else {
+            refused(&e)
+        }
+    })
 }
 
 /// Re-open a staging file this run already took, for another slice of the same member.
