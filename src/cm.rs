@@ -6104,3 +6104,387 @@ mod dict_tests {
     }
 }
 
+
+#[cfg(test)]
+mod pinned_method_bytes {
+    //! Every frozen CM method byte, pinned by its payload and by its decoded bytes.
+    //!
+    //! Why this module exists: every other CM test in this tree encodes and decodes
+    //! inside one build, so it proves that the two halves of *this* build agree with
+    //! each other. None of them proves that the bytes an archive already holds still
+    //! decode to the bytes it was written from. A one-line change to [`Tables`],
+    //! `TabRead`, `bump_tab`, `Apm::update` or `Mixer::update` moves a probability,
+    //! a counter step or a table entry, and both halves of every such test move
+    //! together: the suite stays green while every archive written by an earlier
+    //! build decodes into different bytes. `the format specification` §5.1.3 promises the opposite
+    //! ("reusing an id for a changed model would decode an old archive into
+    //! different bytes"), and the method-14 shift collision is the same failure
+    //! class arriving through the shift rather than through the model.
+    //!
+    //! The pins are xxh64 digests rather than byte dumps: 56 payloads would be
+    //! ~60 KiB of fixture that nobody can review. Each row is
+    //! `(method, payload_len, payload_xxh64)`. The *decoded* output is pinned once,
+    //! in [`DECODED_XXH64`], because every row decodes the same fixed input - the
+    //! method byte decides how the bytes are coded, never what they are.
+    //!
+    //! [`fixture`], [`DICT`] and the parameters below are part of the pin: changing
+    //! any of them changes every payload digest, and that is the point. If a change
+    //! to the *format* is intended, the SPEC's table and every other reader of it
+    //! move with it and these digests are re-measured; if only the digests moved,
+    //! the change altered how an existing archive decodes and the code is what has
+    //! to be reverted.
+
+    use super::*;
+
+    /// Counter-table size the pins were taken at. Small (256 KiB of counters) so
+    /// the module can build 56 models quickly; the counter tables, the stretch/
+    /// squash tables, the mixer weights and the APM buckets are whatever they are
+    /// at any size, so a change to any of them moves these digests at any size.
+    const MEM_BITS: u32 = 18;
+
+    /// Record length the record lanes (33/35/43/45/48/51) declare. Any value is
+    /// legal in the payload; a fixed one is what makes the pin reproducible.
+    const RECORD: usize = 13;
+
+    /// Id the two primed lanes (7, 56) name for their dictionary.
+    const DICT_ID: u32 = 0x0d1c_7001;
+
+    /// The dictionary the primed lanes are coded against. Literal bytes: the pin
+    /// must not depend on anything outside this file.
+    const DICT: &[u8] = b"cat dictionary lane: the model is run over the tail of \
+the predecessor block without coding one bit of it, so a block that shares a schema \
+with the block before it starts from a trained model instead of a cold one. This \
+sentence exists only to be primed over, and it is deliberately long enough that the \
+primed tables are warm before the first coded byte. Columns: id,name,value,flag.\n";
+
+    /// The single input every method is pinned against: a fixed-schema table, because
+    /// the column lane (71) declines anything else and the record lanes want a block
+    /// whose record length is plausible.
+    fn fixture() -> Vec<u8> {
+        let mut out = String::from("id,name,value,flag\n");
+        for i in 0..40u32 {
+            out.push_str(&format!(
+                "{i},{},{},{}\n",
+                ["alpha", "beta", "gamma", "delta"][(i % 4) as usize],
+                (i * 37) % 997,
+                if i % 3 == 0 { 'y' } else { 'n' }
+            ));
+        }
+        out.into_bytes()
+    }
+
+    /// The four method bytes that carry `[filter][uvar mem][stream]`.
+    fn is_filtered(method: u8) -> bool {
+        matches!(
+            method,
+            METHOD_CM_FILTERED
+                | METHOD_CM_V2_FILTERED
+                | METHOD_CM_V3_FILTERED
+                | METHOD_CM_V4_FILTERED
+        )
+    }
+
+    /// The six method bytes that carry `[uvar mem][uvar record][stream]`.
+    fn is_record(method: u8) -> bool {
+        matches!(
+            method,
+            METHOD_CM_RECORD_V10
+                | METHOD_CM_RECORD_V10_APM
+                | METHOD_CM_RECORD_V14_APM
+                | METHOD_CM_RECORD_V16_APM
+                | METHOD_CM_RECORD_V19_STATE
+                | METHOD_CM_DEEP_RECORD_V21
+        )
+    }
+
+    /// The two method bytes whose body is primed with a dictionary.
+    fn is_dictionary(method: u8) -> bool {
+        matches!(method, METHOD_CM_DICT | METHOD_CM_DICT_PAIR)
+    }
+
+    /// The parameter record the method byte *is*: `params_for_method`, the model the
+    /// byte names, the switches the byte implies and the table size it declares -
+    /// i.e. exactly what `decode_inner` derives, with nothing taken from a caller.
+    fn params(method: u8) -> CmParams {
+        let mut p = encoder_params(method, MEM_BITS);
+        if let Some((exp, exp2)) = method_switches(method) {
+            p.exp = exp;
+            p.exp2 = exp2;
+        }
+        if method_big_match(method) {
+            p.big_match = true;
+        }
+        if is_record(method) {
+            p.record = RECORD;
+        }
+        p.clamped()
+    }
+
+    /// Build the payload `method` names around [`fixture`].
+    ///
+    /// Every field is written here from [`params`], `decoder_mem_bytes` and the
+    /// method byte alone, so this header is a second, independent copy of the one
+    /// `decode_inner` reads. A drift between the two is a failed decode, not a
+    /// silently different payload.
+    fn build(method: u8, data: &[u8]) -> Vec<u8> {
+        let p = params(method);
+        assert_eq!(p.model, model_for_method(method).unwrap(), "method {method}");
+        let mut out = Vec::new();
+        out.push(method);
+        if is_filtered(method) {
+            out.push(crate::filters::FILTER_X86);
+        }
+        // The bytes the coder runs over, and how many of them are primed rather than
+        // coded: only the dictionary lane has a nonzero base.
+        let mut base = 0usize;
+        let coded: Vec<u8>;
+        if method == METHOD_CM_EXPERIMENT {
+            // Three switch words, then the table size itself (the probe declares it).
+            for _ in 0..3 {
+                crate::varint::write_varint(&mut out, 0);
+            }
+            crate::varint::write_varint(&mut out, p.mem_bits as u64);
+            coded = data.to_vec();
+        } else if method == METHOD_CM_COLUMN {
+            crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+            let transposed = crate::filters::column_encode(data)
+                .expect("the fixture is a fixed-schema table, so the column lane takes it");
+            crate::varint::write_varint(&mut out, transposed.len() as u64);
+            coded = transposed;
+        } else if is_dictionary(method) {
+            crate::varint::write_varint(&mut out, DICT_ID as u64);
+            crate::varint::write_varint(&mut out, DICT.len() as u64);
+            crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+            let mut combined = Vec::with_capacity(DICT.len() + data.len());
+            combined.extend_from_slice(DICT);
+            combined.extend_from_slice(data);
+            base = DICT.len();
+            coded = combined;
+        } else {
+            crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+            if is_record(method) {
+                crate::varint::write_varint(&mut out, RECORD as u64);
+            }
+            coded = if is_filtered(method) {
+                crate::filters::encode(crate::filters::FILTER_X86, data)
+            } else {
+                data.to_vec()
+            };
+        }
+        // The declared figure has to recover the table size the model was built at,
+        // or the payload is not self-describing and no decoder can read it.
+        if method != METHOD_CM_EXPERIMENT {
+            assert_eq!(
+                mem_bits_from_declared(decoder_mem_bytes(&p), p.model, p.big_match),
+                p.mem_bits,
+                "method {method}: the declared memory must recover the table size"
+            );
+        }
+        let mut m = CmModel::new(&p);
+        if base > 0 {
+            m.prime(&coded[..base]);
+        }
+        {
+            let mut rc = RangeEncoder::new(&mut out);
+            for pos in base..coded.len() {
+                m.new_byte(&coded, pos);
+                let byte = coded[pos];
+                for j in (0..8).rev() {
+                    let bit = ((byte >> j) & 1) as u32;
+                    let p1 = m.predict();
+                    rc.encode_bit_prob(P_MAX - p1, bit);
+                    m.update(bit);
+                }
+            }
+            rc.finish();
+        }
+        out
+    }
+
+    /// Decode the way the container does: through `decode_block_with_dicts`, with a
+    /// caller parameter set that the method byte must override completely.
+    fn decode(method: u8, payload: &[u8], len: usize) -> crate::error::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        decode_block_with_dicts(payload, &mut out, len, &CmParams::max(), &|id| {
+            (id == DICT_ID).then_some(DICT)
+        })?;
+        assert_eq!(out.len(), len, "method {method}: decoded length");
+        Ok(out)
+    }
+
+    fn xxh(data: &[u8]) -> u64 {
+        crate::xxh64::xxh64(data)
+    }
+
+    /// The pins. `(method, payload_len, payload_xxh64)`, ascending by method.
+    ///
+    /// A failure here means one of two things, and the message cannot tell them
+    /// apart by itself: the *format* changed (then `the format specification` §5.1.3 changed with it,
+    /// every id in this table moves, and the digests are re-measured in the same
+    /// commit), or the *code* changed how an archive written yesterday decodes (then
+    /// the change is what has to go). One id moving alone is almost always the
+    /// second; all of them moving is almost always the first.
+    const PINS: &[(u8, usize, u64)] = &[
+        (2, 389, 0xc66853bfcd06f611),
+        (4, 390, 0x973ae48a95121639),
+        (7, 369, 0x30147351aa1b9958),
+        (8, 323, 0x8d02dd239fc8ad7c),
+        (9, 385, 0x47469db1a64129d4),
+        (10, 386, 0x6659e85429a8d3dc),
+        (11, 317, 0xacf4952c080452d3),
+        (12, 316, 0x7462847f3d394b85),
+        (13, 354, 0x194acb00aa0eaa3d),
+        (14, 388, 0xfcb8abf8c872ba56),
+        (15, 389, 0x5989259fce30f97f),
+        (16, 319, 0xb74a7cc09d41e0ed),
+        (17, 355, 0x71b4a869daf772f3),
+        (18, 392, 0x167ead34b2ee53aa),
+        (19, 393, 0xd20c3361bf8f5d86),
+        (20, 322, 0xced723c87eb8ff39),
+        (21, 356, 0x15f44698bd9cafa8),
+        (22, 320, 0x79ecef130aaaf22d),
+        (23, 352, 0x9a77913c9c8be810),
+        (24, 256, 0xba4efef97bf8ae86),
+        (25, 251, 0x1e573bb0c131f7e5),
+        (28, 250, 0x1cdcb601074ff116),
+        (29, 242, 0x2dea2246068007e3),
+        (30, 247, 0x2e10276fa6314341),
+        (33, 249, 0x9a9071a8531afb73),
+        (34, 257, 0x0199cb0389266a95),
+        (35, 258, 0xcb7ccb5dbb5a282c),
+        (36, 248, 0xf1514de917419b9a),
+        (37, 254, 0x404d7e0718dc2c59),
+        (38, 257, 0x4f192a00d188fa8d),
+        (41, 257, 0x79fa0ec286a9991a),
+        (43, 194, 0xa3cfd7fc0935bbdd),
+        (45, 194, 0x23ae2c1d837362dd),
+        (46, 236, 0x924e1c75162b7c64),
+        (47, 228, 0x4efd431ae21c1e8a),
+        (48, 224, 0xb90956f7c721d44a),
+        (49, 250, 0x449a8bde4891b33d),
+        (51, 231, 0x4efbf0ab946ed795),
+        (52, 236, 0x6101b2d447a7d6a0),
+        (53, 248, 0x988071b2d645f011),
+        (55, 250, 0xe027a228fe138f24),
+        (56, 240, 0x336e1c92de1c217f),
+        (57, 250, 0xce1af13dc9ab4b40),
+        (58, 250, 0xeb7bb54f73a298cd),
+        (62, 268, 0x474a0410e1b23336),
+        (63, 268, 0xd88bcebcf716dc7b),
+        (64, 267, 0x8ab0e98ee5bb6225),
+        (65, 265, 0x6a85736ddda3a504),
+        (66, 253, 0x5db64c581d02762f),
+        (67, 253, 0x668a39f71a197896),
+        (68, 267, 0xdddfe4cff8b3b5cd),
+        (69, 268, 0x33495ae5e3193fea),
+        (70, 283, 0x2db47756135062d8),
+        (71, 263, 0x5b83c60345577f92),
+        (74, 265, 0xb91233ad2feafe3a),
+        (75, 267, 0x120c35dad7bc3104),
+    ];
+
+    /// The digest of [`fixture`]: what every one of the pins has to decode to.
+    ///
+    /// One value, not 56, because the method byte decides how the bytes are coded
+    /// and never what they are: every frozen id has to hand this exact block back.
+    const DECODED_XXH64: u64 = 0xf8cc315f1b76fa76;
+
+    #[test]
+    fn every_frozen_method_id_matches_its_pinned_payload_and_decodes_the_pinned_bytes() {
+        let fx = fixture();
+        let mut failures: Vec<String> = Vec::new();
+        let mut regenerated: Vec<(u8, usize, u64)> = Vec::new();
+        for &(method, len, hash) in PINS {
+            let payload = build(method, &fx);
+            regenerated.push((method, payload.len(), xxh(&payload)));
+            match decode(method, &payload, fx.len()) {
+                Ok(back) => {
+                    if let Some(at) = back.iter().zip(fx.iter()).position(|(a, b)| a != b) {
+                        failures.push(format!(
+                            "method {method}: decoded byte {at} is {:#04x}, the fixture has {:#04x}",
+                            back[at], fx[at]
+                        ));
+                    } else if xxh(&back) != DECODED_XXH64 {
+                        failures.push(format!(
+                            "method {method}: decoded bytes hash to {:#018x}, pinned {:#018x}",
+                            xxh(&back),
+                            DECODED_XXH64
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("method {method}: {e:?}")),
+            }
+            if payload.len() != len {
+                failures.push(format!(
+                    "method {method}: payload is {} bytes, pinned {len}",
+                    payload.len()
+                ));
+            } else if xxh(&payload) != hash {
+                failures.push(format!(
+                    "method {method}: payload hashes to {:#018x}, pinned {:#018x}",
+                    xxh(&payload),
+                    hash
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} frozen CM method bytes changed what they write or decode:\n  {}\n\n\
+             The table these runs produce, if the format change is intended:\n{}",
+            failures.len().min(PINS.len()),
+            PINS.len(),
+            failures.join("\n  "),
+            regenerated
+                .iter()
+                .map(|(m, l, h)| format!("        ({m}, {l}, {h:#018x}),"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    /// The pin table has to cover *every* method byte this build implements, once.
+    /// Without this, adding a lane to `model_for_method` would leave that lane
+    /// unpinned and the hole this module exists to close would reopen one method at
+    /// a time.
+    #[test]
+    fn the_pins_cover_exactly_the_method_bytes_this_build_implements() {
+        let implemented: Vec<u8> = (0..=255u8)
+            .filter(|&m| model_for_method(m).is_ok())
+            .collect();
+        let pinned: Vec<u8> = PINS.iter().map(|r| r.0).collect();
+        assert_eq!(
+            implemented, pinned,
+            "every method byte `model_for_method` accepts must be pinned, once, in \
+             ascending order"
+        );
+        // A frozen byte that `params_for_method` does not know falls through to the
+        // *caller's* parameter set, so the same payload decodes differently depending
+        // on who opened it. That is the hole `METHOD_CM` (2) fell into in 1.0.
+        for &m in &pinned {
+            assert!(
+                params_for_method(m).is_some(),
+                "method {m} carries no parameter record of its own"
+            );
+        }
+    }
+
+    /// Prints the digests the two tests above assert. This is how the table is
+    /// re-measured after an intended format change; the suite does not run it.
+    #[test]
+    #[ignore = "regenerates the pin table; run with --ignored --nocapture"]
+    fn dump_the_pin_table() {
+        let fx = fixture();
+        println!("    const PINS: &[(u8, usize, u64)] = &[");
+        for m in 0..=255u8 {
+            if model_for_method(m).is_err() {
+                continue;
+            }
+            let payload = build(m, &fx);
+            let back = decode(m, &payload, fx.len()).expect("decode");
+            assert_eq!(back, fx, "method {m} does not round-trip");
+            println!("        ({m}, {}, {:#018x}),", payload.len(), xxh(&payload));
+        }
+        println!("    ];");
+        println!("    const DECODED_XXH64: u64 = {:#018x};", xxh(&fx));
+    }
+}
