@@ -1359,19 +1359,40 @@ impl Archive {
         // the path where the per-block zero-fill cost the most.
         let mut scratch = PayloadScratch::new();
         let mut prev: Option<Vec<u8>> = None;
-        // The anchor a `BLOCK_FLAG_DICT_ANCHOR` block primes from: the run's first block,
-        // which is block 0 of the archive. Kept separately from `prev` because it must
-        // survive the blocks decoded after it.
+        // The anchor a `BLOCK_FLAG_DICT_ANCHOR` block primes from, and whether what is
+        // in here *is* block 0.
+        //
+        // the format specification §5.3.1 names the reference exactly - "the window is block 0's last
+        // `min(len, 16 MiB)` bytes" - and this used to prime an anchored block from the
+        // run's first block, which is block 0 only when the chain walks all the way back
+        // to it. A run that starts anywhere else (block 2 below and a plain history block
+        // after it, which `read_blocks_parallel` sends down this path) decoded the delta
+        // against block 2's window: an archive a conforming reader accepts was refused on
+        // its entry digest, and one that referenced block 2 was accepted. Nothing this
+        // writer emits can reach it - `ultra` anchors *every* history block, so the chain
+        // never runs - which is exactly why it survived: no corpus can show it.
         let mut anchor_raw: Option<Vec<u8>> = None;
+        let mut anchor_is_block_zero = false;
         for cur in first..=last {
             let h = self.block_header_at(f, cur)?;
             let anchored = h.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0;
+            // Set when the anchored branch below decoded block 0 and left the file
+            // positioned inside it, so the payload of `cur` has to be found again.
+            let mut moved = false;
             let dict = if h.flags & format::BLOCK_FLAG_HISTORY != 0 {
                 if cur == 0 {
                     return Err(Error::Corrupt("first block cannot use history"));
                 }
                 if anchored {
-                    // The anchor is the run's first block, already decoded.
+                    // Decode block 0 itself when the run started elsewhere. Paid only for
+                    // an archive that mixes anchored and predecessor-primed blocks, which
+                    // no writer plan here produces, so a real extraction never sees it.
+                    if !anchor_is_block_zero {
+                        let h0 = self.block_header_at(f, 0)?;
+                        anchor_raw = Some(self.decode_payload(f, &h0, None, &mut scratch)?);
+                        anchor_is_block_zero = true;
+                        moved = true;
+                    }
                     match anchor_raw.as_deref() {
                         Some(d) => Some(Self::anchor_window(d)),
                         None => return Err(Error::Corrupt("missing anchor block")),
@@ -1385,9 +1406,17 @@ impl Archive {
             } else {
                 None
             };
+            if moved {
+                // The payload starts right after its own header, and the index is where
+                // the reader already found that header (`block_header_at` checked it).
+                let at = self.index.blocks[cur].record_offset + format::BLOCK_HEADER_BYTES as u64;
+                f.seek(SeekFrom::Start(at))
+                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+            }
             let raw = self.decode_payload(f, &h, dict, &mut scratch)?;
             if anchor_raw.is_none() {
-                // The first block of the run is its own anchor.
+                // The first block of the run is the anchor only when it is block 0.
+                anchor_is_block_zero = cur == 0;
                 anchor_raw = Some(raw.clone());
             }
             if wanted.binary_search(&cur).is_ok() {
