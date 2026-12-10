@@ -1540,6 +1540,20 @@ fn run_wave(jobs: &[&(dyn Fn() -> Vec<u8> + Sync)], allow: usize) -> Vec<Vec<u8>
     out
 }
 
+/// Which profiles offer the second mixer layer (method 65) as their second CM candidate.
+///
+/// This is a policy with a cost attached, not a style choice: the layer **replaces** the
+/// plain state-pair lane inside the candidate comparison, and a replacement can lose to the
+/// lane it displaced. `min(primary, layer)` is not `<= min(primary, plain)`, because a block
+/// where the layer beats `primary` but loses to `plain` grows - and on text that is most
+/// blocks. Moving `mid` onto the layer was justified with the opposite claim ("a replacement
+/// behind the same comparison cannot grow"); it measured +0.216 % on an 8 MiB enwik8 slice and
+/// +0.360 % on silesia, against -0.12 % on json and 0.000 % on canterbury and csv, so `mid`
+/// is back on the plain lane. Adding a candidate is free; swapping one is a measurement.
+fn second_layer_lane(profile: Profile) -> bool {
+    matches!(profile, Profile::Max | Profile::Ultra)
+}
+
 fn cm_dense_payload(
     profile: Profile,
     data: &[u8],
@@ -1578,13 +1592,23 @@ fn cm_dense_payload(
     // Offered as a *candidate*, compared by size, so a block the selector does not help
     // keeps what it had.
     // The ratio-first profiles run the state-pair lane with the second mixer layer (method
-    // 65), and so does `mid`: the layer *replaces* the plain lane behind the same
-    // candidate comparison instead of adding a pass, so a block it does not help keeps
-    // the payload it had, and the measured cost was -0.06 % of archive for no wall clock
-    // at `max` (the measurement log §2.96). `mid` used to keep the plain lane on the argument that
-    // the layer costs 5-15 % of a pass; measured per corpus at `mid`, that is the number
-    // this change has to hold (the earlier notes §3, idea D).
-    let layered = matches!(profile, Profile::Mid | Profile::Max | Profile::Ultra);
+    // 65); `mid` keeps the plain lane, because its charter is speed and the layer costs
+    // 5-15 % of a pass.
+    //
+    // `mid` was briefly moved onto the layer (commit 2fe7d08, "mid gets the second mixer
+    // layer"), on the argument that the layer only *replaces* the candidate the selector
+    // lane offers, behind a comparison by size, so "the archive cannot grow". That argument
+    // is wrong, and it cost real ratio on text: `min(primary, layer)` is not `<=`
+    // `min(primary, plain)`. A block where the layer beats `primary` but loses to `plain`
+    // grows, and on text that is most blocks. Measured on 8 MiB single-file slices, `mid`,
+    // `-b 4M` (two blocks, so the history chain is live), same build with the one match
+    // flipped: enwik8 1,881,944 -> 1,886,018 B (+0.216 %), silesia 1,862,453 -> 1,869,152 B
+    // (+0.360 %). The full-corpus series row for the same change is +0.17 % on enwik8 and
+    // +0.35 % on silesia, against -0.12 % on json and 0.000 % (byte-identical) on canterbury
+    // and csv - a net loss on the corpus set, so the layer is `max`/`ultra`'s again.
+    // A candidate can only be added for free; replacing one has to be measured against the
+    // lane it displaces. `a regression test` pins the text bytes against a silent repeat.
+    let layered = second_layer_lane(profile);
     let third_sel = |d: &[u8]| {
         if layered {
             cm::encode_second_layer_block(d, cmp, big_match)
@@ -2480,6 +2504,7 @@ pub fn stored_digest(payload: &[u8]) -> u64 {
 mod tests {
     use super::*;
 
+
     /// The pool plan is the promise: whatever it admits must fit the budget it was given,
     /// and it must never ask for less than one block and one candidate (a budget too small
     /// for even that degrades to serial, it does not refuse).
@@ -2575,6 +2600,30 @@ mod tests {
             assert_eq!(pq_block_memory(profile, &prose), 0, "{profile:?}");
             assert_eq!(pq_block_memory(profile, &binary), 0, "{profile:?}");
         }
+    }
+    /// `mid` must offer the *plain* state-pair lane as its second CM candidate, not the
+    /// second mixer layer. The two lanes are not interchangeable in a comparison: the layer
+    /// replaces the plain lane, and a replacement that loses to the lane it displaced makes
+    /// the archive larger, because `min(primary, layer) <= min(primary, plain)` does not
+    /// hold. Measured at `mid` on 8 MiB single-file slices (`-b 4M`, two blocks so the
+    /// history chain is live), one match flipped: enwik8 1,881,944 -> 1,886,018 B
+    /// (+0.216 %), silesia 1,862,453 -> 1,869,152 B (+0.360 %); the series row for the same
+    /// change is +0.17 % / +0.35 %, against -0.12 % on json and 0.000 % (byte-identical) on
+    /// canterbury and csv. Anything re-opening this needs those five rows re-measured.
+    #[test]
+    fn mid_does_not_trade_its_candidate_for_the_mixer_layer() {
+        assert!(
+            !second_layer_lane(Profile::Mid),
+            "mid moved onto the second mixer layer: a candidate swap that loses to the lane \
+             it replaced grows the archive (+0.216 % enwik8, +0.360 % silesia on 8 MiB slices)"
+        );
+        // The ratio profiles keep it: it is their lane by measurement, and it can only add
+        // to what they compare (`min` over a superset).
+        assert!(second_layer_lane(Profile::Max));
+        assert!(second_layer_lane(Profile::Ultra));
+        assert!(!second_layer_lane(Profile::Fast));
+        assert!(!second_layer_lane(Profile::Balanced));
+
     }
 
     #[test]
