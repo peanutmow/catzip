@@ -1540,6 +1540,24 @@ fn run_wave(jobs: &[&(dyn Fn() -> Vec<u8> + Sync)], allow: usize) -> Vec<Vec<u8>
     out
 }
 
+/// Which CM lanes run with the second mixer layer, as `(state_pair, line)`.
+///
+/// The layer is a learned combination where the shipped lane averages with fixed weights.
+/// It is not a free win: on the *state-pair* lane it is worse on prose (a note beside the
+/// method records +0.19 % tree and +0.16 % enwik8), and `mid`'s second candidate is
+/// exactly that lane on the blocks that are not line-structured. So the two lanes are
+/// separate switches. That split is what the central A/B asked for: with `mid` taking the
+/// state-pair half it measured `mid` -0.17 % ratio on enwik8 and -0.35 % on silesia, while
+/// the *line* half carries `mid`'s win there (json -443 B, -0.119 %, quick tier) and costs
+/// no pass, because it swaps the mixer inside the pass `mid` already runs.
+fn layered_lanes(profile: Profile) -> (bool, bool) {
+    match profile {
+        Profile::Max | Profile::Ultra => (true, true),
+        Profile::Mid => (false, true),
+        _ => (false, false),
+    }
+}
+
 fn cm_dense_payload(
     profile: Profile,
     data: &[u8],
@@ -1577,14 +1595,11 @@ fn cm_dense_payload(
     // switch on top of the candidate that wins the blocks where the selector helps.
     // Offered as a *candidate*, compared by size, so a block the selector does not help
     // keeps what it had.
-    // The ratio-first profiles run the state-pair lane with the second mixer layer (method
-    // 65), and so does `mid`: the layer *replaces* the plain lane behind the same
-    // candidate comparison instead of adding a pass, so a block it does not help keeps
-    // the payload it had, and the measured cost was -0.06 % of archive for no wall clock
-    // at `max` (the measurement log §2.96). `mid` used to keep the plain lane on the argument that
-    // the layer costs 5-15 % of a pass; measured per corpus at `mid`, that is the number
-    // this change has to hold (the earlier notes §3, idea D).
-    let layered = matches!(profile, Profile::Mid | Profile::Max | Profile::Ultra);
+    // Which lanes take the second mixer layer (method 65/68). `mid` takes the line half
+    // only: that half is a free swap inside a pass it already runs, and the state-pair half
+    // is measurably worse on the prose blocks that make up `mid`'s second candidate.
+    // `layered_lanes` carries the numbers (the earlier notes §3 D).
+    let (layered, layered_line) = layered_lanes(profile);
     let third_sel = |d: &[u8]| {
         if layered {
             cm::encode_second_layer_block(d, cmp, big_match)
@@ -1596,9 +1611,14 @@ fn cm_dense_payload(
     };
     // The layer rides on the line lane too (method 68), which is the lane that wins the
     // line-structured corpora: on the 2 MiB slices it is -1.33 % binaries, -0.21 % json
-    // and -0.18 % csv.
+    // and -0.18 % csv. `mid` keeps *this* half of the layer: the line lane is the pass
+    // `mid` was already paying for there, so it costs no pass and no table, and it is the
+    // half that carries the measured json win. The state-pair half stays with the ratio
+    // profiles, where the layer is a net win; on prose it is not (the earlier notes
+    // §3 D), and `mid`'s second candidate is the state-pair lane exactly on the blocks that
+    // are *not* line-structured, so substituting there is what cost enwik8 and silesia.
     let line_sel = |d: &[u8]| {
-        if layered {
+        if layered_line {
             cm::encode_line_layer_block(d, cmp, big_match)
         } else {
             cm::encode_tuned_v25_line_block(d, cmp)
@@ -2867,6 +2887,21 @@ mod tests {
         // the cap - the other two arms are unchanged.
         assert!(cm_trial_admitted(&vec![b'a'; 8 << 10], Profile::Mid));
         assert!(cm_trial_admitted(&vec![0x01u8; 64 << 10], Profile::Mid));
+    }
+
+    #[test]
+    fn the_second_mixer_layer_rides_only_the_lanes_each_profile_pays_for() {
+        // The state-pair half is worse on prose (+0.19 % tree, +0.16 % enwik8, the note
+        // beside the method), and `mid`'s second candidate *is* that lane on every block
+        // that is not line-structured: substituting it there measured `mid` -0.17 % enwik8
+        // and -0.35 % silesia in the central A/B. The line half is a mixer swap inside the
+        // pass `mid` already runs and carries `mid`'s json win (-443 B, -0.119 %, quick
+        // tier), so it stays. One boolean for both lanes is what this test exists to stop.
+        assert_eq!(layered_lanes(Profile::Ultra), (true, true));
+        assert_eq!(layered_lanes(Profile::Max), (true, true));
+        assert_eq!(layered_lanes(Profile::Mid), (false, true));
+        assert_eq!(layered_lanes(Profile::Balanced), (false, false));
+        assert_eq!(layered_lanes(Profile::Fast), (false, false));
     }
 
     #[test]
