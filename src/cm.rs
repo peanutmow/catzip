@@ -1897,6 +1897,10 @@ impl Mixer {
     #[inline]
     fn mix(&mut self, tb: &Tables, ctx: usize) -> u32 {
         self.base = ctx.min(self.ctxs - 1) * self.n;
+        if ablate::on(ablate::MIX) {
+            self.pr = P_MAX / 2;
+            return P_MAX / 2;
+        }
         // Four partial sums: the products are independent, so the compiler gets four
         // chains of dependent adds instead of one. The weights are i32 and the inputs
         // are stretch units (+-2047), so a product needs i64 and the sum of a hundred
@@ -1928,6 +1932,9 @@ impl Mixer {
 
     #[inline]
     fn update(&mut self, bit: u32, lr_shift: u32) {
+        if ablate::on(ablate::MIX) {
+            return;
+        }
         let err = ((bit as i32) << PROB_BITS) - self.pr as i32;
         for i in 0..self.n {
             // err is in 1/4096, inputs in stretch units, weights in Q16:
@@ -2655,8 +2662,28 @@ impl CmModel {
     ///
     /// One entry per live context group, computed with the same [`slot_idx`] and the same
     /// salts `feed` uses, so a caller can ask for the lines before the bit that reads them
-    /// exists. Only the groups that touch the counter table are listed - the second match
-    /// model and the learned match confidence read byte tables sized for L1.
+    /// exists.
+    ///
+    /// Every group that probes the counter table is here, including the probe channel's
+    /// own: the *indirect* pair (`exp2` bit 4), the wider sparse pair (bit 5), the column
+    /// pair (bit 7), the two-byte indirect input (bit 8) and the indirect word (bit 14)
+    /// all hash `c0` into the same table as the orders, so a model that turns them on
+    /// gets them prefetched too and one that leaves them off pays nothing for them.
+    ///
+    /// What is *not* here is the per-bit work that does not touch that table, and the
+    /// sizes say why it is not worth a hint: the learned match confidence is 512 B, the
+    /// per-group StateMap 16 KiB and `apm2`/`apm3` 17/101 KiB (all L1/L2), while
+    /// `mixer.w` is 30 KiB at the 512-context selector and 1.9 MB at the 32768-context
+    /// one, and `apm1` is 4.3 MB under `sharp_apm` - those two are the only remaining
+    /// candidates, and the ablation prices the whole SSE chain (three `pp` plus three
+    /// updates) at ~5 % of the loop, so there is at most that much left in them.
+    ///
+    /// The match model's `match_h`/`match2_h` are **not** small: they are 4 MiB at the
+    /// shipped 2^20 slots and 64 MiB each under `big_match`. They are read once per
+    /// *byte*, not per bit (in `new_byte`), so they cost one miss per eight coded bits
+    /// rather than fifteen - the prefetch that pays for the counter table would buy at
+    /// most an eighth of that here, and the comment that used to call them L1-sized was
+    /// wrong.
     fn next_slots(&self, c0: u32, out: &mut [usize; MAXINPUTS]) -> usize {
         let mask = self.mask;
         let mut n = 0usize;
@@ -2722,6 +2749,9 @@ impl CmModel {
     /// the model and a wrong guess would only cost a wasted line.
     #[inline]
     fn prefetch_next(&self, c0: u32) {
+        if ablate::on(ablate::NOPF) {
+            return;
+        }
         let ctr = self.ctr();
         if ctr == Ctr::Other {
             return;
@@ -2994,6 +3024,9 @@ impl CmModel {
         } else {
             self.prev_byte as usize
         };
+        if ablate::on(ablate::SSE) {
+            return p;
+        }
         let a1 = self.apm1.pp(self.tb, p, apm1_ctx);
         let apm2_ctx = if self.exp & 8192 != 0 {
             (((self.prev_byte >> 4) as usize) << 8) | (c0 & 0xFF) as usize
@@ -3172,9 +3205,11 @@ impl CmModel {
         if self.exp2 & 0x1000 != 0 {
             self.mixer_b.update(bit, lr);
         }
-        self.apm1.update(bit);
-        self.apm2.update(bit);
-        self.apm3.update(bit);
+        if !ablate::on(ablate::SSE) {
+            self.apm1.update(bit);
+            self.apm2.update(bit);
+            self.apm3.update(bit);
+        }
         if self.exp & 256 != 0 && self.model.has_match_sse() {
             self.apm_mb.update(bit);
         }
@@ -3209,10 +3244,12 @@ impl CmModel {
             self.sm_match[slot] = ((np as u16) << 4) | nc;
         }
         // Same hoist as `predict`: one branch per bit, then a monomorphised body.
-        match self.ctr() {
-            Ctr::Pair => self.train::<PairWrite>(bit, nord),
-            Ctr::Tab => self.train::<TabWrite>(bit, nord),
-            Ctr::Other => self.train_generic(bit, nord),
+        if !ablate::on(ablate::TRAIN) {
+            match self.ctr() {
+                Ctr::Pair => self.train::<PairWrite>(bit, nord),
+                Ctr::Tab => self.train::<TabWrite>(bit, nord),
+                Ctr::Other => self.train_generic(bit, nord),
+            }
         }
         if let Some(pb) = predicted {
             if pb != bit {
@@ -3308,6 +3345,66 @@ impl CmModel {
             let i = (self.h_word_ind ^ self.c0.wrapping_mul(0x4C9F_1D33)) as usize & self.mask;
             W::write(self, i, bit, base + 8);
         }
+    }
+}
+
+// ------------------------------------------------ measurement-only ablations
+
+/// One stage of the bit loop, skipped on demand (`feature = "cm-ablate"`, `CM_ABLATE`).
+///
+/// Not a codec feature: with the feature off the function is a constant `false` that the
+/// optimiser deletes, and with it on the payload is deliberately *not* what the model would
+/// have coded. It exists so `a measurement probe` can produce the stage table in the round
+/// report by removing one line of work at a time instead of guessing from the outside.
+/// It is never enabled for a build that writes an archive anyone keeps.
+#[cfg(feature = "cm-ablate")]
+mod ablate {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    pub const PAIR: u32 = 1 << 0;
+    pub const MIX: u32 = 1 << 1;
+    pub const SSE: u32 = 1 << 2;
+    pub const TRAIN: u32 = 1 << 3;
+    pub const RC: u32 = 1 << 4;
+    pub const NOPF: u32 = 1 << 5;
+    static M: AtomicU32 = AtomicU32::new(u32::MAX);
+    #[inline(always)]
+    pub fn on(bit: u32) -> bool {
+        let m = match M.load(Ordering::Relaxed) {
+            u32::MAX => {
+                let v = std::env::var("CM_ABLATE")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                M.store(v, Ordering::Relaxed);
+                v
+            }
+            v => v,
+        };
+        m & bit != 0
+    }
+    /// Set the mask from a probe, so both arms of an A/B can run **inside one process**,
+    /// alternating rep by rep. A cross-process A/B on this machine is worthless: other
+    /// contributors' series move the same workload by 2-3x between runs.
+    pub fn set_ablate(mask: u32) {
+        M.store(mask, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "cm-ablate")]
+pub use ablate::set_ablate;
+
+#[cfg(not(feature = "cm-ablate"))]
+mod ablate {
+    #![allow(dead_code)]
+    pub const PAIR: u32 = 1 << 0;
+    pub const MIX: u32 = 1 << 1;
+    pub const SSE: u32 = 1 << 2;
+    pub const TRAIN: u32 = 1 << 3;
+    pub const RC: u32 = 1 << 4;
+    pub const NOPF: u32 = 1 << 5;
+    #[inline(always)]
+    pub fn on(_bit: u32) -> bool {
+        false
     }
 }
 
@@ -3596,6 +3693,11 @@ impl CmModel {
     /// no stretch/squash pair and measured no worse than the stretch-domain mix.
     #[inline]
     fn pair_mix(&self, idx: usize, g: usize) -> u32 {
+        if ablate::on(ablate::PAIR) {
+            let pr = (idx as u32 & 0xfff).clamp(1, P_MAX - 1);
+            self.pred[g & (SM_GROUPS - 1)].set(pr);
+            return pr;
+        }
         let slot = self.t_pair[idx];
         let p_tab = 4096 - (((slot & 0xFFFF) >> 4) as i32);
         let p_st = (self.sm[g * 256 + (slot >> 16) as usize] >> 4) as i32;
@@ -4099,7 +4201,9 @@ fn encode_stream(data: &[u8], p: &CmParams, out: &mut Vec<u8>) {
         for j in (0..8).rev() {
             let bit = ((byte >> j) & 1) as u32;
             let p1 = m.predict();
-            rc.encode_bit_prob(P_MAX - p1, bit);
+            if !ablate::on(ablate::RC) {
+                rc.encode_bit_prob(P_MAX - p1, bit);
+            }
             m.update(bit);
         }
     }
@@ -4580,7 +4684,11 @@ fn decode_inner(
         let mut byte = 0u8;
         for _ in 0..8 {
             let p1 = m.predict();
-            let bit = rc.decode_bit_prob(P_MAX - p1);
+            let bit = if ablate::on(ablate::RC) {
+                0
+            } else {
+                rc.decode_bit_prob(P_MAX - p1)
+            };
             m.update(bit);
             byte = (byte << 1) | bit as u8;
         }
