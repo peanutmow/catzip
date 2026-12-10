@@ -965,6 +965,7 @@ fn encode_window(
     anchor: Option<(u32, &[u8])>,
     words: codec::WordMode,
     knobs: codec::Knobs,
+    series: bool,
 ) -> Vec<codec::Encoded> {
     let n = blocks.len();
     if n == 0 {
@@ -993,9 +994,14 @@ fn encode_window(
         };
     // The history of block i is the raw content of block i-1: inside the window
     // that is the previous item, and for the first item it is the last block of
-    // the previous window. Only the max lane is allowed to spend it.
+    // the previous window. The ratio lanes spend it on every block; the fast lane only
+    // inside a detected version series, where the blocks are whole versions and the
+    // predecessor is the version before. Off a series the fast lane keeps its independent
+    // blocks, so no other corpus can change a byte.
     let history_for = |i: usize| -> Option<(u32, &[u8])> {
-        if !matches!(profile, Profile::Max | Profile::Mid | Profile::Ultra) {
+        if !(matches!(profile, Profile::Max | Profile::Mid | Profile::Ultra)
+            || (series && profile == Profile::Fast))
+        {
             return None;
         }
         // `ultra` primes every block from one anchor: same prefix for all of them, so the
@@ -1171,6 +1177,9 @@ struct DataWriter<'a> {
     pos: u64,
     blocks: Vec<BlockDesc>,
     per_codec: [usize; 5],
+    /// The plan cut one block per version of a detected series, so the fast lane may take
+    /// its predecessor as history (see `encode_window`).
+    series_plan: bool,
     /// Raw bytes of the last block written, the history candidate for the first
     /// block of the next window.
     history_tail: Vec<u8>,
@@ -1382,7 +1391,17 @@ impl<'a> DataWriter<'a> {
             .map(|a| (0u32, a));
         let mut knobs = opts.knobs();
         knobs.cm_tables = cm_tables;
-        let encoded = encode_window(&items, first_index, opts.profile, threads, tail, anchor, words, knobs);
+        let encoded = encode_window(
+            &items,
+            first_index,
+            opts.profile,
+            threads,
+            tail,
+            anchor,
+            words,
+            knobs,
+            self.series_plan,
+        );
         self.anchor_tail = anchor_buf.take();
         for ((raw_len, raw), enc) in items.into_iter().zip(encoded.into_iter()) {
             let index = self.blocks.len() as u32;
@@ -1458,7 +1477,12 @@ impl<'a> DataWriter<'a> {
             // `ultra` is not in the list: `encode_window`'s `history_for` returns the
             // archive anchor for every block of that profile, so a predecessor would be a
             // whole raw block of retention nothing indexes.
-            self.history_tail = if matches!(opts.profile, Profile::Max | Profile::Mid) {
+            // The fast lane keeps it when the plan cut one block per version: a series
+            // longer than one window would otherwise start each window from a cold block,
+            // which is one full version per window.
+            self.history_tail = if matches!(opts.profile, Profile::Max | Profile::Mid)
+                || (self.series_plan && opts.profile == Profile::Fast)
+            {
                 raw
             } else {
                 Vec::new()
@@ -1840,10 +1864,37 @@ fn write_archive(
     // still wanted: the probe is what recognises a version series, and skipping it because a
     // block size was named is what left `ultra` behind `max` on `versioned` (73.785 against
     // 92.803) - no probe, no `version_series`, no one-block-per-version cut.
+    //
+    // The size histogram comes first because two decisions read it: the probe gate below and
+    // the geometry. It is free - the walk already took every size.
+    let mut big_sizes: HashMap<u64, u32> = HashMap::new();
+    for s in &scanned {
+        if s.kind == EntryKind::File && s.size >= 4 << 20 {
+            *big_sizes.entry(s.size).or_insert(0) += 1;
+        }
+    }
+    // The largest group of equal-sized large members, and their size. Ties go to the
+    // smaller size so the choice does not depend on hash-map iteration order.
+    let (series_size, series_len) = big_sizes
+        .iter()
+        .map(|(&size, &count)| (size, count))
+        .fold((0u64, 0u32), |acc, x| {
+            if x.1 > acc.1 || (x.1 == acc.1 && x.0 < acc.0) {
+                x
+            } else {
+                acc
+            }
+        });
+    // The fast lane asks for the probe only when the corpus has a shape that could be a
+    // series at all. The probe path is serial and gives up the small-file cache, and `fast`
+    // is the lane whose whole point is pack speed: a corpus with no group
+    // of equal-sized members >= 4 MiB (`tree`, `smallfiles`, `json`, `binaries`, `media`)
+    // keeps the parallel cached digest pass and cannot change a byte.
     let want_probe = (opts.block_size.is_none() || opts.series_align)
         && opts.blocks.is_none()
         && opts.level.is_none()
-        && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra);
+        && (matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra)
+            || (opts.profile == Profile::Fast && series_len >= 2));
     let mut file_digests: Vec<u64> = vec![0u64; scanned.len()];
     // The digest pass reads every input byte before any block is encoded. It is
     // one hash per file with no shared state, so it shards cleanly. It is *not* the
@@ -1984,25 +2035,9 @@ fn write_archive(
     // least one of them mostly copying an earlier file. Same size says "fixed-size
     // snapshot of one document" (a CSV dump, a table, a disk image); the coverage
     // guard keeps two unrelated equal-sized blobs from qualifying. Both halves are
-    // free: the sizes are already known, the coverage comes out of the hash pass.
-    let mut big_sizes: HashMap<u64, u32> = HashMap::new();
-    for s in &scanned {
-        if s.kind == EntryKind::File && s.size >= 4 << 20 {
-            *big_sizes.entry(s.size).or_insert(0) += 1;
-        }
-    }
-    // The largest group of equal-sized large members, and their size. Ties go to the
-    // smaller size so the choice does not depend on hash-map iteration order.
-    let (series_size, series_len) = big_sizes
-        .iter()
-        .map(|(&size, &count)| (size, count))
-        .fold((0u64, 0u32), |acc, x| {
-            if x.1 > acc.1 || (x.1 == acc.1 && x.0 < acc.0) {
-                x
-            } else {
-                acc
-            }
-        });
+    // free: the sizes are already known (the histogram above), the coverage comes out
+    // of the hash pass.
+    //
     // A version series edited with inserts and deletes is invisible to `DupProbe`'s
     // fixed grid - its 24-byte windows stop lining up, so `versioned` reads as 0 pm of
     // copies while the LZ lane still finds 99 % of the bytes - so it is recognised
@@ -2188,17 +2223,39 @@ fn write_archive(
     // at `-T 24`: aligned blocks 4,163,025 B (13.33:1), one 32 MiB block 924,547 B
     // (60.01:1), 64 MiB 899,193 B (61.70:1) - a 4.5x smaller archive for the same decoding
     // work. the measurement log §2.123.
+    //
+    // `fast` is *not* excluded, because the reason `balanced` is excluded does not apply to
+    // it: the fast lane has no 4 MiB window to throw away, and without the cut a snapshot
+    // series is one cold block per megabyte, where the seventh copy of a version is coded as
+    // expensively as the first. Given the cut, the predecessor's raw bytes and the XOR delta
+    // that `max` already uses, every later version costs its own few kilobytes instead.
+    // Numbers: the measurement log §2.125.
     let large_align = version_series
         && (opts.block_size.is_none() || opts.series_align)
         && opts.blocks.is_none()
         && opts.level.is_none()
-        && !matches!(opts.profile, Profile::Balanced | Profile::Fast);
+        && !matches!(opts.profile, Profile::Balanced);
     // `ultra`'s pinned 64 MiB is the wrong shape for a series: six near-identical versions
     // inside one block leave the matcher and the model far less than one version at a time.
     // Measured on `versioned`: 64 MiB 2,276,680 B, 16 MiB 914,316 B, 8 MiB 941,387 B, so the
     // rule sets 16 MiB rather than scaling the block. The alignment above then cuts at the
     // version boundaries anyway, which is where the remaining gain comes from.
     let mut block_size = block_size;
+    // The fast lane's 1 MiB block is smaller than a version, so the cut above would leave
+    // seven blocks per version and the history a block sees would be the *previous megabyte
+    // of the same version* - a delta against unrelated bytes. A series therefore takes the
+    // version size as its block size, which is what makes one block one version and the
+    // predecessor the version before it. `series_size` is the size of the largest group of
+    // equal-sized members >= 4 MiB, so the block is at least that big and the alignment cuts
+    // exactly where the versions end.
+    if version_series
+        && opts.profile == Profile::Fast
+        && opts.block_size.is_none()
+        && opts.blocks.is_none()
+        && opts.level.is_none()
+    {
+        block_size = (series_size as usize).clamp(64 << 10, format::MAX_BLOCK_RAW as usize);
+    }
     // A version series at `balanced` is one long, self-similar stream: the gain comes from
     // every version sharing one window and one model, so the block is raised to 32 MiB
     // rather than cut per version. The gate is the detected series *length*, not
@@ -2571,6 +2628,7 @@ fn write_archive(
     let mut dw = DataWriter {
         w,
         pos,
+        series_plan: large_align,
         history_tail: Vec::new(),
         anchor_tail: None,
         used_history: false,
@@ -3047,6 +3105,7 @@ mod header_patch_tests {
             let mut dw = DataWriter {
                 w: BufWriter::new(Sink::File(&mut f)),
                 pos: HEADER_BYTES as u64,
+                series_plan: false,
                 history_tail: Vec::new(),
                 anchor_tail: None,
                 used_history: history,
