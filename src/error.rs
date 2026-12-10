@@ -48,6 +48,14 @@ pub enum Error {
     Truncated,
     /// Payload is structurally invalid (bad header, impossible model, ...).
     Corrupt(&'static str),
+    /// The same, about one block of the data region, which is named.
+    ///
+    /// A 1.9 archive proves its content per *block* (`the format specification` §5.5, §9), so a damaged
+    /// block is the failure a reader reports most often - and "block content digest
+    /// mismatch" on an archive of four hundred blocks names nothing. Every error raised
+    /// while reading one block's header or payload is wrapped in this, so the message
+    /// says which block the archive disagrees about. The exit status is `Corrupt`'s.
+    Block { index: u64, what: &'static str },
     /// Decoder would have written more than `expected_len` bytes.
     OutputOverrun { expected: usize, actual: usize },
     /// `expected_len` did not match what the stream decoded to.
@@ -127,6 +135,7 @@ impl Error {
     pub fn exit_code(&self) -> u8 {
         match self {
             Error::Corrupt(_)
+            | Error::Block { .. }
             | Error::Truncated
             | Error::LengthMismatch { .. }
             | Error::OutputOverrun { .. } => 2,
@@ -141,6 +150,9 @@ impl fmt::Display for Error {
         match self {
             Error::Truncated => write!(f, "compressed stream truncated"),
             Error::Corrupt(why) => write!(f, "corrupt compressed stream: {why}"),
+            Error::Block { index, what } => {
+                write!(f, "block {index}: corrupt compressed stream: {what}")
+            }
             Error::OutputOverrun { expected, actual } => write!(
                 f,
                 "decoded output would exceed declared block length ({actual} > {expected})"
@@ -188,8 +200,15 @@ mod tests {
     fn every_error_has_one_status_and_the_table_is_complete() {
         // One status per meaning, and no variant without a meaning:
         // 1 nothing was done, 2 the archive is corrupt, 3 refused.
-        let table: [(Error, u8); 7] = [
+        let table: [(Error, u8); 8] = [
             (Error::Corrupt("x"), 2),
+            (
+                Error::Block {
+                    index: 3,
+                    what: "x",
+                },
+                2,
+            ),
             (Error::Truncated, 2),
             (
                 Error::LengthMismatch {

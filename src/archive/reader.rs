@@ -375,6 +375,25 @@ fn check_block_offsets(
     Ok(())
 }
 
+/// Name the block an error is about (`the format specification` §5.5, §9).
+///
+/// A 1.9 archive proves its content per *block*, so a damaged block is the failure a reader
+/// reports most often - and "corrupt compressed stream: block content digest mismatch" on an
+/// archive of four hundred blocks leaves the reader to hexdump the whole data region to find
+/// the one block that disagrees. Every error raised while a block's header or payload is
+/// read goes through here, so the message says which block it was. `Unsupported`,
+/// `LengthMismatch` and `Truncated` keep their own shapes and exit statuses; this only adds
+/// the block to an error that is already about one.
+fn about_block(block: usize, e: Error) -> Error {
+    match e {
+        Error::Corrupt(what) => Error::Block {
+            index: block as u64,
+            what,
+        },
+        other => other,
+    }
+}
+
 /// Every byte of `[data_start, data_end)` must be a block record the index names, or
 /// a record the reader is allowed to skip.
 ///
@@ -507,6 +526,13 @@ fn walk_metadata(
     let mut prev_mtime = 0i64;
     // The member whose span the next record may continue (1.9): a file with content that
     // carries its own span, exactly the chain the writer coded against.
+    //
+    // "The previous member with a span of its own" is a claim about the *stream*, not about
+    // the record kind, so both record forms update it. It used to be set by the compact form
+    // only, which meant a 1.0-1.8 ENTRY between two continuations was invisible to it: the
+    // next continuation then continued a member that was no longer the one before it, and
+    // served that member's bytes under its own name - an overlap the format does not
+    // describe and the reader did not refuse.
     let mut prev_span: Option<crate::archive::entry::PrevSpan> = None;
     let mut pos = 0usize;
     let mut saw_end = false;
@@ -519,6 +545,16 @@ fn walk_metadata(
                 prev_path.clear();
                 prev_path.push_str(&e.path);
                 prev_mtime = e.mtime;
+                // The full record states its span outright, and it is now the member a
+                // following continuation continues (`the format specification` §4). A directory, a symlink,
+                // an empty file and a copy have no span of their own and leave the chain
+                // where it was, exactly as the compact form does.
+                if e.kind == EntryKind::File && !e.dedup && e.size > 0 {
+                    prev_span = Some(crate::archive::entry::PrevSpan::new(
+                        e.first_block,
+                        e.first_offset + e.size,
+                    ));
+                }
                 entries.push(e);
             }
             kinds::ENTRY_COMPACT => {
@@ -1409,6 +1445,11 @@ impl Archive {
     /// 32-byte header could make against the index; with a lean header there is no second
     /// copy left to disagree, which is the trade the format specification §5 names.
     fn block_header_at(&self, f: &mut File, block: usize) -> Result<format::BlockHeader> {
+        self.block_header_at_inner(f, block)
+            .map_err(|e| about_block(block, e))
+    }
+
+    fn block_header_at_inner(&self, f: &mut File, block: usize) -> Result<format::BlockHeader> {
         let d = *self
             .index
             .blocks
@@ -1523,6 +1564,17 @@ impl Archive {
 
     /// Read and decode the payload of `h`, which must follow `h` in the file.
     fn decode_payload(
+        &self,
+        f: &mut File,
+        h: &format::BlockHeader,
+        dict: Option<&[u8]>,
+        scratch: &mut PayloadScratch,
+    ) -> Result<Vec<u8>> {
+        self.decode_payload_inner(f, h, dict, scratch)
+            .map_err(|e| about_block(h.block_index as usize, e))
+    }
+
+    fn decode_payload_inner(
         &self,
         f: &mut File,
         h: &format::BlockHeader,
@@ -1989,7 +2041,10 @@ impl Archive {
                     let h = self.block_header_at(&mut f, b)?;
                     let payload = scratch.fill(&mut f, h.stored_len as usize)?;
                     if codec::stored_digest(payload) != h.stored_digest {
-                        return Err(Error::Corrupt("block payload checksum mismatch"));
+                        return Err(Error::Block {
+                            index: b as u64,
+                            what: "block payload checksum mismatch",
+                        });
                     }
                     Ok(payload.len())
                 })();
@@ -3630,5 +3685,21 @@ mod dedup_tests {
         // a copy of a copy
         let mut chain = vec![file("a", 10, 0), copy("b", 10, 0), copy("c", 10, 1)];
         assert!(resolve_dedup_spans(&mut chain).is_err(), "chain of copies");
+    }
+
+    /// Defensive, and pinned *because* it is unreachable: `Entry::decode_compact` sets
+    /// `dedup_original` only when the dedup bit is set, so no archive can reach this check -
+    /// and with the check disabled every test in the tree still passed, which is how the
+    /// round-5 attack found it. A record kind that one day states an `original` without the
+    /// bit would otherwise hand a member another member's span with nothing to notice.
+    #[test]
+    fn a_copy_original_on_a_member_that_is_not_a_copy_is_refused() {
+        let mut not_a_copy = file("a", 10, 0);
+        not_a_copy.dedup_original = Some(0);
+        let mut entries = vec![file("b", 10, 0), not_a_copy];
+        assert!(
+            resolve_dedup_spans(&mut entries).is_err(),
+            "an `original` on a member that is not a copy"
+        );
     }
 }

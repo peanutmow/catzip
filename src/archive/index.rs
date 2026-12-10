@@ -126,12 +126,39 @@ impl Index {
                 filter,
             });
         }
-        let ndig = if layout == DigestLayout::PerBlock {
-            // The table is exactly one slot per block, and the count is not carried.
-            nblocks
-        } else {
-            read_varint(body, &mut p)?
-        };
+        if layout == DigestLayout::PerBlock {
+            // The table is exactly one slot per block and the count is not carried, so the
+            // payload's length is the only thing that says how long it is - and a table of
+            // the wrong length is a refusal, never a table read one slot off (`the format specification`
+            // §5.5). The two shapes a broken or hostile writer produces are named apart:
+            // a short table leaves a *named block* without a digest, which is why the
+            // refusal says which one, and a long one names no block because none is
+            // affected.
+            let tail = body.len() - p;
+            let need = (nblocks as usize).checked_mul(8).ok_or(Error::Truncated)?;
+            if tail != need {
+                if tail < need {
+                    return Err(Error::Block {
+                        index: (tail / 8) as u64,
+                        what: "the index's digest table has no slot for this block (the format specification §5.5)",
+                    });
+                }
+                return Err(Error::Corrupt(
+                    "the index's digest table is longer than the block count (the format specification §5.5)",
+                ));
+            }
+            let mut digests = Vec::with_capacity(nblocks as usize);
+            for _ in 0..nblocks {
+                digests.push(u64::from_le_bytes(body[p..p + 8].try_into().unwrap()));
+                p += 8;
+            }
+            return Ok(Index {
+                blocks,
+                digests,
+                layout,
+            });
+        }
+        let ndig = read_varint(body, &mut p)?;
         if ndig > MAX_BLOCKS * 4 {
             return Err(Error::Corrupt("index declares too many digests"));
         }
