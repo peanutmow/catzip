@@ -2662,8 +2662,28 @@ impl CmModel {
     ///
     /// One entry per live context group, computed with the same [`slot_idx`] and the same
     /// salts `feed` uses, so a caller can ask for the lines before the bit that reads them
-    /// exists. Only the groups that touch the counter table are listed - the second match
-    /// model and the learned match confidence read byte tables sized for L1.
+    /// exists.
+    ///
+    /// Every group that probes the counter table is here, including the probe channel's
+    /// own: the *indirect* pair (`exp2` bit 4), the wider sparse pair (bit 5), the column
+    /// pair (bit 7), the two-byte indirect input (bit 8) and the indirect word (bit 14)
+    /// all hash `c0` into the same table as the orders, so a model that turns them on
+    /// gets them prefetched too and one that leaves them off pays nothing for them.
+    ///
+    /// What is *not* here is the per-bit work that does not touch that table, and the
+    /// sizes say why it is not worth a hint: the learned match confidence is 512 B, the
+    /// per-group StateMap 16 KiB and `apm2`/`apm3` 17/101 KiB (all L1/L2), while
+    /// `mixer.w` is 30 KiB at the 512-context selector and 1.9 MB at the 32768-context
+    /// one, and `apm1` is 4.3 MB under `sharp_apm` - those two are the only remaining
+    /// candidates, and the ablation prices the whole SSE chain (three `pp` plus three
+    /// updates) at ~5 % of the loop, so there is at most that much left in them.
+    ///
+    /// The match model's `match_h`/`match2_h` are **not** small: they are 4 MiB at the
+    /// shipped 2^20 slots and 64 MiB each under `big_match`. They are read once per
+    /// *byte*, not per bit (in `new_byte`), so they cost one miss per eight coded bits
+    /// rather than fifteen - the prefetch that pays for the counter table would buy at
+    /// most an eighth of that here, and the comment that used to call them L1-sized was
+    /// wrong.
     fn next_slots(&self, c0: u32, out: &mut [usize; MAXINPUTS]) -> usize {
         let mask = self.mask;
         let mut n = 0usize;
@@ -3338,25 +3358,42 @@ impl CmModel {
 /// It is never enabled for a build that writes an archive anyone keeps.
 #[cfg(feature = "cm-ablate")]
 mod ablate {
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
     pub const PAIR: u32 = 1 << 0;
     pub const MIX: u32 = 1 << 1;
     pub const SSE: u32 = 1 << 2;
     pub const TRAIN: u32 = 1 << 3;
     pub const RC: u32 = 1 << 4;
     pub const NOPF: u32 = 1 << 5;
+    /// Selects the pre-rewrite branchy `discount`, so the branch-free form can be A/B'd
+    /// against the arithmetic it replaced inside one process.
+    pub const BF: u32 = 1 << 6;
+    static M: AtomicU32 = AtomicU32::new(u32::MAX);
     #[inline(always)]
     pub fn on(bit: u32) -> bool {
-        static M: OnceLock<u32> = OnceLock::new();
-        *M.get_or_init(|| {
-            std::env::var("CM_ABLATE")
-                .ok()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0)
-        }) & bit
-            != 0
+        let m = match M.load(Ordering::Relaxed) {
+            u32::MAX => {
+                let v = std::env::var("CM_ABLATE")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                M.store(v, Ordering::Relaxed);
+                v
+            }
+            v => v,
+        };
+        m & bit != 0
+    }
+    /// Set the mask from a probe, so both arms of an A/B can run **inside one process**,
+    /// alternating rep by rep. A cross-process A/B on this machine is worthless: other
+    /// contributors' series move the same workload by 2-3x between runs.
+    pub fn set_ablate(mask: u32) {
+        M.store(mask, Ordering::Relaxed);
     }
 }
+
+#[cfg(feature = "cm-ablate")]
+pub use ablate::set_ablate;
 
 #[cfg(not(feature = "cm-ablate"))]
 mod ablate {
@@ -3367,6 +3404,7 @@ mod ablate {
     pub const TRAIN: u32 = 1 << 3;
     pub const RC: u32 = 1 << 4;
     pub const NOPF: u32 = 1 << 5;
+    pub const BF: u32 = 1 << 6;
     #[inline(always)]
     pub fn on(_bit: u32) -> bool {
         false
@@ -3596,6 +3634,34 @@ impl CmModel {
         ((obs & !m) | (opp & m), (opp & !m) | (obs & m))
     }
 
+    /// The branchy form the branch-free [`Self::discount`] replaced, kept under the
+    /// measurement feature so the two can be run against each other.
+    #[cfg(feature = "cm-ablate")]
+    #[inline]
+    fn discount_branchy(&self, n0: u32, n1: u32, bit: u32) -> (u32, u32) {
+        let (mut a, mut b) = (n0, n1);
+        if bit == 1 {
+            b = (b + 1).min(15);
+            if self.discount_early {
+                if a > 2 {
+                    a = (a + 1) / 2;
+                }
+            } else if a >= 8 {
+                a /= 2;
+            }
+        } else {
+            a = (a + 1).min(15);
+            if self.discount_early {
+                if b > 2 {
+                    b = (b + 1) / 2;
+                }
+            } else if b >= 8 {
+                b /= 2;
+            }
+        }
+        (a, b)
+    }
+
     /// The table this model's counters live in.
     #[inline]
     fn ctr(&self) -> Ctr {
@@ -3737,6 +3803,13 @@ impl CmModel {
         let npc = (pc + (((target0 - pc) * ADAPT_RECIP[cc]) >> 16)).clamp(1, 4095);
         let ncc = if cc < 15 { cc + 1 } else { 15 } as u32;
         // Counts pair: increment the observed side, discount the opposite.
+        #[cfg(feature = "cm-ablate")]
+        let (n0, n1) = if ablate::on(ablate::BF) {
+            self.discount_branchy((st >> 4) as u32, (st & 15) as u32, bit)
+        } else {
+            self.discount((st >> 4) as u32, (st & 15) as u32, bit)
+        };
+        #[cfg(not(feature = "cm-ablate"))]
         let (n0, n1) = self.discount((st >> 4) as u32, (st & 15) as u32, bit);
         self.t_pair[idx] =
             (((n0 << 4) | n1) << 16) | (((npc as u32) << 4) | ncc);
