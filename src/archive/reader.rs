@@ -346,6 +346,31 @@ fn find_cdc_map(region: &[u8]) -> Result<Option<CdcMap>> {
     Ok(None)
 }
 
+/// Every chunk record must lie inside the decoded block stream, `[0, total_raw)`.
+///
+/// The map's own checks bound the *lengths*: `CdcMap::new` refuses an id outside the table
+/// and `find_cdc_map` refuses a map whose lengths do not add up to its declared logical
+/// length. Neither says where a chunk *is*. `CdcMap::runs` then adds the position inside the
+/// chunk to `ChunkRef::offset` and `spans` adds a run's length to the run's start, both
+/// unchecked, both on values the archive wrote: a record whose end does not fit is a panic
+/// under `overflow-checks` and a wrapped, meaningless offset in the release build. Nothing
+/// this writer emits can produce one - chunks tile the unique stream from zero - so refusing
+/// here narrows the accepted set to exactly what a writer can express.
+fn check_chunk_offsets(map: &CdcMap, total_raw: u64) -> Result<()> {
+    for c in &map.table {
+        let end = c
+            .offset
+            .checked_add(c.len as u64)
+            .ok_or(Error::Corrupt("chunk record overflows the decoded stream"))?;
+        if end > total_raw {
+            return Err(Error::Corrupt(
+                "chunk record lies outside the decoded stream (the format specification §8)",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Every block's 32-byte header plus its stored payload must lie inside the data
 /// region, `[data_start, data_end)`.
 ///
@@ -1300,6 +1325,20 @@ impl Archive {
         let cdc = find_cdc_map(&region)?;
         if header.required_features & format::features::CDC != 0 && cdc.is_none() {
             return Err(Error::Corrupt("archive declares chunk dedupe without a map"));
+        }
+        // the format specification §8: a chunk record names a byte range of the *decoded block stream*, and
+        // nothing bounded it against that stream. `CdcMap::new` only checks the lengths (they
+        // have to add up to `logical_len`), so a re-signed map could put a chunk at
+        // `u64::MAX - 4` and every span it produced was arithmetic the reader could not do:
+        // `runs` computes `offset + inside` and `spans` computes `soff + len`, both on
+        // numbers a hostile writer chose. With overflow checks on (the profile `cargo test`
+        // runs) that is a panic on a well-formed archive; in the release build it wraps, the
+        // wrapped offset lands outside every block, and the member is written with **fewer
+        // bytes than the archive declares and no error**, because a 1.9 member is proved by
+        // its blocks rather than by its own digest. Bound every chunk here, once, so both
+        // reads share the verdict - the same argument as `check_block_offsets`.
+        if let Some(map) = &cdc {
+            check_chunk_offsets(map, total_raw)?;
         }
 
         // Where each member starts in the *stored* stream.
