@@ -459,18 +459,43 @@ impl BtFinder {
     }
 
     /// Compare the suffixes at `a` and `b` over `n` bytes: `-1` when `a` sorts
-    /// first, `1` when `b` does, `0` when they tie.
+    /// first, `1` when `b` does, `0` when they are equal over all `n` bytes.
+    ///
+    /// Two things are load-bearing, and both were wrong:
+    ///
+    ///  * the comparison can never read past the end of `data`. Callers pass the
+    ///    ordering limit of one side (`limit(child)`, the number of bytes that side's
+    ///    insert compared over); when the other side is newer its suffix is shorter,
+    ///    and the raw loop ran off the end of the buffer (`index out of bounds: the
+    ///    len is 3100 but the index is 3100`). A parent is newer than its child in
+    ///    every tree this file builds, so *every* audit of a real tree hit it: the
+    ///    diagnostic that exists to prove the ordering invariant could not audit one
+    ///    bucket.
+    ///  * when the compared bytes run out because one suffix *ends*, the order is not
+    ///    a tie: a suffix that is a strict prefix of the other sorts first, which is
+    ///    the rule the insert's own `len >= limit` tie-break follows. Reporting 0
+    ///    there flagged a correctly placed child (`slot 1`, parent the shorter of the
+    ///    two) as an order break.
     fn suffix_cmp(data: &[u8], a: usize, b: usize, n: usize) -> i32 {
+        let avail = data.len().saturating_sub(a.max(b));
+        let cap = n.min(avail);
         let mut i = 0usize;
-        while i < n && data[a + i] == data[b + i] {
+        while i < cap && data[a + i] == data[b + i] {
             i += 1;
         }
-        if i == n {
-            0
-        } else if data[a + i] < data[b + i] {
-            -1
-        } else {
-            1
+        if i < cap {
+            return if data[a + i] < data[b + i] { -1 } else { 1 };
+        }
+        if cap == n {
+            return 0;
+        }
+        // One suffix ended inside the window: the shorter one sorts first.
+        let la = data.len() - a;
+        let lb = data.len() - b;
+        match la.cmp(&lb) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Greater => 1,
+            std::cmp::Ordering::Equal => 0,
         }
     }
 
@@ -484,6 +509,12 @@ impl BtFinder {
     /// actually used. Age is deliberately not checked: the fallback branches attach
     /// an older node below the new one, so the tree is only ordered by suffix.
     pub fn audit_bucket(&self, data: &[u8], pos: usize) -> Option<String> {
+        // A position within three bytes of the end has no 4-byte hash, so it cannot be
+        // in any bucket: `hash` would index past the block. An audit loops over every
+        // position, which made this the second panic in the same family.
+        if pos + 4 > data.len() {
+            return None;
+        }
         let h = self.hash(data, pos);
         self.audit_from(data, h, self.head[h])
     }

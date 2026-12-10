@@ -7,7 +7,11 @@
 //!    (64-512) the match set is within a few tenths of a percent of BT4 and
 //!    the finder is much simpler to keep deterministic;
 //!  * candidates are returned as a Pareto frontier (strictly increasing length
-//!    with strictly decreasing distance), which is all the parser can use.
+//!    with strictly increasing distance), which is all the parser can use. The
+//!    direction is not cosmetic: the walk goes from the newest node to older ones,
+//!    so a longer match is always a farther one, and `frontier_is_monotone` asserts
+//!    exactly that. This line and `find`'s both said "decreasing distance", which no
+//!    reader of the test could have believed.
 
 pub const NO_POS: u32 = u32::MAX;
 
@@ -298,8 +302,12 @@ impl MatchFinder {
     }
 
     /// Collect the Pareto frontier of matches at `pos` into `out`
-    /// (strictly increasing length, strictly decreasing distance; length in
-    /// `2..=max_len`, distance `>= 1`).
+    /// (strictly increasing length *and* distance; length in `2..=max_len` - and
+    /// never above 273 or `nice_len`, whichever comes first - distance `>= 1`).
+    ///
+    /// Both bounds are enforced by the walk, not by the caller: `max_len` is capped
+    /// at `data.len() - pos` and 273 inside, and anything below 2 returns no
+    /// candidates rather than indexing with `limit - 1`.
     pub fn find(&self, data: &[u8], pos: usize, max_len: usize, out: &mut Vec<(u32, u32)>) {
         self.find_hashed(data, pos, max_len, out, self.buckets(data, pos));
     }
@@ -356,6 +364,15 @@ impl MatchFinder {
             return;
         }
         let limit = max_len.min(data.len() - pos).min(273);
+        // Nothing shorter than `MIN_MATCH` is a match, and `limit - 1` below is the
+        // index of the last byte a candidate may reach: at `limit == 0` that
+        // subtraction wrapped and the cheap-reject read `data[c + 1]` for a caller
+        // that asked for zero length. `max_len` is a public argument (and
+        // `finder_stats` passes `nice_len`), so it is checked, as `BtFinder::find`
+        // already checked it.
+        if limit < 2 {
+            return;
+        }
 
         // Short match first: newest position sharing the 2-byte prefix.
         let mut best_len = 1usize;
@@ -482,8 +499,15 @@ impl MatchFinder {
     }
 
     /// Length of a match at a fixed distance (used for repeat-offset checks).
+    ///
+    /// `pos` is the position being coded and must lie inside `data`: `len_at_dist`
+    /// is a public entry point, and the subtraction below used to wrap when it did
+    /// not - a `pos` past the end of the block then panicked the whole process on a
+    /// slice index (`range start index 17 out of range for slice of length 16`),
+    /// which is exactly what this codec's no-panic contract forbids. A position
+    /// outside the block has no match at any distance, so the answer is 0.
     pub fn len_at_dist(data: &[u8], pos: usize, dist: usize, max_len: usize) -> usize {
-        if dist == 0 || dist > pos {
+        if dist == 0 || dist > pos || pos > data.len() {
             return 0;
         }
         let limit = max_len.min(data.len() - pos).min(273);
@@ -608,6 +632,11 @@ impl DictIndex {
             return;
         }
         let limit = max_len.min(data.len() - pos).min(273);
+        // See `MatchFinder::find_hashed`: `limit < 2` cannot describe a match, and
+        // the `limit - 1` below is the last byte a candidate may reach.
+        if limit < 2 {
+            return;
+        }
         let mut best_len = out.iter().map(|&(l, _)| l as usize).max().unwrap_or(1);
 
         // Short match: newest dictionary position with the same 2-byte prefix.
