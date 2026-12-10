@@ -1685,24 +1685,57 @@ pub fn plan_pool(profile: Profile, block_size: usize, threads: usize, budget: u6
     let mut best = PoolPlan {
         window: 1,
         cm_tables: 1,
-        per_block: fixed + one,
+        per_block: fixed + wave_cost(profile, block_size, 1),
     };
     let mut best_in_flight = 0usize;
     for w in 1..=w_max {
-        let room = budget.saturating_sub(w as u64 * fixed);
-        let slots = (room / one) as usize;
-        let allow = (slots / w).clamp(1, max_c);
-        let in_flight = (w * allow).min(slots.max(1)).min(threads.max(1));
-        if in_flight > best_in_flight {
-            best_in_flight = in_flight;
-            best = PoolPlan {
-                window: w,
-                cm_tables: allow,
-                per_block: fixed + allow as u64 * one,
-            };
+        for allow in 1..=max_c {
+            // What `w` blocks running `allow` passes each actually hold together.
+            let cost = fixed + wave_cost(profile, block_size, allow);
+            if (w as u64) * cost > budget {
+                // Infeasible; a wider window or a bigger `allow` only costs more, so
+                // the rest of this inner loop is too - but `allow` ascends, and the
+                // next `allow` is dearer than this one, so skip only the remainder.
+                continue;
+            }
+            let in_flight = (w * allow).min(threads.max(1));
+            if in_flight > best_in_flight {
+                best_in_flight = in_flight;
+                best = PoolPlan {
+                    window: w,
+                    cm_tables: allow,
+                    per_block: cost,
+                };
+            }
         }
     }
     best
+}
+
+/// Bytes the block's `allow` candidate passes hold together.
+///
+/// The plan prices every pass as a *pair* lane - a 32-bit slot per context, twice the
+/// footprint of the plain counter table - because one of `mid`'s two candidates is one.
+/// Its other candidate is not: `mid`'s primary is always the two-byte V11 lane
+/// (`dense_text`, which is what switches the primary to a pair slot, requires `max` or
+/// `ultra`), so a `mid` block holds one 268 MiB pair lane and one 140 MiB single-slot
+/// lane, and was charged 2 x 268. The charge is what the pool promises and what
+/// `seal_block` reserves, so over-pricing it is not a safety margin: it is stalled cores.
+/// Measured on this tree at -T 24, `mid` planned `window 6 x 2 passes = 12` on a box with
+/// 12 physical cores and 24 logical ones, where the same budget holds 7 blocks.
+///
+/// Deliberately *not* generalised. `max` really does run two pair lanes on the prose
+/// blocks that take the second mixer layer, and `ultra`'s figure is load-bearing for peak
+/// memory (the earlier notes and the comment on `per_block_bytes`: 4,518 MiB peak
+/// against a 4 GiB budget before that charge was priced at 5 passes). Both keep the old
+/// arithmetic, so the only profile whose plan moves is `mid`, whose set is exact.
+fn wave_cost(profile: Profile, block_size: usize, allow: usize) -> u64 {
+    let pair = cm_one_bytes(profile, block_size).max(1);
+    if profile == Profile::Mid && allow >= 2 {
+        let bits = cm_mem_bits(profile, block_size);
+        return pair + cm::candidate_bytes(bits, false, false);
+    }
+    pair * allow as u64
 }
 
 /// How much of the CM candidate set a level asks for.
@@ -2781,6 +2814,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `mid`'s block holds one two-byte lane and one four-byte lane, and the pool has to
+    /// charge exactly that.
+    ///
+    /// It charged two four-byte lanes - the dearest candidate - which is 128 MiB of
+    /// margin per block on the one profile whose second lane is the only four-byte one.
+    /// The charge is the pool's promise and `seal_block`'s reservation, so over-pricing
+    /// it is not a safety margin: it is cores left idle. At 24 threads and the default
+    /// 4 GiB budget `mid` planned 6 blocks x 2 passes where 7 blocks fit, and the box
+    /// underneath has 12 physical cores. `max` and `ultra` keep the old arithmetic on
+    /// purpose (`max` really runs two pair lanes on the prose blocks that take the
+    /// second mixer layer, and `ultra`'s figure is what keeps its peak inside the
+    /// budget), so this test pins the difference rather than a general rule.
+    #[test]
+    fn mid_pool_charge_is_its_two_candidate_set() {
+        let block = 2usize << 20;
+        let budget = 4u64 << 30;
+        let fixed = BLOCK_FIXED_BYTES + 2 * block as u64;
+        let bits = cm_mem_bits(Profile::Mid, block);
+        let pair = cm::candidate_bytes(bits, false, true);
+        let single = cm::candidate_bytes(bits, false, false);
+        assert!(single < pair, "the merged pair slot is the dearer lane");
+
+        let plan = plan_pool(Profile::Mid, block, 24, budget);
+        assert_eq!(plan.cm_tables, 2, "mid runs both candidates");
+        assert_eq!(
+            plan.per_block,
+            fixed + pair + single,
+            "one pair lane and one single-slot lane, not two pair lanes"
+        );
+        assert!((plan.window as u64) * plan.per_block <= budget);
+        assert_eq!(plan.window, 7, "4 GiB holds seven mid blocks, so 14 passes");
+        assert_eq!(plan.window * plan.cm_tables, 14);
+
+        // The profiles that really do hold two pair lanes keep two pair lanes.
+        let max_block = 8usize << 20;
+        let mx = plan_pool(Profile::Max, max_block, 24, budget);
+        let mx_pair = cm_one_bytes(Profile::Max, max_block);
+        assert_eq!(mx.cm_tables, 2);
+        assert_eq!(
+            mx.per_block,
+            BLOCK_FIXED_BYTES + 2 * max_block as u64 + 2 * mx_pair
+        );
+        let ul = plan_pool(Profile::Ultra, 64 << 20, 24, budget);
+        assert_eq!(
+            ul.per_block,
+            BLOCK_FIXED_BYTES + (128 << 20) + 5 * cm_one_bytes(Profile::Ultra, 64 << 20)
+        );
     }
 
     /// The writer's charge for the PAQ lane has to be the memory the lane allocates, and
