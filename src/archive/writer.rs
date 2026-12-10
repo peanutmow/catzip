@@ -339,38 +339,85 @@ struct WalkNode {
     children: Vec<(String, PathBuf)>,
 }
 
-/// Stat one path and, for a directory, list its children. No recursion: the
-/// caller drives the levels so it can spread them over the pool.
-/// Every path this run may write for the destination `dest`.
+/// The process's working directory, resolved once.
+///
+/// Every member the walk compares goes through [`own_output_key`], so a
+/// `current_dir()` per member would be a syscall per file on the one path this codebase
+/// measures in microseconds. Nothing in this crate changes the working directory.
+fn walk_cwd() -> &'static Path {
+    static CWD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    CWD.get_or_init(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+/// What one path looks like to the own-output comparison: absolute, `.`-free,
+/// `..`-resolved, and - on Windows, whose filesystem is case-insensitive and whose
+/// `read_dir` reports the *on-disk* case - folded to lower case.
+///
+/// The key exists because the comparison used to be `Path` equality, which is
+/// component-wise and therefore spelling-sensitive: the walk hands back `./d/out.cat.part`
+/// for the root the caller typed as `./d`, while `own_outputs` was built from `d/out.cat`,
+/// and `CurDir` is a component like any other. Two different spellings of one file then
+/// compared unequal and the run archived its own output. `fs::canonicalize` is not the fix:
+/// it fails for the staging file before it exists, and on Windows it answers with a verbatim
+/// (`\\?\C:\...`) path that no `read_dir` entry ever equals, so as a fallback it matched
+/// nothing at all.
+fn own_output_key(p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        walk_cwd().join(p)
+    };
+    let mut out = PathBuf::with_capacity(abs.as_os_str().len());
+    for c in abs.components() {
+        match c {
+            // A `.` in the middle is already dropped by `components`; only a leading one
+            // survives, and it is the whole reason for this function.
+            std::path::Component::CurDir => {}
+            // Best effort: `pop` at the root leaves the root, which is the right answer
+            // for `/..` and has no meaning for the walk that produces candidates anyway.
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    // Folded only when the path is valid UTF-8, so two distinct non-UTF-8 names cannot
+    // collide through `to_string_lossy`.
+    match (cfg!(windows), out.to_str()) {
+        (true, Some(s)) => PathBuf::from(s.to_lowercase()),
+        _ => out,
+    }
+}
+
+/// Every path this run may write for the destination `dest`, as
+/// [`own_output_key`]s.
 ///
 /// `create` stages through `<archive>.part` and renames it, and `ultra` with an
-/// automatic geometry packs two `<archive>.geom<KiB>` candidates beside it, so the
+/// automatic geometry packs `<archive>.geom<KiB>` candidates beside it, so the
 /// member walk has to skip the whole family - not just the one name the current pass
 /// happens to hold. Skipping only the final name let the running archive walk into its
 /// own output and store it (a second run then embedded the first run's archive, which
 /// grew without bound); skipping only the staging name let an existing archive be
 /// archived; and skipping only *this* pass's staging name let the other `ultra`
 /// candidate - a file the sibling thread is still growing - be read as an input.
-///
-/// Both the path as typed and its canonical form are listed, because `read_dir`
-/// yields whichever form the caller's inputs were expressed with.
 fn own_outputs(dest: &Path) -> Vec<PathBuf> {
-    let mut bases = vec![dest.to_path_buf()];
-    if let Ok(c) = fs::canonicalize(dest) {
-        if c != dest {
-            bases.push(c);
-        }
+    let mut names: Vec<PathBuf> = Vec::with_capacity(2 + OWN_OUTPUT_GEOMETRIES.len());
+    names.push(dest.to_path_buf());
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    names.push(PathBuf::from(part));
+    for size in OWN_OUTPUT_GEOMETRIES {
+        let mut geom = dest.as_os_str().to_owned();
+        geom.push(format!(".geom{}", size >> 10));
+        names.push(PathBuf::from(geom));
     }
-    let mut out = Vec::with_capacity(bases.len() * (2 + ULTRA_GEOMETRIES.len()));
-    for base in bases {
-        out.push(base.clone());
-        let mut part = base.as_os_str().to_owned();
-        part.push(".part");
-        out.push(PathBuf::from(part));
-        for size in ULTRA_GEOMETRIES {
-            let mut geom = base.as_os_str().to_owned();
-            geom.push(format!(".geom{}", size >> 10));
-            out.push(PathBuf::from(geom));
+    let mut out: Vec<PathBuf> = names.iter().map(|n| own_output_key(n)).collect();
+    // The real path too, when the file already exists: on Unix that resolves a symlinked
+    // parent, which the lexical key cannot. (On Windows `canonicalize` answers with a
+    // verbatim path, so this only ever adds a key that cannot match - never a wrong skip.)
+    for n in &names {
+        if let Ok(c) = fs::canonicalize(n) {
+            out.push(own_output_key(&c));
         }
     }
     out
@@ -378,20 +425,26 @@ fn own_outputs(dest: &Path) -> Vec<PathBuf> {
 
 /// Is `path` one of the files this run produces? See [`own_outputs`].
 fn is_own_output(path: &Path, outputs: &[PathBuf]) -> bool {
-    // `Path` equality, not `OsStr`: on Windows `read_dir` yields backslash
-    // separators while the caller's archive path has whatever it was typed with, and
-    // `Path` compares component by component.
-    if outputs.iter().any(|o| path == o) {
+    // A stream writes no file beside the destination, so the walk has nothing to skip and
+    // is not made to build a key per member for it.
+    if outputs.is_empty() {
+        return false;
+    }
+    // Two mechanisms, in this order, because they answer different halves of "the same
+    // file".
+    //
+    // The key is *spelling*: absolute, `.`-free, `..`-resolved, case-folded on Windows.
+    // It needs nothing from the filesystem, so it holds for the staging file before it
+    // exists and on the first run of an archive (`./d/out.cat` against the walk's
+    // `d/out.cat.part`), and it costs one comparison per output.
+    //
+    // Identity is what the key cannot see: a symlinked or junctioned parent, and the case
+    // of a name that already exists on disk. It costs a `canonicalize` of the parent, so
+    // it runs only for the handful of names that pass `same_file_name`.
+    let key = own_output_key(path);
+    if outputs.iter().any(|o| *o == key) {
         return true;
     }
-    // Equality of *spelling* is not identity, and the walk spells paths the way the
-    // caller's inputs were spelled. `cat compress /abs/d/out.cat d` on Windows listed
-    // `d/out.cat.part` as a member - the writer's own staging file, a handle it was
-    // still appending to - and `cat compress d/OUT.CAT d` did the same; the second run
-    // of either then embedded the first archive *and* grew, so every run added one
-    // archive's worth of bytes. Both sides are resolved to the same form and compared
-    // only when the file names can match, so an ordinary tree pays two string compares
-    // per member and a syscall only for the handful of names this run writes.
     if !outputs.iter().any(|o| same_file_name(o, path)) {
         return false;
     }
@@ -455,7 +508,6 @@ fn resolve_identity(path: &Path) -> Option<PathBuf> {
     };
     Some(fs::canonicalize(parent).ok()?.join(name))
 }
-
 fn walk_one(root: &Path, outputs: &[PathBuf]) -> Result<WalkNode> {
     let md = fs::symlink_metadata(root)
         .map_err(|e| Error::Io(format!("stat {}: {e}", root.display())))?;
@@ -1404,6 +1456,18 @@ pub const REC_SHARD: usize = 16 * 1024;
 /// geometry and the smaller one that wins on data with per-block structure.
 const ULTRA_GEOMETRIES: [usize; 2] = [64 << 20, 8 << 20];
 
+/// The geometry `ultra` uses for a version series: one version per 16 MiB block, which is
+/// neither of [`ULTRA_GEOMETRIES`] and therefore has its own temporary file name.
+const SERIES_GEOMETRY: usize = 16 << 20;
+
+/// Every `<archive>.geom<KiB>` candidate any pass can create beside the destination.
+///
+/// One list, read both by `create_dual_geometry` when it names the temporaries and by
+/// [`own_outputs`] when it keeps them out of the member walk. The two used to be separate
+/// - `ULTRA_GEOMETRIES` for the exclusion and a bare `16 << 20` for the series pass - so
+/// the series candidate was archived into the archive it was producing.
+const OWN_OUTPUT_GEOMETRIES: [usize; 3] = [64 << 20, 8 << 20, SERIES_GEOMETRY];
+
 /// Above this many input bytes `ultra` keeps its own geometry and does not run the second
 /// pass. The two geometries differ by how much context a model gets and how often it can
 /// re-choose, which stops mattering once an archive has dozens of blocks either way, while
@@ -1570,7 +1634,7 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
     let series_like = same_size.values().copied().max().unwrap_or(0) >= 2;
     let want_second = !series_like && total > small_block && total <= ULTRA_TRIAL_MAX;
     let sizes: Vec<usize> = if series_like {
-        vec![16 << 20]
+        vec![SERIES_GEOMETRY]
     } else if want_second {
         ULTRA_GEOMETRIES.to_vec()
     } else {
@@ -3065,8 +3129,10 @@ mod header_patch_tests {
 
 #[cfg(test)]
 mod own_output_tests {
-    use super::{is_own_output, own_outputs, ULTRA_GEOMETRIES};
-    use std::path::PathBuf;
+    use super::{
+        is_own_output, own_outputs, OWN_OUTPUT_GEOMETRIES, SERIES_GEOMETRY, ULTRA_GEOMETRIES,
+    };
+    use std::path::{Path, PathBuf};
 
     /// Every name one run can create for a destination has to be in the family the
     /// member walk skips - the archive, the `.part` staging file, and *both* `ultra`
@@ -3102,5 +3168,89 @@ mod own_output_tests {
                 "{other} is a real member name and must not be skipped"
             );
         }
+    }
+
+    /// A member path arrives as `root.join(name)`, so it carries whatever spelling the
+    /// caller typed for `root`. `Path` equality is component-wise, and a leading `CurDir`
+    /// is a component, so `./d/out.cat.part` and `d/out.cat.part` compared *unequal* and
+    /// the run archived its own staging file - and, on a second run, the previous archive,
+    /// which grew the output without bound. Reproduced with
+    /// `cat compress ./d/out.cat d`.
+    #[test]
+    fn a_leading_dot_does_not_defeat_the_skip() {
+        let dot = Path::new("./somewhere/d");
+        let outputs = own_outputs(&dot.join("out.cat"));
+        for member in [
+            PathBuf::from("somewhere/d/out.cat"),
+            PathBuf::from("somewhere/d/out.cat.part"),
+            PathBuf::from("./somewhere/d/out.cat.part"),
+        ] {
+            assert!(
+                is_own_output(&member, &outputs),
+                "{} is a file this run writes but the walk would store it",
+                member.display()
+            );
+        }
+        // The reverse spelling: the caller typed `d/out.cat` while the input root was `./d`.
+        let plain = own_outputs(Path::new("somewhere/d/out.cat"));
+        assert!(is_own_output(Path::new("./somewhere/d/out.cat.part"), &plain));
+        // A sibling name is still a real member.
+        assert!(!is_own_output(Path::new("./somewhere/d/out.cat.bak"), &plain));
+    }
+
+    /// The `..` half of the same defect: `..` is not a component `components()` folds, so
+    /// `./../v/out.cat.part` and `../v/out.cat.part` are one file spelled two ways - which
+    /// is exactly what `cat compress ../v/out.cat ./../v` hands the walk.
+    #[test]
+    fn a_parent_step_is_the_same_file() {
+        let outputs = own_outputs(Path::new("../adv-probe/d/out.cat"));
+        for member in [
+            "../adv-probe/d/out.cat.part",
+            "./../adv-probe/d/out.cat.part",
+            "../adv-probe/d/./out.cat.geom8192",
+        ] {
+            assert!(
+                is_own_output(Path::new(member), &outputs),
+                "{member} resolves to the same file this run writes"
+            );
+        }
+        assert!(!is_own_output(Path::new("../adv-probe/d/out.cat.bak"), &outputs));
+    }
+
+    /// Windows resolves `OUT.CAT` and `out.cat` to one file, so a previous archive stored
+    /// under a different case is still the file this run overwrites. `read_dir` reports the
+    /// on-disk case, which need not be the case the caller typed.
+    #[cfg(windows)]
+    #[test]
+    fn a_case_variant_is_the_same_file_on_windows() {
+        let outputs = own_outputs(Path::new("d/out.cat"));
+        assert!(is_own_output(Path::new("d/OUT.CAT"), &outputs));
+        assert!(is_own_output(Path::new("d/Out.Cat.Part"), &outputs));
+        // Unix keeps the two apart, which is asserted by the same function returning
+        // false there; on Windows anything else is a real member.
+        assert!(!is_own_output(Path::new("d/out.cat.bak"), &outputs));
+    }
+
+    /// Every temporary file `create_dual_geometry` can name has to be in the exclusion
+    /// family, and the two lists used to disagree: the exclusion read
+    /// [`ULTRA_GEOMETRIES`] while the version-series pass wrote `16 << 20`, so
+    /// `cat compress in/out.cat in -p ultra` on a series stored `in/out.cat.geom16384` -
+    /// its own candidate - as a member.
+    #[test]
+    fn every_geometry_the_writer_names_is_in_the_exclusion_family() {
+        for size in ULTRA_GEOMETRIES {
+            assert!(OWN_OUTPUT_GEOMETRIES.contains(&size), "{size} is unnamed");
+        }
+        assert!(OWN_OUTPUT_GEOMETRIES.contains(&SERIES_GEOMETRY));
+        let dest = std::env::temp_dir()
+            .join(format!("cat-own-geom-{}-probe", std::process::id()))
+            .join("out.cat");
+        let outputs = own_outputs(&dest);
+        let mut named = dest.as_os_str().to_owned();
+        named.push(format!(".geom{}", SERIES_GEOMETRY >> 10));
+        assert!(
+            is_own_output(&PathBuf::from(named), &outputs),
+            "the version-series candidate is a file this run creates, so the walk must skip it"
+        );
     }
 }
