@@ -948,6 +948,15 @@ pub fn encode_filtered_block(data: &[u8], p: &FastParams, filter: u8) -> Vec<u8>
     if filter == crate::filters::FILTER_NONE {
         return encode_block(data, p);
     }
+    // A filtered body is relabelled `METHOD_TOKENS_MEM_FILTERED`, and `decode_inner`
+    // derives `wide` from the method byte alone: there is no filtered wide method byte,
+    // so a wide token stream under the filtered byte has its escape (a zero offset) read
+    // as a narrow offset and the decoder refuses the block - the writer emitting what
+    // its own reader could not undo. Refuse at the writer instead.
+    assert!(
+        !p.wide,
+        "there is no filtered wide method byte: a filtered body is coded narrow"
+    );
     let filtered = crate::filters::encode(filter, data);
     let mut out = encode_block_raw(&filtered, p);
     if out.first() == Some(&METHOD_STORED) {
@@ -1606,6 +1615,25 @@ mod tests {
         let mut out = Vec::new();
         assert!(decode_block(&enc, &mut out, 5).is_err());
         assert!(out.is_empty());
+    }
+
+    /// A filtered payload cannot carry the wide escape.
+    ///
+    /// `encode_filtered_block` relabels the token stream with
+    /// `METHOD_TOKENS_MEM_FILTERED`, and `decode_inner` takes `wide` from the method byte
+    /// alone. A stream built with `wide` on therefore had every escape token (a zero
+    /// offset) read as a narrow short distance, and the decoder refused the block it had
+    /// just been handed: before the guard, `wide_probe()` through this entry produced a
+    /// payload whose decode was `Corrupt("fast codec offset out of range")`.
+    #[test]
+    #[should_panic(expected = "a filtered body is coded narrow")]
+    fn a_wide_body_is_refused_by_the_filtered_entry() {
+        let data = wide_probe();
+        let wide = FastParams {
+            wide: true,
+            ..FastParams::fast()
+        };
+        let _ = encode_filtered_block(&data, &wide, crate::filters::FILTER_X86);
     }
 }
 
