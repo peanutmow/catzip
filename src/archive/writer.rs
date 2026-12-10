@@ -606,6 +606,30 @@ fn emit(path: &Path, stored: &str, nodes: &HashMap<PathBuf, WalkNode>, out: &mut
 /// Order is preserved exactly - levels are enumerated in parallel but children
 /// are sorted by name, and `emit` flattens depth-first - so the archive is
 /// byte-identical to the serial walk's.
+/// The member name an input roots at.
+///
+/// `file_name()` is `None` when the path ends in a component that names no directory of
+/// its own: `.`, `..`, `dir/sub/..`, or a filesystem root. `.` is the commonest way to
+/// say "archive the tree I am standing in" (`tar cf x.tar .`), and it used to be refused
+/// with "input path has no file name component", as did any input written with a `..`
+/// tail. Ask the filesystem which directory such a path denotes and use that directory's
+/// own name. Only the name is derived this way: the walk still runs on the path exactly
+/// as typed, so the members are the ones the kernel resolves for it, and nothing about
+/// the archived content, the exclusion of the output, or the bytes of an ordinary
+/// `cat compress a.cat dir` changes.
+fn root_name(input: &Path) -> Result<String> {
+    if let Some(name) = input.file_name().and_then(|s| s.to_str()) {
+        return Ok(name.to_string());
+    }
+    let resolved = std::fs::canonicalize(input)
+        .map_err(|e| Error::io(format!("resolve input {}", input.display()), &e))?;
+    resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .ok_or(Error::InvalidInput("input path has no file name component"))
+}
+
 fn walk_parallel(
     inputs: &[PathBuf],
     outputs: &[PathBuf],
@@ -613,12 +637,7 @@ fn walk_parallel(
 ) -> Result<Vec<Scanned>> {
     let mut roots: Vec<(PathBuf, String)> = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let name = input
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or(Error::InvalidInput("input path has no file name component"))?
-            .to_string();
-        roots.push((input.clone(), name));
+        roots.push((input.clone(), root_name(input)?));
     }
     let workers = threads.max(1);
     let mut nodes: HashMap<PathBuf, WalkNode> = HashMap::new();
@@ -3393,7 +3412,8 @@ mod header_patch_tests {
 #[cfg(test)]
 mod own_output_tests {
     use super::{
-        is_own_output, own_outputs, OWN_OUTPUT_GEOMETRIES, SERIES_GEOMETRY, ULTRA_GEOMETRIES,
+        is_own_output, own_outputs, root_name, OWN_OUTPUT_GEOMETRIES, SERIES_GEOMETRY,
+        ULTRA_GEOMETRIES,
     };
     use std::path::{Path, PathBuf};
 
@@ -3515,5 +3535,25 @@ mod own_output_tests {
             is_own_output(&PathBuf::from(named), &outputs),
             "the version-series candidate is a file this run creates, so the walk must skip it"
         );
+    }
+
+    /// `.` and `..` point at a directory without naming it in the path, so the member
+    /// name has to come from the filesystem. `.` is how you say "archive the tree I am
+    /// standing in" (`tar cf x.tar .`) and it used to be refused outright.
+    #[test]
+    fn a_dot_path_is_named_after_the_directory_it_denotes() {
+        let cwd = std::fs::canonicalize(".").unwrap();
+        let here = cwd.file_name().unwrap().to_str().unwrap().to_string();
+        assert_eq!(root_name(Path::new(".")).unwrap(), here);
+        let up = cwd.parent().unwrap().file_name().unwrap().to_str().unwrap();
+        assert_eq!(root_name(Path::new("..")).unwrap(), up);
+    }
+
+    /// A plain path keeps its own last component: every archive written before this
+    /// existed was rooted at that name, so deriving it any other way would move bytes.
+    #[test]
+    fn an_ordinary_path_keeps_its_last_component() {
+        assert_eq!(root_name(Path::new("a/b/c")).unwrap(), "c");
+        assert_eq!(root_name(Path::new("a/b/c/")).unwrap(), "c");
     }
 }
