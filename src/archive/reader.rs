@@ -303,6 +303,81 @@ fn check_block_offsets(index: &Index, data_start: u64, data_end: u64) -> Result<
     Ok(())
 }
 
+/// Every byte of `[data_start, data_end)` must be a block record the index names, or
+/// a record the reader is allowed to skip.
+///
+/// `check_block_offsets` bounds each block inside the region, but a region can still
+/// carry bytes no record explains - before the first block, after the last, or in a
+/// hole between two - and those bytes were read by nobody except `recovery_map`,
+/// which only `repair` calls. One archive was `ok` to `list`, `test`, `extract` and
+/// `info` and "record runs past the block region" to `repair`; the format specification §2 allows
+/// nothing between the regions but records, so the verdict has to be decided once,
+/// here, where every command sees it.
+///
+/// A hole is legal only when skippable records fill it, which is what `--recovery`
+/// writes between blocks. The walk reads one record header (kind plus varint) per
+/// record and steps over the payload, so on an archive without parity it is one
+/// eleven-byte read per block and nothing else.
+fn check_data_tiling(
+    f: &mut File,
+    index: &Index,
+    data_start: u64,
+    data_end: u64,
+) -> Result<()> {
+    let mut at = data_start;
+    let mut next = 0usize;
+    while at < data_end {
+        f.seek(SeekFrom::Start(at))
+            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+        // Longest record header: one kind byte plus a ten-byte varint.
+        let want = ((data_end - at).min(11)) as usize;
+        let mut hdr = [0u8; 11];
+        f.read_exact(&mut hdr[..want]).map_err(|_| Error::Truncated)?;
+        let kind = hdr[0];
+        let mut p = 1usize;
+        let len = crate::varint::read_varint(&hdr[..want], &mut p)?;
+        match kind {
+            kinds::BLOCK => {
+                let d = index.blocks.get(next).ok_or(Error::Corrupt(
+                    "the data region holds more block records than the index names",
+                ))?;
+                // The index names the 32-byte block *header* (`BlockDesc`), which sits
+                // after this record's own framing, not the record itself.
+                if d.record_offset != at + p as u64 {
+                    return Err(Error::Corrupt(
+                        "a block record is not where the index says it is",
+                    ));
+                }
+                if len != format::BLOCK_HEADER_BYTES as u64 + d.stored_len as u64 {
+                    return Err(Error::Corrupt(
+                        "block record length disagrees with the index",
+                    ));
+                }
+                next += 1;
+            }
+            k if k >= kinds::SKIP => {}
+            _ => {
+                return Err(Error::Corrupt(
+                    "unexplained bytes in the data region: no record starts here",
+                ))
+            }
+        }
+        at = at
+            .checked_add(p as u64)
+            .and_then(|v| v.checked_add(len))
+            .ok_or(Error::Corrupt("record length overflows the data region"))?;
+        if at > data_end {
+            return Err(Error::Corrupt("record runs past the data region"));
+        }
+    }
+    if next != index.blocks.len() {
+        return Err(Error::Corrupt(
+            "the index names more blocks than the data region holds",
+        ));
+    }
+    Ok(())
+}
+
 /// Unpack a `META_PACK` region (format 1.4); anything else is returned as-is.
 fn unpack_meta_pack(mb: Vec<u8>) -> Result<Vec<u8>> {
     if mb.first() != Some(&format::kinds::META_PACK) {
@@ -570,6 +645,18 @@ impl Archive {
         if kind != kinds::INDEX {
             return Err(Error::Corrupt("index record has the wrong kind"));
         }
+        // the format specification §2: the index region is one INDEX record, and its bytes are the
+        // record's. `record_at` accepts a record *shorter* than the region that holds
+        // it, so anything after the record was read, covered by no checksum, and
+        // ignored - eight bytes appended to the index region left `list`, `test`,
+        // `info`, `extract` and `repair` all reporting success on a file no writer
+        // emits. A skippable record is the format's extension point (§3); dead bytes
+        // are not, so the surplus is a refusal.
+        if rstart + rlen != ib.len() {
+            return Err(Error::Corrupt(
+                "index region holds bytes after its index record",
+            ));
+        }
         let index = Index::decode(&ib[rstart..rstart + rlen])?;
         if index.blocks.len() as u64 != footer.block_count {
             return Err(Error::Corrupt("index block count does not match footer"));
@@ -582,6 +669,15 @@ impl Archive {
         // (`block_header_at`, `verify_stored`, `read_blocks_parallel`, the anchor
         // wave, `repair`). Bound every offset once, here, so all five share it.
         check_block_offsets(&index, end_meta, footer.index_off)?;
+        // The bounds above say every block *lies inside* the region; they do not say
+        // the region is *made of* blocks. Nothing walked it, so bytes between two
+        // blocks - or between the last block and the index - were never looked at by
+        // any command except `repair`, which walks the region for its parity records
+        // (`recovery_map`): one archive was `ok` to `list`, `test` and `extract` and
+        // "record runs past the block region" to `repair`. the format specification §2 allows nothing
+        // between the regions but records, so check the tiling once, here, and every
+        // command shares the verdict.
+        check_data_tiling(&mut f, &index, end_meta, footer.index_off)?;
 
         // 1.8 stores one digest per *file* member; every earlier version stores one per
         // entry, so the two agree only by accident and the feature bit decides which is
