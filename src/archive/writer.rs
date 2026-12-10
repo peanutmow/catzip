@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
-
 /// Workers a run uses when the caller does not say: one per core.
 ///
 /// This used to stop at 16. The cap was a memory guard from before the pool charged what a
@@ -33,16 +32,32 @@ pub fn default_threads() -> usize {
         .unwrap_or(1)
 }
 
+/// The width the block *plan* assumes, in lanes. **A constant, deliberately not a probe.**
+///
+/// The plan divides the input into about one block per lane so that the worker pool stays
+/// full (`thread_sized_block`), which makes the geometry - and therefore the archive - a
+/// function of this number. Reading `available_parallelism()` made it a function of the
+/// *machine*: the same command on a 16-core and a 24-core box planned different blocks
+/// wherever `ceil(total/cap) < target`, which is every corpus between 24 MiB and 96 MiB at
+/// `mid` (`json` 3,027,850 B at 16 against 3,040,572 B at 24, per
+/// the earlier notes). A ratio table measured on one host was then a table about
+/// that host, which is the same defect `-T` independence already fixed one level down.
+///
+/// 24 is the width every published row in this repository was measured at, so pinning it
+/// keeps the numbers and drops the dependence. It costs nothing here: the machine this is
+/// built on reports 24, so the geometry - and every archive byte - is unchanged, and the
+/// pool still runs `default_threads()` workers, so nothing about parallelism changed.
+/// What it does *not* do is make a 4-core box plan like a 4-core box; that is the price of
+/// a machine-independent archive, and it is measured in the earlier notes.
+pub const PLAN_WIDTH: usize = 24;
+
 /// The thread count that decides block geometry, which is **not** `opts.threads`.
 ///
 /// `-T` is a scheduling knob: it must buy speed and nothing else, or two runs of the same
 /// command on the same input produce two different archives and no benchmark row can be
-/// compared across the flag. The plan still wants to know how wide the machine is (one
-/// block per worker is what keeps the pool full on a corpus that fits in a few blocks), so
-/// it reads the *machine* rather than the flag. Measured before this: 23 of the 51
-/// (corpus, lane) pairs in `an earlier benchmark` had a different ratio at
-/// `-T 1` and `-T 24`, `enwik8 max` by 3.5 % - 32 MiB blocks at one thread against 8.3 MiB
-/// at twenty-four.
+/// compared across the flag. Measured before that rule: 23 of the 51 (corpus, lane) pairs
+/// in `an earlier benchmark` had a different ratio at `-T 1` and `-T 24`,
+/// `enwik8 max` by 3.5 % - 32 MiB blocks at one thread against 8.3 MiB at twenty-four.
 ///
 /// Testing hook: `CAT_PLAN_THREADS` pins the width the plan assumes, the same way
 /// `CAT_CM_BITS` pins the CM table size, so one build can measure two geometries
@@ -57,7 +72,7 @@ pub fn plan_threads() -> usize {
             return v;
         }
     }
-    default_threads()
+    PLAN_WIDTH
 }
 
 /// The block size the automatic plan picks to keep the pool full, or the profile's own
@@ -2930,6 +2945,43 @@ mod plan_tests {
         );
         // ... and the planned count is the target, not one more with a 4-byte tail.
         assert_eq!(total.div_ceil(got as u64), 12, "block count at the cap");
+    }
+
+    /// The geometry must be a function of the *input* and the options, not of the box it
+    /// runs on. `plan_threads()` used to read `available_parallelism()`, so a 16-core and a
+    /// 24-core machine planned different blocks - and therefore wrote different archives -
+    /// for every corpus in the `(cap x (target-1), cap x target)` band (`json` at `mid`:
+    /// 3,027,850 B against 3,040,572 B, the earlier notes §4).
+    ///
+    /// Two pins, because either alone can pass by accident on a 24-core host: the width is
+    /// the documented constant, and the width the plan uses is that constant rather than a
+    /// probe.
+    #[test]
+    fn the_plan_width_is_a_constant_not_a_probe() {
+        assert_eq!(
+            super::PLAN_WIDTH,
+            24,
+            "the width every published row was measured at"
+        );
+        assert_eq!(
+            super::plan_threads(),
+            super::PLAN_WIDTH,
+            "the plan followed the machine instead of the constant"
+        );
+        // ... and the geometry really reads it: 64 MiB at `mid` is below the cap's 8-block
+        // reach for 12 lanes, so the plan shaves, and the number it shaves to is the one
+        // LANES=12 implies. On a 16-core box the old probe would have kept the 8 MiB cap.
+        let got = thread_sized_block(64 << 20, Profile::Mid, super::plan_threads(), 2 << 20);
+        assert_eq!(
+            got,
+            (64u64 << 20) as usize / 12,
+            "64 MiB at mid must plan 64 MiB / (24 lanes / 2) blocks"
+        );
+        assert_eq!(
+            got,
+            thread_sized_block(64 << 20, Profile::Mid, 24, 2 << 20),
+            "the plan and the constant disagree"
+        );
     }
 
     /// The same rule as a property, over every profile that has a cap and every width from a
