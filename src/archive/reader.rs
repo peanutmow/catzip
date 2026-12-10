@@ -701,13 +701,21 @@ impl Staged {
                 apply_mtime(&f, mtime);
             }
         }
-        fs::rename(&part, &dest).map_err(|e| {
-            Error::Io(format!(
+        if let Err(e) = fs::rename(&part, &dest) {
+            // The entry left `dests` above, and that map is now the whole list of staging
+            // files a failed run still has to delete - so a rename that fails here is the
+            // last chance to remove this one. Without it, a destination that cannot be
+            // replaced (a directory, a file another process holds open) leaves
+            // `<dest>.cat-partial` behind for good, which is the case the staging design
+            // exists to prevent. `a regression test`:
+            // `a_failed_rename_still_deletes_its_staging_file`.
+            let _ = fs::remove_file(&part);
+            return Err(Error::Io(format!(
                 "rename {} -> {}: {e}",
                 part.display(),
                 dest.display()
-            ))
-        })?;
+            )));
+        }
         Ok(())
     }
 
