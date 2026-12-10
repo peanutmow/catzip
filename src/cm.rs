@@ -5023,6 +5023,51 @@ mod tests {
         assert_ne!(a, b, "the second mixer's input cannot move it");
     }
 
+    /// Every mixer the probe path mixes is handed the vector `feed` built — not only the one
+    /// the round-6 fix wired.
+    ///
+    /// This is the audit that produced the fix, run as a test: start every auxiliary mixer's
+    /// inputs on a value `feed` can never write, run one bit, and assert that the vector it
+    /// mixed is the one it was given. `mixer_b` copies the whole array (`n` is the same, which
+    /// is asserted too, because a different stride would make the copy and the sum disagree),
+    /// and the second layer gets its own five inputs.
+    #[test]
+    fn every_mixer_on_the_probe_path_is_handed_the_vector_feed_built() {
+        const POISON: i32 = 0x0BAD_0BAD;
+        for exp2 in [0x1000u16, 0x1001, 0x1006, 0x1fff] {
+            let mut p = CmParams::max();
+            p.mem_bits = 16;
+            p.exp2 = exp2;
+            let mut m = CmModel::new(&p);
+            m.new_byte(b"abcdefgh", 0);
+            for k in 0..m.mixer_b.n {
+                m.mixer_b.inputs[k] = POISON;
+            }
+            for k in 0..m.mixer2.n {
+                m.mixer2.inputs[k] = POISON;
+            }
+            m.predict();
+            if exp2 & 0x1000 != 0 {
+                assert_eq!(
+                    m.mixer_b.n, m.mixer.n,
+                    "exp2 {exp2:#x}: the second mixer's stride is not the first one's"
+                );
+                let n = m.mixer_b.n;
+                assert_eq!(
+                    m.mixer_b.inputs[..n],
+                    m.mixer.inputs[..n],
+                    "exp2 {exp2:#x}: the second mixer mixed something `feed` did not build"
+                );
+            }
+            if exp2 & 1 != 0 && m.model.has_match_sse() {
+                assert!(
+                    m.mixer2.inputs[..5].iter().any(|&v| v != POISON),
+                    "exp2 {exp2:#x}: the second layer kept its poisoned inputs"
+                );
+            }
+        }
+    }
+
     /// The sample tournament is a minimum over candidates measured on one window, so a
     /// candidate that wins has to become the threshold the next one is compared against.
     ///
