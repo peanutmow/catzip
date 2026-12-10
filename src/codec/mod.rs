@@ -510,7 +510,13 @@ fn tabular_sniff(data: &[u8]) -> bool {
 ///
 /// A transform that does not clear the 2 % margin against the raw block is rejected here
 /// and never recorded - the rule `the report` §10 item 9 was written for.
+///
+/// [`column_trial_admitted`] runs first and costs one 64 KiB window: a block whose sample
+/// says the trial cannot pay must not pay for it.
 fn column_choice(data: &[u8]) -> Option<(u8, Vec<u8>)> {
+    if !column_trial_admitted(data) {
+        return None;
+    }
     let plain = filters::column_encode(data)?;
     // Self-verify: the inverse must reproduce the block, or the filter is not used at all.
     if filters::column_decode(&plain)? != data {
@@ -556,6 +562,45 @@ fn column_choice(data: &[u8]) -> Option<(u8, Vec<u8>)> {
     } else {
         None
     }
+}
+
+/// Does a 64 KiB sample say the column trial is worth the whole block?
+///
+/// `column_choice` used to open with a whole-block transposition, a whole-block
+/// self-verify and two whole-block fast-lane passes, and only then ask whether the
+/// transform paid. On a CSV whose schema is four commas on every line the answer is *no*
+/// on every block, so `versioned`/`fast` paid four full passes per block for a filter that
+/// never fired - 34.7 % of that profile's wall clock.
+///
+/// The sample is asked exactly what the block will be asked. First, would any column take
+/// the decimal delta: the same 16 KiB per column and the same 5 % margin as
+/// [`column_delta_mask`], which is the one question a window this size answers reliably,
+/// because monotonicity is a local property. Second, and only if nothing is monotone, is
+/// the plain transpose at least not *clearly* worse than the raw block on the same window?
+/// That second question is deliberately loose. A 64 KiB window cannot see the long-range
+/// repetition a 1-2 MiB transposed table wins on - [`column_gain_ok`] measured four 16 KiB
+/// windows favouring the raw block by 12.9 % while the whole block transposed is 21 %
+/// smaller - so the sample may only reject a block the transpose already loses on by 5 %
+/// *at that scale*. A block the sample rejects runs no whole-block pass at all.
+fn column_trial_admitted(data: &[u8]) -> bool {
+    /// One window, so a wide table still gives each column a usable 16 KiB.
+    const SAMPLE: usize = 64 << 10;
+    let head = &data[..data.len().min(SAMPLE)];
+    if let Some(samples) = filters::column_delta_samples(head, 16 << 10) {
+        for (_col, plain, delta) in samples {
+            let a = fast::encode_block(&plain, &fast::FastParams::fast()).len();
+            let b = fast::encode_block(&delta, &fast::FastParams::fast()).len();
+            if b * 100 < a * 95 {
+                return true;
+            }
+        }
+    }
+    let Some(transposed) = filters::column_encode(head) else {
+        return false;
+    };
+    let raw_n = fast::encode_block(head, &fast::FastParams::fast()).len();
+    let plain_n = fast::encode_block(&transposed, &fast::FastParams::fast()).len();
+    plain_n * 100 < raw_n * 105
 }
 
 /// Which columns of this block are worth a decimal delta, one bit each.
@@ -2261,13 +2306,17 @@ pub fn cm_candidate(data: &[u8]) -> bool {
 /// Refuse a container filter this build cannot invert, before any payload is decoded.
 ///
 /// `the format specification` §5.2 freezes eight ids. Six are inverted by [`decode_with_dict`]: NONE,
-/// BCJ, RECORDS, DELTA_PREV, COLUMN and COLUMN_DELTA. DELTA2 and DELTA4 have no
-/// block-level implementation here and `UP` cannot be decoded without a `stride` the
-/// block header has nowhere to put, so the three are `Unsupported` - the archive is
-/// sound and a build that implements them would read it, which is the same distinction
-/// the header makes for an unknown major version or a feature bit this build lacks
-/// (`format.rs`). An id above [`FILTER_MAX`] is not defined by anything, so it stays
-/// `Corrupt`.
+/// BCJ, RECORDS, DELTA_PREV, COLUMN and COLUMN_DELTA. DELTA2, DELTA4 and `UP` are
+/// reserved: no conforming writer emits them, so an archive that declares itself
+/// readable and then carries one is damaged, and the three are `Corrupt` - the same
+/// verdict as an id above [`FILTER_MAX`], and the rule `a regression test` pins end
+/// to end.
+///
+/// `Unsupported` is deliberately *not* used here. Forward compatibility does not live
+/// in a filter id: a writer that wants a new filter bumps the minor or sets a feature
+/// bit, and the reader refuses both at the header (`format.rs`) before any block is
+/// parsed. Inside an archive this build has already agreed to read, an id it cannot
+/// invert is corruption and is reported as such.
 ///
 /// This runs *before* the codec: a payload is never decoded under a filter that cannot
 /// be undone, which is what §5.2 forbids ("never partially applied"). It was dropped
@@ -2286,14 +2335,14 @@ fn check_filter(filter: u8) -> Result<()> {
         // numbering (2 and 3) that `src/filters.rs:22` says disagrees with the
         // container's at 2..4. Matching the constants here refused ids 2 and 3 and let
         // 4 fall through to `Corrupt`, which is what the reserved-id tests catch.
-        3 => Err(Error::Unsupported(
-            "block filter 3 (DELTA2): this build has no container-level inverse",
+        3 => Err(Error::Corrupt(
+            "block filter 3 (DELTA2) is reserved: no writer emits it, so this is damage",
         )),
-        4 => Err(Error::Unsupported(
-            "block filter 4 (DELTA4): this build has no container-level inverse",
+        4 => Err(Error::Corrupt(
+            "block filter 4 (DELTA4) is reserved: no writer emits it, so this is damage",
         )),
-        5 => Err(Error::Unsupported(
-            "block filter 5 (UP): the stride it needs has no place in the block header",
+        5 => Err(Error::Corrupt(
+            "block filter 5 (UP) is reserved: no writer emits it, so this is damage",
         )),
         _ => Err(Error::Corrupt("unknown block filter id")),
     }
@@ -3239,7 +3288,7 @@ mod tests {
     #[test]
     fn the_reserved_filter_ids_are_refused_not_decoded() {
         let data = b"0123456789abcdef".repeat(8);
-        for id in [3u8, 4, 5] {
+        for (id, name) in [(3u8, "DELTA2"), (4, "DELTA4"), (5, "UP")] {
             assert!(
                 apply_filter(id, &data).is_none(),
                 "filter {id} is documented as never emitted, so no encode path may produce it"
@@ -3248,14 +3297,19 @@ mod tests {
             let mut out = Vec::new();
             let err = decode_with_dict(CODEC_STORE, id, &payload, &mut out, data.len(), None)
                 .expect_err("a reserved filter id must be refused");
-            // `check_filter` decides this, and it says `Unsupported` for 3/4/5: the spec
-            // names all three (DELTA2, DELTA4, UP), so an archive carrying one is sound
-            // and a build that implements them would read it. Only an id the spec does
-            // not define at all is corruption, and that is asserted below.
-            assert!(
-                matches!(err, Error::Unsupported(_)),
-                "filter {id} is defined but unimplemented, so it must be refused as unsupported, got {err:?}"
-            );
+            // Reserved is corruption, not a capability gap: no conforming writer emits
+            // 3/4/5, and an archive that declares itself readable and carries one is
+            // damaged. Forward compatibility is the header's job (minor version, feature
+            // bit), which is where `Unsupported` lives - see `check_filter` and
+            // `the format specification` §5.2. The refusal must still name the filter, so a user with a
+            // file in front of them learns which transform the archive claims.
+            match err {
+                Error::Corrupt(why) => assert!(
+                    why.contains(name),
+                    "filter {id} must name {name} in its refusal, got {why:?}"
+                ),
+                other => panic!("filter {id} must be corruption, got {other:?}"),
+            }
             assert!(out.is_empty(), "filter {id} produced bytes before refusing");
         }
     }
