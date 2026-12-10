@@ -948,15 +948,6 @@ pub fn encode_filtered_block(data: &[u8], p: &FastParams, filter: u8) -> Vec<u8>
     if filter == crate::filters::FILTER_NONE {
         return encode_block(data, p);
     }
-    // A filtered body is relabelled `METHOD_TOKENS_MEM_FILTERED`, and `decode_inner`
-    // derives `wide` from the method byte alone: there is no filtered wide method byte,
-    // so a wide token stream under the filtered byte has its escape (a zero offset) read
-    // as a narrow offset and the decoder refuses the block - the writer emitting what
-    // its own reader could not undo. Refuse at the writer instead.
-    assert!(
-        !p.wide,
-        "there is no filtered wide method byte: a filtered body is coded narrow"
-    );
     let filtered = crate::filters::encode(filter, data);
     let mut out = encode_block_raw(&filtered, p);
     if out.first() == Some(&METHOD_STORED) {
@@ -967,6 +958,21 @@ pub fn encode_filtered_block(data: &[u8], p: &FastParams, filter: u8) -> Vec<u8>
         stored.extend_from_slice(data);
         return stored;
     }
+    // A filtered body is relabelled `METHOD_TOKENS_MEM_FILTERED`, and `decode_inner`
+    // derives `wide` from the method byte alone: there is no filtered wide method byte,
+    // so a wide token stream under the filtered byte has its escape (a zero offset) read
+    // as a narrow offset and the decoder refuses the block - the writer emitting what
+    // its own reader could not undo. Refuse at the writer instead.
+    //
+    // The check belongs *here* and not at the top: the stored branch above writes no
+    // token stream at all (`[METHOD_STORED][the original bytes]`), which `decode_block`
+    // copies back whatever `p.wide` says, so an incompressible body under a wide profile
+    // has a payload the reader accepts. Refusing it there refused a body this function
+    // used to write correctly.
+    assert!(
+        !p.wide,
+        "there is no filtered wide method byte: a filtered body is coded narrow"
+    );
     // Rewrite the leading method byte and splice in the filter id; the declared
     // memory stays right behind it.
     out[0] = METHOD_TOKENS_MEM_FILTERED;
