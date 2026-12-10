@@ -1,0 +1,13 @@
+# Keep the repository-only trees out of `git archive`, the way `Cargo.toml`'s
+# `[package] include` keeps them out of `cargo package`. See the release notes.
+/studio/** export-ignore
+/site/** export-ignore
+/adv/** export-ignore
+/bench/** export-ignore
+/the earlier format/** export-ignore
+/the earlier experiments/** export-ignore
+/cat/** export-ignore
+/inputs/** export-ignore
+/Archive-Format-Benchmark-* export-ignore
+/.tmp/** export-ignore
+/.cat-studio-* export-ignore

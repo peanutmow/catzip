@@ -1,4 +1,4 @@
-//! CAT format 1.7: header, footer, records, block headers.
+//! CAT format 1.9: header, footer, records, block headers.
 //!
 //! The layout is in `the format specification`; this module is the single place where its byte
 //! offsets live. Nothing here trusts a length or an offset it read: every field

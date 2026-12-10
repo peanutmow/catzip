@@ -38,7 +38,7 @@ use crate::rc::{RangeDecoder, RangeEncoder};
 pub const METHOD_PQ: u8 = 50;
 /// PAQ-class payload **primed with the previous block's raw bytes** (method 54).
 ///
-/// `[54][uvar mem_bits][uvar raw_len][stream]`. Before coding its first byte the model is
+/// `[54][uvar mem_bits][uvar raw_len][uvar dict_len][stream]`. Before coding its first byte the model is
 /// fed the predecessor's bytes exactly as if they had been coded - the same tables, the
 /// same state maps, the same match models - and the coder is not touched, so the prefix
 /// costs decode time and not one bit of payload. This is the one thing `zpaq -m5` gets for
@@ -556,7 +556,7 @@ impl Coder for Dec<'_, '_> {
 /// (`acc`, and the output vector those bytes are copied out of), which is why it needs the
 /// header's raw length: a 64 MiB block holds 128 MiB beyond its tables, and a declaration
 /// that ignored that ran the reader over budget on every large block. Header order is
-/// `[50][mem][raw]` or `[54][mem][raw][dict]` (SPEC §5.1.1).
+/// `[50][mem][raw]` or `[54][mem][raw][dict]` (SPEC §5.1.4).
 pub fn declared_memory(payload: &[u8]) -> u64 {
     let mut hpos = 1usize;
     let Ok(bits) = crate::varint::read_varint(payload, &mut hpos) else {
@@ -1094,7 +1094,7 @@ mod tests {
         assert_eq!(declared_memory(&[METHOD_PQ, 99, 1]), u64::MAX, "mem_bits out of range");
     }
 
-    /// SPEC §5.1.1 fixes the method-54 header as `[54][mem][raw][dict]`. The document used to
+    /// SPEC §5.1.4 fixes the method-54 header as `[54][mem][raw][dict]`. The document used to
     /// print the last two the other way round, and a reader built from it would reject every
     /// primed payload, so this pins the order in all three places at once: what the encoder
     /// writes, what the decoder accepts, and what it refuses.

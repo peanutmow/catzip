@@ -26,9 +26,10 @@ cat repair backup.cat -o fixed.cat       # rebuild one damaged shard per group i
 cat compress guarded.cat ~/projects --recovery 32   # one XOR parity record per 32 blocks
 ```
 
-`--huff`, `--wide`, `--rans`, `--depth`, `--hash-bits` and `--blocks` exist for
-measurement and are off by default; `cat --help` lists every flag and its measured
-cost.
+`--huff`, `--wide`, `--rans` and `--blocks` exist for measurement and are off by
+default; `cat --help` lists every flag it documents and its measured cost.
+`--depth` and `--hash-bits` are parsed too, but they are not in the help text and
+nothing measured is claimed for them.
 
 ## CAT Studio — the desktop app
 
@@ -87,8 +88,9 @@ only and `#![forbid(unsafe_code)]`; `cargo build` there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 517 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 519 tests: unit + round-trip + corruption + fuzz smoke
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
+cargo test --release --features stats --test fast_work   # 1 more: counted work, not time
 ```
 
 The fuzz target is a deterministic in-tree mutation fuzzer (xorshift-driven byte
@@ -117,17 +119,20 @@ measured.
 ## Status, honestly
 
 This is a research-grade format, not a product. The container is at **1.9**: 1.0 plus
-the PAQ lane (1.2), front-coded metadata (1.3), a packed metadata region (1.4), the
-chunk map (1.5), anchor history (1.6) and Windows device names (1.7). Every one of
-those is declared by a feature bit, so an older reader refuses such an archive at the
-header instead of misreading it — the cross-block history of 1.1 alone took the
-snapshot corpus from 27.554 to 48.814. There is no encryption and no in-place update.
+cross-block history (1.1), the PAQ lane (1.2), front-coded metadata (1.3), a packed
+metadata region (1.4), the chunk map (1.5), anchor history (1.6), Windows device names
+(1.7), one digest per file member (1.8) and, at 1.9, one XXH64 per block over its
+decoded bytes, a 12-byte block header (`LEAN_BLOCKS`) and a `dedup` entry that names
+the entry it reuses. Each of those is declared in `required_features` or by a required
+record kind, so a reader that predates it refuses such an archive instead of misreading
+it — the cross-block history of 1.1 alone took the snapshot corpus from 27.554 to
+48.814. There is no encryption and no in-place update.
 The codec engines are adapted from the original engine (see the notes). The fast
-profile is the competitive lane: it is the fastest compressing tool on 9 of 12
+profile is the competitive lane: it is the fastest compressing tool on 8 of 12
 benchmark corpora and the fastest extractor on 10. `--profile max` is the ratio
-lane and is the smallest non-zpaq archive on 8 of 12 corpora, but zpaq -m5 is
-smaller everywhere it was measured and 7-Zip still wins on binaries, media and
-versioned. Do not put data you cannot lose into it.
+lane and is the smallest non-zpaq archive on nine of the twelve corpora, but zpaq -m5 is
+smaller everywhere it was measured (10 of the 12) and 7-Zip still wins on binaries
+and media (the earlier format ties `random`). Do not put data you cannot lose into it.
 
 ## Repository layout
 

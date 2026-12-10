@@ -6,6 +6,30 @@ rust-version = "1.82"
 description = "CAT: one archive format merged from the earlier format, CAT and the original engine"
 license = "MIT OR Apache-2.0"
 repository = "https://example.invalid/cat"
+# What a published crate carries: the source, the tests, the probes, and the documents the
+# tests read. Everything else at the repository root stays out of the tarball - `studio/`
+# (its own package), `site/`, `adv/`, the benchmark suite (scripts, corpora and the raw results),
+# `the earlier format/`, `the earlier experiments/`, `cat/`, `inputs/` and the input-format reports. `the release notes`
+# documents the list; `a regression test
+# suite_reads` fails if a document the suite reads is missing from it.
+include = [
+    "Cargo.toml",
+    "src/**",
+    "tests**",
+    "measurement probes**",
+    "the design notes",
+    "the design notes",
+    "the report",
+    "the work log",
+    "the measurement log",
+    "NOTICE.md",
+    "README.md",
+    "the release notes",
+    "the format specification",
+    "the notes",
+    "the ZPAQ comparison",
+    "the earlier notes**",
+]
 
 [dependencies]
 
