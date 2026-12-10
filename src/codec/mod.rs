@@ -500,20 +500,75 @@ fn tabular_sniff(data: &[u8]) -> bool {
     ncol >= 1 && mode * 10 >= lines * 9
 }
 
-/// Which column transform, if either, wins on this block.
+/// Which column transform, if either, wins on this block - and the payload that proves it.
 ///
-/// Both ids are permutations of the same table, so the plain transpose (id 7) and the
-/// delta variant (id 8) differ *only* inside the columns that carry a delta bit - every
-/// other byte of the two payloads is identical, eight header bytes apart. That makes the
-/// arbitration cheap and honest: the whole block is priced once for the plain form, as it
-/// always was, and the delta form is priced on the bytes that actually differ.
+/// The arbitration **is** the payload. Each form is coded exactly once, with the caller's
+/// own [`fast::FastParams`], and the smaller of the two ships: the raw block, and the one
+/// transform [`column_trial_admitted`]'s sample voted for - the delta when some column is
+/// monotone, the plain transpose when none is. The winner is handed back already coded, so
+/// a filtered block is coded twice in total instead of being priced twice and then coded
+/// again.
 ///
-/// A transform that does not clear the 2 % margin against the raw block is rejected here
-/// and never recorded - the rule `the report` §10 item 9 was written for.
+/// The criterion is the *shipped* form against the raw block. It used to be a 2 % margin
+/// on the plain transpose, which is not the form id 8 ships, and each extra candidate was
+/// another whole-block encode: on `versioned` at `fast` the four passes this replaces were
+/// 4.25 MiB of coding for every 1 MiB block (the earlier notes).
 ///
 /// [`column_trial_admitted`] runs first and costs one 64 KiB window: a block whose sample
 /// says the trial cannot pay must not pay for it.
-fn column_choice(data: &[u8]) -> Option<(u8, Vec<u8>)> {
+fn column_choice(data: &[u8], fp: &fast::FastParams) -> Option<(u8, Vec<u8>, Vec<u8>)> {
+    if !column_trial_admitted(data) {
+        return None;
+    }
+    // The raw block is the baseline, and it is coded once: it is what the block would ship
+    // as if neither transform were applied.
+    let raw = fast::encode_block(data, fp);
+    // The delta is offered only where a column of this block is worth it, one column at a
+    // time: the mask is the decision, so a table whose columns are all random never reaches
+    // the encoder at all.
+    let mask = column_delta_mask(data);
+    // The plain transpose is always a candidate. On `csv` it is the one that wins by 21 %
+    // while the delta loses to the raw block, and a chooser that only tried the form the
+    // sample favoured grew that corpus by 189 013 B - the sample votes, the payload decides.
+    let mut best: Option<(u8, Vec<u8>, Vec<u8>)> = None;
+    if let Some(plain) = filters::column_encode(data) {
+        // Self-verify: the inverse must reproduce the block, or the filter is not used.
+        if filters::column_decode(&plain).map(|b| b == data).unwrap_or(false) {
+            let coded = fast::encode_block(&plain, fp);
+            if coded.len() < raw.len() {
+                best = Some((FILTER_COLUMN, plain, coded));
+            }
+        }
+    }
+    if mask != 0 {
+        if let Some(delta) = filters::column_delta_encode(data, mask) {
+            // Same rule for this form: its own inverse, or it does not exist.
+            if filters::column_delta_decode(&delta).map(|b| b == data).unwrap_or(false) {
+                let coded = fast::encode_block(&delta, fp);
+                // Strictly smaller, against the raw block or against the plain form: id 8's
+                // payload is id 7's bytes plus the eight-byte mask, so a tie is a loss.
+                let wins = match &best {
+                    Some((_, _, other)) => coded.len() < other.len(),
+                    None => coded.len() < raw.len(),
+                };
+                if wins {
+                    best = Some((FILTER_COLUMN_DELTA, delta, coded));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The two-form arbitration `balanced` still uses: price the plain transpose and the delta
+/// against the raw block with the 2 % margins, then hand back the transform.
+///
+/// `balanced` codes the block with the LZ lane, so the fast-lane prices here are a proxy,
+/// not the payload that ships, and the margins are what keeps that proxy honest. Measured
+/// at `balanced` on the ten corpora, the payload-exact rule below moved `versioned` *up* by
+/// 674 B: a form the fast lane likes by a hair is not one LZ likes, so this path keeps the
+/// rule it was tuned on.
+fn column_choice_margins(data: &[u8]) -> Option<(u8, Vec<u8>)> {
     if !column_trial_admitted(data) {
         return None;
     }
@@ -860,24 +915,46 @@ pub fn encode_with_history(
     // and a block filter on top would transpose twice and desynchronise the two.
     // The BCJ decision comes first: an executable block keeps BCJ and never sees the
     // column transform (the two are mutually exclusive - a table is not code).
+    let rans = knobs.rans || profile == Profile::Fast;
+    // Both stages on for `fast` was measured and is not worth it: with
+    // `wrap_stage_best` the pooled ratio moves 3.474 -> 3.475 (+0.03 %) and pack
+    // 191.5 -> 163 MB/s (-15 %). Huffman only wins the blocks where rANS declines
+    // to code at all, and there are too few of them. So rANS stays the `fast`
+    // default and `--huff` keeps asking for the other one (or for both, which then
+    // keeps the smaller per block).
+    let huff = knobs.huff;
+    let fp = fast::FastParams {
+        huff,
+        wide: knobs.wide,
+        rans,
+        hash_bits: knobs
+            .hash_bits
+            .unwrap_or(fast::DEFAULT_HASH_BITS)
+            .clamp(12, 24),
+        depth: knobs.depth.unwrap_or(fast::FastParams::fast().depth).clamp(1, 4096),
+        ..fast::FastParams::fast()
+    };
+
     let base = choose_filter(data);
     // On the LZ lanes a table is transposed, and *which* of the two column ids is used is
     // a size decision on the bytes that differ (`column_choice`).
     let column = match profile {
-        Profile::Fast | Profile::Balanced if base == FILTER_NONE && tabular_sniff(data) => {
-            column_choice(data)
+        Profile::Fast if base == FILTER_NONE && tabular_sniff(data) => column_choice(data, &fp)
+            .map(|(id, v, coded)| (id, v, Some(coded))),
+        Profile::Balanced if base == FILTER_NONE && tabular_sniff(data) => {
+            column_choice_margins(data).map(|(id, v)| (id, v, None))
         }
         _ => None,
     };
     // `FILTER_NONE` borrows the block: the old path copied every block - 32 MiB per block
     // at the ratio profiles, 1 MiB at `fast` - only to hand the copy to a codec that reads
     // it. A filter that is actually applied still owns its transformed copy.
-    let (filter, filtered) = match column {
-        Some((id, v)) => (id, std::borrow::Cow::Owned(v)),
-        None if base == FILTER_NONE => (FILTER_NONE, std::borrow::Cow::Borrowed(data)),
+    let (filter, filtered, mut column_payload) = match column {
+        Some((id, v, coded)) => (id, std::borrow::Cow::Owned(v), coded),
+        None if base == FILTER_NONE => (FILTER_NONE, std::borrow::Cow::Borrowed(data), None),
         None => match apply_filter(base, data) {
-            Some(v) => (base, std::borrow::Cow::Owned(v)),
-            None => (FILTER_NONE, std::borrow::Cow::Borrowed(data)),
+            Some(v) => (base, std::borrow::Cow::Owned(v), None),
+            None => (FILTER_NONE, std::borrow::Cow::Borrowed(data), None),
         },
     };
 
@@ -970,25 +1047,6 @@ pub fn encode_with_history(
         // ratio (3.088 -> 3.475, 24 threads, medians of 3) for 21-31 % of in-memory
         // decode, while the extract path moves 170.4 -> 171.5 MB/s because it is I/O
         // bound. Other profiles keep it off so no other lane's ratio or decode moves.
-        let rans = knobs.rans || profile == Profile::Fast;
-        // Both stages on for `fast` was measured and is not worth it: with
-        // `wrap_stage_best` the pooled ratio moves 3.474 -> 3.475 (+0.03 %) and pack
-        // 191.5 -> 163 MB/s (-15 %). Huffman only wins the blocks where rANS declines
-        // to code at all, and there are too few of them. So rANS stays the `fast`
-        // default and `--huff` keeps asking for the other one (or for both, which then
-        // keeps the smaller per block).
-        let huff = knobs.huff;
-        let fp = fast::FastParams {
-            huff,
-            wide: knobs.wide,
-            rans,
-            hash_bits: knobs
-                .hash_bits
-                .unwrap_or(fast::DEFAULT_HASH_BITS)
-                .clamp(12, 24),
-            depth: knobs.depth.unwrap_or(fast::FastParams::fast().depth).clamp(1, 4096),
-            ..fast::FastParams::fast()
-        };
         // The two candidates are pure functions of `filtered` and the token stream, and
         // the winner is decided by `payload.len()` - so they may run side by side, and
         // the archive cannot change. On the text corpora the word lane is forced on
@@ -1009,7 +1067,10 @@ pub fn encode_with_history(
                             Some(t)
                         }
                     });
-                    let mut best = fast::encode_block(flat, &fp);
+                    let mut best = match column_payload.take() {
+                        Some(p) => p,
+                        None => fast::encode_block(flat, &fp),
+                    };
                     if let Some(Some(t)) = tok_h.join().ok() {
                         if t.len() < best.len() {
                             best = t;
@@ -1019,7 +1080,10 @@ pub fn encode_with_history(
                 })
             }
             _ => {
-                let mut best = fast::encode_block(&filtered, &fp);
+                let mut best = match column_payload.take() {
+                    Some(p) => p,
+                    None => fast::encode_block(&filtered, &fp),
+                };
                 if let Some((tok, one)) = &tokenised {
                     let t = if *one {
                         fast::encode_tokenised_block_1b(tok, filtered.len(), &fp)
@@ -2948,8 +3012,13 @@ mod tests {
             filters::column_delta_encode(&table, column_delta_mask(&table)).is_some(),
             "the counter column is one width"
         );
-        let (id, body) = column_choice(&table).expect("a table");
+        let fp = fast::FastParams::fast();
+        let (id, body, coded) = column_choice(&table, &fp).expect("a table");
         assert_eq!(id, FILTER_COLUMN_DELTA);
+        assert!(
+            coded.len() < fast::encode_block(&table, &fp).len(),
+            "the shipped form must be smaller than the raw block"
+        );
         assert_eq!(body.len(), table.len() + filters::COLUMN_DELTA_HEADER);
         // And the block API records it, at both LZ profiles, and inverts it.
         for profile in [Profile::Fast, Profile::Balanced] {
@@ -2969,8 +3038,10 @@ mod tests {
         let table = word_table(2000);
         assert_eq!(column_delta_mask(&table), 0, "no column is monotone digits");
         assert!(filters::column_delta_encode(&table, 0).is_none());
-        let (id, body) = column_choice(&table).expect("a table");
+        let fp = fast::FastParams::fast();
+        let (id, body, coded) = column_choice(&table, &fp).expect("a table");
         assert_eq!(id, FILTER_COLUMN);
+        assert!(coded.len() < fast::encode_block(&table, &fp).len());
         assert_eq!(body.len(), table.len() + filters::COLUMN_HEADER);
         let enc = encode(&table, Profile::Fast);
         assert_eq!(enc.filter, FILTER_COLUMN);
@@ -3025,7 +3096,7 @@ mod tests {
             plain_n * 100 >= raw_n * 98,
             "the plain transpose must lose this block (plain {plain_n}, raw {raw_n}) or the test proves nothing"
         );
-        let (id, body) = column_choice(&data).expect("the delta pays on its own");
+        let (id, body, _coded) = column_choice(&data, &fp).expect("the delta pays on its own");
         assert_eq!(id, FILTER_COLUMN_DELTA);
         assert!(
             fast::encode_block(&body, &fp).len() < plain_n,
