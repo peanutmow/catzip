@@ -592,6 +592,82 @@ impl PayloadScratch {
     }
 }
 
+/// Suffix of the file a member is written to before its digest is checked.
+const PARTIAL_SUFFIX: &str = ".cat-partial";
+
+/// Where a member's bytes are staged: `<dest>.cat-partial`, beside the destination and on
+/// the same filesystem, so the last step is a rename.
+///
+/// Appended to the whole file name, never `with_extension`: a member called `notes.txt`
+/// must not stage over `notes.cat-partial`, and the name has to be predictable so a
+/// refused run can find and delete it.
+fn staging_path(dest: &Path) -> PathBuf {
+    let mut s = dest.as_os_str().to_owned();
+    s.push(PARTIAL_SUFFIX);
+    PathBuf::from(s)
+}
+
+/// The staging state of one extraction: where each member is going, and which staging
+/// files exist right now.
+///
+/// Extraction used to create every destination directly - "a file is emptied even when its
+/// bytes arrive later" - and check the per-entry digests only after the whole block pass.
+/// One flipped payload byte therefore returned "block payload checksum mismatch" *after*
+/// emptying the user's file; the earlier notes reproduced a 39-byte file left at
+/// zero. The pack side has always staged through `<archive>.part` and renamed, and this is
+/// the same contract on the way out. It costs one rename per member.
+#[derive(Default)]
+struct Staged {
+    /// Destination of every member this run has started, by entry index. Filled by the
+    /// create pass, which resolves the destination anyway, so the commit loop does not
+    /// walk the path a second time.
+    dests: Mutex<HashMap<usize, PathBuf>>,
+    /// Staging files in existence, so a failure can delete every one of them.
+    parts: Mutex<Vec<PathBuf>>,
+}
+
+impl Staged {
+    /// Register entry `i` at `dest`, create its staging file, return the handle. A
+    /// leftover staging file from an interrupted run is truncated here.
+    fn create(&self, i: usize, dest: &Path) -> Result<File> {
+        let part = staging_path(dest);
+        let f = File::create(&part)
+            .map_err(|e| Error::Io(format!("create {}: {e}", part.display())))?;
+        self.parts.lock().unwrap().push(part);
+        self.dests.lock().unwrap().insert(i, dest.to_path_buf());
+        Ok(f)
+    }
+
+    /// Where entry `i` is going, if this run has created its staging file.
+    fn dest(&self, i: usize) -> Option<PathBuf> {
+        self.dests.lock().unwrap().get(&i).cloned()
+    }
+
+    /// Move one verified member into place and forget its staging file.
+    fn commit(&self, i: usize) -> Result<()> {
+        let Some(dest) = self.dest(i) else {
+            return Ok(());
+        };
+        let part = staging_path(&dest);
+        fs::rename(&part, &dest).map_err(|e| {
+            Error::Io(format!(
+                "rename {} -> {}: {e}",
+                part.display(),
+                dest.display()
+            ))
+        })?;
+        self.parts.lock().unwrap().retain(|p| *p != part);
+        Ok(())
+    }
+
+    /// Delete every staging file this extraction has not committed.
+    fn discard(&self) {
+        for p in self.parts.lock().unwrap().drain(..) {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 impl Archive {
     pub fn open(path: &Path) -> Result<Self> {
         let mut f = File::open(path)
@@ -1816,6 +1892,25 @@ impl Archive {
         threads: usize,
         verify_only: bool,
     ) -> Result<ExtractReport> {
+        let staged = Staged::default();
+        let r = self.extract_staged(outdir, selectors, threads, verify_only, &staged);
+        if r.is_err() {
+            // Nothing half-written survives: a member only becomes visible at its
+            // destination once its own digest has matched, and every staging file is gone
+            // by the time the error reaches the caller.
+            staged.discard();
+        }
+        r
+    }
+
+    fn extract_staged(
+        &self,
+        outdir: &Path,
+        selectors: &[String],
+        threads: usize,
+        verify_only: bool,
+        staged: &Staged,
+    ) -> Result<ExtractReport> {
         let t0 = Instant::now();
         let selected = self.select(selectors);
         // the format specification §4 invariant I5 is enforced for *identical* paths in `open`; a
@@ -1881,7 +1976,7 @@ impl Archive {
         // The block-major path below would then feed a member's hasher out of order;
         // it walks members instead, on decoded blocks pulled from a cache.
         if self.cdc.is_some() {
-            return self.extract_chunked(outdir, &selected, threads, verify_only, report);
+            return self.extract_chunked(outdir, &selected, threads, verify_only, staged, report);
         }
 
         // Files: compute their slices into blocks.
@@ -2000,8 +2095,7 @@ impl Archive {
                                         .map_err(|err| Error::Io(format!("mkdir: {err}")))?;
                                 }
                             }
-                            let fh = File::create(&dest)
-                                .map_err(|err| Error::Io(format!("create: {err}")))?;
+                            let fh = staged.create(i, &dest)?;
                             // Deliberately *not* `set_len(e.size)`: the size is a
                             // declared field of an untrusted archive, and pre-sizing
                             // meant a crafted directory could ask for terabytes of
@@ -2129,15 +2223,20 @@ impl Archive {
                                     let mut f = match shard.cached.remove(&sl.entry) {
                                         Some((f, pos)) if pos == sl.file_off => f,
                                         _ => {
-                                            let e = &self.entries[sl.entry];
-                                            let dest = pathsafe::destination(outdir, &e.path)?;
+                                            let part = match staged.dest(sl.entry) {
+                                                Some(d) => staging_path(&d),
+                                                None => staging_path(&pathsafe::destination(
+                                                    outdir,
+                                                    &self.entries[sl.entry].path,
+                                                )?),
+                                            };
                                             OpenOptions::new()
                                                 .write(true)
-                                                .open(&dest)
+                                                .open(&part)
                                                 .map_err(|err| {
                                                     Error::Io(format!(
                                                         "open {}: {err}",
-                                                        dest.display()
+                                                        part.display()
                                                     ))
                                                 })?
                                         }
@@ -2184,12 +2283,36 @@ impl Archive {
             Ok(())
         })?;
 
-        // Verify every file's content digest.
+        // Nothing is visible at its destination yet: every member is still in its staging
+        // file. Close the write handles first (Windows cannot rename an open file), check
+        // every digest, and only then move the members into place. A refusal before this
+        // point leaves the destination tree exactly as it was.
+        for shard in &mut shards {
+            shard.cached.clear();
+        }
         for shard in &shards {
             for (&i, h) in &shard.hashers {
                 if h.digest() != self.entries[i].digest {
                     return Err(Error::Corrupt("entry content digest mismatch"));
                 }
+            }
+        }
+        if !verify_only {
+            // Shortest staging name first. A member may legally be named
+            // `<another member>.cat-partial`, and then the two renames have one correct
+            // order: the shorter staging name has to vacate the other's destination
+            // before the longer one lands on it.
+            let mut order: Vec<(usize, usize)> = files
+                .iter()
+                .filter_map(|&i| {
+                    staged
+                        .dest(i)
+                        .map(|d| (staging_path(&d).as_os_str().len(), i))
+                })
+                .collect();
+            order.sort_unstable();
+            for (_, i) in order {
+                staged.commit(i)?;
             }
         }
 
@@ -2212,6 +2335,7 @@ impl Archive {
         selected: &[usize],
         threads: usize,
         verify_only: bool,
+        staged: &Staged,
         mut report: ExtractReport,
     ) -> Result<ExtractReport> {
         let t0 = Instant::now();
@@ -2258,17 +2382,13 @@ impl Archive {
                             // A zero-length member still has to exist on disk; its
                             // digest is the digest of nothing.
                             if !verify_only {
-                                File::create(&dest)
-                                    .map_err(|err| Error::Io(format!("create: {err}")))?;
+                                drop(staged.create(i, &dest)?);
                             }
                         } else {
                             let mut f = if verify_only {
                                 None
                             } else {
-                                Some(
-                                    File::create(&dest)
-                                        .map_err(|err| Error::Io(format!("create: {err}")))?,
-                                )
+                                Some(staged.create(i, &dest)?)
                             };
                             // Spans arrive in content order, so a handle only ever
                             // moves forward; the seek is for the runs that skip.
@@ -2291,9 +2411,17 @@ impl Archive {
                                     at = sp.file_off + sp.len;
                                 }
                             }
+                            // Closed before the digest is checked: the rename that makes
+                            // this member visible cannot move a file a handle still holds
+                            // open on Windows.
+                            drop(f);
                         }
                         if h.digest() != e.digest {
                             return Err(Error::Corrupt("entry content digest mismatch"));
+                        }
+                        // Verified, so it may become visible.
+                        if !verify_only {
+                            staged.commit(i)?;
                         }
                     }
                     Ok(())
