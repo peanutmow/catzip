@@ -87,7 +87,7 @@ only and `#![forbid(unsafe_code)]`; `cargo build` there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 473 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 476 tests: unit + round-trip + corruption + fuzz smoke
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 ```
 
@@ -118,8 +118,9 @@ measured.
 
 This is a research-grade format, not a product. The container is at **1.9**: 1.0 plus
 the PAQ lane (1.2), front-coded metadata (1.3), a packed metadata region (1.4), the
-chunk map (1.5), anchor history (1.6), Windows device names (1.7) and one digest per
-block instead of one per member (1.9: `tiny` 845 -> 707 B). Every one of
+chunk map (1.5), anchor history (1.6), Windows device names (1.7) and, in 1.9, one
+digest per block instead of one per member plus a 12-byte block header (`tiny`
+845 -> 687 B). Every one of
 those is declared by a feature bit, so an older reader refuses such an archive at the
 header instead of misreading it — the cross-block history of 1.1 alone took the
 snapshot corpus from 27.554 to 48.814. There is no encryption and no in-place update.
