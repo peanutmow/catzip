@@ -345,6 +345,31 @@ fn find_cdc_map(region: &[u8]) -> Result<Option<CdcMap>> {
     Ok(None)
 }
 
+/// Every chunk record must lie inside the decoded block stream, `[0, total_raw)`.
+///
+/// The map's own checks bound the *lengths*: `CdcMap::new` refuses an id outside the table
+/// and `find_cdc_map` refuses a map whose lengths do not add up to its declared logical
+/// length. Neither says where a chunk *is*. `CdcMap::runs` then adds the position inside the
+/// chunk to `ChunkRef::offset` and `spans` adds a run's length to the run's start, both
+/// unchecked, both on values the archive wrote: a record whose end does not fit is a panic
+/// under `overflow-checks` and a wrapped, meaningless offset in the release build. Nothing
+/// this writer emits can produce one - chunks tile the unique stream from zero - so refusing
+/// here narrows the accepted set to exactly what a writer can express.
+fn check_chunk_offsets(map: &CdcMap, total_raw: u64) -> Result<()> {
+    for c in &map.table {
+        let end = c
+            .offset
+            .checked_add(c.len as u64)
+            .ok_or(Error::Corrupt("chunk record overflows the decoded stream"))?;
+        if end > total_raw {
+            return Err(Error::Corrupt(
+                "chunk record lies outside the decoded stream (the format specification §8)",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Every block's 32-byte header plus its stored payload must lie inside the data
 /// region, `[data_start, data_end)`.
 ///
@@ -515,6 +540,23 @@ fn unpack_meta_pack(mb: Vec<u8>) -> Result<Vec<u8>> {
 /// count. `META_END` carries the count under the region digest either way, so nothing
 /// is taken on trust: the returned count is covered by the same XXH64 that covers every
 /// path in the region.
+/// Where the chain's next continuation starts: the end of the member just read.
+///
+/// `first_offset + size` is arithmetic on two varints the archive chose. Both are unbounded in
+/// the compact record and `size` is unbounded in the full one, so a record can state a pair
+/// whose sum does not fit: a plain `+` then panics in a build with overflow checks on (which is
+/// what `cargo test` runs) and *wraps* in the release build, handing the next continuation an
+/// end that lies before the member it continues - the one thing an unsigned delta cannot
+/// express (`the format specification` §4, `a regression test`). Refusing is what the surrounding
+/// record parsers already do for the same field pair.
+fn chain_end(e: &Entry) -> Result<crate::archive::entry::PrevSpan> {
+    let end = e
+        .first_offset
+        .checked_add(e.size)
+        .ok_or(Error::Corrupt("entry span overflow"))?;
+    Ok(crate::archive::entry::PrevSpan::new(e.first_block, end))
+}
+
 fn walk_metadata(
     mb: &[u8],
     expected: Option<u64>,
@@ -550,10 +592,7 @@ fn walk_metadata(
                 // an empty file and a copy have no span of their own and leave the chain
                 // where it was, exactly as the compact form does.
                 if e.kind == EntryKind::File && !e.dedup && e.size > 0 {
-                    prev_span = Some(crate::archive::entry::PrevSpan::new(
-                        e.first_block,
-                        e.first_offset + e.size,
-                    ));
+                    prev_span = Some(chain_end(&e)?);
                 }
                 entries.push(e);
             }
@@ -569,10 +608,7 @@ fn walk_metadata(
                 prev_path.push_str(&e.path);
                 prev_mtime = e.mtime;
                 if e.kind == EntryKind::File && !e.dedup && e.size > 0 {
-                    prev_span = Some(crate::archive::entry::PrevSpan::new(
-                        e.first_block,
-                        e.first_offset + e.size,
-                    ));
+                    prev_span = Some(chain_end(&e)?);
                 }
                 entries.push(e);
             }
@@ -1275,6 +1311,20 @@ impl Archive {
         let cdc = find_cdc_map(&region)?;
         if header.required_features & format::features::CDC != 0 && cdc.is_none() {
             return Err(Error::Corrupt("archive declares chunk dedupe without a map"));
+        }
+        // the format specification §8: a chunk record names a byte range of the *decoded block stream*, and
+        // nothing bounded it against that stream. `CdcMap::new` only checks the lengths (they
+        // have to add up to `logical_len`), so a re-signed map could put a chunk at
+        // `u64::MAX - 4` and every span it produced was arithmetic the reader could not do:
+        // `runs` computes `offset + inside` and `spans` computes `soff + len`, both on
+        // numbers a hostile writer chose. With overflow checks on (the profile `cargo test`
+        // runs) that is a panic on a well-formed archive; in the release build it wraps, the
+        // wrapped offset lands outside every block, and the member is written with **fewer
+        // bytes than the archive declares and no error**, because a 1.9 member is proved by
+        // its blocks rather than by its own digest. Bound every chunk here, once, so both
+        // reads share the verdict - the same argument as `check_block_offsets`.
+        if let Some(map) = &cdc {
+            check_chunk_offsets(map, total_raw)?;
         }
 
         // Where each member starts in the *stored* stream.
@@ -3701,5 +3751,53 @@ mod dedup_tests {
             resolve_dedup_spans(&mut entries).is_err(),
             "an `original` on a member that is not a copy"
         );
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::chain_end;
+    use crate::archive::entry::{Entry, EntryKind};
+
+    fn file(size: u64, offset: u64) -> Entry {
+        Entry {
+            path: "m".into(),
+            kind: EntryKind::File,
+            size,
+            first_block: 0,
+            first_offset: offset,
+            mode: 0o644,
+            mtime: 0,
+            dedup: false,
+            link: String::new(),
+            digest: 0,
+            dedup_original: None,
+        }
+    }
+
+    /// The chain's end is `first_offset + size` on two varints the archive wrote, and the sum
+    /// has to be refused when it does not fit.
+    ///
+    /// A plain `+` here panics in a build with overflow checks (`cargo test`'s default, which
+    /// is where an earlier sweep found it) and *wraps* in the release build: `16 + (u64::MAX - 11)`
+    /// becomes `4`, so a following continuation - an unsigned delta added to this end
+    /// (`the format specification` §4) - would be coded into the middle of the members before it, which is the
+    /// one direction the format says it cannot express.
+    #[test]
+    fn a_span_end_that_does_not_fit_is_refused_rather_than_wrapped() {
+        let too_big = file(u64::MAX - 11, 16);
+        assert!(
+            chain_end(&too_big).is_err(),
+            "an end that overflows was wrapped instead of refused"
+        );
+        let huge_offset = file(8, u64::MAX - 4);
+        assert!(
+            chain_end(&huge_offset).is_err(),
+            "an offset that overflows was wrapped instead of refused"
+        );
+        // And the ordinary case still lands where the writer put it.
+        let ordinary = file(64, 16);
+        let span = chain_end(&ordinary).unwrap();
+        assert_eq!((span.block, span.end), (0, 80));
     }
 }
