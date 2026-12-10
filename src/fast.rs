@@ -533,10 +533,26 @@ fn merge_token_stream(st: &[u8], lit: &[u8]) -> Option<Vec<u8>> {
 ///
 /// Returns `false` when the halves do not describe the same stream, in which case `out`
 /// holds an unspecified prefix of one and the caller is expected to fail.
-fn merge_token_stream_into(st: &[u8], lit: &[u8], out: &mut Vec<u8>) -> bool {
+///
+/// `#[doc(hidden)]` seam for `a measurement probe`: the round-8 note prices this walk as a
+/// stage of its own (15 % of a method-14 block), and a probe that timed its own copy of
+/// the grammar would price the copy. Every caller inside the crate is unchanged, and
+/// nothing about the stream this writes depends on the seam.
+#[doc(hidden)]
+pub fn merge_token_stream_into(st: &[u8], lit: &[u8], out: &mut Vec<u8>) -> bool {
     let (mut sp, mut lp) = (0usize, 0usize);
     while sp < st.len() {
         let token = st[sp];
+        // Fast path: `token < 15` is exactly "no literal extension and no match
+        // extension" - the high nibble is the literal length, so it is 0, and the low
+        // nibble is below 15. Such a token with an empty run is three contiguous bytes
+        // of `st` and three contiguous bytes of the output, so one append of a known
+        // length replaces a `push` and a copy of a runtime length.
+        if token < 15 && st.len() - sp >= 3 {
+            out.extend_from_slice(&st[sp..sp + 3]);
+            sp += 3;
+            continue;
+        }
         sp += 1;
         out.push(token);
         let mut lit_len = (token >> 4) as usize;
@@ -557,7 +573,9 @@ fn merge_token_stream_into(st: &[u8], lit: &[u8], out: &mut Vec<u8>) -> bool {
         let Some(run) = lit.get(lp..end) else {
             return false;
         };
-        out.extend_from_slice(run);
+        if lit_len != 0 {
+            out.extend_from_slice(run);
+        }
         lp = end;
         if sp >= st.len() {
             break;
@@ -1058,7 +1076,9 @@ fn decode_tokens<const WIDE: bool>(
                 actual: out.len() - start + lit_len,
             });
         }
-        out.extend_from_slice(&body[ip..ip + lit_len]);
+        if lit_len != 0 {
+            out.extend_from_slice(&body[ip..ip + lit_len]);
+        }
         ip += lit_len;
         // A token with no following offset ends the block (LZ4 convention).
         if ip >= body.len() {
@@ -1102,7 +1122,14 @@ fn decode_tokens<const WIDE: bool>(
         // is the whole cost of decoding a token stream. `copy_match` doubles the
         // available pattern for overlapping matches, so a distance-1 run costs
         // log2(len) copies rather than `len`.
-        crate::lz::copy_match(out, offset, len);
+        if offset >= len {
+            // The common case: the pattern does not overlap the match, so one copy
+            // is the whole match. `copy_match` chunks the overlap case.
+            let pattern = out.len() - offset;
+            out.extend_from_within(pattern..pattern + len);
+        } else {
+            crate::lz::copy_match(out, offset, len);
+        }
     }
     if out.len() - start != token_len {
         return Err(Error::LengthMismatch {
