@@ -160,10 +160,18 @@ pub fn wants_mixed_literals(p: &LzParams) -> bool {
 
 /// The parameters byte for a stream coded with `lc` literal context bits and `lp`
 /// literal position bits.
+///
+/// Both fields are *clamped* to what [`LzModels::with_lit_ctx_bits_lp`] actually
+/// builds (and to what the reader accepts) before they are masked into the byte.
+/// Masking alone was a self-inconsistency: `lc = 16` wrote 0 into the header while
+/// the encoder's model clamped to 8, so the payload described a different model than
+/// the one that coded it, and `lc = 9..=15` wrote a value the reader rejects - a
+/// writer emitting an archive it cannot read. The clamp has to happen in the same
+/// place the model clamps, or the header and the model drift apart again.
 #[inline]
 pub fn params_byte(lc: u32, lp: u32, mixed_literals: bool, lit_mix: bool) -> u8 {
-    (lc & 0x0F) as u8
-        | ((lp & 0x03) as u8) << PARAMS_LP_SHIFT
+    (lc.min(MAX_LIT_CTX_BITS) & 0x0F) as u8
+        | ((lp.min(MAX_LIT_POS_BITS) & 0x03) as u8) << PARAMS_LP_SHIFT
         | if mixed_literals {
             PARAMS_MIXED_LITERALS
         } else {
@@ -293,7 +301,20 @@ pub struct LzParams {
     pub skip_len: usize,
     /// Use the price-weighted DP parser instead of greedy+lazy.
     pub optimal: bool,
-    /// Chunk size for DP price refreshes (0 = one chunk for the whole block).
+    /// Chunk size for DP price refreshes, floored at 1024 by [`encode_optimal`].
+    ///
+    /// It used to say "0 = one chunk for the whole block", which is not what the code
+    /// does (`let chunk = p.price_refresh.max(1024)`), and one chunk per block is not
+    /// something this parser can afford anyway: the cost plane is `u32` and a chunk
+    /// whose cumulative literal cost passes `INF` (2^30) stops relaxing, because
+    /// `relax` compares `cost < costs[at]` while the saturating add pins every later
+    /// position at `u32::MAX`. At one bit per bit - eight bits, sixteen price units a
+    /// bit, times the 120 % multiplier, so ~154 per literal - that is about 7 MB of
+    /// literals in one chunk; a badly modelled byte costs up to 4800, so ~220 KB. A
+    /// caller who sets this to a whole 8 MB block is past the cliff on the first block
+    /// whose literals are modelled badly. Nothing shipped goes above 8 KiB, and the
+    /// output stays *correct* past the cliff (positions the plane cannot reach fall
+    /// back to literals), so the failure is a silent ratio collapse, not a bad archive.
     pub price_refresh: usize,
     /// Extra parse settings the encoder measures and keeps the best of.
     ///
@@ -2647,6 +2668,17 @@ fn decode_inner(
         crate::stats::bump(crate::stats::Counter::DecodeMatches, 1);
         crate::stats::bump(crate::stats::Counter::DecodeMatchBytes, len as u64);
         copy_match(out, dist, len);
+    }
+    // The stream has to have supplied every byte this block needed. `next_byte`
+    // zero-fills rather than panicking (which is what keeps a hostile payload from
+    // crashing the process), but that means a body that ends early still "decodes" a
+    // whole block of zeros and would be reported as a success: `expect`ed length,
+    // plausible bytes, no error. `RangeDecoder::exhausted` exists for exactly this
+    // and had no caller, so the truncation it documents was invisible to everyone.
+    // A correct stream never overruns: the encoder's `finish` flushes the five bytes
+    // the decoder needs, so this cannot reject an archive worth reading.
+    if rc.exhausted() {
+        return Err(Error::Truncated);
     }
     if filter != crate::filters::FILTER_NONE {
         crate::filters::apply_with_stride(filter, &mut out[start..], true, stride as usize);
