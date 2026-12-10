@@ -543,6 +543,16 @@ pub fn merge_token_stream_into(st: &[u8], lit: &[u8], out: &mut Vec<u8>) -> bool
     let (mut sp, mut lp) = (0usize, 0usize);
     while sp < st.len() {
         let token = st[sp];
+        // Fast path: `token < 15` is exactly "no literal extension and no match
+        // extension" - the high nibble is the literal length, so it is 0, and the low
+        // nibble is below 15. Such a token with an empty run is three contiguous bytes
+        // of `st` and three contiguous bytes of the output, so one append of a known
+        // length replaces a `push` and a copy of a runtime length.
+        if token < 15 && st.len() - sp >= 3 {
+            out.extend_from_slice(&st[sp..sp + 3]);
+            sp += 3;
+            continue;
+        }
         sp += 1;
         out.push(token);
         let mut lit_len = (token >> 4) as usize;
@@ -563,7 +573,9 @@ pub fn merge_token_stream_into(st: &[u8], lit: &[u8], out: &mut Vec<u8>) -> bool
         let Some(run) = lit.get(lp..end) else {
             return false;
         };
-        out.extend_from_slice(run);
+        if lit_len != 0 {
+            out.extend_from_slice(run);
+        }
         lp = end;
         if sp >= st.len() {
             break;
