@@ -90,6 +90,18 @@ pub struct Archive {
     logical: Vec<u64>,
 }
 
+impl Archive {
+    /// True when the archive's integrity is per **block** over decoded bytes (1.9).
+    ///
+    /// Such an archive carries no per-member digest table, so a member's bytes are proved
+    /// once, by the block that holds them, *before* they are written; the member-level
+    /// checks in `extract` are the older mechanism and are skipped rather than compared
+    /// against a zero.
+    pub fn block_digests(&self) -> bool {
+        self.index.layout == crate::archive::index::DigestLayout::PerBlock
+    }
+}
+
 /// The chunk map of a 1.5 archive: how to rebuild the logical stream from the stored
 /// unique chunks.
 #[derive(Debug, Clone, Default)]
@@ -439,7 +451,11 @@ fn unpack_meta_pack(mb: Vec<u8>) -> Result<Vec<u8>> {
 /// count. `META_END` carries the count under the region digest either way, so nothing
 /// is taken on trust: the returned count is covered by the same XXH64 that covers every
 /// path in the region.
-fn walk_metadata(mb: &[u8], expected: Option<u64>) -> Result<(Vec<Entry>, u64)> {
+fn walk_metadata(
+    mb: &[u8],
+    expected: Option<u64>,
+    dedup_by_index: bool,
+) -> Result<(Vec<Entry>, u64)> {
     let mut entries: Vec<Entry> = Vec::new();
     // 1.3 entries are coded against their predecessor, so the walk carries it.
     let mut prev_path = String::new();
@@ -458,7 +474,12 @@ fn walk_metadata(mb: &[u8], expected: Option<u64>) -> Result<(Vec<Entry>, u64)> 
                 entries.push(e);
             }
             kinds::ENTRY_COMPACT => {
-                let e = Entry::decode_compact(&mb[start..start + len], &prev_path, prev_mtime)?;
+                let e = Entry::decode_compact(
+                    &mb[start..start + len],
+                    &prev_path,
+                    prev_mtime,
+                    dedup_by_index,
+                )?;
                 prev_path.clear();
                 prev_path.push_str(&e.path);
                 prev_mtime = e.mtime;
@@ -500,6 +521,43 @@ fn walk_metadata(mb: &[u8], expected: Option<u64>) -> Result<(Vec<Entry>, u64)> 
     }
     let count = entries.len() as u64;
     Ok((entries, count))
+}
+
+/// Give every `dedup` entry of a 1.9 archive the span of the entry it reuses.
+///
+/// Before 1.9 a dedup entry carried a copy of that span, and a reader that wanted to know
+/// *which* member it was a copy of had to find it by `(size, content digest)` - a lookup
+/// that only worked because the index also carried a digest per member. The entry now names
+/// the original by index, which is the claim `the format specification` §4 I6 actually makes, and this is
+/// where it is turned into the span every later path (`spans`, the chunk-map walk, the
+/// zero-length rule) already understands.
+///
+/// The checks are those of I6, made on the two entries rather than on a digest: an earlier
+/// *file* entry with the same `size`, and an original that is not itself a copy (a chain
+/// would make the claim transitive and a loop unrepresentable).
+fn resolve_dedup_spans(entries: &mut [Entry]) -> Result<()> {
+    for i in 0..entries.len() {
+        let Some(original) = entries[i].dedup_original else {
+            continue;
+        };
+        if !entries[i].dedup {
+            return Err(Error::Corrupt("dedup original on a member that is not a copy"));
+        }
+        let original = original as usize;
+        if original >= i {
+            return Err(Error::Corrupt("dedup original does not precede the member"));
+        }
+        let (head, tail) = entries.split_at_mut(i);
+        let (o, me) = (&head[original], &mut tail[0]);
+        if o.kind != EntryKind::File || o.dedup || o.size != me.size {
+            return Err(Error::Corrupt(
+                "dedup entry does not reuse an earlier file member of the same size",
+            ));
+        }
+        me.first_block = o.first_block;
+        me.first_offset = o.first_offset;
+    }
+    Ok(())
 }
 
 /// What [`Archive::repair`] found and did.
@@ -811,7 +869,22 @@ impl Archive {
                 "index region holds bytes after its index record",
             ));
         }
-        let index = Index::decode(&ib[rstart..rstart + rlen])?;
+        // 1.9: a `dedup` entry names the entry it reuses instead of copying its span. The
+        // header bit is what says so, because the two forms are different record lengths and
+        // an older reader must refuse the archive rather than parse one out of the middle of
+        // the other (`format::features::DEDUP_BY_INDEX`).
+        let dedup_by_index = header.required_features & format::features::DEDUP_BY_INDEX != 0;
+        // Which digest table the index holds is the archive's version talking, not the
+        // index's own bytes: a per-block table has no count and one slot per block, a
+        // per-member one has a count and one slot per file (or per entry, before 1.8).
+        let digest_layout = if header.required_features & format::features::BLOCK_DIGESTS != 0 {
+            crate::archive::index::DigestLayout::PerBlock
+        } else if header.required_features & format::features::SPARSE_DIGESTS != 0 {
+            crate::archive::index::DigestLayout::Sparse
+        } else {
+            crate::archive::index::DigestLayout::Dense
+        };
+        let index = Index::decode(&ib[rstart..rstart + rlen], digest_layout)?;
         if index.blocks.len() as u64 != footer.block_count {
             return Err(Error::Corrupt("index block count does not match footer"));
         }
@@ -836,13 +909,22 @@ impl Archive {
         // 1.8 stores one digest per *file* member; every earlier version stores one per
         // entry, so the two agree only by accident and the feature bit decides which is
         // meant. A sparse table no longer implies the entry count, and `META_END` (under
-        // the region digest) is where that count comes from instead.
-        let sparse = header.required_features & format::features::SPARSE_DIGESTS != 0;
-        let expected = if sparse {
+        // the region digest) is where that count comes from instead. 1.9 stores one digest
+        // per *block* over decoded bytes, so no table implies the entry count at all.
+        let per_block = digest_layout == crate::archive::index::DigestLayout::PerBlock;
+        let sparse = digest_layout == crate::archive::index::DigestLayout::Sparse;
+        let expected = if per_block || sparse {
             None
         } else {
             Some(footer.entry_count)
         };
+        // A block table is exactly one slot per block; `Index::decode` refuses any other
+        // length, and this is the cross-check against the footer's block count.
+        if per_block && index.digests.len() != index.blocks.len() {
+            return Err(Error::Corrupt(
+                "index does not carry one digest per block",
+            ));
+        }
 
         // metadata
         f.seek(SeekFrom::Start(footer.meta_off))
@@ -860,11 +942,11 @@ impl Archive {
         // for, and the copy carries every record the primary does.
         let (region, mut entries, meta_entries): (Vec<u8>, Vec<Entry>, u64) =
             match unpack_meta_pack(mb) {
-                Ok(p) => match walk_metadata(&p, expected) {
+                Ok(p) => match walk_metadata(&p, expected, dedup_by_index) {
                     Ok((e, n)) => (p, e, n),
                     Err(err) => match copy {
                         Some(c) => {
-                            let (e, n) = walk_metadata(&c, expected)?;
+                            let (e, n) = walk_metadata(&c, expected, dedup_by_index)?;
                             (c, e, n)
                         }
                         None => return Err(err),
@@ -872,12 +954,17 @@ impl Archive {
                 },
                 Err(err) => match copy {
                     Some(c) => {
-                        let (e, n) = walk_metadata(&c, expected)?;
+                        let (e, n) = walk_metadata(&c, expected, dedup_by_index)?;
                         (c, e, n)
                     }
                     None => return Err(err),
                 },
             };
+        if dedup_by_index {
+            // The entry records are walked; now turn "the one I reuse" into a span, which is
+            // what every path below already understands.
+            resolve_dedup_spans(&mut entries)?;
+        }
         if entries.len() as u64 != meta_entries {
             return Err(Error::Corrupt("metadata entry count does not match footer"));
         }
@@ -885,16 +972,19 @@ impl Archive {
         // count: `META_END` carries the same number under the region digest and the two
         // must agree, or a re-signed footer shrinks the walk of every later reader
         // (a regression test zeroes this field and expects a refusal at `open`).
-        if sparse && footer.entry_count != meta_entries {
+        if (sparse || per_block) && footer.entry_count != meta_entries {
             return Err(Error::Corrupt("metadata entry count does not match footer"));
         }
-        // The table is exactly the members that have content (1.8) or exactly the
-        // entries (before it). Either way a short or long table is a refusal.
+        // The table is exactly the members that have content (1.8), exactly the entries
+        // (before it), or exactly the blocks (1.9). Either way a short or long table is a
+        // refusal.
         let file_members = entries
             .iter()
             .filter(|e| e.kind == EntryKind::File)
             .count() as u64;
-        if sparse {
+        if per_block {
+            // already checked against the block list above
+        } else if sparse {
             if index.digests.len() as u64 != file_members {
                 return Err(Error::Corrupt(
                     "index digest count does not match the file members",
@@ -921,7 +1011,12 @@ impl Archive {
         let mut slot = 0usize;
         for (i, e) in entries.iter_mut().enumerate() {
             pathsafe::validate_for_extract_with(&e.path, true)?;
-            if sparse {
+            if per_block {
+                // 1.9: no member table. Every member's bytes are covered by the digest of
+                // the block that holds them, checked in `decode_payload` before a byte is
+                // written, so there is nothing here to bind a slot to.
+                e.digest = 0;
+            } else if sparse {
                 if e.kind == EntryKind::File {
                     e.digest = *index.digests.get(slot).ok_or(Error::Corrupt(
                         "digest table shorter than the file members",
@@ -1020,10 +1115,19 @@ impl Archive {
                     // *entry* index was the pre-1.8 assumption and is off by the number
                     // of directories as soon as one precedes the member.
                     if e.dedup {
-                        let s = by_content
-                            .get(&(e.size, e.digest))
-                            .copied()
-                            .ok_or(Error::Corrupt("duplicate member without its original"))?;
+                        // 1.9 names the entry itself, so the original's start is one
+                        // lookup; before it the only key was `(size, content digest)`.
+                        let s = match e.dedup_original {
+                            Some(o) => *logical.get(o as usize).ok_or(Error::Corrupt(
+                                "duplicate member without its original",
+                            ))?,
+                            None => by_content
+                                .get(&(e.size, e.digest))
+                                .copied()
+                                .ok_or(Error::Corrupt(
+                                    "duplicate member without its original",
+                                ))?,
+                        };
                         logical.push(s);
                         continue;
                     }
@@ -1185,6 +1289,26 @@ impl Archive {
         Ok((off, h))
     }
 
+    /// Check a block's decoded bytes against the index's per-block digest, when the archive
+    /// carries one (1.9).
+    ///
+    /// This is the whole of a 1.9 archive's content integrity, and it runs *before* a byte
+    /// of the block reaches a file or a sink: a member's bytes are a slice of blocks that
+    /// each verified here, so the guarantee is the same XXH64 over the same content that a
+    /// per-member table gave, at one slot per block instead of one per member. It also
+    /// catches the one thing the stored digest cannot: a payload whose *stored* bytes are
+    /// intact but which decodes to the wrong bytes - the wrong dictionary, the wrong model,
+    /// a flag bit that a writer meant and a reader ignored.
+    fn check_block_digest(&self, h: &format::BlockHeader, raw: &[u8]) -> Result<()> {
+        let Some(want) = self.index.block_digest(h.block_index as usize) else {
+            return Ok(());
+        };
+        if crate::xxh64::xxh64(raw) != want {
+            return Err(Error::Corrupt("block content digest mismatch"));
+        }
+        Ok(())
+    }
+
     /// Read and decode the payload of `h`, which must follow `h` in the file.
     fn decode_payload(
         &self,
@@ -1207,10 +1331,13 @@ impl Archive {
             && h.filter == codec::FILTER_NONE
             && payload.len() == h.raw_len as usize;
         if stored_as_is {
-            return Ok(scratch.take(h.raw_len as usize));
+            let raw = scratch.take(h.raw_len as usize);
+            self.check_block_digest(h, &raw)?;
+            return Ok(raw);
         }
         let mut out = Vec::with_capacity(h.raw_len as usize);
         codec::decode_with_dict(h.codec, h.filter, payload, &mut out, h.raw_len as usize, dict)?;
+        self.check_block_digest(h, &out)?;
         Ok(out)
     }
 
@@ -2163,6 +2290,10 @@ impl Archive {
             /// corpus for 169 directories.
             parents: std::collections::HashSet<PathBuf>,
         }
+        // A 1.9 archive has no member table: its content integrity is the block digest,
+        // checked when the block is decoded, so collecting a per-member hash here would
+        // hash every byte a second time for a comparison that has nothing to compare.
+        let hash_members = !self.block_digests();
         let nshards = threads.max(1).min(files.len().max(1));
         // Open handles per worker. Bounded so 24 workers cannot hold 100k files open;
         // an evicted file is reopened when its next slice arrives.
@@ -2323,7 +2454,9 @@ impl Archive {
                                         return Err(Error::Corrupt("slice outside decoded block"));
                                     }
                                     if let Some(h) = shard.hashers.get_mut(&sl.entry) {
-                                        h.update(&block[a..z]);
+                                        if hash_members {
+                                            h.update(&block[a..z]);
+                                        }
                                     }
                                     if verify_only {
                                         continue;
@@ -2412,10 +2545,12 @@ impl Archive {
         for shard in &mut shards {
             shard.cached.clear();
         }
-        for shard in &shards {
-            for (&i, h) in &shard.hashers {
-                if h.digest() != self.entries[i].digest {
-                    return Err(Error::Corrupt("entry content digest mismatch"));
+        if !self.block_digests() {
+            for shard in &shards {
+                for (&i, h) in &shard.hashers {
+                    if h.digest() != self.entries[i].digest {
+                        return Err(Error::Corrupt("entry content digest mismatch"));
+                    }
                 }
             }
         }
@@ -2506,6 +2641,9 @@ impl Archive {
             report.files += 1;
             report.bytes += self.entries[i].size;
         }
+        // The block digest proved these bytes when the block was decoded (1.9), so a member
+        // hash here would be a second pass over the same bytes with nothing to compare it to.
+        let hash_members = !self.block_digests();
         let nshards = threads.max(1).min(files.len().max(1));
         // What one worker holds while it copies a span out: the decoded block, and the
         // payload buffer that block was decoded from. Both are sized by the archive (up to
@@ -2573,7 +2711,9 @@ impl Archive {
                                 if z > block.len() {
                                     return Err(Error::Corrupt("span outside decoded block"));
                                 }
-                                h.update(&block[a..z]);
+                                if hash_members {
+                                    h.update(&block[a..z]);
+                                }
                                 if let Some(f) = f.as_mut() {
                                     if sp.file_off != at {
                                         f.seek(SeekFrom::Start(sp.file_off))
@@ -2594,7 +2734,7 @@ impl Archive {
                             // open on Windows.
                             drop(f);
                         }
-                        if h.digest() != e.digest {
+                        if hash_members && h.digest() != e.digest {
                             return Err(Error::Corrupt("entry content digest mismatch"));
                         }
                         // Verified, so it may become visible.
@@ -2676,7 +2816,7 @@ impl Archive {
             Some(_) => self.stream_spans(&spans, sink, &mut h, &mut written)?,
             None => self.stream_forward(&spans, sink, &mut h, &mut written)?,
         }
-        if h.digest() != e.digest {
+        if !self.block_digests() && h.digest() != e.digest {
             return Err(Error::Corrupt("member digest mismatch"));
         }
         Ok(written)
@@ -3069,5 +3209,68 @@ mod payload_scratch_tests {
             Err(Error::Truncated) => {}
             other => panic!("expected Truncated, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::resolve_dedup_spans;
+    use crate::archive::entry::{Entry, EntryKind};
+
+    fn file(path: &str, size: u64, offset: u64) -> Entry {
+        Entry {
+            path: path.into(),
+            kind: EntryKind::File,
+            size,
+            first_block: 0,
+            first_offset: offset,
+            mode: 0o644,
+            mtime: 0,
+            dedup: false,
+            link: String::new(),
+            digest: 0,
+            dedup_original: None,
+        }
+    }
+
+    fn copy(path: &str, size: u64, original: u32) -> Entry {
+        let mut e = file(path, size, 0);
+        e.dedup = true;
+        e.dedup_original = Some(original);
+        e
+    }
+
+    /// `the format specification` §4 I6 as the record now states it: an *earlier* file entry, the same
+    /// size, so the member's bytes are the ones it names. The span every later path uses
+    /// is taken from that entry.
+    #[test]
+    fn a_copy_takes_the_span_of_the_entry_it_names() {
+        let mut entries = vec![file("a", 10, 0), file("b", 5, 10), copy("c", 10, 0)];
+        resolve_dedup_spans(&mut entries).expect("a well-formed copy resolves");
+        assert_eq!((entries[2].first_block, entries[2].first_offset), (0, 0));
+        assert_eq!(entries[2].size, 10);
+    }
+
+    /// The four ways the claim can be false. Each is a refusal, not a guess: a reader that
+    /// invented a span would extract the wrong member's bytes under this member's name.
+    #[test]
+    fn a_copy_that_names_a_wrong_entry_is_refused() {
+        // forward reference
+        let mut fwd = vec![copy("a", 10, 1), file("b", 10, 0)];
+        assert!(resolve_dedup_spans(&mut fwd).is_err(), "forward reference");
+        // itself
+        let mut me = vec![file("a", 10, 0), copy("b", 10, 1)];
+        assert!(resolve_dedup_spans(&mut me).is_err(), "self reference");
+        // a directory
+        let mut d = file("dir", 0, 0);
+        d.kind = EntryKind::Dir;
+        let mut at_dir = vec![d, copy("b", 0, 0)];
+        assert!(resolve_dedup_spans(&mut at_dir).is_err(), "original is a directory");
+        // a different size
+        let mut sizes = vec![file("a", 10, 0), copy("b", 11, 0)];
+        assert!(resolve_dedup_spans(&mut sizes).is_err(), "size differs");
+        // a copy of a copy
+        let mut chain = vec![file("a", 10, 0), copy("b", 10, 0), copy("c", 10, 1)];
+        assert!(resolve_dedup_spans(&mut chain).is_err(), "chain of copies");
     }
 }
