@@ -2719,21 +2719,38 @@ impl Archive {
         // with it.
         let keeps_history = self.header.required_features & format::features::HISTORY != 0;
         let mut prev: Option<Vec<u8>> = None;
-        // The block a `BLOCK_FLAG_DICT_ANCHOR` block primes from, kept beside `prev`
-        // because it has to survive the blocks decoded after it. The walk starts at the
-        // nearest cold ancestor and a predecessor chain walks back to block 0, so the first
-        // block of the walk is the archive's anchor - the same rule `decode_chain` applies
-        // to the same walks.
+        // The block a `BLOCK_FLAG_DICT_ANCHOR` block primes from. the format specification §5.3.1 names it
+        // exactly - "the window is block 0's last `min(len, 16 MiB)` bytes" - so it is
+        // **block 0**, not the first block of this walk.
+        //
+        // This copied `decode_chain`'s shape but not its round-3 fix: a walk that starts
+        // above 0 (a member whose first block is a cold block in the middle of an archive
+        // that also carries anchored blocks) filled the anchor from its own root, and the
+        // anchored block below decoded against the wrong reference - a conforming archive
+        // refused on its entry digest, and an archive that referenced the run's root
+        // accepted. `cpp_anchored_fixture` in `a regression test` is that shape;
+        // nothing this writer emits mixes the two, which is why no corpus could show it.
         let mut anchor_raw: Option<Vec<u8>> = None;
+        // Whether `anchor_raw` really is block 0. Block 0 itself is decoded on demand.
+        let mut anchor_is_block_zero = false;
         let mut si = 0usize;
         for cur in first..=last {
             let hd = self.block_header_at(&mut f, cur)?;
             let anchored = hd.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0;
+            // Set when the anchored branch below decoded block 0 and left the file
+            // positioned inside it, so the payload of `cur` has to be found again.
+            let mut moved = false;
             let dict = if hd.flags & format::BLOCK_FLAG_HISTORY != 0 {
                 if cur == 0 {
                     return Err(Error::Corrupt("first block cannot use history"));
                 }
                 if anchored {
+                    if !anchor_is_block_zero {
+                        let h0 = self.block_header_at(&mut f, 0)?;
+                        anchor_raw = Some(self.decode_payload(&mut f, &h0, None, &mut scratch)?);
+                        anchor_is_block_zero = true;
+                        moved = true;
+                    }
                     match anchor_raw.as_deref() {
                         Some(d) => Some(Self::anchor_window(d)),
                         None => return Err(Error::Corrupt("missing anchor block")),
@@ -2747,8 +2764,17 @@ impl Archive {
             } else {
                 None
             };
+            if moved {
+                let at = self.index.blocks[cur].record_offset + format::BLOCK_HEADER_BYTES as u64;
+                f.seek(SeekFrom::Start(at))
+                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+            }
             let raw = self.decode_payload(&mut f, &hd, dict, &mut scratch)?;
             if keeps_history && anchor_raw.is_none() {
+                // The first block of the walk is the anchor only when it is block 0; a
+                // later walk root is remembered as "not the anchor" and block 0 is
+                // decoded above if an anchored block needs it.
+                anchor_is_block_zero = cur == 0;
                 anchor_raw = Some(raw.clone());
             }
             while si < spans.len() && spans[si].block == cur {
