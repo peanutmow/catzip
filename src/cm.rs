@@ -20,8 +20,13 @@
 //!    the encoded bytes are identical on every platform (no libm on any path);
 //!  * two APM stages (previous byte, partial byte).
 //!
-//! No floats, no `unsafe`, no allocation during decode beyond the model tables,
-//! and every loop is bounded by `expected_len`.
+//! No `unsafe`, no allocation during decode beyond the model tables, and every loop
+//! is bounded by `expected_len`. The coder is integer-only: `stretch` and `squash` are
+//! tables built from an integer logarithm, so no libm is linked and no coded byte
+//! depends on the platform. The one float in the file is the ratio in
+//! [`detect_record`] - encoder-side only, and confined to operations IEEE-754 rounds
+//! exactly, so it cannot turn the record length it picks, or the bytes that length
+//! steers, into a property of the host.
 
 use crate::error::{Error, Result};
 use crate::rc::{RangeDecoder, RangeEncoder};
@@ -262,9 +267,18 @@ const RECORD_MAX: usize = 255;
 ///
 /// A match count is enough because a record model only pays when one offset
 /// repeats *often*: `kennedy.xls` matches at 86.2 % for offset 13 and the runner-up
-/// is far behind. The winner is returned only if it beats the runner-up by 5 %, so
-/// a flat distribution reports "no record structure" (0) instead of a random
+/// is far behind. An offset is looked for at all only if some offset clears a 20 %
+/// hit rate, and the winner is then the *smallest* offset within 2 % of the best,
+/// because every multiple of the true length scores nearly as well. A flat
+/// distribution therefore reports "no record structure" (0) instead of a random
 /// offset.
+///
+/// This ratio is the one `f64` in the module. It is encoder-only - the record length
+/// travels in the payload, so no decoder calls this - and it uses nothing but IEEE-754
+/// division, one multiply by a literal and a comparison: no libm, no transcendentals,
+/// no rounding-mode dependence, hence the same offset wins on every platform. Keep it
+/// to operations IEEE-754 pins; anything else would make the record length, and with it
+/// the coded bytes, a property of the host's math library.
 pub fn detect_record(data: &[u8], sample: usize) -> usize {
     let n = data.len().min(sample);
     if n < 512 {
