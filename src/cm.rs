@@ -3365,9 +3365,6 @@ mod ablate {
     pub const TRAIN: u32 = 1 << 3;
     pub const RC: u32 = 1 << 4;
     pub const NOPF: u32 = 1 << 5;
-    /// Selects the pre-rewrite branchy `discount`, so the branch-free form can be A/B'd
-    /// against the arithmetic it replaced inside one process.
-    pub const BF: u32 = 1 << 6;
     static M: AtomicU32 = AtomicU32::new(u32::MAX);
     #[inline(always)]
     pub fn on(bit: u32) -> bool {
@@ -3404,7 +3401,6 @@ mod ablate {
     pub const TRAIN: u32 = 1 << 3;
     pub const RC: u32 = 1 << 4;
     pub const NOPF: u32 = 1 << 5;
-    pub const BF: u32 = 1 << 6;
     #[inline(always)]
     pub fn on(_bit: u32) -> bool {
         false
@@ -3604,41 +3600,8 @@ impl CmModel {
     /// Counts-pair update: increment the observed side, discount the opposite one
     /// once it is stale evidence (PAQ's rule, `exp2` bit 6) or once it fills the
     /// nibble (the shipped rule, every earlier method byte).
-    ///
-    /// Branch-free, and that is the point. This runs fifteen times per coded *bit*, and
-    /// with `bit` an even split on prose every one of its three branches (`bit == 1`,
-    /// the stale test, the fill test) is a coin toss, so the loop paid a misprediction
-    /// per input per bit for arithmetic that is two adds, two shifts and a select. The
-    /// select is `mask = 0 - bit` over the two nibbles; the discount is `opp >> m` with
-    /// `m` the predicate as 0 or 1, which is the same value `/ 2` gives for `opp >= 8`
-    /// and the identity below it.
-    #[inline(always)]
-    fn discount(&self, n0: u32, n1: u32, bit: u32) -> (u32, u32) {
-        // `bit == 1` observes `n1` and discounts `n0`; `bit == 0` the other way round.
-        let m = 0u32.wrapping_sub(bit & 1);
-        let obs = (n1 & m) | (n0 & !m);
-        let opp = (n0 & m) | (n1 & !m);
-        let obs = (obs + 1).min(15);
-        // `discount_early`: halve once the opposite count is above 2; the shipped rule
-        // halves once it has filled the nibble (8). Both as `(opp + add) >> shift`.
-        let early = self.discount_early as u32;
-        let hit = if (opp > 2) & (early != 0) {
-            1
-        } else if (opp >= 8) & (early == 0) {
-            1
-        } else {
-            0
-        };
-        let add = hit & early;
-        let opp = (opp + add) >> hit;
-        ((obs & !m) | (opp & m), (opp & !m) | (obs & m))
-    }
-
-    /// The branchy form the branch-free [`Self::discount`] replaced, kept under the
-    /// measurement feature so the two can be run against each other.
-    #[cfg(feature = "cm-ablate")]
     #[inline]
-    fn discount_branchy(&self, n0: u32, n1: u32, bit: u32) -> (u32, u32) {
+    fn discount(&self, n0: u32, n1: u32, bit: u32) -> (u32, u32) {
         let (mut a, mut b) = (n0, n1);
         if bit == 1 {
             b = (b + 1).min(15);
@@ -3803,13 +3766,6 @@ impl CmModel {
         let npc = (pc + (((target0 - pc) * ADAPT_RECIP[cc]) >> 16)).clamp(1, 4095);
         let ncc = if cc < 15 { cc + 1 } else { 15 } as u32;
         // Counts pair: increment the observed side, discount the opposite.
-        #[cfg(feature = "cm-ablate")]
-        let (n0, n1) = if ablate::on(ablate::BF) {
-            self.discount_branchy((st >> 4) as u32, (st & 15) as u32, bit)
-        } else {
-            self.discount((st >> 4) as u32, (st & 15) as u32, bit)
-        };
-        #[cfg(not(feature = "cm-ablate"))]
         let (n0, n1) = self.discount((st >> 4) as u32, (st & 15) as u32, bit);
         self.t_pair[idx] =
             (((n0 << 4) | n1) << 16) | (((npc as u32) << 4) | ncc);
