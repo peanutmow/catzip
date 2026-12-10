@@ -598,14 +598,6 @@ fn emit(path: &Path, stored: &str, nodes: &HashMap<PathBuf, WalkNode>, out: &mut
     }
 }
 
-/// Walk every input, spreading the `symlink_metadata` calls over `threads`
-/// workers.
-///
-/// The walk is one stat per member, which costs 45 us on Windows and made it 36 %
-/// of a `fast` pack of a 3090-file tree (139 ms of 390 ms; the measurement log §2.24).
-/// Order is preserved exactly - levels are enumerated in parallel but children
-/// are sorted by name, and `emit` flattens depth-first - so the archive is
-/// byte-identical to the serial walk's.
 /// The member name an input roots at.
 ///
 /// `file_name()` is `None` when the path ends in a component that names no directory of
@@ -630,6 +622,14 @@ fn root_name(input: &Path) -> Result<String> {
         .ok_or(Error::InvalidInput("input path has no file name component"))
 }
 
+/// Walk every input, spreading the `symlink_metadata` calls over `threads`
+/// workers.
+///
+/// The walk is one stat per member, which costs 45 us on Windows and made it 36 %
+/// of a `fast` pack of a 3090-file tree (139 ms of 390 ms; the measurement log §2.24).
+/// Order is preserved exactly - levels are enumerated in parallel but children
+/// are sorted by name, and `emit` flattens depth-first - so the archive is
+/// byte-identical to the serial walk's.
 fn walk_parallel(
     inputs: &[PathBuf],
     outputs: &[PathBuf],
