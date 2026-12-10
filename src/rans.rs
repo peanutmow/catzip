@@ -2041,14 +2041,20 @@ mod round8_tests {
         if at != payload.len() {
             return Err(Error::Corrupt("rans pair: trailing bytes"));
         }
-        let first = if C::LIT > 8 && n > split {
-            C::prepare(&a[..], n - split)
-                .ok_or(Error::Corrupt("rans pair: literal state map malformed"))?
-        } else {
-            Vec::new()
-        };
+        // The state map is derived from the *complete* structure half, so it can only be
+        // built at `i == split`. Computing it up front reads an empty `a`, which is what
+        // `lit_run_flags` answers `Some(vec![])` to - and a reference with an all-zero map
+        // disagrees with the payload two symbols later and runs a body dry. That is the
+        // failure this test exists to produce, and the first version of it produced it.
+        let mut first: Vec<u8> = Vec::new();
+        let mut prepared = C::LIT <= 8 || n == split;
         let mut body = bodies;
         for i in 0..n {
+            if i == split && !prepared {
+                first = C::prepare(&a[..], n - split)
+                    .ok_or(Error::Corrupt("rans pair: literal state map malformed"))?;
+                prepared = true;
+            }
             let c = C::ctx(&a[..], &b[..], i, split, &first);
             let k = i % ILV;
             let s = states[k];
@@ -2078,18 +2084,21 @@ mod round8_tests {
     }
 
     /// One rule, one (a, b) split: the fast decoder and the reference must both return
-    /// the input, and must agree with each other.
-    fn agree<C: PairCtx>(a: &[u8], b: &[u8], coding: ModelCoding, tag: &str) {
+    /// the input, and must agree with each other. Reports whether it ran, so a case that
+    /// the coder legitimately declines cannot make the coverage claim a lie.
+    fn agree<C: PairCtx>(a: &[u8], b: &[u8], coding: ModelCoding, tag: &str) -> bool {
         let map = match C::LIT > 8 {
             true => crate::fast::lit_run_flags(a, b.len()).unwrap_or_default(),
             false => Vec::new(),
         };
         if C::LIT > 8 && map.len() != b.len() {
-            return; // the rule refuses this map; the encoder would too
+            // The rule cannot derive a state map for this structure half, and the coder
+            // refuses exactly the same input (`state_map_fits`).
+            return false;
         }
         let payload = match encode_pair::<C>(a, b, &map, coding) {
             Some(p) => p,
-            None => return, // under the coder's own gate; nothing to compare
+            None => return false, // under the coder's own gate; nothing to compare
         };
         let mut fa = Vec::new();
         let mut fb = Vec::new();
@@ -2107,6 +2116,7 @@ mod round8_tests {
         );
         assert_eq!(fb, rb, "{tag}: literal half (reference)");
         assert_eq!(fa.len() + fb.len(), a.len() + b.len(), "{tag}: decoded length");
+        true
     }
 
     /// Every split residue, both halves non-empty, under all three rules.
@@ -2147,7 +2157,7 @@ mod round8_tests {
         splits.push(N + 1);
         splits.push(N + 2);
         splits.push(N + 5);
-        let mut ran = 0usize;
+        let (mut ran12, mut ran13) = (0usize, 0usize);
         for (tag, sa, sb) in &cases {
             for &split in &splits {
                 let total = N + 96;
@@ -2156,14 +2166,47 @@ mod round8_tests {
                 }
                 let a = &sa[..split];
                 let b = &sb[..total - split];
-                agree::<ClassCtx>(a, b, ModelCoding::Legacy, &format!("{tag} legacy split={split}"));
-                agree::<ClassCtx>(a, b, ModelCoding::Coded, &format!("{tag} coded split={split}"));
-                agree::<StateCtx>(a, b, ModelCoding::Coded, &format!("{tag} state split={split}"));
-                agree::<Order2Ctx>(a, b, ModelCoding::Coded, &format!("{tag} o2 split={split}"));
-                ran += 1;
+                // Method 12's legacy model header and 13's coded one: the split is the
+                // thing under test here, so it is what varies.
+                for (coding, name) in [(ModelCoding::Legacy, "12"), (ModelCoding::Coded, "13")] {
+                    if agree::<ClassCtx>(a, b, coding, &format!("{tag} method {name} split={split}"))
+                    {
+                        if name == "12" {
+                            ran12 += 1;
+                        } else {
+                            ran13 += 1;
+                        }
+                    }
+                }
             }
         }
-        assert!(ran >= 2 * 22, "only {ran} splits reached the coder");
+        // Method 14's two literal rules need a structure half a state map can be derived
+        // from, so the split cannot be chosen freely - `b.len()` must be the map's length.
+        // `token_stream` fabricates one, and the run length then moves the split and both
+        // halves' lengths, which is what puts the rotation and the tail loops under the
+        // same comparison for 24 and 40 contexts.
+        let mut ran14 = 0usize;
+        for run in [2usize, 3, 4, 5, 6, 7, 9, 14] {
+            let (st, lit) = token_stream(N + run, run);
+            for tag in ["state", "o2"] {
+                let ok = match tag {
+                    "state" => agree::<StateCtx>(&st, &lit, ModelCoding::Coded, &format!("state run={run}")),
+                    _ => agree::<Order2Ctx>(&st, &lit, ModelCoding::Coded, &format!("o2 run={run}")),
+                };
+                if ok {
+                    ran14 += 1;
+                }
+            }
+        }
+        // What ran, exactly. The `noise` pattern is incompressible, so the coder's own
+        // `out.len() >= n` gate declines it for both methods: 25 splits x 2 methods over
+        // `ramp`, and nothing over `noise`. Counting it keeps the coverage claim honest -
+        // a case the coder declines is not a case that was compared.
+        assert_eq!(
+            (ran12, ran13, ran14),
+            (25, 25, 16),
+            "coverage moved: methods 12/13/14 ran {ran12}/{ran13}/{ran14} of 25/25/16"
+        );
     }
 
     /// The context count byte is a claim about which rule the body was coded with, so a
