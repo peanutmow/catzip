@@ -100,6 +100,19 @@ impl Archive {
     pub fn block_digests(&self) -> bool {
         self.index.layout == crate::archive::index::DigestLayout::PerBlock
     }
+
+    /// The width of a block header on disk: 12 in a 1.9 archive (`LEAN_BLOCKS`), 32 before.
+    ///
+    /// Public because a tool that walks the data region - a sweep, an attribution, a repair
+    /// script - needs the same number the reader uses, and deriving it from the version
+    /// twice is how the two drift apart.
+    pub fn block_header_len(&self) -> u64 {
+        if self.header.required_features & format::features::LEAN_BLOCKS != 0 {
+            format::LEAN_BLOCK_HEADER_BYTES as u64
+        } else {
+            format::BLOCK_HEADER_BYTES as u64
+        }
+    }
 }
 
 /// The chunk map of a 1.5 archive: how to rebuild the logical stream from the stored
@@ -341,11 +354,16 @@ fn find_cdc_map(region: &[u8]) -> Result<Option<CdcMap>> {
 /// index whose XXH64 was recomputed could send a seek to `u64::MAX`, into the
 /// metadata, or into the index itself, and the only thing between it and a decode
 /// was a 32-byte header CRC at whatever happened to be there.
-fn check_block_offsets(index: &Index, data_start: u64, data_end: u64) -> Result<()> {
+fn check_block_offsets(
+    index: &Index,
+    data_start: u64,
+    data_end: u64,
+    header_len: u64,
+) -> Result<()> {
     for d in &index.blocks {
         let header_end = d
             .record_offset
-            .checked_add(format::BLOCK_HEADER_BYTES as u64)
+            .checked_add(header_len)
             .ok_or(Error::Corrupt("block record offset overflows the file"))?;
         let record_end = header_end
             .checked_add(d.stored_len as u64)
@@ -377,6 +395,7 @@ fn check_data_tiling(
     index: &Index,
     data_start: u64,
     data_end: u64,
+    header_len: u64,
 ) -> Result<()> {
     let mut at = data_start;
     let mut next = 0usize;
@@ -395,14 +414,14 @@ fn check_data_tiling(
                 let d = index.blocks.get(next).ok_or(Error::Corrupt(
                     "the data region holds more block records than the index names",
                 ))?;
-                // The index names the 32-byte block *header* (`BlockDesc`), which sits
-                // after this record's own framing, not the record itself.
+                // The index names the block *header* (`BlockDesc`), which sits after this
+                // record's own framing, not the record itself.
                 if d.record_offset != at + p as u64 {
                     return Err(Error::Corrupt(
                         "a block record is not where the index says it is",
                     ));
                 }
-                if len != format::BLOCK_HEADER_BYTES as u64 + d.stored_len as u64 {
+                if len != header_len + d.stored_len as u64 {
                     return Err(Error::Corrupt(
                         "block record length disagrees with the index",
                     ));
@@ -486,6 +505,9 @@ fn walk_metadata(
     // 1.3 entries are coded against their predecessor, so the walk carries it.
     let mut prev_path = String::new();
     let mut prev_mtime = 0i64;
+    // The member whose span the next record may continue (1.9): a file with content that
+    // carries its own span, exactly the chain the writer coded against.
+    let mut prev_span: Option<crate::archive::entry::PrevSpan> = None;
     let mut pos = 0usize;
     let mut saw_end = false;
     while pos < mb.len() {
@@ -505,10 +527,17 @@ fn walk_metadata(
                     &prev_path,
                     prev_mtime,
                     dedup_by_index,
+                    prev_span,
                 )?;
                 prev_path.clear();
                 prev_path.push_str(&e.path);
                 prev_mtime = e.mtime;
+                if e.kind == EntryKind::File && !e.dedup && e.size > 0 {
+                    prev_span = Some(crate::archive::entry::PrevSpan::new(
+                        e.first_block,
+                        e.first_offset + e.size,
+                    ));
+                }
                 entries.push(e);
             }
             kinds::META_END => {
@@ -943,7 +972,12 @@ impl Archive {
         // or an offset past its end - and five read paths seek straight to it
         // (`block_header_at`, `verify_stored`, `read_blocks_parallel`, the anchor
         // wave, `repair`). Bound every offset once, here, so all five share it.
-        check_block_offsets(&index, end_meta, footer.index_off)?;
+        let header_len = if header.required_features & format::features::LEAN_BLOCKS != 0 {
+            format::LEAN_BLOCK_HEADER_BYTES as u64
+        } else {
+            format::BLOCK_HEADER_BYTES as u64
+        };
+        check_block_offsets(&index, end_meta, footer.index_off, header_len)?;
         // The bounds above say every block *lies inside* the region; they do not say
         // the region is *made of* blocks. Nothing walked it, so bytes between two
         // blocks - or between the last block and the index - were never looked at by
@@ -952,7 +986,7 @@ impl Archive {
         // "record runs past the block region" to `repair`. the format specification §2 allows nothing
         // between the regions but records, so check the tiling once, here, and every
         // command shares the verdict.
-        check_data_tiling(&mut f, &index, end_meta, footer.index_off)?;
+        check_data_tiling(&mut f, &index, end_meta, footer.index_off, header_len)?;
 
         // 1.8 stores one digest per *file* member; every earlier version stores one per
         // entry, so the two agree only by accident and the feature bit decides which is
@@ -1279,23 +1313,43 @@ impl Archive {
 
     /// Parse one block header and verify it against the index. Leaves the file at
     /// the payload.
+    ///
+    /// In a 1.9 archive the header is twelve bytes and the lengths, codec and filter come
+    /// from the descriptor (`LEAN_BLOCKS`), so `BlockHeader` is assembled here rather than
+    /// read. The two checks below - the block's own index and its lengths - are what a
+    /// 32-byte header could make against the index; with a lean header there is no second
+    /// copy left to disagree, which is the trade the format specification §5 names.
     fn block_header_at(&self, f: &mut File, block: usize) -> Result<format::BlockHeader> {
-        let d = self
+        let d = *self
             .index
             .blocks
             .get(block)
             .ok_or(Error::Corrupt("block index out of range"))?;
         f.seek(SeekFrom::Start(d.record_offset))
             .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
-        let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
-        f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
-        let h = format::BlockHeader::parse(&hb)?;
-        if h.block_index as usize != block {
-            return Err(Error::Corrupt("block index does not match its position"));
-        }
-        if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
-            return Err(Error::Corrupt("block header disagrees with the index"));
-        }
+        let h = if self.header.required_features & format::features::LEAN_BLOCKS != 0 {
+            let mut hb = [0u8; format::LEAN_BLOCK_HEADER_BYTES];
+            f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
+            format::BlockHeader::parse_lean(
+                &hb,
+                block as u32,
+                d.raw_len,
+                d.stored_len,
+                d.codec,
+                d.filter,
+            )?
+        } else {
+            let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
+            f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
+            let h = format::BlockHeader::parse(&hb)?;
+            if h.block_index as usize != block {
+                return Err(Error::Corrupt("block index does not match its position"));
+            }
+            if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
+                return Err(Error::Corrupt("block header disagrees with the index"));
+            }
+            h
+        };
         // the format specification §5.3.1: bit1 says "my history is the archive's first block", so it
         // is meaningless without bit0 ("I have history") and impossible on block 0
         // itself. Neither combination was checked, and a reader that honours bit1 while
@@ -1415,13 +1469,14 @@ impl Archive {
         budget: u64,
     ) -> Result<Vec<Vec<u8>>> {
         let n = wanted.len();
+        let header_len = self.block_header_len();
         let mut headers = Vec::with_capacity(n);
         let mut worst_mem: u64 = 0;
         for &b in wanted {
             let (off, h) = self.header_and_offset(f, b)?;
             if h.codec == crate::codec::CODEC_CM || h.codec == crate::codec::CODEC_PQ {
                 let mut prefix = [0u8; 12];
-                f.seek(SeekFrom::Start(off + format::BLOCK_HEADER_BYTES as u64))
+                f.seek(SeekFrom::Start(off + header_len))
                     .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
                 let got = f.read(&mut prefix).map_err(|_| Error::Truncated)?;
                 let declared = if h.codec == crate::codec::CODEC_PQ {
@@ -1437,7 +1492,7 @@ impl Archive {
         // Block 0 always, and always cold: it is both the anchor and a block the caller may
         // have asked for, so decoding it once here is what makes the wave sound.
         let (a_off, a_h) = self.header_and_offset(f, 0)?;
-        f.seek(SeekFrom::Start(a_off + format::BLOCK_HEADER_BYTES as u64))
+        f.seek(SeekFrom::Start(a_off + header_len))
             .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
         let mut scratch = PayloadScratch::new();
         let anchor: Vec<u8> = self.decode_payload(f, &a_h, None, &mut scratch)?;
@@ -1451,7 +1506,7 @@ impl Archive {
                 if out[i].is_some() {
                     continue;
                 }
-                f.seek(SeekFrom::Start(*off + format::BLOCK_HEADER_BYTES as u64))
+                f.seek(SeekFrom::Start(*off + header_len))
                     .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
                 let dict = if h.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0 {
                     Some(Self::anchor_window(&anchor))
@@ -1496,7 +1551,7 @@ impl Archive {
                                 None
                             };
                             let res = f
-                                .seek(SeekFrom::Start(*off + format::BLOCK_HEADER_BYTES as u64))
+                                .seek(SeekFrom::Start(*off + header_len))
                                 .map_err(|e| Error::io(format!("seek: {e}"), &e))
                                 .and_then(|_| self.decode_payload(&mut f, h, dict, &mut scratch));
                             match res {
@@ -1624,7 +1679,7 @@ impl Archive {
             if moved {
                 // The payload starts right after its own header, and the index is where
                 // the reader already found that header (`block_header_at` checked it).
-                let at = self.index.blocks[cur].record_offset + format::BLOCK_HEADER_BYTES as u64;
+                let at = self.index.blocks[cur].record_offset + self.block_header_len();
                 f.seek(SeekFrom::Start(at))
                     .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
             }
@@ -1662,6 +1717,7 @@ impl Archive {
         // chain, so that case walks the run in order instead of in parallel.
         let mut f = File::open(&self.path)
             .map_err(|e| Error::io(format!("open {}: {e}", self.path.display()), &e))?;
+        let header_len = self.block_header_len();
         let mut chained = false;
         // A block primed from the archive's anchor is *not* a chain link: once the anchor
         // is decoded, every such block is independent, which is the whole point of the
@@ -1721,7 +1777,7 @@ impl Archive {
         if threads == 1 {
             let mut scratch = PayloadScratch::new();
             for (i, (off, h)) in headers.iter().enumerate() {
-                f.seek(SeekFrom::Start(off + format::BLOCK_HEADER_BYTES as u64))
+                f.seek(SeekFrom::Start(off + header_len))
                     .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
                 out[i] = Some(self.decode_payload(&mut f, h, None, &mut scratch)?);
             }
@@ -1747,7 +1803,7 @@ impl Archive {
                             }
                             let (off, h) = &headers[i];
                             let res = f
-                                .seek(SeekFrom::Start(*off + format::BLOCK_HEADER_BYTES as u64))
+                                .seek(SeekFrom::Start(*off + header_len))
                                 .map_err(|e| Error::io(format!("seek: {e}"), &e))
                                 .and_then(|_| self.decode_payload(&mut f, h, None, &mut scratch));
                             match res {
@@ -1813,19 +1869,10 @@ impl Archive {
                 if b >= n {
                     return;
                 }
-                let d = &self.index.blocks[b];
                 let checked = (|| -> Result<usize> {
-                    f.seek(SeekFrom::Start(d.record_offset))
-                        .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
-                    let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
-                    f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
-                    let h = format::BlockHeader::parse(&hb)?;
-                    if h.block_index as usize != b {
-                        return Err(Error::Corrupt("block index does not match its position"));
-                    }
-                    if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
-                        return Err(Error::Corrupt("block header disagrees with the index"));
-                    }
+                    // Through the same helper every other path uses: it reads a 32-byte
+                    // header or a 12-byte one, and leaves the file at the payload.
+                    let h = self.block_header_at(&mut f, b)?;
                     let payload = scratch.fill(&mut f, h.stored_len as usize)?;
                     if codec::stored_digest(payload) != h.stored_digest {
                         return Err(Error::Corrupt("block payload checksum mismatch"));
@@ -1869,19 +1916,9 @@ impl Archive {
         let mut bad = Vec::new();
         let mut f = File::open(&self.path).map_err(|e| Error::io(format!("open: {e}"), &e))?;
         let mut scratch = PayloadScratch::new();
-        for (b, d) in self.index.blocks.iter().enumerate() {
+        for b in 0..self.index.blocks.len() {
             let ok = (|| -> Result<bool> {
-                f.seek(SeekFrom::Start(d.record_offset))
-                    .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
-                let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
-                f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
-                let h = format::BlockHeader::parse(&hb)?;
-                if h.block_index as usize != b {
-                    return Ok(false);
-                }
-                if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
-                    return Ok(false);
-                }
+                let h = self.block_header_at(&mut f, b)?;
                 let payload = scratch.fill(&mut f, h.stored_len as usize)?;
                 Ok(codec::stored_digest(payload) == h.stored_digest)
             })();
@@ -1977,16 +2014,8 @@ impl Archive {
         // splice a rebuilt shard into, but its group cannot be trusted.
         let mut intact: Vec<bool> = Vec::with_capacity(n);
         for b in 0..n {
-            let d = &self.index.blocks[b];
             let read = (|| -> Result<(format::BlockHeader, Vec<u8>)> {
-                f.seek(SeekFrom::Start(d.record_offset))
-                    .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
-                let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
-                f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
-                let h = format::BlockHeader::parse(&hb)?;
-                if h.stored_len != d.stored_len || h.raw_len != d.raw_len {
-                    return Err(Error::Corrupt("block header disagrees with the index"));
-                }
+                let h = self.block_header_at(&mut f, b)?;
                 let mut buf = vec![0u8; h.stored_len as usize];
                 f.read_exact(&mut buf).map_err(|_| Error::Truncated)?;
                 Ok((h, buf))
@@ -2124,7 +2153,7 @@ impl Archive {
                 .open(out)
                 .map_err(|e| Error::io(format!("open {out:?}: {e}"), &e))?;
             for (b, bytes) in &rebuilt {
-                let at = self.index.blocks[*b].record_offset + format::BLOCK_HEADER_BYTES as u64;
+                let at = self.index.blocks[*b].record_offset + self.block_header_len();
                 w.seek(SeekFrom::Start(at))
                     .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
                 w.write_all(bytes).map_err(|e| Error::io(format!("write: {e}"), &e))?;
@@ -2960,6 +2989,7 @@ impl Archive {
     ) -> Result<()> {
         let mut f = File::open(&self.path)
             .map_err(|e| Error::io(format!("open {}: {e}", self.path.display()), &e))?;
+        let header_len = self.block_header_len();
         let last = spans[spans.len() - 1].block;
         let mut first = spans[0].block;
         let mut steps = 0usize;
@@ -3029,7 +3059,7 @@ impl Archive {
                 None
             };
             if moved {
-                let at = self.index.blocks[cur].record_offset + format::BLOCK_HEADER_BYTES as u64;
+                let at = self.index.blocks[cur].record_offset + header_len;
                 f.seek(SeekFrom::Start(at))
                     .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
             }

@@ -104,6 +104,7 @@ impl Entry {
         prev_path: &str,
         prev_mtime: i64,
         dedup_by_index: bool,
+        prev_span: Option<PrevSpan>,
     ) {
         // Kind in bits 0-1, dedupe in bit 2. `ENTRY_FLAG_DEDUP` is bit 0 of the
         // 1.0 record, where it sits in its own byte; here it would collide with the
@@ -111,6 +112,15 @@ impl Entry {
         let mut flags = self.kind.wire();
         if self.dedup {
             flags |= COMPACT_FLAG_DEDUP;
+        }
+        // Only a member with content has a span, and only a member that starts in the block
+        // its predecessor ended in can code one field instead of two.
+        let same_block = prev_span
+            .filter(|_| self.kind == EntryKind::File && !self.dedup && self.size > 0)
+            .filter(|p| p.block == self.first_block)
+            .filter(|p| self.first_offset >= p.end);
+        if same_block.is_some() {
+            flags |= COMPACT_FLAG_SAME_BLOCK;
         }
         out.push(flags);
         let shared = self
@@ -150,10 +160,13 @@ impl Entry {
                 debug_assert!(false, "a dedup entry needs dedup_original under DEDUP_BY_INDEX");
                 write_varint(out, 0);
             }
-            _ => {
-                write_varint(out, self.first_block);
-                write_varint(out, self.first_offset);
-            }
+            _ => match same_block {
+                Some(p) => write_varint(out, self.first_offset - p.end),
+                None => {
+                    write_varint(out, self.first_block);
+                    write_varint(out, self.first_offset);
+                }
+            },
         }
         write_varint(out, self.link.len() as u64);
         out.extend_from_slice(self.link.as_bytes());
@@ -165,12 +178,14 @@ impl Entry {
         prev_path: &str,
         prev_mtime: i64,
         dedup_by_index: bool,
+        prev_span: Option<PrevSpan>,
     ) -> Result<Self> {
         let mut p = 0usize;
         let flags = *buf.first().ok_or(Error::Truncated)?;
         p += 1;
         let kind = EntryKind::from_wire(flags & 0x03)?;
         let dedup = flags & COMPACT_FLAG_DEDUP != 0;
+        let same_block = flags & COMPACT_FLAG_SAME_BLOCK != 0;
         let shared = read_varint(buf, &mut p)? as usize;
         if shared > prev_path.len() || !prev_path.is_char_boundary(shared) {
             return Err(Error::Corrupt("entry path prefix out of range"));
@@ -198,6 +213,15 @@ impl Entry {
         let delta = unzigzag(read_varint(buf, &mut p)?);
         let mtime = prev_mtime.wrapping_add(delta);
         let size = read_varint(buf, &mut p)?;
+        // The continuation bit is a claim about the entry's own span, so an entry that has
+        // none - a directory, a symlink, a zero-length file, a `dedup` copy - cannot carry
+        // it. Checked before the span fields are parsed, because the branch below reads a
+        // different set of fields depending on the flags.
+        if same_block && (dedup || flags & 0x03 != ENTRY_FILE || size == 0) {
+            return Err(Error::Corrupt(
+                "entry continues a block but has no span of its own",
+            ));
+        }
         // A dedup entry in a `DEDUP_BY_INDEX` archive carries the entry it reuses in place
         // of a span, and its span is filled in from that entry by the caller once every
         // entry is in hand (`reader::walk_metadata`).
@@ -207,6 +231,18 @@ impl Entry {
                 return Err(Error::Corrupt("dedup original out of range"));
             }
             (0, 0, Some(original as u32))
+        } else if same_block {
+            // A claim about the record before this one: a record that carries it with no
+            // member to continue is corruption rather than a default.
+            let prev = prev_span.ok_or(Error::Corrupt(
+                "entry continues a block with no member to continue",
+            ))?;
+            let delta = read_varint(buf, &mut p)?;
+            let offset = prev
+                .end
+                .checked_add(delta)
+                .ok_or(Error::Corrupt("entry offset overflow"))?;
+            (prev.block, offset, None)
         } else {
             (
                 read_varint(buf, &mut p)?,
@@ -347,6 +383,30 @@ mod tests {
 
 /// Dedupe bit of the 1.3 compact entry record (bits 0-1 are the kind).
 const COMPACT_FLAG_DEDUP: u8 = 1 << 2;
+/// The entry's span continues in the same block as the member before it, so it codes an
+/// offset delta rather than a block id and a block offset (1.9).
+const COMPACT_FLAG_SAME_BLOCK: u8 = 1 << 3;
+
+/// Where the member before this one ended, for the compact record's span coding.
+///
+/// Members are laid out one after another in entry order, so "the same block, and the
+/// offset the last member ended at" is true for almost every entry and costs a flag bit
+/// instead of a block id plus an absolute offset (`tiny`: 47 B of a 363 B region; `tree`:
+/// 1,289 B of 6,802). A member that starts anywhere else - a `dedup` copy, a member that
+/// opens a new block, an archive written by a planner that leaves a gap - codes both
+/// fields in full, exactly as 1.3-1.8 did.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrevSpan {
+    pub block: u64,
+    pub end: u64,
+}
+
+impl PrevSpan {
+    /// The span the entry that ended at `(block, end)` implies for its successor.
+    pub fn new(block: u64, end: u64) -> Self {
+        PrevSpan { block, end }
+    }
+}
 
 /// Map a signed value to an unsigned one that keeps small magnitudes small.
 #[inline]
@@ -366,15 +426,22 @@ mod compact_tests {
     fn round_trip(entries: &[Entry]) {
         round_trip_in(entries, false);
         round_trip_in(entries, true);
+        round_trip_spans(entries, true, true);
     }
 
     fn round_trip_in(entries: &[Entry], dedup_by_index: bool) {
+        round_trip_spans(entries, dedup_by_index, false);
+    }
+
+    fn round_trip_spans(entries: &[Entry], dedup_by_index: bool, spans: bool) {
         let mut prev_path = String::new();
         let mut prev_mtime = 0i64;
+        let (mut prev_block, mut prev_end) = (0u64, 0u64);
         for want in entries {
             let mut buf = Vec::new();
-            want.encode_compact(&mut buf, &prev_path, prev_mtime, dedup_by_index);
-            let got = Entry::decode_compact(&buf, &prev_path, prev_mtime, dedup_by_index)
+            let prev_span = spans.then(|| PrevSpan::new(prev_block, prev_end));
+            want.encode_compact(&mut buf, &prev_path, prev_mtime, dedup_by_index, prev_span);
+            let got = Entry::decode_compact(&buf, &prev_path, prev_mtime, dedup_by_index, prev_span)
                 .expect("decode");
             assert_eq!(got.path, want.path);
             assert_eq!(got.kind, want.kind);
@@ -396,6 +463,10 @@ mod compact_tests {
             prev_path.clear();
             prev_path.push_str(&want.path);
             prev_mtime = want.mtime;
+            if !want.dedup && want.size > 0 {
+                prev_block = want.first_block;
+                prev_end = want.first_offset + want.size;
+            }
         }
     }
 
@@ -423,8 +494,8 @@ mod compact_tests {
         a.mtime = 1_700_000_000;
         let mut abuf = Vec::new();
         let mut bbuf = Vec::new();
-        a.encode_compact(&mut abuf, "", 0, false);
-        b.encode_compact(&mut bbuf, &a.path, a.mtime, false);
+        a.encode_compact(&mut abuf, "", 0, false, None);
+        b.encode_compact(&mut bbuf, &a.path, a.mtime, false, None);
         // 17 shared bytes mean the second entry stores only ".bak": one flags
         // byte, two varints for the path, four suffix bytes, then mode, the mtime
         // delta, size, block, offset and the empty link - 14 bytes in all, against
@@ -465,27 +536,125 @@ mod compact_tests {
         b.first_block = 9;
         b.first_offset = 12345;
         let mut old = Vec::new();
-        b.encode_compact(&mut old, &a.path, a.mtime, false);
+        b.encode_compact(&mut old, &a.path, a.mtime, false, None);
         let mut new = Vec::new();
         b.dedup_original = Some(7);
-        b.encode_compact(&mut new, &a.path, a.mtime, true);
+        b.encode_compact(&mut new, &a.path, a.mtime, true, None);
         assert!(new.len() < old.len(), "the index form must be smaller");
-        let got = Entry::decode_compact(&new, &a.path, a.mtime, true).unwrap();
+        let got = Entry::decode_compact(&new, &a.path, a.mtime, true, None).unwrap();
         assert!(got.dedup);
         assert_eq!(got.dedup_original, Some(7));
         assert_eq!((got.first_block, got.first_offset), (0, 0), "no span of its own");
         // The same bytes read as a 1.8 entry are a different record: the original index
         // would be the block and the link length would come from what follows it.
-        assert!(Entry::decode_compact(&new, &a.path, a.mtime, false).is_err()
-            || Entry::decode_compact(&new, &a.path, a.mtime, false).unwrap().dedup_original.is_none());
+        assert!(Entry::decode_compact(&new, &a.path, a.mtime, false, None).is_err()
+            || Entry::decode_compact(&new, &a.path, a.mtime, false, None)
+                .unwrap()
+                .dedup_original
+                .is_none());
     }
 
     #[test]
     fn a_corrupt_prefix_length_is_refused_not_allocated() {
         let a = entry("abc");
         let mut buf = Vec::new();
-        a.encode_compact(&mut buf, "", 0, false);
+        a.encode_compact(&mut buf, "", 0, false, None);
         buf[1] = 200; // shared prefix far longer than the predecessor
-        assert!(Entry::decode_compact(&buf, "abc", 0, false).is_err());
+        assert!(Entry::decode_compact(&buf, "abc", 0, false, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    fn member(path: &str, block: u64, offset: u64, size: u64) -> Entry {
+        Entry {
+            path: path.into(),
+            kind: EntryKind::File,
+            size,
+            first_block: block,
+            first_offset: offset,
+            mode: 0o644,
+            mtime: 1_700_000_000,
+            dedup: false,
+            link: String::new(),
+            digest: 0,
+            dedup_original: None,
+        }
+    }
+
+    /// A member that starts where its predecessor ended costs one varint (the delta, almost
+    /// always zero) instead of a block id and an absolute offset.
+    #[test]
+    fn a_member_that_continues_its_predecessor_codes_one_delta() {
+        let a = member("a.bin", 2, 11, 7);
+        let b = member("b.bin", 2, 18, 5);
+        let mut plain = Vec::new();
+        b.encode_compact(&mut plain, &a.path, a.mtime, true, None);
+        let mut continued = Vec::new();
+        b.encode_compact(&mut continued, &a.path, a.mtime, true, Some(PrevSpan::new(2, 18)));
+        assert!(
+            continued.len() < plain.len(),
+            "the continuation form must be smaller: {} vs {}",
+            continued.len(),
+            plain.len()
+        );
+        let got = Entry::decode_compact(
+            &continued,
+            &a.path,
+            a.mtime,
+            true,
+            Some(PrevSpan::new(2, 18)),
+        )
+        .expect("decode");
+        assert_eq!((got.first_block, got.first_offset), (2, 18));
+        assert_eq!(got.size, 5);
+        // The same bytes without a predecessor to continue are refused, not defaulted.
+        assert!(Entry::decode_compact(&continued, &a.path, a.mtime, true, None).is_err());
+    }
+
+    /// A member that opens a block, or that starts before its predecessor ended, keeps the
+    /// absolute form, and the flag is never set on an entry that has no span of its own.
+    #[test]
+    fn a_member_that_does_not_continue_keeps_the_absolute_form() {
+        let a = member("a.bin", 2, 11, 7);
+        let next_block = member("b.bin", 3, 0, 5);
+        let mut buf = Vec::new();
+        next_block.encode_compact(&mut buf, &a.path, a.mtime, true, Some(PrevSpan::new(2, 18)));
+        assert_eq!(buf[0] & COMPACT_FLAG_SAME_BLOCK, 0);
+        let got = Entry::decode_compact(
+            &buf,
+            &a.path,
+            a.mtime,
+            true,
+            Some(PrevSpan::new(2, 18)),
+        )
+        .expect("decode");
+        assert_eq!((got.first_block, got.first_offset), (3, 0));
+
+        // A dedup copy has no span: the bit must not appear, and a record that sets it on
+        // one is corruption.
+        let mut copy = member("c.bin", 2, 18, 5);
+        copy.dedup = true;
+        copy.dedup_original = Some(0);
+        let mut buf = Vec::new();
+        copy.encode_compact(&mut buf, &a.path, a.mtime, true, Some(PrevSpan::new(2, 18)));
+        assert_eq!(buf[0] & COMPACT_FLAG_SAME_BLOCK, 0);
+        let mut forged = buf.clone();
+        forged[0] |= COMPACT_FLAG_SAME_BLOCK;
+        assert!(Entry::decode_compact(&forged, &a.path, a.mtime, true, Some(PrevSpan::new(2, 18))).is_err());
+    }
+
+    /// A directory has no bytes, so it can never continue a block.
+    #[test]
+    fn a_directory_never_continues_a_block() {
+        let a = member("a.bin", 2, 11, 7);
+        let mut d = member("d", 0, 0, 0);
+        d.kind = EntryKind::Dir;
+        d.size = 0;
+        let mut buf = Vec::new();
+        d.encode_compact(&mut buf, &a.path, a.mtime, true, Some(PrevSpan::new(2, 18)));
+        assert_eq!(buf[0] & COMPACT_FLAG_SAME_BLOCK, 0);
     }
 }

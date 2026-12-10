@@ -1285,7 +1285,9 @@ impl<'a> DataWriter<'a> {
             minor: minor.max(format::VERSION_MINOR_BLOCK_DIGESTS),
             required_features: required
                 | features::BLOCK_DIGESTS
-                | features::DEDUP_BY_INDEX,
+                | features::DEDUP_BY_INDEX
+                | features::LEAN_BLOCKS
+                | features::SPAN_CONTINUATION,
             header_bytes: format::HEADER_BYTES as u32,
         };
         let end = self.pos;
@@ -1466,8 +1468,8 @@ impl<'a> DataWriter<'a> {
                 },
                 stored_digest: codec::stored_digest(payload),
             };
-            let hb = h.encode();
-            let mut rec = Vec::with_capacity(1 + 10 + 32);
+            let hb = h.encode_lean();
+            let mut rec = Vec::with_capacity(1 + 10 + format::LEAN_BLOCK_HEADER_BYTES);
             format::record_header(kinds::BLOCK, hb.len() + payload.len(), &mut rec);
             let header_off = self.pos + rec.len() as u64;
             rec.extend_from_slice(&hb);
@@ -2559,7 +2561,10 @@ fn write_archive(
     // A stream declares now what a file can patch later (see `create_stream`).
     let (head_minor, head_features) = if streaming {
         // A stream declares now what a file can patch later.
-        let mut feats = features::BLOCK_DIGESTS | features::DEDUP_BY_INDEX;
+        let mut feats = features::BLOCK_DIGESTS
+            | features::DEDUP_BY_INDEX
+            | features::LEAN_BLOCKS
+            | features::SPAN_CONTINUATION;
         // 1.3: the metadata uses the front-coded entry record below, so the minor
         // version has to say so even for a stream that cannot be patched later.
         let mut minor = format::VERSION_MINOR_COMPACT;
@@ -2585,7 +2590,10 @@ fn write_archive(
     } else {
         (
             format::VERSION_MINOR_BLOCK_DIGESTS,
-            features::BLOCK_DIGESTS | features::DEDUP_BY_INDEX,
+            features::BLOCK_DIGESTS
+                | features::DEDUP_BY_INDEX
+                | features::LEAN_BLOCKS
+                | features::SPAN_CONTINUATION,
         )
     };
     // The region is built before the header so that packing it can raise the minor
@@ -2596,14 +2604,25 @@ fn write_archive(
     // alone were 22 KB of a 2.77 MB archive.
     let mut prev_path = String::new();
     let mut prev_mtime = 0i64;
+    // Where the last member with content ended: the compact record continues from here
+    // rather than repeating a block id and an absolute offset (1.9, `the format specification` §4). The
+    // chain is the members with a span of their own, in entry order - never a `dedup` copy,
+    // whose fields name the entry it reuses, and never a directory or a symlink.
+    let mut prev_span: Option<crate::archive::entry::PrevSpan> = None;
     for e in &entries {
         let mut body = Vec::new();
-        e.encode_compact(&mut body, &prev_path, prev_mtime, true);
+        e.encode_compact(&mut body, &prev_path, prev_mtime, true, prev_span);
         format::record_header(kinds::ENTRY_COMPACT, body.len(), &mut meta);
         meta.extend_from_slice(&body);
         prev_path.clear();
         prev_path.push_str(&e.path);
         prev_mtime = e.mtime;
+        if e.kind == EntryKind::File && !e.dedup && e.size > 0 {
+            prev_span = Some(crate::archive::entry::PrevSpan::new(
+                e.first_block,
+                e.first_offset + e.size,
+            ));
+        }
     }
     if let Some(map) = &cdc_map {
         format::record_header(kinds::CDC_MAP, map.len(), &mut meta);
@@ -2684,7 +2703,10 @@ fn write_archive(
     // names its original by index, so both bits are always set: a 1.8 reader has to refuse
     // the archive at the header rather than read a digest table of the wrong shape and a
     // dedup entry's span out of the middle of a record.
-    head_features |= features::BLOCK_DIGESTS | features::DEDUP_BY_INDEX;
+    head_features |= features::BLOCK_DIGESTS
+        | features::DEDUP_BY_INDEX
+        | features::LEAN_BLOCKS
+        | features::SPAN_CONTINUATION;
     head_minor = head_minor.max(format::VERSION_MINOR_BLOCK_DIGESTS);
     let header = format::Header {
         major: format::VERSION_MAJOR,
@@ -3345,7 +3367,10 @@ mod header_patch_tests {
             // Every archive this version writes declares the 1.9 digest bits, so they are
             // part of the rebuilt word even when nothing late was used: the patch and a
             // plain rebuild still have to agree byte for byte.
-            let mut want = features::BLOCK_DIGESTS | features::DEDUP_BY_INDEX;
+            let mut want = features::BLOCK_DIGESTS
+                | features::DEDUP_BY_INDEX
+                | features::LEAN_BLOCKS
+                | features::SPAN_CONTINUATION;
             let mut want_minor =
                 format::VERSION_MINOR_META.max(format::VERSION_MINOR_BLOCK_DIGESTS);
             if history {

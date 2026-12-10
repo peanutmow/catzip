@@ -61,7 +61,20 @@ pub const VERSION_MINOR_BLOCK_DIGESTS: u16 = 9;
 pub const VERSION_MINOR_META: u16 = 4;
 pub const HEADER_BYTES: usize = 24;
 pub const FOOTER_BYTES: usize = 72;
+/// The block header before 1.9: index, lengths, ids, flags, payload digest and a CRC32C,
+/// of which the index repeats five fields and the reserved word repeats nothing.
 pub const BLOCK_HEADER_BYTES: usize = 32;
+/// The 1.9 block header (`LEAN_BLOCKS`): what the block itself has to say, and nothing
+/// the index already says.
+///
+/// The index carries `record_offset`, `raw_len`, `stored_len`, the codec and the filter
+/// for every block, in one XXH64-covered record that a reader has loaded before it seeks
+/// to the first block - so repeating them in the block header was a second copy of the
+/// same numbers, four of them fixed-width, on a structure that is *per block* rather than
+/// per byte. What the data region cannot do without is the payload digest (verified before
+/// a decoder runs, and the thing `repair` identifies a damaged shard by, with no index to
+/// consult) and the two flag bits, which say how the payload decodes.
+pub const LEAN_BLOCK_HEADER_BYTES: usize = 12;
 
 /// Feature bits a reader must implement to read the archive. A minor version may
 /// add optional records (skipped), but anything a reader cannot *safely ignore*
@@ -117,6 +130,21 @@ pub mod features {
     /// digest is a weaker claim than an index anyway: `the format specification` §4 I6 says the entry reuses
     /// an *earlier entry's* bytes, so the archive may as well say which one.
     pub const DEDUP_BY_INDEX: u32 = 1 << 7;
+    /// The block header is 12 bytes instead of 32 (minor 9): what a block has to say on its
+    /// own - flags and the digest of its stored bytes - and nothing the index already
+    /// carries. A reader that assumed 32 would read twelve bytes of header and twenty bytes
+    /// of payload as a header, so this is a required bit: a 1.8 reader refuses at the header
+    /// instead of decoding from a payload it has already mis-sliced.
+    pub const LEAN_BLOCKS: u32 = 1 << 8;
+    /// A compact entry record codes its span as a continuation of the member before it
+    /// (minor 9): one offset delta when it starts in the same block the predecessor ended
+    /// in, both fields in full otherwise. Members are laid out one after another in entry
+    /// order, so the delta is almost always zero - and the two fields it replaces are the
+    /// largest non-path item in the metadata region (`tree`: 1,289 B of 6,802; `tiny`:
+    /// 47 B of 363). A reader that did not implement the flag would read the delta as the
+    /// block id and take the next field as the offset, which is corruption it would report
+    /// far from the cause, so this is a required bit.
+    pub const SPAN_CONTINUATION: u32 = 1 << 9;
     pub const KNOWN: u32 = CDC
         | HISTORY
         | PQ
@@ -124,7 +152,9 @@ pub mod features {
         | SPARSE_DIGESTS
         | FAST_SPLIT_CODED
         | BLOCK_DIGESTS
-        | DEDUP_BY_INDEX;
+        | DEDUP_BY_INDEX
+        | LEAN_BLOCKS
+        | SPAN_CONTINUATION;
 }
 
 /// Record kinds. 0x00..0x7f are required: a reader that does not know one must
@@ -328,6 +358,65 @@ pub struct BlockHeader {
 }
 
 impl BlockHeader {
+    /// The 1.9 encoding: `[flags u16][stored_digest u64][crc16 u16]`.
+    ///
+    /// The last two bytes are the low half of the CRC32C of the first ten. A header this
+    /// short no longer needs a 32-bit check to catch a flipped bit: the fields it *has* are
+    /// covered either by the digest of the payload they describe or - for `flags`, which
+    /// changes how the payload decodes - by the digest of the *decoded* block in the index
+    /// (§5.5), so a flipped flag produces a clean refusal at 2^-64 either way. The 16-bit
+    /// check is here so that a damaged header is named as one, with the archive still
+    /// untouched, instead of failing after a whole block has been decoded.
+    pub fn encode_lean(&self) -> [u8; LEAN_BLOCK_HEADER_BYTES] {
+        let mut b = [0u8; LEAN_BLOCK_HEADER_BYTES];
+        b[0..2].copy_from_slice(&self.flags.to_le_bytes());
+        b[2..10].copy_from_slice(&self.stored_digest.to_le_bytes());
+        let crc = crc32c(&b[..10]) as u16;
+        b[10..12].copy_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    /// Parse a 1.9 block header: the flags and the payload digest come from these twelve
+    /// bytes, everything else from the index descriptor the caller looked up, which is
+    /// where `the format specification` §5 now puts it.
+    pub fn parse_lean(
+        b: &[u8],
+        block_index: u32,
+        raw_len: u32,
+        stored_len: u32,
+        codec: u8,
+        filter: u8,
+    ) -> Result<Self> {
+        if b.len() < LEAN_BLOCK_HEADER_BYTES {
+            return Err(Error::Truncated);
+        }
+        let crc = u16::from_le_bytes([b[10], b[11]]);
+        if crc != crc32c(&b[..10]) as u16 {
+            return Err(Error::Corrupt("block header checksum mismatch"));
+        }
+        let h = BlockHeader {
+            block_index,
+            raw_len,
+            stored_len,
+            codec,
+            filter,
+            flags: u16::from_le_bytes([b[0], b[1]]),
+            stored_digest: u64::from_le_bytes(b[2..10].try_into().unwrap()),
+        };
+        if h.raw_len > MAX_BLOCK_RAW || h.stored_len > MAX_BLOCK_STORED {
+            return Err(Error::Corrupt("block length out of range"));
+        }
+        if h.codec > crate::codec::CODEC_MAX || h.filter > crate::codec::FILTER_MAX {
+            return Err(Error::Corrupt("unknown codec or filter id in index"));
+        }
+        if h.flags & !BLOCK_FLAG_KNOWN != 0 {
+            return Err(Error::Unsupported(
+                "block header sets a flag bit this build does not define (the format specification §5)",
+            ));
+        }
+        Ok(h)
+    }
+
     pub fn encode(&self) -> [u8; BLOCK_HEADER_BYTES] {
         let mut b = [0u8; BLOCK_HEADER_BYTES];
         b[0..4].copy_from_slice(&self.block_index.to_le_bytes());
