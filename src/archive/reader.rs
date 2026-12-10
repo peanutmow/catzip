@@ -704,24 +704,6 @@ pub struct RepairReport {
     pub seconds: f64,
 }
 
-/// Remembers which directories this extraction has already created, so a tree of
-/// thousands of files pays for its hundred directories and not once per file.
-#[derive(Default)]
-struct DirCache {
-    made: std::collections::HashSet<PathBuf>,
-}
-
-impl DirCache {
-    fn ensure(&mut self, path: &Path) -> Result<()> {
-        if self.made.contains(path) {
-            return Ok(());
-        }
-        fs::create_dir_all(path).map_err(|e| Error::io(format!("mkdir: {e}"), &e))?;
-        self.made.insert(path.to_path_buf());
-        Ok(())
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct ExtractReport {
     pub entries: usize,
@@ -2511,11 +2493,12 @@ impl Archive {
             fs::create_dir_all(outdir)
                 .map_err(|e| Error::io(format!("create {}: {e}", outdir.display()), &e))?;
         }
-        // One `create_dir_all` per member is a syscall plus a path walk per entry,
-        // and on a tree of thousands of files the same handful of directories is
-        // asked for thousands of times. Measured on the smallfiles corpus (1554
-        // files, 156 directories): 1.37 s uncached, 1.00 s cached.
-        let mut dirs_made = DirCache::default();
+        // Every directory this run needs, proved and created once, before any worker
+        // starts: the profile of a 2,927-file extraction put the per-member path checks
+        // (`pathsafe::Parents`) and the per-worker `create_dir_all` at the top of the
+        // sink, ahead of the file creation itself. See `pathsafe::Parents` for the
+        // measurements and the earlier notes for the profile.
+        let mut parents = pathsafe::Parents::new(outdir);
 
         // Directories first (sorted so parents exist before children).
         let mut dirs: Vec<usize> = selected
@@ -2529,8 +2512,7 @@ impl Archive {
                 continue;
             }
             let e = &self.entries[i];
-            let dest = pathsafe::destination(outdir, &e.path)?;
-            dirs_made.ensure(&dest)?;
+            parents.make_dir(&e.path)?;
             report.dirs += 1;
         }
 
@@ -2540,14 +2522,16 @@ impl Archive {
             if e.kind != EntryKind::Symlink || verify_only {
                 continue;
             }
-            let dest = pathsafe::destination(outdir, &e.path)?;
-            if let Some(parent) = dest.parent() {
-                dirs_made.ensure(parent)?;
-            }
+            let dest = pathsafe::join(outdir, &e.path)?;
+            parents.parent_dir(&e.path)?;
             if dest.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&dest);
             }
             make_symlink(&e.link, &dest)?;
+            // Nothing proved about this path still stands, and nothing under it either:
+            // a member that names `link/child` has to meet the link, not a cached
+            // "this was a directory when we looked".
+            parents.forget(&dest);
             report.symlinks += 1;
         }
 
@@ -2630,18 +2614,36 @@ impl Archive {
         struct Shard {
             hashers: HashMap<usize, Xxh64>,
             cached: HashMap<usize, (File, u64)>,
-            /// Parents this worker has already created. The directory loop above
-            /// fills the shared cache for the entries that carry a directory of their
-            /// own, but a file whose parent never appears as an entry still called
-            /// `create_dir_all` for every file in it: 1,554 calls on the smallfiles
-            /// corpus for 169 directories.
-            parents: std::collections::HashSet<PathBuf>,
+            /// The directories this run proved and created before the first chunk, plus
+            /// the member names this worker has checked since. One copy per worker, so
+            /// the path a member is written to costs one hash lookup per component and
+            /// no lock; the set it starts from is the one the pass below filled.
+            parents: pathsafe::Parents,
         }
         // A 1.9 archive has no member table: its content integrity is the block digest,
         // checked when the block is decoded, so collecting a per-member hash here would
         // hash every byte a second time for a comparison that has nothing to compare.
         let hash_members = !self.block_digests();
         let nshards = threads.max(1).min(files.len().max(1));
+        // Every directory a member will be written into, once, here, on this thread, and
+        // before the workers exist: each one starts from the answer (`parents.clone()`),
+        // which is what makes the write path a lookup instead of a path walk.
+        //
+        // This used to be the first write of each member ("no create pass ran in the
+        // direct mode, so a member's parent directory is this worker's job"), which meant
+        // every worker asked for every directory it happened to touch: 2,012
+        // `create_dir_all` calls for the 286 directories of the `tree` corpus at `-T 24`,
+        // 3.06 s of thread time, and a path check per member on top of it. The set is
+        // known from the entries, so it is created once and no worker asks again.
+        //
+        // Directories, never files: a member's file still appears only when its first
+        // verified block does, so a refused archive still leaves no member behind
+        // (the format specification §9, the earlier notes).
+        if !verify_only {
+            for &i in &files {
+                parents.parent_dir(&self.entries[i].path)?;
+            }
+        }
         // Open handles per worker. Bounded so 24 workers cannot hold 100k files open;
         // an evicted file is reopened when its next slice arrives.
         let cache_cap = (4096 / nshards).max(64);
@@ -2649,7 +2651,7 @@ impl Archive {
             .map(|_| Shard {
                 hashers: HashMap::new(),
                 cached: HashMap::new(),
-                parents: std::collections::HashSet::new(),
+                parents: parents.clone(),
             })
             .collect();
         for &i in &files {
@@ -2677,14 +2679,9 @@ impl Archive {
                             {
                                 continue;
                             }
-                            let dest = pathsafe::destination(outdir, &e.path)?;
-                            if let Some(parent) = dest.parent() {
-                                // Only the first member of a directory pays for it.
-                                if shard.parents.insert(parent.to_path_buf()) {
-                                    fs::create_dir_all(parent)
-                                        .map_err(|err| Error::io_text(format!("mkdir: {err}")))?;
-                                }
-                            }
+                            // The directories exist already (the pass above), so this
+                            // is a lookup and the member's own name check.
+                            let dest = shard.parents.destination(&e.path)?;
                             let fh = staged.create(i, &dest, e.mtime)?;
                             // Deliberately *not* `set_len(e.size)`: the size is a
                             // declared field of an untrusted archive, and pre-sizing
@@ -2825,28 +2822,15 @@ impl Archive {
                                             let known = staged.dest(sl.entry);
                                             let dest = match &known {
                                                 Some(d) => d.clone(),
-                                                None => pathsafe::destination(
-                                                    outdir,
-                                                    &self.entries[sl.entry].path,
-                                                )?,
+                                                None => shard
+                                                    .parents
+                                                    .destination(&self.entries[sl.entry].path)?,
                                             };
                                             let fresh = known.is_none();
-                                            // No create pass ran in the direct mode, so a
-                                            // member's parent directory is this worker's
-                                            // job on its first write.
-                                            if fresh {
-                                                if let Some(parent) = dest.parent() {
-                                                    if shard.parents.insert(parent.to_path_buf()) {
-                                                        fs::create_dir_all(parent).map_err(
-                                                            |err| {
-                                                                Error::io_text(format!(
-                                                                    "mkdir: {err}"
-                                                                ))
-                                                            },
-                                                        )?;
-                                                    }
-                                                }
-                                            }
+                                            // No `create_dir_all` here: every directory a
+                                            // member can land in was created before the
+                                            // first chunk was decoded, so this worker has
+                                            // nothing left to make.
                                             staged.open_write(
                                                 sl.entry,
                                                 &dest,
@@ -2940,11 +2924,7 @@ impl Archive {
                 if e.size != 0 {
                     continue;
                 }
-                let dest = pathsafe::destination(outdir, &e.path)?;
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|err| Error::io_text(format!("mkdir: {err}")))?;
-                }
+                let dest = parents.destination(&e.path)?;
                 let fh = staged.create(i, &dest, e.mtime)?;
                 staged.stamp_mtime(i, &fh);
                 staged.finish(i);

@@ -158,18 +158,17 @@ pub fn validate_for_extract_with(stored: &str, allow_device_names: bool) -> Resu
     Ok(())
 }
 
-/// Join a validated member path under `root` and refuse to traverse a symlink on
-/// the way. Returns the destination path; the caller must still open it without
-/// following links (we check each existing parent).
-pub fn destination(root: &Path, stored: &str) -> Result<PathBuf> {
-    // On Windows a device name is not a file: `CreateFile` opens the device and every
-    // byte written to it is discarded without an error, so a member called `NUL` (or
-    // `CON.txt`, ...) would "extract successfully" and lose its content. Refusing it
-    // here is the platform half of the `EXOTIC_PATHS` rule; every other platform
-    // creates it like any other name.
-    //
-    // It is reported as `Unsupported` rather than as corruption: the archive is sound
-    // and `cat test` proves it, the *platform* cannot represent the name.
+/// Refuse a member name this platform cannot create, then check it as an extract path.
+///
+/// On Windows a device name is not a file: `CreateFile` opens the device and every
+/// byte written to it is discarded without an error, so a member called `NUL` (or
+/// `CON.txt`, ...) would "extract successfully" and lose its content. Refusing it
+/// here is the platform half of the `EXOTIC_PATHS` rule; every other platform
+/// creates it like any other name.
+///
+/// It is reported as `Unsupported` rather than as corruption: the archive is sound
+/// and `cat test` proves it, the *platform* cannot represent the name.
+fn check_member_name(stored: &str) -> Result<()> {
     if cfg!(windows)
         && stored
             .split('/')
@@ -179,29 +178,173 @@ pub fn destination(root: &Path, stored: &str) -> Result<PathBuf> {
             "a member names a Windows device (NUL, CON, COM1, ...): it can be listed and verified here but not created - extract it on a Unix filesystem",
         ));
     }
-    validate_for_extract_with(stored, true)?;
+    validate_for_extract_with(stored, true)
+}
+
+/// Join a checked member path under `root`, touching nothing on the filesystem.
+///
+/// For a member that is *meant* to be a link: [`Parents::destination`] refuses a final
+/// component that is already a symlink, which is exactly what the symlink pass is about
+/// to replace, so that pass needs the path without that question asked.
+pub fn join(root: &Path, stored: &str) -> Result<PathBuf> {
+    check_member_name(stored)?;
     let mut out = root.to_path_buf();
-    let parts: Vec<&str> = stored.split('/').collect();
-    for (i, part) in parts.iter().enumerate() {
+    for part in stored.split('/') {
         out.push(part);
-        if i + 1 == parts.len() {
-            break;
-        }
-        // Refuse to walk through a symlinked directory: a malicious archive could
-        // otherwise place a link and then write through it.
-        if let Ok(md) = std::fs::symlink_metadata(&out) {
-            if md.file_type().is_symlink() {
-                return Err(Error::Corrupt("member path traverses a symlink"));
-            }
-        }
-    }
-    // Also refuse a final component that is a directory symlink.
-    if let Ok(md) = std::fs::symlink_metadata(&out) {
-        if md.file_type().is_symlink() {
-            return Err(Error::Corrupt("member path is a symlink"));
-        }
     }
     Ok(out)
+}
+
+/// Join a validated member path under `root` and refuse to traverse a symlink on
+/// the way. Returns the destination path; the caller must still open it without
+/// following links (we check each existing parent).
+///
+/// One path, no memory: the form for a caller that resolves a single destination. An
+/// extraction resolves thousands against one root and wants [`Parents`], which asks the
+/// filesystem about each directory once instead of once per member.
+pub fn destination(root: &Path, stored: &str) -> Result<PathBuf> {
+    Parents::new(root).destination(stored)
+}
+
+/// What one extraction has already proved about the directories it writes into.
+///
+/// [`destination`] stats every component of a member path, and a tree pays that per
+/// member: on the 2,927-file `tree` corpus (4.15 components deep) it was 16,582
+/// `symlink_metadata` calls, 1.29 s of a 3.56 s single-threaded extraction and 6.76 s of
+/// thread time against a 1.83 s 24-thread wall - the largest single item in either run
+/// (the earlier notes). The directories a run needs are known from its
+/// entries before the first byte is decoded, so they are proved and created once, up
+/// front ([`Parents::parent_dir`], [`Parents::make_dir`]), and each worker starts from
+/// that answer: `Clone` gives a worker its own copy of the set, so the write path takes
+/// no lock.
+///
+/// What is *not* cached is the member's own name. That stat stays on the worker that
+/// creates the file, one per member, because it answers "is something already sitting at
+/// this exact path" - a symlink there would otherwise be followed by the create and have
+/// its target truncated. A symlink this run creates invalidates the answer for its own
+/// path and everything under it ([`Parents::forget`]), so an archive cannot place a link
+/// and then write through it with a cached answer in the way.
+///
+/// A directory can be swapped for a symlink by another process between the moment it is
+/// proved here and a later member being written through it. The previous code re-checked
+/// every component per member, which narrowed that window to one member; this widens it
+/// to the run. The window is not the defence - a process that can replace a directory in
+/// the destination while an extraction runs can write the destination directly - and the
+/// in-archive case, a symlink entry that a later member walks through, is still refused.
+/// That is the attack this rule exists for, and the tests below pin both ends of it.
+#[derive(Clone)]
+pub struct Parents {
+    root: PathBuf,
+    /// Paths proved to exist and not to be symlinks. A path is only inserted after every
+    /// component down to it has been checked, so an entry means the whole chain is clean.
+    verified: std::collections::HashSet<PathBuf>,
+    /// Directories this run has created (or found), so `create_dir_all` runs once each.
+    made: std::collections::HashSet<PathBuf>,
+}
+
+impl Parents {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            verified: std::collections::HashSet::new(),
+            made: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Prove that every directory component down to `parts` is a real directory, asking
+    /// the filesystem only about the ones this run has not asked about yet.
+    fn prove(&mut self, parts: &[&str]) -> Result<PathBuf> {
+        let mut out = self.root.clone();
+        for part in parts {
+            out.push(part);
+            if self.verified.contains(&out) {
+                continue;
+            }
+            // Refuse to walk through a symlinked directory: a malicious archive could
+            // otherwise place a link and then write through it.
+            if let Ok(md) = std::fs::symlink_metadata(&out) {
+                if md.file_type().is_symlink() {
+                    return Err(Error::Corrupt("member path traverses a symlink"));
+                }
+            }
+            self.verified.insert(out.clone());
+        }
+        Ok(out)
+    }
+
+    /// The directory a member's destination lives in, proved and created.
+    ///
+    /// This is the pass that replaces "a member's first write creates its parent", which
+    /// cost one `create_dir_all` per member per worker: 2,012 calls for the 286
+    /// directories of the `tree` corpus at `-T 24`, because each of the 24 shards asked
+    /// for every directory it happened to touch.
+    pub fn parent_dir(&mut self, stored: &str) -> Result<PathBuf> {
+        check_member_name(stored)?;
+        let parts: Vec<&str> = stored.split('/').collect();
+        let dir = self.prove(&parts[..parts.len() - 1])?;
+        self.create(&dir)?;
+        Ok(dir)
+    }
+
+    /// A directory the archive stores as its own entry: prove it, create it, and remember
+    /// that it is a directory this run put there.
+    pub fn make_dir(&mut self, stored: &str) -> Result<PathBuf> {
+        check_member_name(stored)?;
+        let parts: Vec<&str> = stored.split('/').collect();
+        let dir = self.prove(&parts)?;
+        self.create(&dir)?;
+        self.verified.insert(dir.clone());
+        Ok(dir)
+    }
+
+    fn create(&mut self, dir: &Path) -> Result<()> {
+        if !self.made.insert(dir.to_path_buf()) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir).map_err(|e| Error::io(format!("mkdir: {e}"), &e))
+    }
+
+    /// The destination of a member: every parent directory proved at most once for this
+    /// run, the member's own name checked exactly as before.
+    pub fn destination(&mut self, stored: &str) -> Result<PathBuf> {
+        check_member_name(stored)?;
+        let parts: Vec<&str> = stored.split('/').collect();
+        let parent = self.prove(&parts[..parts.len() - 1])?;
+        let mut out = parent;
+        out.push(parts[parts.len() - 1]);
+        // Refuse a final component that is already a symlink: the file is created at this
+        // path, and `File::create` would follow the link and truncate what it points at.
+        //
+        // This one is not cached and not skipped: a directory being unchanged says nothing
+        // about the member's own name, and a second run into the same destination can put
+        // a link there between two members (`a regression test` proves two runs share
+        // one destination). It is one `symlink_metadata` per member, and the profile says
+        // that is affordable next to the create it guards.
+        if let Ok(md) = std::fs::symlink_metadata(&out) {
+            if md.file_type().is_symlink() {
+                return Err(Error::Corrupt("member path is a symlink"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// How many directories this run has proved, once each.
+    ///
+    /// Test-only, because it is the property the cache exists for and the one a
+    /// regression would take away without changing a single output byte: a per-member
+    /// stat storm is exactly what `every_directory_is_proved_once` counts.
+    #[cfg(test)]
+    pub fn proved(&self) -> usize {
+        self.verified.len()
+    }
+
+    /// Forget everything at or under `path`: this run has just put a symlink there, so no
+    /// earlier answer about it stands.
+    pub fn forget(&mut self, path: &Path) {
+        self.verified.remove(path);
+        self.verified.retain(|p| !p.starts_with(path));
+        self.made.retain(|p| !p.starts_with(path));
+    }
 }
 
 /// True when this platform's usual filesystem cannot tell two paths apart that
@@ -307,6 +450,137 @@ mod tests {
         }
         // The positive case must keep working, or every ordinary archive breaks.
         assert!(validate_for_extract("a/b/c.txt").is_ok());
+    }
+
+    /// Make `link` a directory link to `target`, and say whether it worked.
+    ///
+    /// Windows needs `SeCreateSymbolicLinkPrivilege` for a symlink and this host refuses
+    /// it with 1314 (`a regression test` documents the same), so the link is a
+    /// junction there. A junction is a reparse point, which is what the check is about
+    /// and what `is_symlink` reports on this platform, so the branch under test is the
+    /// same one.
+    fn dir_link(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            let native = |p: &Path| p.display().to_string().replace('/', "\\");
+            let line = format!("mklink /J {} {}", native(link), native(target));
+            std::process::Command::new("cmd")
+                .args(["/C", &line])
+                .output()
+                .map(|o| o.status.success() && link.exists())
+                .unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "cat-pathsafe-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        if std::fs::create_dir_all(&p).is_err() {
+            // A sandbox can deny directory creation under the temp directory while still
+            // allowing files (measured here: `C:\tmp` rejects a `mkdir`), and the suite has to
+            // run there too. Fall back to a scratch directory beside the build output.
+            let p = std::env::current_dir()
+                .unwrap()
+                .join("target")
+                .join(format!("pathsafe-scratch-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            return p;
+        }
+        p
+    }
+
+    /// One answer per directory, not one per member.
+    ///
+    /// The profile that motivated `Parents` found 16,582 `symlink_metadata` calls for
+    /// 2,879 members - 5.8 per member, of which 2,879 were the members themselves and
+    /// 13,703 were the same 286 directories asked over and over. This is that number as
+    /// an assertion: forty members in two directories cost two questions.
+    #[test]
+    fn every_directory_is_proved_once() {
+        let root = scratch("prove-once");
+        let mut parents = Parents::new(&root);
+        for i in 0..39 {
+            let stored = format!("a/b/c{i}.txt");
+            parents.parent_dir(&stored).unwrap();
+            parents.destination(&stored).unwrap();
+        }
+        assert_eq!(
+            parents.proved(),
+            2,
+            "a directory was proved more than once for 39 members"
+        );
+        assert!(
+            root.join("a/b").is_dir(),
+            "the members' directory was not created"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A directory this run made is a fine place to write, until the archive puts a link
+    /// there. Then nothing under it may be written, and the cached answer must not be
+    /// what stands between the archive and the refusal.
+    #[test]
+    fn a_link_placed_where_a_parent_was_is_refused_after_forget() {
+        let root = scratch("link-parent");
+        let outside = scratch("link-outside");
+        let mut parents = Parents::new(&root);
+        // The ordinary case first: the directory is ours and its members resolve.
+        parents.parent_dir("sub/file.txt").unwrap();
+        assert!(parents.destination("sub/file.txt").is_ok());
+
+        // What the symlink pass does: the archive carried a link at `sub`.
+        std::fs::remove_dir_all(root.join("sub")).unwrap();
+        if !dir_link(&outside, &root.join("sub")) {
+            eprintln!("skipping: no directory link could be created here");
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&outside);
+            return;
+        }
+        parents.forget(&root.join("sub"));
+        let err = parents.destination("sub/file.txt").unwrap_err();
+        let text = format!("{err}");
+        assert!(
+            text.contains("symlink"),
+            "a member under a link must be refused for being under a link: {text}"
+        );
+
+        // And the uncached form agrees, so the cache is not what makes the difference.
+        assert!(destination(&root, "sub/file.txt").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// A link sitting exactly where the member's own name goes is refused too: the file
+    /// is created at that path, and `File::create` follows a link and truncates what it
+    /// points at. This one is never cached, so it is checked on every member.
+    #[test]
+    fn a_link_at_the_member_name_is_refused() {
+        let root = scratch("link-name");
+        let outside = scratch("link-name-out");
+        let mut parents = Parents::new(&root);
+        parents.parent_dir("d/f.txt").unwrap();
+        if !dir_link(&outside, &root.join("d/f.txt")) {
+            eprintln!("skipping: no directory link could be created here");
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&outside);
+            return;
+        }
+        let err = parents.destination("d/f.txt").unwrap_err();
+        assert!(format!("{err}").contains("symlink"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     /// The writer and the reader must agree on what a storable path is.
