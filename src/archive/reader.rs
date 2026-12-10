@@ -750,23 +750,46 @@ fn staging_path(dest: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// The staging state of one extraction: where each member is going, and which staging
-/// files exist right now.
+/// What one extraction does with a member before it is known to be the archive's bytes.
+///
+/// The question is only interesting for archives that check a member *after* its bytes are
+/// written (1.0-1.8: the index's table has one digest per entry or per file member, and the
+/// reader can only compare it once the member is complete). A 1.9 archive checks the block
+/// that holds the bytes, in `decode_payload`, before a byte reaches any sink - so there is
+/// nothing left for a staging file to protect a 1.9 member from, and the rename plus the
+/// second handle it costs are pure overhead on a tree of thousands of files (measured:
+/// `smallfiles` extract -63 %, `tree` -134 % against the same build without it;
+/// the earlier notes).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    /// 1.0-1.8: `<dest>.cat-partial` until the member's own digest matches, then rename.
+    Stage,
+    /// 1.9: the member's blocks proved its bytes before the first write, so the member is
+    /// created at its destination and written there. One open, no rename, no staging path.
+    Direct,
+}
+
+/// The staging state of one extraction: where each member is going, and which files this
+/// run owns right now.
 ///
 /// Extraction used to create every destination directly - "a file is emptied even when its
 /// bytes arrive later" - and check the per-entry digests only after the whole block pass.
 /// One flipped payload byte therefore returned "block payload checksum mismatch" *after*
 /// emptying the user's file; the earlier notes reproduced a 39-byte file left at
-/// zero. The pack side has always staged through `<archive>.part` and renamed, and this is
-/// the same contract on the way out. It costs one rename per member.
-#[derive(Default)]
+/// zero. The pack side has always staged through `<archive>.part` and renamed, and
+/// [`WriteMode::Stage`] is the same contract on the way out. It costs one rename per member,
+/// and for a 1.9 archive (`WriteMode::Direct`) it buys nothing: the block digest is checked
+/// before the member's first byte, so the rename only delays a file whose bytes are already
+/// proved. What a refusal leaves behind in that mode is documented in the format specification §9.
 struct Staged {
-    /// Destination of every member this run has started, by entry index. Filled by the
-    /// create pass, which resolves the destination anyway, so the commit loop does not
-    /// walk the path a second time. A member is removed from this map the moment it is
-    /// committed (or the time it carries is applied), so the map is also the list of
-    /// staging files a failure still has to delete - it used to be a second `Vec` that was
-    /// searched once per member.
+    mode: WriteMode,
+    /// Destination of every member this run has created and not finished, by entry index.
+    /// In [`WriteMode::Stage`] it is filled by the create pass, which resolves the
+    /// destination anyway, so the commit loop does not walk the path a second time. In
+    /// [`WriteMode::Direct`] it is filled by the first write and emptied by the last one,
+    /// which makes it the list of members a refusal still has to delete - the partial one,
+    /// and nothing that already finished. It used to be a second `Vec` that was searched
+    /// once per member.
     dests: Mutex<HashMap<usize, PathBuf>>,
     /// Stored mtime of every member this run has created, by entry index. Restoring it has
     /// to happen on the *staging* file: the rename is what puts the member in place, and
@@ -784,12 +807,34 @@ struct Staged {
 }
 
 impl Staged {
-    /// Register entry `i` at `dest`, create its staging file, return the handle. A
-    /// leftover staging file from an interrupted run is truncated here.
+    fn new(mode: WriteMode) -> Self {
+        Self {
+            mode,
+            dests: Mutex::new(HashMap::new()),
+            mtimes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Where a member's bytes live while this run is writing them: the staging file when
+    /// the archive can only prove the member after the fact, the destination itself when
+    /// its blocks have already been proved.
+    fn write_path(&self, dest: &Path) -> PathBuf {
+        match self.mode {
+            WriteMode::Stage => staging_path(dest),
+            WriteMode::Direct => dest.to_path_buf(),
+        }
+    }
+
+    /// Create (or truncate) a member's file, register it, and hand back the handle.
+    ///
+    /// In [`WriteMode::Stage`] this is the staging file, so a leftover from a killed run is
+    /// truncated here rather than appended to. In [`WriteMode::Direct`] it is the
+    /// destination: the caller only reaches this for a member whose first block already
+    /// verified, which is what makes an in-place create safe.
     fn create(&self, i: usize, dest: &Path, mtime: i64) -> Result<File> {
-        let part = staging_path(dest);
-        let f = File::create(&part)
-            .map_err(|e| Error::io(format!("create {}: {e}", part.display()), &e))?;
+        let path = self.write_path(dest);
+        let f = File::create(&path)
+            .map_err(|e| Error::io(format!("create {}: {e}", path.display()), &e))?;
         self.dests.lock().unwrap().insert(i, dest.to_path_buf());
         if mtime != 0 {
             self.mtimes.lock().unwrap().insert(i, mtime);
@@ -797,18 +842,49 @@ impl Staged {
         Ok(f)
     }
 
-    /// Where entry `i` is going, if this run has created its staging file.
+    /// The handle a member's next slice goes to.
+    ///
+    /// `fresh` says this run has not created entry `i` yet. In [`WriteMode::Stage`] the
+    /// create pass made every staging file up front, so the common path is a plain open; a
+    /// file that is missing after all (a create pass that did not run) is created here
+    /// instead of failing. In [`WriteMode::Direct`] nothing was created up front on
+    /// purpose: a member's first write is the first moment its bytes are proved, so that
+    /// is where the file appears, and a member made entirely of blocks that never verify
+    /// never exists at all.
+    fn open_write(&self, i: usize, dest: &Path, mtime: i64, fresh: bool) -> Result<File> {
+        if fresh {
+            return self.create(i, dest, mtime);
+        }
+        let path = self.write_path(dest);
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))
+    }
+
+    /// Where entry `i` is going, if this run has created its file and not finished it.
     fn dest(&self, i: usize) -> Option<PathBuf> {
         self.dests.lock().unwrap().get(&i).cloned()
     }
 
     /// Stamp entry `i` with its stored time on a handle the caller already holds, and
     /// forget the entry so `commit` does not open the file again. `handle` must be the
-    /// staging file's own handle, opened for writing.
+    /// member's own handle, opened for writing.
     fn stamp_mtime(&self, i: usize, handle: &File) {
         let mtime = self.mtimes.lock().unwrap().remove(&i);
         if let Some(mtime) = mtime {
             apply_mtime(handle, mtime);
+        }
+    }
+
+    /// The member's last byte is written: it is whole, and nothing will be written to it
+    /// again. In [`WriteMode::Direct`] it is already at its destination and this is what
+    /// takes it off the list a refusal deletes - a member that finished stays on disk even
+    /// when a block later in the archive fails (the format specification §9). In [`WriteMode::Stage`] the
+    /// member is still a staging file and `commit` moves it.
+    fn finish(&self, i: usize) {
+        if self.mode == WriteMode::Direct {
+            self.dests.lock().unwrap().remove(&i);
         }
     }
 
@@ -817,7 +893,7 @@ impl Staged {
         let Some(dest) = self.dests.lock().unwrap().remove(&i) else {
             return Ok(());
         };
-        let part = staging_path(&dest);
+        let part = self.write_path(&dest);
         // The mtime goes on before the rename, while the bytes are still at a path this
         // run owns: a rename preserves the time on both platforms, and setting it after
         // the member is visible would leave a window where a watcher sees "now". The
@@ -827,6 +903,11 @@ impl Staged {
             if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part) {
                 apply_mtime(&f, mtime);
             }
+        }
+        if self.mode == WriteMode::Direct {
+            // The member is already at its destination: the first write created it there
+            // and its blocks were proved before that, so there is nothing to move.
+            return Ok(());
         }
         if let Err(e) = fs::rename(&part, &dest) {
             // The entry left `dests` above, and that map is now the whole list of staging
@@ -846,11 +927,19 @@ impl Staged {
         Ok(())
     }
 
-    /// Delete every staging file this extraction has not committed.
+    /// Delete every file this extraction created and did not finish.
+    ///
+    /// In [`WriteMode::Stage`] that is every staging file, and no destination has been
+    /// touched. In [`WriteMode::Direct`] it is the members this run had started writing -
+    /// the one whose block failed, and any other member in flight - so a refused extraction
+    /// leaves no half-written file behind. A member that finished before the failure stays:
+    /// its bytes came from blocks that verified, and that is the trade the format specification §9 documents.
     fn discard(&self) {
+        let mut mtimes = self.mtimes.lock().unwrap();
         for (_i, dest) in self.dests.lock().unwrap().drain() {
-            let _ = fs::remove_file(staging_path(&dest));
+            let _ = fs::remove_file(self.write_path(&dest));
         }
+        mtimes.clear();
     }
 }
 
@@ -2222,6 +2311,12 @@ impl Archive {
     }
 
     /// Extract (or, with `verify_only`, only verify) the selected entries.
+    ///
+    /// How a member reaches its destination is decided once, by the archive's own
+    /// integrity model: 1.9 proves a member through the blocks that hold it, before their
+    /// bytes are written, so the member is written in place; 1.0-1.8 can only prove it
+    /// afterwards, so it is staged and renamed. See [`WriteMode`] and the format specification §9 for what a
+    /// refusal leaves behind in each.
     pub fn extract(
         &self,
         outdir: &Path,
@@ -2229,12 +2324,18 @@ impl Archive {
         threads: usize,
         verify_only: bool,
     ) -> Result<ExtractReport> {
-        let staged = Staged::default();
+        let mode = if self.block_digests() {
+            WriteMode::Direct
+        } else {
+            WriteMode::Stage
+        };
+        let staged = Staged::new(mode);
         let r = self.extract_staged(outdir, selectors, threads, verify_only, &staged);
         if r.is_err() {
-            // Nothing half-written survives: a member only becomes visible at its
-            // destination once its own digest has matched, and every staging file is gone
-            // by the time the error reaches the caller.
+            // Nothing half-written survives: in the staged mode no member is visible until
+            // its own digest has matched and every staging file is gone by the time the
+            // error reaches the caller; in the direct mode the member that was being
+            // written is deleted (a member that finished keeps its bytes).
             staged.discard();
         }
         r
@@ -2412,9 +2513,15 @@ impl Archive {
         for &i in &files {
             shards[i % nshards].hashers.insert(i, Xxh64::new());
         }
-        if !verify_only {
+        if !verify_only && staged.mode == WriteMode::Stage {
             // Create the files up front, sharded the same way: a file is emptied even
             // when its bytes arrive later, and doing it here keeps the writer simple.
+            //
+            // A direct-mode run does not do this. Creating a member before its blocks
+            // decode is the one thing that could empty a file the run then refuses (the
+            // case the earlier notes reproduced), and a member's first block is
+            // the first moment a 1.9 archive has proved its bytes - so that is where the
+            // file is created, in the write loop below.
             let mut err: Option<Error> = None;
             std::thread::scope(|s| {
                 let mut hs = Vec::new();
@@ -2573,22 +2680,37 @@ impl Archive {
                                     let mut f = match shard.cached.remove(&sl.entry) {
                                         Some((f, pos)) if pos == sl.file_off => f,
                                         _ => {
-                                            let part = match staged.dest(sl.entry) {
-                                                Some(d) => staging_path(&d),
-                                                None => staging_path(&pathsafe::destination(
+                                            let known = staged.dest(sl.entry);
+                                            let dest = match &known {
+                                                Some(d) => d.clone(),
+                                                None => pathsafe::destination(
                                                     outdir,
                                                     &self.entries[sl.entry].path,
-                                                )?),
+                                                )?,
                                             };
-                                            OpenOptions::new()
-                                                .write(true)
-                                                .open(&part)
-                                                .map_err(|err| {
-                                                    Error::io_text(format!(
-                                                        "open {}: {err}",
-                                                        part.display()
-                                                    ))
-                                                })?
+                                            let fresh = known.is_none();
+                                            // No create pass ran in the direct mode, so a
+                                            // member's parent directory is this worker's
+                                            // job on its first write.
+                                            if fresh {
+                                                if let Some(parent) = dest.parent() {
+                                                    if shard.parents.insert(parent.to_path_buf()) {
+                                                        fs::create_dir_all(parent).map_err(
+                                                            |err| {
+                                                                Error::io_text(format!(
+                                                                    "mkdir: {err}"
+                                                                ))
+                                                            },
+                                                        )?;
+                                                    }
+                                                }
+                                            }
+                                            staged.open_write(
+                                                sl.entry,
+                                                &dest,
+                                                self.entries[sl.entry].mtime,
+                                                fresh,
+                                            )?
                                         }
                                     };
                                     if sl.file_off != 0 {
@@ -2599,13 +2721,18 @@ impl Archive {
                                         .map_err(|err| Error::io_text(format!("write: {err}")))?;
                                     // The member's stored time goes on here, while the
                                     // handle is open and the file is still at its staging
-                                    // path: the last slice is the only moment an open
-                                    // handle and a complete file coincide. `commit` used to
-                                    // open the file again just to stamp it, which was
-                                    // 315-570 ms of a 2.0-3.9 s extraction of the 1.5k- and
-                                    // 2.9k-member corpora.
+                                    // path (or, in the direct mode, at its destination and
+                                    // still owned by this run): the last slice is the only
+                                    // moment an open handle and a complete file coincide.
+                                    // `commit` used to open the file again just to stamp it,
+                                    // which was 315-570 ms of a 2.0-3.9 s extraction of the
+                                    // 1.5k- and 2.9k-member corpora.
                                     if sl.file_off + sl.len == self.entries[sl.entry].size {
                                         staged.stamp_mtime(sl.entry, &f);
+                                        // Whole, and nothing writes to it again: in the
+                                        // direct mode this keeps it on disk if a later block
+                                        // is refused (the format specification §9).
+                                        staged.finish(sl.entry);
                                     }
                                     shard
                                         .cached
@@ -2643,10 +2770,13 @@ impl Archive {
             Ok(())
         })?;
 
-        // Nothing is visible at its destination yet: every member is still in its staging
-        // file. Close the write handles first (Windows cannot rename an open file), check
-        // every digest, and only then move the members into place. A refusal before this
-        // point leaves the destination tree exactly as it was.
+        // Close the write handles first: Windows cannot rename an open file, and a member's
+        // stored time has already gone on at its last write. In the staged mode nothing is
+        // visible at its destination yet - check every member digest and only then move the
+        // members into place, so a refusal before this point leaves the destination tree
+        // exactly as it was. In the direct mode a member is already in place when it
+        // finishes; what is left is the members that never finished, which `discard`
+        // removes.
         for shard in &mut shards {
             shard.cached.clear();
         }
@@ -2659,11 +2789,31 @@ impl Archive {
                 }
             }
         }
+        if !verify_only && staged.mode == WriteMode::Direct {
+            // A member with no bytes has no slice, so nothing in the write loop ever
+            // created it. It is made here, once every block in the run has verified, so a
+            // refused archive leaves no empty member behind either.
+            for &i in &files {
+                let e = &self.entries[i];
+                if e.size != 0 {
+                    continue;
+                }
+                let dest = pathsafe::destination(outdir, &e.path)?;
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|err| Error::io_text(format!("mkdir: {err}")))?;
+                }
+                let fh = staged.create(i, &dest, e.mtime)?;
+                staged.stamp_mtime(i, &fh);
+                staged.finish(i);
+            }
+        }
         if !verify_only {
             // Shortest staging name first. A member may legally be named
             // `<another member>.cat-partial`, and then the two renames have one correct
             // order: the shorter staging name has to vacate the other's destination
-            // before the longer one lands on it.
+            // before the longer one lands on it. In the direct mode every finished member
+            // has already left `dests`, so this loop finds nothing to move.
             let mut order: Vec<(usize, usize)> = files
                 .iter()
                 .filter_map(|&i| {
