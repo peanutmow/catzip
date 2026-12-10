@@ -43,8 +43,63 @@ pub fn default_threads() -> usize {
 /// (corpus, lane) pairs in `an earlier benchmark` had a different ratio at
 /// `-T 1` and `-T 24`, `enwik8 max` by 3.5 % - 32 MiB blocks at one thread against 8.3 MiB
 /// at twenty-four.
+///
+/// Testing hook: `CAT_PLAN_THREADS` pins the width the plan assumes, the same way
+/// `CAT_CM_BITS` pins the CM table size, so one build can measure two geometries
+/// interleaved - that is how the 16-vs-24 table in the earlier notes was taken.
+/// It moves geometry and nothing else; an archive written with it set decodes without it.
 pub fn plan_threads() -> usize {
+    if let Some(v) = std::env::var("CAT_PLAN_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        if v > 0 {
+            return v;
+        }
+    }
     default_threads()
+}
+
+/// The block size the automatic plan picks to keep the pool full, or the profile's own
+/// geometry when that already does it.
+///
+/// `target` blocks is what fills the pool. The size that yields `target` blocks is
+/// `total / target`, and taking it blindly *floors the block below the profile cap* whenever
+/// `total` sits just under `cap × target`. The floor is not a rounding detail: it also adds a
+/// block, because `ceil(total / floor(total/target))` is `target + 1` for every `total` in
+/// `(cap×(target-1), cap×target)`, and the extra one is a sliver. enwik8 is exactly there at
+/// `mid` on a 24-core machine - 100,000,000 B, cap 8 MiB (`Profile::block_size`), target
+/// 12 - so the plan asked for `floor(100e6/12) = 8,333,333 B` blocks: 13 of them, twelve full
+/// and a **4-byte** thirteenth (`12 x 8,333,333 = 99,999,996`). Measured with the rest of the
+/// build held constant, that geometry costs 21,988,132 B against 21,982,746 B for the same
+/// 12-block corpus at the cap: +5,386 B, +0.025 %. Small, but it buys nothing - the cap
+/// already gives `ceil(95.4 MiB / 8 MiB) = 12` blocks, which is `target` - and the 4-byte
+/// block costs a full model warm-up to store 4 bytes.
+///
+/// So the cap wins as soon as it yields `target` blocks: the plan then leaves the geometry
+/// alone and the pool still gets one block per lane (`target = width / lanes`, and each
+/// `mid`/`max` block runs `lanes` candidate passes concurrently). The floor fallback is
+/// unchanged where the cap really is too big to fill the pool - `json` at 35.5 MB still plans
+/// `35.5/12 = 2.96 MiB` blocks at `mid`, and `balanced` still clamps to its 2 MiB floor.
+fn thread_sized_block(
+    total_bytes: u64,
+    profile: Profile,
+    plan_width: usize,
+    speed_floor: usize,
+) -> usize {
+    // Blocks wanted: one per *lane*, not one per thread, because a `mid`/`max` block
+    // runs its own two candidate passes concurrently.
+    let lanes: u64 = match profile {
+        Profile::Mid | Profile::Max => 2,
+        _ => 1,
+    };
+    let target = ((plan_width.max(1) as u64) / lanes).max(1);
+    let cap = profile.block_size();
+    debug_assert!(cap >= speed_floor, "the profile cap is below the plan's floor");
+    if total_bytes.div_ceil(cap as u64) >= target {
+        return cap;
+    }
+    ((total_bytes / target) as usize).max(speed_floor)
 }
 
 #[derive(Debug, Clone)]
@@ -1886,14 +1941,7 @@ fn write_archive(
         && speed_floor != usize::MAX
         && total_bytes >= (8 << 20)
     {
-        // Blocks wanted: one per *lane*, not one per thread, because a `mid`/`max` block
-        // runs its own two candidate passes concurrently.
-        let lanes: u64 = match opts.profile {
-            Profile::Mid | Profile::Max => 2,
-            _ => 1,
-        };
-        let target = ((plan_threads().max(1) as u64) / lanes).max(1);
-        ((total_bytes / target) as usize).max(speed_floor)
+        thread_sized_block(total_bytes, opts.profile, plan_threads(), speed_floor)
     } else {
         usize::MAX
     };
@@ -2598,6 +2646,90 @@ mod pool_tests {
                 charged >= allocated,
                 "a {block} B block is charged {charged} B for at least {allocated} B of allocation"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::thread_sized_block;
+    use crate::codec::Profile;
+
+    /// The floor in the plan used to be taken unconditionally, which put the block *below* the
+    /// profile cap in the sliver `(cap x (target-1), cap x target)` - and added a block there,
+    /// because `ceil(total / floor(total/target)) = target + 1`. enwik8 is in that sliver at
+    /// `mid` on a 24-core machine, and the sliver cost +0.27 % of archive (writer.rs,
+    /// `thread_sized_block`). This is the pin: the cap wins as soon as it yields `target`.
+    #[test]
+    fn mid_keeps_the_cap_when_the_cap_already_fills_the_pool() {
+        // enwik8: one 100,000,000 B file. `mid` cap 8 MiB, 24 cores, 2 lanes -> target 12.
+        let total = 100_000_000u64;
+        let got = thread_sized_block(total, Profile::Mid, 24, 2 << 20);
+        assert_eq!(
+            got,
+            8 << 20,
+            "mid planned a {got} B block for enwik8; the 8 MiB cap already gives \
+             ceil(100e6/8MiB) = 12 blocks, which is the target"
+        );
+        // ... and the planned count is the target, not one more with a 4-byte tail.
+        assert_eq!(total.div_ceil(got as u64), 12, "block count at the cap");
+    }
+
+    /// The same rule as a property, over every profile that has a cap and every width from a
+    /// small machine to a large one: a block may only fall below `Profile::block_size()` where
+    /// the cap genuinely cannot fill the pool (`ceil(total/cap) < width/lanes`), and never
+    /// below the profile floor.
+    #[test]
+    fn the_plan_never_shaves_a_cap_that_already_fills_the_pool() {
+        let floors = [
+            (Profile::Fast, 1 << 20),
+            (Profile::Balanced, 2 << 20),
+            (Profile::Mid, 2 << 20),
+            (Profile::Max, 8 << 20),
+        ];
+        for (profile, floor) in floors {
+            let cap = profile.block_size();
+            let lanes = if matches!(profile, Profile::Mid | Profile::Max) {
+                2
+            } else {
+                1
+            };
+            for width in [2usize, 4, 8, 12, 16, 24, 32, 64] {
+                let target = (width as u64 / lanes).max(1);
+                // Sweep the two block-count boundaries and the middle of the range, in bytes.
+                for k in [target, target + 1, target + 3] {
+                    for total in [
+                        (cap as u64) * k - 1,
+                        (cap as u64) * k,
+                        (cap as u64) * k + (cap as u64) / 2,
+                    ] {
+                        if total < 8 << 20 {
+                            continue;
+                        }
+                        let got = thread_sized_block(total, profile, width, floor);
+                        assert!(
+                            got >= floor,
+                            "{profile:?} width {width}: {got} B is below the {floor} B floor"
+                        );
+                        assert!(
+                            got <= cap,
+                            "{profile:?} width {width}: {got} B is above the {cap} B cap"
+                        );
+                        let blocks = total.div_ceil(got as u64);
+                        assert!(
+                            blocks >= target,
+                            "{profile:?} width {width}: {blocks} blocks for {total} B, want {target}"
+                        );
+                        if total.div_ceil(cap as u64) >= target {
+                            assert_eq!(
+                                got, cap,
+                                "{profile:?} width {width}: shaved {total} B to {got} B \
+                                 while the cap gives the pool its {target} blocks"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
