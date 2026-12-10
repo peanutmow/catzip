@@ -20,8 +20,13 @@
 //!    the encoded bytes are identical on every platform (no libm on any path);
 //!  * two APM stages (previous byte, partial byte).
 //!
-//! No floats, no `unsafe`, no allocation during decode beyond the model tables,
-//! and every loop is bounded by `expected_len`.
+//! No `unsafe`, no allocation during decode beyond the model tables, and every loop
+//! is bounded by `expected_len`. The coder is integer-only: `stretch` and `squash` are
+//! tables built from an integer logarithm, so no libm is linked and no coded byte
+//! depends on the platform. The one float in the file is the ratio in
+//! [`detect_record`] - encoder-side only, and confined to operations IEEE-754 rounds
+//! exactly, so it cannot turn the record length it picks, or the bytes that length
+//! steers, into a property of the host.
 
 use crate::error::{Error, Result};
 use crate::rc::{RangeDecoder, RangeEncoder};
@@ -262,9 +267,18 @@ const RECORD_MAX: usize = 255;
 ///
 /// A match count is enough because a record model only pays when one offset
 /// repeats *often*: `kennedy.xls` matches at 86.2 % for offset 13 and the runner-up
-/// is far behind. The winner is returned only if it beats the runner-up by 5 %, so
-/// a flat distribution reports "no record structure" (0) instead of a random
+/// is far behind. An offset is looked for at all only if some offset clears a 20 %
+/// hit rate, and the winner is then the *smallest* offset within 2 % of the best,
+/// because every multiple of the true length scores nearly as well. A flat
+/// distribution therefore reports "no record structure" (0) instead of a random
 /// offset.
+///
+/// This ratio is the one `f64` in the module. It is encoder-only - the record length
+/// travels in the payload, so no decoder calls this - and it uses nothing but IEEE-754
+/// division, one multiply by a literal and a comparison: no libm, no transcendentals,
+/// no rounding-mode dependence, hence the same offset wins on every platform. Keep it
+/// to operations IEEE-754 pins; anything else would make the record length, and with it
+/// the coded bytes, a property of the host's math library.
 pub fn detect_record(data: &[u8], sample: usize) -> usize {
     let n = data.len().min(sample);
     if n < 512 {
@@ -2874,6 +2888,12 @@ impl CmModel {
             let ctxb = ((self.prev_byte >> 4) as usize) * 16
                 + (self.bitpos as usize) * 2
                 + mp.is_some() as usize;
+            // Every mixer owns its own input array and `mix` reads `inputs[..n]`, so the
+            // second one has to be handed the vector `feed` just built. Without this copy
+            // it mixed zeros: `squash(0)` was its answer in every context on every bit,
+            // whatever its weights learned, and the switch measured a constant pull
+            // toward even odds instead of a second opinion.
+            self.mixer_b.inputs = self.mixer.inputs;
             let pb = self.mixer_b.mix(self.tb, ctxb);
             p = (p + pb + 1) >> 1;
         }
@@ -4974,6 +4994,33 @@ mod tests {
             let b = m.mixer.mix(m.tb, 0);
             assert_ne!(a, b, "exp2 {exp2:#x}: its input cannot move the mixer");
         }
+    }
+
+    /// The second mixer (`exp2` bit 12) has to be handed the vector `feed` built.
+    ///
+    /// `Mixer::mix` reads `inputs[..n]`, and every mixer owns its own array, so a second
+    /// mixer that is allocated and mixed but never given the vector mixes zeros: its
+    /// output is `squash(0)` on every bit in every context, whatever its weights learn.
+    #[test]
+    fn the_second_mixer_reads_the_input_vector() {
+        let mut p = CmParams::max();
+        p.mem_bits = 16;
+        p.exp2 = 0x1000;
+        let mut m = CmModel::new(&p);
+        m.new_byte(b"abcdefgh", 0);
+        m.predict();
+        let n = m.mixer_b.n;
+        assert_eq!(
+            m.mixer_b.inputs[..n],
+            m.mixer.inputs[..n],
+            "the second mixer was not handed the vector the first one mixed"
+        );
+        // And the vector has to be live: same weights, opposite inputs, two answers.
+        m.mixer_b.inputs[0] = -2000;
+        let a = m.mixer_b.mix(m.tb, 0);
+        m.mixer_b.inputs[0] = 2000;
+        let b = m.mixer_b.mix(m.tb, 0);
+        assert_ne!(a, b, "the second mixer's input cannot move it");
     }
 
     /// The sample tournament is a minimum over candidates measured on one window, so a
