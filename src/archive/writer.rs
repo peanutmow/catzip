@@ -598,14 +598,6 @@ fn emit(path: &Path, stored: &str, nodes: &HashMap<PathBuf, WalkNode>, out: &mut
     }
 }
 
-/// Walk every input, spreading the `symlink_metadata` calls over `threads`
-/// workers.
-///
-/// The walk is one stat per member, which costs 45 us on Windows and made it 36 %
-/// of a `fast` pack of a 3090-file tree (139 ms of 390 ms; the measurement log §2.24).
-/// Order is preserved exactly - levels are enumerated in parallel but children
-/// are sorted by name, and `emit` flattens depth-first - so the archive is
-/// byte-identical to the serial walk's.
 /// The member name an input roots at.
 ///
 /// `file_name()` is `None` when the path ends in a component that names no directory of
@@ -630,6 +622,14 @@ fn root_name(input: &Path) -> Result<String> {
         .ok_or(Error::InvalidInput("input path has no file name component"))
 }
 
+/// Walk every input, spreading the `symlink_metadata` calls over `threads`
+/// workers.
+///
+/// The walk is one stat per member, which costs 45 us on Windows and made it 36 %
+/// of a `fast` pack of a 3090-file tree (139 ms of 390 ms; the measurement log §2.24).
+/// Order is preserved exactly - levels are enumerated in parallel but children
+/// are sorted by name, and `emit` flattens depth-first - so the archive is
+/// byte-identical to the serial walk's.
 fn walk_parallel(
     inputs: &[PathBuf],
     outputs: &[PathBuf],
@@ -1652,6 +1652,71 @@ fn bytes_human(bytes: u64) -> String {
     }
 }
 
+/// `FILE_SHARE_READ`, the value `winnt.h` gives it. Spelled out because this crate takes
+/// no dependencies, and used by [`take_staging`].
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+
+/// Take the staging name `<archive>.part` (or one of `ultra`'s `.geom<KiB>` candidates)
+/// for this run, and return the handle it writes through.
+///
+/// The name is a claim, and `File::create` never enforced it: it *followed* whatever was
+/// already at the name and truncated it. Two measured consequences, both silent:
+///
+/// * a leftover that is a hard link to a member emptied that member before the walk read
+///   it, so a 24-byte member was archived as 0 bytes and the member itself ended up
+///   holding the 160 bytes of the archive, with `compress` reporting success;
+/// * a second `cat compress` into the same destination truncated the first run's staging
+///   file, and the two then interleaved writes at their own offsets - whichever renamed
+///   last left an archive that neither of them had produced.
+///
+/// So the name is *taken*, never opened: whatever is there is unlinked first, and the new
+/// file is created with `create_new`, which cannot adopt a name that appears in between.
+/// `remove_file` is a link operation, so the other name a hard link carries keeps its
+/// bytes and a symlink at the staging name is removed rather than followed into the
+/// archive or into an input.
+///
+/// On Windows the new file is also opened with `FILE_SHARE_READ` alone, which is what
+/// makes "the file at this name is not ours" answerable instead of guessed: a staging
+/// file another run is still writing cannot be unlinked or opened here, so the second run
+/// refuses with this file named. Before, it silently took the first run's name away and
+/// that run died at its rename with "no such file" - or worse, landed in the shared file.
+/// Read sharing is all the walk or any reader ever needs of it.
+///
+/// There is no retry, on purpose: one `create_new` either takes the name or reports it.
+/// A retry loop would turn "someone else owns this destination" into a wait, and a wait
+/// is the one failure mode this function must never have.
+fn take_staging(path: &Path) -> Result<File> {
+    // Both failures below are the same answer - the name is not this run's - and both
+    // name the path, because the caller's next move (find it, remove it) needs it.
+    let refused = |e: &std::io::Error| {
+        Error::io(
+            format!(
+                "cannot take the staging file {}: {e}; \
+                 a killed run leaves one behind and another `cat compress` may be \
+                 writing this archive - remove it and run again",
+                path.display()
+            ),
+            e,
+        )
+    };
+    match fs::symlink_metadata(path) {
+        // A reparse point (symlink or junction) is removed as a link; its target is
+        // never touched, let alone truncated.
+        Ok(_) => fs::remove_file(path).map_err(|e| refused(&e))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::io(format!("stat {}: {e}", path.display()), &e)),
+    }
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(FILE_SHARE_READ);
+    }
+    o.open(path).map_err(|e| refused(&e))
+}
+
 /// Create `archive` from `inputs`. Returns what was written and how long it took.
 pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summary> {
     // `ultra` exists to maximise ratio, and its block size is a ratio knob with no right
@@ -1685,8 +1750,7 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     part.push(".part");
     let part = PathBuf::from(part);
     let written = {
-        let mut f = File::create(&part)
-            .map_err(|e| Error::io(format!("create {}: {e}", part.display()), &e))?;
+        let mut f = take_staging(&part)?;
         let r = write_archive(Sink::File(&mut f), Some(archive), &outputs, inputs, opts);
         if r.is_err() {
             drop(f);
@@ -1771,18 +1835,26 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
                 o.series_align = series_like;
                 o.memory = share;
                 s.spawn(move || {
-                    let attempt = File::create(&tmp)
-                        .map_err(|e| Error::io(format!("create {}: {e}", tmp.display()), &e))
-                        // The candidate is the archive for this pass: `write_archive` stats
-                        // that path at the end for the byte count, and uses it to keep the
-                        // output out of the input walk - both have to name the file actually
-                        // being written, not the destination.
-                        .and_then(|mut f| {
-                            write_archive(Sink::File(&mut f), Some(tmp.as_path()), &outputs, inputs, &o)
-                        });
-                    match attempt {
+                    // The candidate is the archive for this pass: `write_archive` stats
+                    // that path at the end for the byte count, and uses it to keep the
+                    // output out of the input walk - both have to name the file actually
+                    // being written, not the destination.
+                    //
+                    // The candidate name is taken the same way the plain path's `.part`
+                    // is (see `take_staging`): a leftover `.geom<KiB>` that is a hard
+                    // link to a member would otherwise be truncated under the walk, and
+                    // a second run would write into this one's candidate.
+                    let mut f = match take_staging(&tmp) {
+                        Ok(f) => f,
+                        // Nothing of ours exists, so nothing of ours may be removed:
+                        // the name belongs to someone else.
+                        Err(e) => return Err(e),
+                    };
+                    match write_archive(Sink::File(&mut f), Some(tmp.as_path()), &outputs, inputs, &o)
+                    {
                         Ok(summary) => Ok((tmp, summary)),
                         Err(e) => {
+                            drop(f);
                             let _ = fs::remove_file(&tmp);
                             Err(e)
                         }
