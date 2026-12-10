@@ -290,37 +290,45 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
     let (method, coded) = {
         let (mut st, mut lit) = take_split_streams();
         split_token_stream(&inner[at..], &mut st, &mut lit);
-        let flags = lit_run_flags(&st, lit.len());
+        // Three rules, one walk. `pair_costs3` returns what three `pair_cost` calls
+        // returned - the same contexts, the same `priced` arithmetic - from a single
+        // pass over the streams, so the choice cannot move. Below `rans::MIN_STREAM` no
+        // rule can code the block at all, so the flags walk and every price are skipped
+        // and the plan is the one such a block got before: the baseline rule, declined.
+        let flags = match st.len() + lit.len() >= crate::rans::MIN_STREAM {
+            true => lit_run_flags(&st, lit.len()),
+            false => None,
+        };
         let state = match &flags {
             Some(f) if f.len() == lit.len() => f.as_slice(),
             _ => &[][..],
         };
-        let mut best = (
-            crate::rans::pair_cost::<crate::rans::ClassCtx>(&st, &lit, &[]),
-            0u8,
-        );
-        if !state.is_empty() {
-            // Three rules, three full walks of the token stream per block: 14 % of the
-            // `versioned` pack at `fast` (adv/hunter). They stay, because the 32-context
-            // rule does win bytes now that the filter and header changes moved the
-            // streams under it (+0.03 % versioned, +0.1..0.5 % on canterbury, tree, json
-            // and logs; `csv` unchanged). The cost belongs in one fused walk, not in a
-            // dropped plan - see the earlier notes.
-            for (cost, plan) in [
-                (
-                    crate::rans::pair_cost::<crate::rans::StateCtx>(&st, &lit, state),
-                    1u8,
-                ),
-                (
-                    crate::rans::pair_cost::<crate::rans::Order2Ctx>(&st, &lit, state),
-                    2u8,
-                ),
-            ] {
-                if cost < best.0 {
-                    best = (cost, plan);
+        // Three rules, one walk. All three stay: the 32-context rule does win bytes now
+        // that the filter and header changes moved the streams under it (+0.03 %
+        // `versioned`, +0.1..0.5 % on canterbury, tree, json and logs, `csv` unchanged;
+        // the earlier notes). What used to be three full walks of the token
+        // stream per block - 14 % of the `versioned` pack at `fast` - is one:
+        // `rans::pair_costs3` decodes each symbol once and asks each rule for its own
+        // context, through the same `priced` arithmetic `pair_cost` uses, so the prices,
+        // and therefore the plan, cannot move.
+        let best = if state.is_empty() {
+            // No flags to price the literal rules with: the baseline rule is the plan,
+            // exactly as before this was ever fused.
+            (
+                crate::rans::pair_cost::<crate::rans::ClassCtx>(&st, &lit, &[]),
+                0u8,
+            )
+        } else {
+            let prices = crate::rans::pair_costs3(&st, &lit, state);
+            let mut b = (prices[0], 0u8);
+            for (cost, plan) in [(prices[1], 1u8), (prices[2], 2u8)] {
+                if cost < b.0 {
+                    b = (cost, plan);
                 }
             }
-        }
+            b
+        };
+        let state = if best.1 == 0 { &[][..] } else { state };
         let coded = match best.1 {
             0 => crate::rans::encode4_pair_coded(&st, &lit),
             1 => crate::rans::encode4_pair_state(&st, &lit, state),
@@ -647,6 +655,21 @@ fn wrap_stage(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
     } else {
         inner
     }
+}
+
+/// Does this codec-1 payload carry the split coder with the *coded* model header
+/// (methods 13/14)? The archive writer turns a yes into [`features::FAST_SPLIT_CODED`],
+/// which is what makes a reader that does not implement them refuse at the header
+/// instead of at the block that uses one.
+///
+/// Only the outermost method byte can be one of the two: `wrap_rans_split`'s payload is
+/// final - `wrap_stage_best` compares it against Huffman and the interleaved coder and
+/// never wraps it again - so the answer is one byte, not a walk of the stage stack.
+pub fn carries_coded_model(payload: &[u8]) -> bool {
+    matches!(
+        payload.first(),
+        Some(&METHOD_TOKENS_SPLIT_RANS4_CODED) | Some(&METHOD_TOKENS_SPLIT_RANS4_O2)
+    )
 }
 
 pub fn encode_block(data: &[u8], p: &FastParams) -> Vec<u8> {

@@ -76,7 +76,19 @@ pub mod features {
     /// A reader that assumed one slot per entry would read a table that is too short,
     /// so this has to be a required bit and not a silent convention.
     pub const SPARSE_DIGESTS: u32 = 1 << 4;
-    pub const KNOWN: u32 = CDC | HISTORY | PQ | EXOTIC_PATHS | SPARSE_DIGESTS;
+    /// At least one payload uses codec 1's split coder with the *coded* model header,
+    /// methods 13 and 14 (the format specification §5.1.1.1, §5.1.1.2). Both methods are payload-internal
+    /// and neither changes the container, so without this bit two archives with the same
+    /// version byte would behave differently under the same 1.7 reader: the one whose
+    /// blocks happened to take method 13 would die at block decode with "unknown fast
+    /// method byte", the one whose blocks did not would read fine. The declaration is
+    /// what makes that a header refusal instead - `Header::parse` refuses a bit it does
+    /// not know, before a byte of the archive is decoded. Set only when a block or the
+    /// packed metadata region actually chose one of the two methods, so an archive that
+    /// uses neither keeps the feature word (and the bytes) it has today. Bit 4 is taken
+    /// by `SPARSE_DIGESTS` since exp/blocklayout; this one moved up to 5.
+    pub const FAST_SPLIT_CODED: u32 = 1 << 5;
+    pub const KNOWN: u32 = CDC | HISTORY | PQ | EXOTIC_PATHS | SPARSE_DIGESTS | FAST_SPLIT_CODED;
 }
 
 /// Record kinds. 0x00..0x7f are required: a reader that does not know one must
