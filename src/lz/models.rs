@@ -497,7 +497,7 @@ pub fn decode_dist(rc: &mut RangeDecoder<'_>, m: &mut DistModel) -> u32 {
     base + offset
 }
 
-pub fn price_dist(m: &DistModel, dist: u32) -> u32 {
+pub fn price_dist(m: &DistModel, dist: u32, bias: u32) -> u32 {
     let p = prices();
     let slot = dist_slot(dist);
     let mut c = p.price_tree(&m.slot, 6, slot);
@@ -508,38 +508,42 @@ pub fn price_dist(m: &DistModel, dist: u32) -> u32 {
         if (slot as usize) < DIST_MODEL_END {
             c += tree_price_reverse(&m.low[slot as usize], num_direct, offset);
         } else {
-            // A deliberate four-bit **over**-charge on every distance past 128 bytes:
-            // the coder emits `num_direct - 4` direct bits plus four through the align
-            // tree (`encode_dist`, this file, line 477), so the honest term is
-            // `(num_direct - 4) * 16` and this line charges 64 price units more than the
-            // coder spends. That is a bias, not a bug, and it is load-bearing.
+            // The direct-bit term, plus a per-lane **bias** the caller passes in.
             //
-            // `3392d86` made it honest on the argument that pricing the literal coder
-            // exactly (`price_literal_pmix`) had removed the low price this was
-            // compensating for. It had not. Harness quick-tier slices, `balanced`,
-            // archive bytes, against the frozen baseline (`af17e1c` / `cat_base.exe`):
-            // enwik8 2,436,132 -> 2,441,721 (+0.229 %), silesia 2,427,317 -> 2,436,340
-            // (+0.372 %), versioned 832,417 -> 834,444 (+0.244 %), json 564,736 ->
-            // 565,042 (+0.054 %) - and `mid`/`max` unchanged, because their CM lane wins
-            // those blocks and never sees this price. The three text rows are the whole
-            // round-3 `balanced` regression.
+            // The coder emits `num_direct - 4` direct bits plus four through the align
+            // tree (`encode_dist`, above), so `bias = 0` is the arithmetic price of the
+            // symbol as this coder codes it. That honest term is what `balanced` now
+            // ships, and the measurement says it is right *there* - because the same
+            // lane also prices its literal through the coder it actually runs
+            // (`price_literal_pmix`) and charges that price its own cost
+            // (`literal_price_percent` = 100). They are one balance: with the literal
+            // side priced exactly, a correct distance price stops making far matches
+            // look cheap. An earlier sweep measured the grid on the harness's quick-tier slices
+            // at `balanced`, pooled archive bytes over the ten tuning corpora, against
+            // 14,260,156 B for the shipped (120, 64):
             //
-            // Keeping the exact literal price *and* the bias is better than both: the
-            // same four slices give 2,432,828 / 2,423,336 / 823,937 / 564,883 - smaller
-            // than the honest term on all four (-0.36 %, -0.53 %, -1.26 %, -0.03 %) and
-            // smaller than the frozen baseline on three. So the literal half of
-            // `3392d86` is a real gain worth about -0.14 % on enwik8 at `balanced`, and
-            // the distance half was the mistake.
+            // | multiplier | bias 0 | bias 16 | bias 64 |
+            // |---:|---:|---:|---:|
+            // | 90 | 14,197,682 | | |
+            // | 95 | 14,182,420 | | |
+            // | 100 | **14,179,779** | 14,178,865 | 14,311,918 |
+            // | 105 | 14,175,825 | | |
+            // | 110 | 14,221,408 | | 14,267,914 |
+            // | 120 | 14,317,229 | | 14,260,156 |
             //
-            // Why a correct price is worse than a biased one: the parse is a heuristic
-            // over prices that are still low elsewhere (the coder's adaptation, the
-            // align tree's own updates, the literal multiplier at 120), so the honest
-            // term makes far matches look cheaper than they pay and the DP takes them.
-            // The old comment on this line said exactly this - "some other price in this
-            // model is still too low. Re-tune them together if this is ever revisited; do
-            // not 'fix' this line" - and it was right. Re-tune the whole price model
-            // together, or leave the four bits alone.
-            c += num_direct * 16;
+            // (100, 0) is -0.564 % there. 105 and bias 16 are 0.03 % and 0.006 % smaller
+            // and split by corpus, which is noise; see
+            // the earlier notes for the per-corpus table.
+            //
+            // 64 is the historical four-bit over-charge (`num_direct * 16`), which every
+            // other lane still uses: `LzParams::max`, the greedy parser and the
+            // dictionary path price their literals through one table or a two-table sum,
+            // and for *that* parse the over-charge is load-bearing. `adv/lanes` measured
+            // it: with the multiplier at 120 and the over-charge removed, enwik8 goes
+            // 2,436,132 -> 2,441,721 on the same slices. Removing it alone was the
+            // mistake; removing it together with the literal over-charge is the fix.
+            // Re-tune these two together or not at all.
+            c += num_direct.saturating_sub(4) * 16 + bias;
             c += tree_price_reverse(&m.align, 4, offset & 15);
         }
     }
@@ -1232,6 +1236,35 @@ mod tests {
         // Uniform models: all lengths cost the same; ordering sanity only.
         assert_eq!(price_len(&lm, 0, 5), price_len(&lm, 0, 6));
         let dm = DistModel::new();
-        assert!(price_dist(&dm, 0) < price_dist(&dm, 1 << 20));
+        assert!(price_dist(&dm, 0, 0) < price_dist(&dm, 1 << 20, 0));
+        assert!(price_dist(&dm, 1 << 20, 0) < price_dist(&dm, 1 << 20, 64));
+    }
+
+    /// The bias is one addition, on the branch that codes direct bits, and nothing else.
+    ///
+    /// That is the whole contract `LzParams::dist_price_bias` relies on: 0 is the
+    /// coder's own term, 64 is the historical four-bit over-charge, and the two
+    /// differ by exactly 64 price units at every distance past 128 bytes. A bias
+    /// that leaked into the *short* branch would silently reprice small offsets,
+    /// which is the one thing `balanced`'s round-5 grid did not sweep.
+    #[test]
+    fn the_distance_bias_is_exactly_additive_from_128_bytes() {
+        let dm = DistModel::new();
+        for dist in [129u32, 255, 256, 1 << 12, 1 << 20, (1 << 25) + 7] {
+            assert_eq!(
+                price_dist(&dm, dist, 64) - price_dist(&dm, dist, 0),
+                64,
+                "distance {dist}: the bias is not one addition"
+            );
+        }
+        // The short branch (`slot < DIST_MODEL_END`, distance < 128) has no direct
+        // bits, so no bias may reach it.
+        for dist in [0u32, 1, 4, 64, 127] {
+            assert_eq!(
+                price_dist(&dm, dist, 64),
+                price_dist(&dm, dist, 0),
+                "distance {dist}: the bias reached a distance that codes no direct bits"
+            );
+        }
     }
 }

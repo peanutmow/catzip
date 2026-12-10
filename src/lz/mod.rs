@@ -387,6 +387,22 @@ pub struct LzParams {
     /// **120 -> 8,241,718**, 125 -> 8,244,883, 135 -> 8,257,557. 120 was the
     /// shipped point until the price became exact.
     pub literal_price_percent: u32,
+    /// Price units charged on top of the coder's own direct-bit term for a
+    /// distance of 128 bytes or more (`models::price_dist`).
+    ///
+    /// The coder emits `num_direct - 4` direct bits plus four through the align
+    /// tree, so `0` is the arithmetic price of the symbol it codes. `64` is the
+    /// historical four-bit over-charge, and it is *load-bearing for a lane that
+    /// prices its literals through one table*: such a parse reads literals as
+    /// cheap, so making far matches look cheap too makes it take them.
+    ///
+    /// The two settings are one balance with [`Self::literal_price_percent`], and
+    /// an earlier sweep measured them together - `codec::lz_balanced()` ships the honest
+    /// pair (100, 0), every other lane keeps the historical (120, 64). The grid,
+    /// the per-corpus table and the reason the pair cannot be split are on
+    /// `models::price_dist`. Encoder-only: it moves the parse, never a byte the
+    /// decoder reads.
+    pub dist_price_bias: u32,
     /// DP slots per position: 1 is the historical single-node parser, 2 tracks
     /// "arrived after a match" and "arrived after a literal" separately.
     ///
@@ -462,6 +478,7 @@ impl LzParams {
             lit_mix_inputs: 2,
             lit_sse: false,
             literal_price_percent: 120,
+            dist_price_bias: 64,
             // One DP slot. The ladder measured on this box with the rest of
             // `balanced` fixed: three slots against six is 0.83x time for +0.17%
             // bytes (tree), four is 0.95x for +0.14%, and one against three is
@@ -514,6 +531,7 @@ impl LzParams {
             lit_mix_inputs: 3,
             lit_sse: false,
             literal_price_percent: 120,
+            dist_price_bias: 64,
             dp_slots: 6,
         }
     }
@@ -536,6 +554,7 @@ impl LzParams {
             lit_mix_inputs: 3,
             lit_sse: false,
             literal_price_percent: 120,
+            dist_price_bias: 64,
             dp_slots: 1,
         }
     }
@@ -1422,6 +1441,8 @@ struct Snapshot<'a> {
     /// Percent multiplier applied to the literal price; see
     /// [`LzParams::literal_price_percent`].
     literal_price_percent: u32,
+    /// See [`LzParams::dist_price_bias`].
+    dist_price_bias: u32,
     /// Borrowed, not copied: the table is 96 KiB (49,152 `Prob`s at `lc = 6`) and
     /// the parser takes a snapshot once per price-refresh chunk - every 8 KiB at the
     /// `max` settings, i.e. 768 MiB of `memcpy` for one 64 MiB block, twelve bytes
@@ -1469,7 +1490,12 @@ impl<'a> Snapshot<'a> {
         ((pctx | lc_ctx) as usize) * LIT_SIZE
     }
 
-    fn take(m: &'a LzModels, coder: LiteralCoder<'a>, literal_price_percent: u32) -> Self {
+    fn take(
+        m: &'a LzModels,
+        coder: LiteralCoder<'a>,
+        literal_price_percent: u32,
+        dist_price_bias: u32,
+    ) -> Self {
         let mut len_price = [[0u32; MATCH_LEN_MAX + 1]; POS_STATES];
         let mut rep_len_price = [[0u32; MATCH_LEN_MAX + 1]; POS_STATES];
         for pos_state in 0..POS_STATES {
@@ -1482,6 +1508,7 @@ impl<'a> Snapshot<'a> {
             lit_ctx_bits: m.lit_ctx_bits,
             lit_pos_bits: m.lit_pos_bits,
             literal_price_percent,
+            dist_price_bias,
             lit: &m.lit,
             coder,
             is_match: m.is_match,
@@ -1505,7 +1532,7 @@ impl<'a> Snapshot<'a> {
         let p = prices();
         p.price(self.is_match[st][pos_state], 1)
             + p.price(self.is_rep[st], 0)
-            + price_dist(&self.dist, dist)
+            + price_dist(&self.dist, dist, self.dist_price_bias)
     }
 
     /// [`Snapshot::match_head`] for a distance price the caller already computed.
@@ -1523,7 +1550,7 @@ impl<'a> Snapshot<'a> {
     /// [`Snapshot::match_head_priced`].
     #[inline]
     fn dist_price(&self, dist: u32) -> u32 {
-        price_dist(&self.dist, dist)
+        price_dist(&self.dist, dist, self.dist_price_bias)
     }
 
     /// Everything an explicit repeat costs except its length.
@@ -1569,7 +1596,7 @@ impl<'a> Snapshot<'a> {
         let mut c = p.price(self.is_match[st][pos_state], 1);
         c += p.price(self.is_rep[st], 0);
         c += price_len(&self.len, pos_state, len);
-        c += price_dist(&self.dist, dist);
+        c += price_dist(&self.dist, dist, self.dist_price_bias);
         c
     }
 
@@ -2184,7 +2211,12 @@ fn encode_optimal(
     let mut start = base;
     while start < n {
         let end = (start + chunk).min(n);
-        let snap = Snapshot::take(&e.m, LiteralCoder::of(e), p.literal_price_percent);
+        let snap = Snapshot::take(
+            &e.m,
+            LiteralCoder::of(e),
+            p.literal_price_percent,
+            p.dist_price_bias,
+        );
         let reps = e.reps;
         let ops = dp_chunk(
             data,
@@ -2780,7 +2812,7 @@ mod tests {
             pmix: &pmix,
             apm: &apm,
         };
-        let snap = Snapshot::take(&m, coder, 100);
+        let snap = Snapshot::take(&m, coder, 100, 0);
         for st in 0..NUM_STATES {
             for ps in 0..POS_STATES {
                 for dist in [0u32, 1, 3, 4, 17, 4095, 65_535] {
@@ -3199,6 +3231,12 @@ mod tests {
     /// the shipped balanced point produces on the in-file corpus: a price change that
     /// moves the parse has to be justified with a measurement across the tuning
     /// corpora, not re-blessed here.
+    ///
+    /// Note which lane this pins: `LzParams::balanced()` is the dictionary path's
+    /// params (the two-table literal sum, not the pmix), so its pair stays the
+    /// historical (120, 64) and this number is unchanged by an earlier sweep. The parse
+    /// `--profile balanced` actually emits is pinned separately, by
+    /// `codec::tests::the_balanced_profile_pins_its_price_pair`.
     ///
     /// 3,012, and the number it replaced is the point of the pin. `3392d86` shipped this
     /// parse with the *honest* distance term, `(num_direct - 4) * 16`, and the archive
