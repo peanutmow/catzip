@@ -1500,6 +1500,27 @@ impl Archive {
         Ok(())
     }
 
+    /// The same check for a block whose decoded bytes are *already known* to hash to
+    /// `verified`, because something else in this function hashed exactly those bytes and
+    /// verified the result.
+    ///
+    /// Nothing is taken on trust: the caller still compares a measured 64-bit value against
+    /// the index's, and the only case that reaches this is a stored block, where the decoded
+    /// block *is* the stored payload (`codec::CODEC_STORE`, `FILTER_NONE`, and the lengths
+    /// proved equal). Hashing that buffer a second time would be a second pass over the block
+    /// to recompute a value the archive has already handed us, on the lane where `random` and
+    /// every incompressible member spend a whole extra pass doing it; the test is the same
+    /// one, `xxh64(raw) == want`, because `xxh64(raw)` is `h.stored_digest`.
+    fn check_block_digest_known(&self, h: &format::BlockHeader, verified: u64) -> Result<()> {
+        let Some(want) = self.index.block_digest(h.block_index as usize) else {
+            return Ok(());
+        };
+        if verified != want {
+            return Err(Error::Corrupt("block content digest mismatch"));
+        }
+        Ok(())
+    }
+
     /// Read and decode the payload of `h`, which must follow `h` in the file.
     fn decode_payload(
         &self,
@@ -1523,7 +1544,11 @@ impl Archive {
             && payload.len() == h.raw_len as usize;
         if stored_as_is {
             let raw = scratch.take(h.raw_len as usize);
-            self.check_block_digest(h, &raw)?;
+            // The payload digest two lines up hashed exactly these bytes, so `h.stored_digest`
+            // is `xxh64(raw)` and recomputing it is a full second pass over the block for an
+            // answer already in hand. The index's slot is still compared, so a wrong content
+            // digest is refused here exactly as before.
+            self.check_block_digest_known(h, h.stored_digest)?;
             return Ok(raw);
         }
         let mut out = Vec::with_capacity(h.raw_len as usize);
