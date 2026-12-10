@@ -2888,6 +2888,12 @@ impl CmModel {
             let ctxb = ((self.prev_byte >> 4) as usize) * 16
                 + (self.bitpos as usize) * 2
                 + mp.is_some() as usize;
+            // Every mixer owns its own input array and `mix` reads `inputs[..n]`, so the
+            // second one has to be handed the vector `feed` just built. Without this copy
+            // it mixed zeros: `squash(0)` was its answer in every context on every bit,
+            // whatever its weights learned, and the switch measured a constant pull
+            // toward even odds instead of a second opinion.
+            self.mixer_b.inputs = self.mixer.inputs;
             let pb = self.mixer_b.mix(self.tb, ctxb);
             p = (p + pb + 1) >> 1;
         }
@@ -4988,6 +4994,33 @@ mod tests {
             let b = m.mixer.mix(m.tb, 0);
             assert_ne!(a, b, "exp2 {exp2:#x}: its input cannot move the mixer");
         }
+    }
+
+    /// The second mixer (`exp2` bit 12) has to be handed the vector `feed` built.
+    ///
+    /// `Mixer::mix` reads `inputs[..n]`, and every mixer owns its own array, so a second
+    /// mixer that is allocated and mixed but never given the vector mixes zeros: its
+    /// output is `squash(0)` on every bit in every context, whatever its weights learn.
+    #[test]
+    fn the_second_mixer_reads_the_input_vector() {
+        let mut p = CmParams::max();
+        p.mem_bits = 16;
+        p.exp2 = 0x1000;
+        let mut m = CmModel::new(&p);
+        m.new_byte(b"abcdefgh", 0);
+        m.predict();
+        let n = m.mixer_b.n;
+        assert_eq!(
+            m.mixer_b.inputs[..n],
+            m.mixer.inputs[..n],
+            "the second mixer was not handed the vector the first one mixed"
+        );
+        // And the vector has to be live: same weights, opposite inputs, two answers.
+        m.mixer_b.inputs[0] = -2000;
+        let a = m.mixer_b.mix(m.tb, 0);
+        m.mixer_b.inputs[0] = 2000;
+        let b = m.mixer_b.mix(m.tb, 0);
+        assert_ne!(a, b, "the second mixer's input cannot move it");
     }
 
     /// The sample tournament is a minimum over candidates measured on one window, so a
