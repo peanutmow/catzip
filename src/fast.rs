@@ -1831,3 +1831,351 @@ mod mem_tests {
         })
     }
 }
+
+/// Adversarial an earlier sweep: the merge span in [`merge_token_stream_into`].
+///
+/// The span is one append of three bytes for a token that carries no extension, guarded by
+/// `st.len() - sp >= 3`. What it has to be is a *shortcut for the same bytes*: the shipped
+/// walk and an independent implementation of the grammar have to agree on every stream they
+/// accept or refuse, and the split/merge pair has to be an exact inverse. The exhaustive
+/// comparison below is over every stream of up to four bytes from an eight-symbol alphabet
+/// that includes both nibble boundaries and the extension byte, so the three-byte tail, the
+/// bare tail token, the 15+ token with a short offset and the 255-run extension all appear.
+///
+/// The other two tests are the edges the container can hand this code: a block too short to
+/// be a token stream at all (`METHOD_STORED`), and 10,000 mutants of a payload the writer
+/// really chose the split coder for - the grammar walk, the paired rANS decoder and
+/// `decode_tokens` are what a mutated byte reaches. Recorded in
+/// the earlier notes.
+#[cfg(test)]
+mod adversarial_round9 {
+    use super::*;
+
+    /// The token grammar written straight off `decode_tokens`, with no fast path:
+    /// rebuild the interleaved stream from `st` and `lit`, or `None`.
+    fn reference_merge(st: &[u8], lit: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut sp = 0usize;
+        let mut lp = 0usize;
+        while sp < st.len() {
+            let token = st[sp];
+            sp += 1;
+            out.push(token);
+            let mut lit_len = (token >> 4) as usize;
+            if lit_len == 15 {
+                loop {
+                    let b = *st.get(sp)?;
+                    sp += 1;
+                    out.push(b);
+                    lit_len += b as usize;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+            if lp + lit_len > lit.len() {
+                return None;
+            }
+            out.extend_from_slice(&lit[lp..lp + lit_len]);
+            lp += lit_len;
+            if sp >= st.len() {
+                break;
+            }
+            let off = st.get(sp..sp + 2)?;
+            out.extend_from_slice(off);
+            sp += 2;
+            if sp >= st.len() {
+                break;
+            }
+            if token & 0x0F == 15 {
+                loop {
+                    let b = *st.get(sp)?;
+                    sp += 1;
+                    out.push(b);
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+        }
+        if lp == lit.len() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+
+    // ---------------------------------------------------------------------------------
+    // The block that ends in exactly three bytes, and the one that is too short to be a
+    // token stream at all: the two shapes `encode_block_raw` answers with `METHOD_STORED`.
+    // ---------------------------------------------------------------------------------
+
+    #[test]
+    fn blocks_under_the_token_minimum_are_stored_and_come_back_exactly() {
+        for body in [
+            &b""[..],
+            &b"a"[..],
+            &b"ab"[..],
+            &b"abc"[..],
+            &b"abcd"[..],
+            &b"abcde"[..],
+        ] {
+            let enc = encode_block(body, &FastParams::fast());
+            assert_eq!(
+                enc[0], METHOD_STORED,
+                "a {}-byte block is under the token minimum",
+                body.len()
+            );
+            let mut out = Vec::new();
+            decode_block(&enc, &mut out, body.len()).expect("decode a stored block");
+            assert_eq!(out, body);
+            // And a stored block of the wrong declared length is refused, not padded.
+            let mut bad = Vec::new();
+            assert!(decode_block(&enc, &mut bad, body.len() + 1).is_err());
+        }
+    }
+
+    /// A token stream whose *last* token is a bare token byte - no offset after it, which
+    /// `decode_tokens` accepts as the end of the block - and one that ends with exactly the
+    /// three bytes the merge span copies. Both go through the shipped merge and the
+    /// independent grammar, because these are the two shapes the `st.len() - sp >= 3` guard
+    /// exists for.
+    #[test]
+    fn the_three_byte_tail_and_the_bare_tail_token_agree_with_the_grammar() {
+        // [token, off_lo, off_hi] and nothing else: exactly three bytes.
+        let st = [5u8, 2, 0];
+        let mut out = Vec::new();
+        assert!(merge_token_stream_into(&st, &[], &mut out));
+        assert_eq!(out, st.to_vec());
+        // The same stream with the offset cut off: a bare token ends the block.
+        let st = [5u8];
+        let mut out = Vec::new();
+        assert!(merge_token_stream_into(&st, &[], &mut out));
+        assert_eq!(out, vec![5]);
+        // The same stream with only one offset byte: refused.
+        let st = [5u8, 2];
+        let mut out = Vec::new();
+        assert!(!merge_token_stream_into(&st, &[], &mut out));
+        // A 15+ token whose *offset* happens to be short, then nothing: the length
+        // extension is read, then the stream simply ends.
+        let st = [0x0F, 9, 9, 3];
+        let mut out = Vec::new();
+        assert!(merge_token_stream_into(&st, &[], &mut out));
+        assert_eq!(out, st.to_vec());
+        // A 15+ literal token with an extension that runs off the end: refused, no panic.
+        let st = [0xF0u8, 255, 255, 255];
+        let mut out = Vec::new();
+        assert!(!merge_token_stream_into(&st, &[], &mut out));
+    }
+
+
+    // ---------------------------------------------------------------------------------
+    // 10,000 mutants of a payload the writer really chose the split coder for: the
+    // grammar walk, the rANS pair decoder and `decode_tokens` are what the merge span
+    // feeds, so they are what a mutated byte reaches.
+    // ---------------------------------------------------------------------------------
+
+    #[test]
+    fn ten_thousand_mutated_split_payloads_answer_without_a_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Prose, which is the shape the split coder wins on: this fixture is 200 KiB of
+        // English-frequency words and the encoder chose method 13 for it (`the format specification` and a
+        // generated csv corpus do the same; a synthetic `word hex word` stream does not,
+        // which is why the assertion below is a fixture check and not a formality).
+        let words = [
+            "the", "of", "and", "to", "in", "a", "is", "that", "for", "it", "as", "was", "with",
+            "be", "by", "on", "not", "he", "i", "this", "are", "or", "his", "from", "at",
+        ];
+        let mut text = Vec::new();
+        let mut x = 0x51ed_270bu32;
+        while text.len() < 200 << 10 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            text.extend_from_slice(words[(x >> 8) as usize % words.len()].as_bytes());
+            text.push(b' ');
+            if x % 11 == 0 {
+                text.push(10u8);
+            }
+        }
+        let enc = encode_block(&text, &FastParams::fast());
+        assert!(
+            matches!(
+                enc[0],
+                METHOD_TOKENS_SPLIT_RANS4
+                    | METHOD_TOKENS_SPLIT_RANS4_CODED
+                    | METHOD_TOKENS_SPLIT_RANS4_O2
+            ),
+            "the fixture has to be a split payload, not method {}",
+            enc[0]
+        );
+
+        // A quiet hook that records where a panic came from, restored afterwards.
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let sink = seen.clone();
+        let was = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_else(|| "?".into());
+            let msg = info
+                .payload()
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "?".into());
+            sink.lock().unwrap().push(format!("{loc}: {msg}"));
+        }));
+
+        let count = AtomicUsize::new(0);
+        let (mut ok, mut err) = (0usize, 0usize);
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let mut control = 0usize;
+        for case in 0..10_000usize {
+            let mut p = enc.clone();
+            // One case in six is the *unmutated* payload with the right declared length:
+            // an instrument that cannot reproduce its own fixture would be a broken
+            // instrument, not a clean sweep.
+            if case % 6 == 5 {
+                let mut out = Vec::new();
+                decode_block(&p, &mut out, text.len()).expect("the untouched payload decodes");
+                assert_eq!(out, text, "the untouched payload must come back byte for byte");
+                control += 1;
+                continue;
+            }
+            match case % 5 {
+                0 => {
+                    let at = (next() % p.len() as u64) as usize;
+                    p[at] ^= 1u8 << (next() % 8);
+                }
+                1 => {
+                    let at = (next() % p.len() as u64) as usize;
+                    p.truncate(at);
+                }
+                2 => {
+                    // The prefix length, which `decode_at` trusts to be an offset into the
+                    // payload: 0, 1, a real length, past the end, and a huge one.
+                    let v = [0u64, 1, 3, 4, 5, 255, 65_535, u32::MAX as u64][(next() % 8) as usize];
+                    let mut q = vec![p[0]];
+                    crate::varint::write_varint(&mut q, v);
+                    q.extend_from_slice(&p[1..]);
+                    p = q;
+                }
+                3 => {
+                    let a = (next() % p.len() as u64) as usize;
+                    let n = 1 + (next() % (p.len() - a) as u64) as usize;
+                    if next() % 2 == 0 {
+                        p.drain(a..a + n);
+                    } else {
+                        let chunk: Vec<u8> = p[a..a + n].to_vec();
+                        p.splice(a..a, chunk);
+                    }
+                }
+                _ => {
+                    for _ in 0..1 + next() % 8 {
+                        p.push(next() as u8);
+                    }
+                }
+            }
+            let len = [
+                text.len(),
+                0,
+                1,
+                3,
+                15,
+                (next() % 64) as usize,
+                text.len() + 1,
+            ][(next() % 7) as usize];
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut out = Vec::new();
+                decode_block(&p, &mut out, len).map(|()| out)
+            }));
+            match r {
+                Ok(Ok(out)) => {
+                    ok += 1;
+                    assert_eq!(out.len(), len, "case {case}: a success has to be the length it was asked for");
+                }
+                Ok(Err(_)) => err += 1,
+                Err(_) => {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        std::panic::set_hook(was);
+        let panics = count.into_inner();
+        assert_eq!(
+            panics,
+            0,
+            "{} of 10,000 mutants panicked; first: {:?}",
+            panics,
+            seen.lock().unwrap().first()
+        );
+        eprintln!(
+            "{ok} decoded, {err} refused, {panics} panicked, {control} controls round-tripped"
+        );
+        assert_eq!(ok + err + control, 10_000);
+        assert_eq!(control, 1_666, "the control arm has to be exercised");
+        assert!(err > 5_000, "the sweep has to refuse most of what it builds");
+        assert!(ok > 20, "the sweep has to reach the decoder's success arm too");
+    }
+
+    #[test]
+    fn merge_agrees_with_an_independent_grammar_everywhere_short() {
+        let alphabet = [0u8, 1, 14, 15, 16, 45, 240, 255];
+        let mut streams: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut frontier = vec![Vec::new()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for s in &frontier {
+                for &b in &alphabet {
+                    let mut t = s.clone();
+                    t.push(b);
+                    next.push(t);
+                }
+            }
+            streams.extend(next.iter().cloned());
+            frontier = next;
+        }
+        let lits: Vec<Vec<u8>> = vec![Vec::new(), vec![7], vec![7, 8], vec![0, 0, 0]];
+        let mut accepted = 0usize;
+        for st in &streams {
+            for lit in &lits {
+                let mut got = Vec::new();
+                let ok = merge_token_stream_into(st, lit, &mut got);
+                let want = reference_merge(st, lit);
+                match (&want, ok) {
+                    (Some(w), true) => {
+                        accepted += 1;
+                        assert_eq!(
+                            &got, w,
+                            "st {st:02x?} lit {lit:02x?}: the shipped merge wrote \
+                             {got:02x?}, an independent grammar {w:02x?}"
+                        );
+                        // and the split must give the halves back
+                        let (mut s2, mut l2) = (Vec::new(), Vec::new());
+                        split_token_stream(&got, &mut s2, &mut l2);
+                        assert_eq!(&s2, st, "split(merge(st,lit)) changed st");
+                        assert_eq!(&l2, lit, "split(merge(st,lit)) changed lit");
+                    }
+                    (None, false) => {}
+                    (Some(w), false) => panic!(
+                        "st {st:02x?} lit {lit:02x?}: the shipped merge refused a stream \
+                         an independent grammar reads as {w:02x?}"
+                    ),
+                    (None, true) => panic!(
+                        "st {st:02x?} lit {lit:02x?}: the shipped merge accepted a stream \
+                         an independent grammar refuses, writing {got:02x?}"
+                    ),
+                }
+            }
+        }
+        eprintln!("{} streams, {} pairs accepted", streams.len(), accepted);
+        assert!(accepted > 1000, "the probe must actually accept streams");
+    }
+}
