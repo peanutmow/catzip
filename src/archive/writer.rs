@@ -1837,7 +1837,14 @@ fn write_archive(
         // Unix user may legitimately have, and did it with a decode-side error
         // ("corrupt compressed stream"). The name is recorded instead, and the archive
         // declares `EXOTIC_PATHS` so a Windows extractor can refuse just that member.
-        s.stored = pathsafe::normalize_stored_with(&s.stored, true)?;
+        // A name this build cannot store is a property of the *input*, not of an
+        // archive: nothing has been written yet. Reporting it through the reader's
+        // `Corrupt` class made `cat compress` exit 2 ("corrupt archive") and print
+        // "corrupt compressed stream" for a tree it had refused to pack, and the
+        // static reason never named the file. Re-report it with the path attached.
+        let raw = s.stored.clone();
+        s.stored = pathsafe::normalize_stored_with(&s.stored, true)
+            .map_err(|e| Error::Path(format!("{raw:?}: {}", pathsafe::reason(&e))))?;
         if s.stored.split('/').any(pathsafe::is_device_component) {
             exotic_paths = true;
         }

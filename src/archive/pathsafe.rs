@@ -73,6 +73,20 @@ pub fn normalize_stored_with(raw: &str, allow_device_names: bool) -> Result<Stri
     Ok(out)
 }
 
+/// The static reason behind a path-validation error, so a caller that knows the
+/// offending path can re-report it with the path attached.
+///
+/// [`normalize_stored_with`] is shared by the writer and the reader, so it
+/// returns the reader's `Corrupt` class; a writer that passed it straight
+/// through reported a *decode* failure for a tree it had not yet archived, and
+/// without the filename.
+pub fn reason(e: &Error) -> &'static str {
+    match e {
+        Error::Corrupt(why) => why,
+        _ => "invalid member path",
+    }
+}
+
 /// True when this component names a Windows device, with or without an extension.
 ///
 /// `NUL`, `CON`, `AUX`, `PRN`, `COM1-9` and `LPT1-9` are files on a Unix filesystem

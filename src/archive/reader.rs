@@ -622,6 +622,11 @@ struct Staged {
     /// create pass, which resolves the destination anyway, so the commit loop does not
     /// walk the path a second time.
     dests: Mutex<HashMap<usize, PathBuf>>,
+    /// Stored mtime of every member this run has created, by entry index. Restoring it has
+    /// to happen on the *staging* file: the rename is what puts the member in place, and
+    /// renaming does not touch the time (the format specification 2.3 stores it; the writer has recorded it
+    /// since 1.0 and the reader used to drop it on the floor).
+    mtimes: Mutex<HashMap<usize, i64>>,
     /// Staging files in existence, so a failure can delete every one of them.
     parts: Mutex<Vec<PathBuf>>,
 }
@@ -629,12 +634,15 @@ struct Staged {
 impl Staged {
     /// Register entry `i` at `dest`, create its staging file, return the handle. A
     /// leftover staging file from an interrupted run is truncated here.
-    fn create(&self, i: usize, dest: &Path) -> Result<File> {
+    fn create(&self, i: usize, dest: &Path, mtime: i64) -> Result<File> {
         let part = staging_path(dest);
         let f = File::create(&part)
             .map_err(|e| Error::Io(format!("create {}: {e}", part.display())))?;
         self.parts.lock().unwrap().push(part);
         self.dests.lock().unwrap().insert(i, dest.to_path_buf());
+        if mtime != 0 {
+            self.mtimes.lock().unwrap().insert(i, mtime);
+        }
         Ok(f)
     }
 
@@ -649,6 +657,14 @@ impl Staged {
             return Ok(());
         };
         let part = staging_path(&dest);
+        // The mtime goes on before the rename, while the bytes are still at a path this
+        // run owns: a rename preserves the time on both platforms, and setting it after
+        // the member is visible would leave a window where a watcher sees "now".
+        if let Some(&mtime) = self.mtimes.lock().unwrap().get(&i) {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part) {
+                apply_mtime(&f, mtime);
+            }
+        }
         fs::rename(&part, &dest).map_err(|e| {
             Error::Io(format!(
                 "rename {} -> {}: {e}",
@@ -665,6 +681,27 @@ impl Staged {
         for p in self.parts.lock().unwrap().drain(..) {
             let _ = fs::remove_file(&p);
         }
+    }
+}
+
+/// Give a member the modification time the archive recorded for it.
+///
+/// Best effort on purpose: a read-only destination, a filesystem with no such time or a
+/// timestamp outside what the platform can represent must not fail an extraction whose
+/// bytes already verified. `0` is the unknown sentinel the writer emits.
+fn apply_mtime(f: &File, mtime: i64) {
+    if mtime == 0 {
+        return;
+    }
+    let t = if mtime >= 0 {
+        std::time::SystemTime::UNIX_EPOCH
+            .checked_add(std::time::Duration::from_secs(mtime as u64))
+    } else {
+        std::time::SystemTime::UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_secs(mtime.unsigned_abs()))
+    };
+    if let Some(t) = t {
+        let _ = f.set_modified(t);
     }
 }
 
@@ -2095,7 +2132,7 @@ impl Archive {
                                         .map_err(|err| Error::Io(format!("mkdir: {err}")))?;
                                 }
                             }
-                            let fh = staged.create(i, &dest)?;
+                            let fh = staged.create(i, &dest, e.mtime)?;
                             // Deliberately *not* `set_len(e.size)`: the size is a
                             // declared field of an untrusted archive, and pre-sizing
                             // meant a crafted directory could ask for terabytes of
@@ -2382,13 +2419,13 @@ impl Archive {
                             // A zero-length member still has to exist on disk; its
                             // digest is the digest of nothing.
                             if !verify_only {
-                                drop(staged.create(i, &dest)?);
+                                drop(staged.create(i, &dest, e.mtime)?);
                             }
                         } else {
                             let mut f = if verify_only {
                                 None
                             } else {
-                                Some(staged.create(i, &dest)?)
+                                Some(staged.create(i, &dest, e.mtime)?)
                             };
                             // Spans arrive in content order, so a handle only ever
                             // moves forward; the seek is for the runs that skip.

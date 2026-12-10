@@ -25,6 +25,16 @@ pub enum Error {
     InvalidInput(&'static str),
     /// An I/O error, with the path and operation named.
     Io(String),
+    /// A member path this platform cannot store or create, with the offending
+    /// path named.
+    ///
+    /// This is not a corrupt stream. The write side hits it while *reading* a
+    /// tree - the archive does not exist yet - and the reader hits it on a name
+    /// the destination filesystem cannot represent. Reporting it as
+    /// [`Error::Corrupt`] made `cat compress` exit 2 ("corrupt archive") for a
+    /// tree it had refused to archive, and the static reason carried no
+    /// filename, so the run said what was wrong but not about which file.
+    Path(String),
 }
 
 impl fmt::Display for Error {
@@ -42,6 +52,7 @@ impl fmt::Display for Error {
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
             Error::InvalidInput(why) => write!(f, "invalid input: {why}"),
             Error::Io(what) => write!(f, "I/O error: {what}"),
+            Error::Path(what) => write!(f, "member path {what}"),
         }
     }
 }
