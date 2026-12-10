@@ -1695,8 +1695,16 @@ pub fn declared_memory(payload: &[u8]) -> u64 {
     // (8 MiB against 0.5 MiB at 2^18), so it is not a usable upper bound at either end.
     // `mem_bits` is clamped to 16..=27 by `mem_bits_from_declared`, so a forged figure
     // still prices a real, bounded model.
+    //
+    // Never below the figure the payload itself carries, though: an archive written
+    // before this function existed declares what its *encoder* reserved, which for a
+    // lane whose header byte does not name the counter width can be the larger of the
+    // two. Pricing below it would hand the reader more concurrent blocks than the
+    // writer's own accounting assumed, which is the over-commit this whole path exists
+    // to stop. `max` is the only reading that keeps both promises - the model that will
+    // be allocated *and* the number the writer reserved against.
     match payload_params(method, declared) {
-        Some(p) => model_bytes(&p),
+        Some(p) => model_bytes(&p).max(declared),
         None => u64::MAX,
     }
 }
@@ -5325,11 +5333,29 @@ mod tests {
                 priced >= real,
                 "{name}: priced {priced} but allocates {real}"
             );
+            // The figure the reader divides its budget by is `max(allocation, what the
+            // payload declares)`. That is not the same as the allocation: the writer's
+            // match-table term reserves 2^20 slots whatever `match_bits_for` builds
+            // (`mem_bits_from_declared`, cm.rs:1543-1544), so at a 2^18 table v11 declares
+            // 8_978_432 B and allocates 1_065_216 B. Pricing the allocation down to the
+            // truth there would hand the reader 8.4x the concurrent blocks the writer
+            // reserved - the over-commit this path exists to stop - so the declaration
+            // wins whenever it is the larger of the two. What must hold is that the price
+            // is never below either figure, and never above both plus the mixer slack.
+            assert!(priced >= declared, "{name}: priced {priced} under its own declaration {declared}");
             assert!(
-                priced <= real + MIXER_BYTES_MAX + (1 << 20),
-                "{name}: priced {priced}, allocates {real} - over-charging starves the pool"
+                priced <= real.max(declared) + MIXER_BYTES_MAX + (1 << 20),
+                "{name}: priced {priced}, allocates {real}, declares {declared} - over-charging starves the pool"
             );
         }
+        // Pin the over-declaration itself, so a future encoder fix that makes the two
+        // agree cannot pass silently as a read-side change: at 2^18 the reservation is
+        // 8.4x the allocation and the read side must follow the reservation.
+        let v11 = encode_tuned_v11_apm_block(&data, &mem);
+        let declared = crate::varint::read_varint(&v11, &mut 1usize).unwrap();
+        let real = CmModel::new(&payload_params(v11[0], declared).unwrap()).bytes_allocated();
+        assert!(declared > real + (6 << 20), "2^18 v11 declares {declared}, allocates {real}");
+        assert_eq!(declared_memory(&v11), declared);
         // And the pair lane really is the wider slot: its table alone is 4 B/slot.
         let pair = encode_tuned_v24_state_pair_block(&data, &mem);
         let mut hpos = 1usize;
