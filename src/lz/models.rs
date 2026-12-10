@@ -885,10 +885,15 @@ pub fn price_literal(probs: &[Prob], match_byte: Option<u8>, byte: u8) -> u32 {
 /// The blend is the *sum* of two 11-bit probabilities - the same event's
 /// probability on the 12-bit scale the range coder takes, since `PROB_TOTAL` is
 /// 2048 and the mixture is coded on 4096 - so the blend and its price collapse
-/// into one bucket index and one load ([`Prices::price12_sum`]). That matters
-/// here and nowhere else: this is the parse's literal price, asked once per
-/// position, and it used to spend three clamps and a select per coded bit on
-/// values only the ends can distinguish.
+/// into one bucket index and one load ([`Prices::price12_sum`]). It used to spend
+/// three clamps and a select per coded bit on values only the ends can
+/// distinguish.
+///
+/// This is the two-table lane: `LzParams::balanced()` (`src/lz/mod.rs`), which
+/// the dictionary path uses, and nothing that `--profile balanced` ships. That
+/// profile runs `codec::lz_balanced()`, whose `lit_mix`/`lit_sse` flags select
+/// [`price_literal_pmix`] with three inputs and the APM, so the fold above buys
+/// that lane nothing. What both lanes get from here is the row type.
 ///
 /// The rows are `&[Prob; LIT_SIZE]` rather than slices, so the per-bit index
 /// (`symbol < 0x100`) is provably in range and the bounds check leaves the loop -

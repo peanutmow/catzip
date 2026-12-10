@@ -1343,15 +1343,20 @@ impl<'a> LiteralCoder<'a> {
     /// per position rather than once per slot. `m1` is the order-1 table row for
     /// this position, already resolved by the caller.
     ///
-    /// This is the whole of what the exact literal price costs the parse: one call
-    /// per position (not per parse move - the DP already prices a bare literal once
-    /// and reuses it from every live slot). A row cache was built and rejected:
-    /// within a chunk the price depends on the order-1 *and* order-2 contexts, so
-    /// the state is `2^lc * 256` (16,384 at `balanced`), not 64, and the DP uses a
-    /// state 4-21 times before the next snapshot invalidates it, where pricing the
-    /// whole 256-byte row costs 32 single-byte prices. What is left is making the
-    /// call itself as cheap as the plain price, which is what `price12_sum` and the
-    /// `&[Prob; LIT_SIZE]` rows do.
+    /// Three arms, and which one a profile reaches is worth reading the flags for:
+    /// `codec::lz_balanced()` and `lz_max()` set `lit_mix` and `lit_sse`, so
+    /// `--profile balanced` and `--profile max` pay the three-input blend plus the
+    /// APM; `LzParams::balanced()` - the dictionary path's params - takes the
+    /// two-table sum below; the plain tree is what a lane with neither flag gets.
+    /// This dispatch is the whole of what the exact literal price costs the parse,
+    /// and it is one call per position (0.75-0.90 per input byte, measured), not
+    /// one per parse move: the DP reuses the bare price from every live slot.
+    ///
+    /// A `[state][256]` row cache was built and rejected on those counts: within a
+    /// chunk the price depends on the order-1 *and* order-2 contexts, so the state
+    /// is `2^lc * 256` (16,384 at `lc = 6`), the DP uses a state 4-21 times before
+    /// the next snapshot invalidates it, and pricing the whole 256-byte row costs
+    /// 32 single-byte prices. See the earlier notes §6.
     fn bare_price(&self, m1: &[Prob; LIT_SIZE], prev: u8, prev2: u8, byte: u8) -> u32 {
         if self.lit_mix {
             let b2 = LzModels::lit2_offset(prev2);
