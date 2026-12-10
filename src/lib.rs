@@ -37,4 +37,4 @@ pub use archive::{
     create, create_stream, Archive, Entry, EntryKind, Options, RecoveryGroup, RepairReport, Summary,
 };
 pub use codec::Profile;
-pub use error::{Error, Result};
+pub use error::{Error, IoKind, Result};
