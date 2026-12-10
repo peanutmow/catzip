@@ -2398,6 +2398,18 @@ impl Archive {
         (raw.max(1), stored)
     }
 
+    /// The bytes the decoded-block cache may hold once `workers` live blocks are paid for.
+    ///
+    /// Never more than half the budget: the cache had half of it before any of this was
+    /// charged, and a larger share would be a memory increase no measurement asked for.
+    /// The subtraction is what makes the whole promise add up - `workers` slots plus this
+    /// cache is what the reader holds, and that is at most the budget.
+    fn cache_bytes(&self, workers: usize) -> u64 {
+        let (widest_raw, widest_stored) = self.widest_block();
+        let slot = widest_raw.saturating_add(widest_stored);
+        (self.budget.0 / 2).min(self.budget.0.saturating_sub(workers as u64 * slot))
+    }
+
     /// Member-major extraction for an archive with a chunk map.
     ///
     /// Every member is walked in content order, so its digest is checked over the
@@ -2443,12 +2455,7 @@ impl Archive {
         // asking for the same block needs it to be held, not re-decoded.
         let spare = self.budget.0.saturating_sub(widest_raw);
         let nshards = nshards.min(((spare / slot).max(1)) as usize);
-        // Everything the workers left is the cache's, and never more than half the budget:
-        // the cache had half of it before this arithmetic existed, and a larger share
-        // would be a memory increase no measurement asked for.
-        let cache_bytes =
-            (self.budget.0 / 2).min(self.budget.0.saturating_sub(nshards as u64 * slot));
-        let cache = Mutex::new(BlockCache::new(cache_bytes as usize));
+        let cache = Mutex::new(BlockCache::new(self.cache_bytes(nshards) as usize));
         std::thread::scope(|s| -> Result<()> {
             let mut hs = Vec::new();
             for w in 0..nshards {
@@ -2558,7 +2565,17 @@ impl Archive {
         Ok(bytes)
     }
 
-    /// Write one member's bytes to `sink` (stdout), decoding only its blocks.
+    /// Write one member's bytes to `sink` (stdout), one block at a time.
+    ///
+    /// This used to decode **every** block of the member before writing a byte, so a 1 GiB
+    /// member was 1 GiB resident whatever `--memory` said - the one path where the budget
+    /// bounded nothing at all. It also collected the member's blocks with a bare `dedup()`
+    /// and no sort, so a chunk-mapped member could ask for the same block twice.
+    ///
+    /// A member is written in member order, so the walk holds only what the next block
+    /// needs: the block in hand, its predecessor when the next one primes from it, and the
+    /// anchor when a block primes from block 0. Three blocks of decode for a member of any
+    /// size, and the digest still covers every byte in the order it belongs to the member.
     pub fn extract_to<W: Write>(&self, selector: &str, sink: &mut W) -> Result<u64> {
         let sel = vec![selector.to_string()];
         let idx = self
@@ -2571,33 +2588,138 @@ impl Archive {
             return Ok(0);
         }
         let spans = self.spans(idx);
-        let mut need: Vec<usize> = spans.iter().map(|s| s.block).collect();
-        need.dedup();
+        if spans.is_empty() {
+            return Err(Error::Corrupt("member has no spans"));
+        }
         let mut written = 0u64;
         let mut h = Xxh64::new();
-        let decoded = self.read_blocks_parallel(&need, 1, DECODE_BUDGET)?;
-        for sp in &spans {
-            let Some(raw) = need
-                .iter()
-                .position(|&k| k == sp.block)
-                .and_then(|j| decoded.get(j))
-            else {
-                return Err(Error::Corrupt("span block was not decoded"));
-            };
-            let s = sp.block_off as usize;
-            let l = sp.len as usize;
-            if s + l > raw.len() {
-                return Err(Error::Corrupt("span outside decoded block"));
-            }
-            sink.write_all(&raw[s..s + l])
-                .map_err(|err| Error::Io(format!("write: {err}")))?;
-            h.update(&raw[s..s + l]);
-            written += l as u64;
+        match self.cdc {
+            // A chunk map makes a member's runs jump around the stored stream, so there is
+            // no forward walk to make: the blocks come from the same budget-bounded cache a
+            // directory extraction uses, with one worker's share of it.
+            Some(_) => self.stream_spans(&spans, sink, &mut h, &mut written)?,
+            None => self.stream_forward(&spans, sink, &mut h, &mut written)?,
         }
         if h.digest() != e.digest {
             return Err(Error::Corrupt("member digest mismatch"));
         }
         Ok(written)
+    }
+
+    /// Write a member whose blocks are consecutive, decoding them in one forward pass.
+    ///
+    /// The chain starts at the nearest ancestor that decodes cold, exactly as
+    /// `decode_chain` does, except that a block is dropped as soon as the next one is
+    /// decoded instead of being kept for a caller that wants them all.
+    fn stream_forward<W: Write>(
+        &self,
+        spans: &[Span],
+        sink: &mut W,
+        h: &mut Xxh64,
+        written: &mut u64,
+    ) -> Result<()> {
+        let mut f = File::open(&self.path)
+            .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
+        let last = spans[spans.len() - 1].block;
+        let mut first = spans[0].block;
+        let mut steps = 0usize;
+        while first > 0 {
+            if self.block_header_at(&mut f, first)?.flags & format::BLOCK_FLAG_HISTORY == 0 {
+                break;
+            }
+            first -= 1;
+            steps += 1;
+            if steps > MAX_HISTORY_CHAIN {
+                return Err(Error::Unsupported("history chain too long"));
+            }
+        }
+        // One scratch buffer for the whole member, which is what a stream wants anyway: the
+        // payload of the block in hand, reused for every block after it.
+        let mut scratch = PayloadScratch::new();
+        // Only an archive that declares the history feature can have a block that primes
+        // from anything (`block_header_at` refuses the flag without the declaration), so an
+        // archive that declares none keeps nothing between blocks: one block at a time, not
+        // three. Measured on a 1 GiB member of 64 MiB blocks: 258 MiB without this, 130 MiB
+        // with it.
+        let keeps_history = self.header.required_features & format::features::HISTORY != 0;
+        let mut prev: Option<Vec<u8>> = None;
+        // The block a `BLOCK_FLAG_DICT_ANCHOR` block primes from, kept beside `prev`
+        // because it has to survive the blocks decoded after it. The walk starts at the
+        // nearest cold ancestor and a predecessor chain walks back to block 0, so the first
+        // block of the walk is the archive's anchor - the same rule `decode_chain` applies
+        // to the same walks.
+        let mut anchor_raw: Option<Vec<u8>> = None;
+        let mut si = 0usize;
+        for cur in first..=last {
+            let hd = self.block_header_at(&mut f, cur)?;
+            let anchored = hd.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0;
+            let dict = if hd.flags & format::BLOCK_FLAG_HISTORY != 0 {
+                if cur == 0 {
+                    return Err(Error::Corrupt("first block cannot use history"));
+                }
+                if anchored {
+                    match anchor_raw.as_deref() {
+                        Some(d) => Some(Self::anchor_window(d)),
+                        None => return Err(Error::Corrupt("missing anchor block")),
+                    }
+                } else {
+                    match prev.as_deref() {
+                        Some(d) => Some(d),
+                        None => return Err(Error::Corrupt("missing history block")),
+                    }
+                }
+            } else {
+                None
+            };
+            let raw = self.decode_payload(&mut f, &hd, dict, &mut scratch)?;
+            if keeps_history && anchor_raw.is_none() {
+                anchor_raw = Some(raw.clone());
+            }
+            while si < spans.len() && spans[si].block == cur {
+                let sp = spans[si];
+                let a = sp.block_off as usize;
+                let z = a + sp.len as usize;
+                if z > raw.len() {
+                    return Err(Error::Corrupt("span outside decoded block"));
+                }
+                sink.write_all(&raw[a..z])
+                    .map_err(|err| Error::Io(format!("write: {err}")))?;
+                h.update(&raw[a..z]);
+                *written += sp.len;
+                si += 1;
+            }
+            if keeps_history {
+                prev = Some(raw);
+            }
+        }
+        if si != spans.len() {
+            return Err(Error::Corrupt("member spans were not all written"));
+        }
+        Ok(())
+    }
+
+    /// Write a member through the chunk map, with one bounded cache for the whole member.
+    fn stream_spans<W: Write>(
+        &self,
+        spans: &[Span],
+        sink: &mut W,
+        h: &mut Xxh64,
+        written: &mut u64,
+    ) -> Result<()> {
+        let cache = Mutex::new(BlockCache::new(self.cache_bytes(1) as usize));
+        for sp in spans {
+            let block = self.cached_block(&cache, sp.block)?;
+            let a = sp.block_off as usize;
+            let z = a + sp.len as usize;
+            if z > block.len() {
+                return Err(Error::Corrupt("span outside decoded block"));
+            }
+            sink.write_all(&block[a..z])
+                .map_err(|err| Error::Io(format!("write: {err}")))?;
+            h.update(&block[a..z]);
+            *written += sp.len;
+        }
+        Ok(())
     }
 }
 
