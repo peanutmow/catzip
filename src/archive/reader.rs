@@ -216,8 +216,15 @@ struct BlockCache {
     bytes: usize,
     budget: usize,
     /// Blocks actually decoded, and how many of those were stored verbatim.
+    ///
+    /// `decodes` counts every block this cache was handed, which - after the chain fill
+    /// above - is every block the extraction decoded, chain predecessors included. It is
+    /// what `report.blocks_decoded` carries on this path.
     decodes: usize,
     stored: usize,
+    /// Bytes decoded so far, and the most this call may decode.
+    work: u64,
+    limit: u64,
     /// One lock per block, so two workers that want the same block decode it once
     /// instead of racing - while two workers that want *different* blocks still
     /// decode in parallel.
@@ -228,12 +235,20 @@ impl BlockCache {
     /// `limit` is the bytes this cache may hold, derived by the caller from the decoder
     /// budget minus what the workers hold. It is not floored here: a floor would be the
     /// cache overruling the budget it was handed, which is the defect this replaced.
-    fn new(limit: usize) -> Self {
+    ///
+    /// `work_limit` is a different promise: the *total* bytes this call may decode. A map
+    /// whose runs alternate between more blocks than the cache holds decodes a whole block
+    /// per run, so a 20 KB archive can ask for hours of CM work - bounded in memory, which
+    /// is what the budget was for, and unbounded in time, which is a hang. The cap is
+    /// derived from the archive's own size by [`Archive::decode_work_cap`].
+    fn new(limit: usize, work_limit: u64) -> Self {
         Self {
             budget: limit,
+            limit: work_limit,
             ..Default::default()
         }
     }
+
 
     /// The lock that serializes this block's decode.
     fn slot(&mut self, block: usize) -> Arc<Mutex<()>> {
@@ -244,8 +259,18 @@ impl BlockCache {
         self.map.get(&block).cloned()
     }
 
-    fn put(&mut self, block: usize, bytes: Arc<Vec<u8>>, stored: bool) {
+    fn put(&mut self, block: usize, bytes: Arc<Vec<u8>>, stored: bool) -> Result<()> {
         self.decodes += 1;
+        self.work = self.work.saturating_add(bytes.len() as u64);
+        if self.work > self.limit {
+            // Refused *before* the block is filed: the next run would decode another
+            // block and reach the same verdict more slowly. Named as `Unsupported`
+            // because the archive is well formed and this reader will not spend the
+            // time; exit code 3, not "corrupt".
+            return Err(Error::Unsupported(
+                "chunk map asks for more block decode than this archive is worth;                  extract it with a larger --memory so the blocks fit in the cache",
+            ));
+        }
         if stored {
             self.stored += 1;
         }
@@ -271,6 +296,7 @@ impl BlockCache {
             self.order.push_back(block);
             self.bytes += bytes.len();
         }
+        Ok(())
     }
 }
 
@@ -545,6 +571,16 @@ pub struct ExtractReport {
     pub bytes: u64,
     pub blocks_decoded: usize,
     pub blocks_read: usize,
+    /// Bytes this call actually decoded, summed over every block it had to produce -
+    /// including the predecessors a history chain decodes, and any block a chunk map made
+    /// it decode more than once.
+    ///
+    /// This is the number the memory budget does not bound. A chunk map whose runs
+    /// alternate between more blocks than the cache holds decodes a whole block per run,
+    /// so a well-formed archive a few hundred kilobytes long can ask for hours of CM work;
+    /// `decoded_bytes` against the archive's own size is how that shows up, and what
+    /// `decode_work_cap` refuses past.
+    pub decoded_bytes: u64,
     pub seconds: f64,
     pub verified: bool,
     /// Blocks that were stored because they were incompressible.
@@ -1359,10 +1395,18 @@ impl Archive {
     /// serial by construction: block `k` costs one decode, not `k + 1`. `wanted`
     /// must be sorted and deduplicated; the walk starts at the nearest ancestor
     /// without a history prefix so the chain is anchored.
+    /// `fill` is where the blocks this walk had to produce go when the caller has a cache
+    /// to put them in. Dropping them is what made a chunk-mapped archive with history
+    /// blocks quadratic: a chunk map hands `cached_block` one block at a time, and the
+    /// chain behind each one was decoded again from its root. With `fill`, every block the
+    /// walk decodes is offered to the cache - which is bounded, so this adds no memory
+    /// promise the caller did not already make - and a run over `n` chained blocks costs
+    /// `n` decodes instead of about `n²/2`.
     fn decode_chain(
         &self,
         f: &mut File,
         wanted: &[usize],
+        fill: Option<&Mutex<BlockCache>>,
     ) -> Result<std::collections::HashMap<usize, Vec<u8>>> {
         let mut decoded = std::collections::HashMap::with_capacity(wanted.len());
         if wanted.is_empty() {
@@ -1370,10 +1414,22 @@ impl Archive {
         }
         let mut first = wanted[0];
         let mut steps = 0usize;
+        // A predecessor the cache already holds is this walk's root: it can start where
+        // the cached run ends instead of at the archive's own root. That is what keeps a
+        // chunk map over chained blocks linear - filling the cache alone did not, because
+        // the walk still re-decoded the whole prefix to reach the block it was asked for.
+        let mut primed: Option<Arc<Vec<u8>>> = None;
         while first > 0 {
             let h = self.block_header_at(f, first)?;
             if h.flags & format::BLOCK_FLAG_HISTORY == 0 {
                 break;
+            }
+            if let Some(cache) = fill {
+                let held = cache.lock().unwrap().get(first - 1);
+                if let Some(p) = held {
+                    primed = Some(p);
+                    break;
+                }
             }
             first -= 1;
             steps += 1;
@@ -1385,7 +1441,7 @@ impl Archive {
         // One buffer for the whole run: a chain decodes every predecessor, so this is
         // the path where the per-block zero-fill cost the most.
         let mut scratch = PayloadScratch::new();
-        let mut prev: Option<Vec<u8>> = None;
+        let mut prev: Option<Arc<Vec<u8>>> = primed;
         // The anchor a `BLOCK_FLAG_DICT_ANCHOR` block primes from, and whether what is
         // in here *is* block 0.
         //
@@ -1398,7 +1454,7 @@ impl Archive {
         // its entry digest, and one that referenced block 2 was accepted. Nothing this
         // writer emits can reach it - `ultra` anchors *every* history block, so the chain
         // never runs - which is exactly why it survived: no corpus can show it.
-        let mut anchor_raw: Option<Vec<u8>> = None;
+        let mut anchor_raw: Option<Arc<Vec<u8>>> = None;
         let mut anchor_is_block_zero = false;
         for cur in first..=last {
             let h = self.block_header_at(f, cur)?;
@@ -1416,7 +1472,8 @@ impl Archive {
                     // no writer plan here produces, so a real extraction never sees it.
                     if !anchor_is_block_zero {
                         let h0 = self.block_header_at(f, 0)?;
-                        anchor_raw = Some(self.decode_payload(f, &h0, None, &mut scratch)?);
+                        let raw0 = self.decode_payload(f, &h0, None, &mut scratch)?;
+                        anchor_raw = Some(Arc::new(raw0));
                         anchor_is_block_zero = true;
                         moved = true;
                     }
@@ -1426,7 +1483,7 @@ impl Archive {
                     }
                 } else {
                     match prev.as_deref() {
-                        Some(d) => Some(d),
+                        Some(d) => Some(d.as_slice()),
                         None => return Err(Error::Corrupt("missing history block")),
                     }
                 }
@@ -1440,14 +1497,20 @@ impl Archive {
                 f.seek(SeekFrom::Start(at))
                     .map_err(|e| Error::Io(format!("seek: {e}")))?;
             }
-            let raw = self.decode_payload(f, &h, dict, &mut scratch)?;
+            let raw = Arc::new(self.decode_payload(f, &h, dict, &mut scratch)?);
             if anchor_raw.is_none() {
                 // The first block of the run is the anchor only when it is block 0.
                 anchor_is_block_zero = cur == 0;
                 anchor_raw = Some(raw.clone());
             }
             if wanted.binary_search(&cur).is_ok() {
-                decoded.insert(cur, raw.clone());
+                decoded.insert(cur, (*raw).clone());
+            } else if let Some(cache) = fill {
+                // A predecessor this walk produced and the caller did not ask for. Left
+                // here it was dropped, and the next request for it decoded the chain
+                // again from its root.
+                let stored = self.index.blocks[cur].codec == codec::CODEC_STORE;
+                cache.lock().unwrap().put(cur, raw.clone(), stored)?;
             }
             prev = Some(raw);
         }
@@ -1510,7 +1573,7 @@ impl Archive {
             let mut order: Vec<usize> = wanted.to_vec();
             order.sort_unstable();
             order.dedup();
-            let decoded = self.decode_chain(&mut f, &order)?;
+            let decoded = self.decode_chain(&mut f, &order, None)?;
             let mut out = Vec::with_capacity(n);
             for &b in wanted {
                 out.push(
@@ -2290,6 +2353,7 @@ impl Archive {
                 for &k in &cur_chunk {
                     let desc = &self.index.blocks[k];
                     report.blocks_decoded += 1;
+                    report.decoded_bytes += u64::from(desc.raw_len);
                     if desc.codec == codec::CODEC_STORE {
                         report.stored_blocks += 1;
                     }
@@ -2475,6 +2539,34 @@ impl Archive {
         (raw.max(1), stored)
     }
 
+    /// The most block decode one extraction may spend, in bytes.
+    ///
+    /// The cache bound says how much *memory* an extraction may hold; it says nothing
+    /// about how much *work* a chunk map may ask for, and the two are not the same
+    /// question. A map whose runs alternate between more blocks than the cache holds
+    /// makes the reader decode a whole block per run - 4 KiB of member per 8 MiB of
+    /// decode, measured at 1,024 decodes and 8 MiB of decode per 8 KiB of member on a
+    /// two-block fixture (`a regression test` at the time, now
+    /// `a regression test`).
+    /// Memory stays inside the budget throughout, so the budget never refuses anything;
+    /// the run simply does not finish. On the CM lanes, where a block decodes at a few
+    /// MB/s, an archive of a few hundred kilobytes is hours.
+    ///
+    /// So: four times what the archive itself decodes to, plus 256 MiB of slack - which
+    /// is more than a legitimate archive needs even when the caller hands it a budget too
+    /// small for its working set (one decode per distinct block, plus the re-decodes a
+    /// small cache forces) - and beyond that the run is refused with the reason named
+    /// instead of running until somebody kills it.
+    fn decode_work_cap(&self) -> u64 {
+        let total: u64 = self
+            .index
+            .blocks
+            .iter()
+            .map(|b| u64::from(b.raw_len))
+            .sum();
+        4 * total + (256 << 20)
+    }
+
     /// The bytes the decoded-block cache may hold once `workers` live blocks are paid for.
     ///
     /// Never more than half the budget: the cache had half of it before any of this was
@@ -2532,7 +2624,10 @@ impl Archive {
         // asking for the same block needs it to be held, not re-decoded.
         let spare = self.budget.0.saturating_sub(widest_raw);
         let nshards = nshards.min(((spare / slot).max(1)) as usize);
-        let cache = Mutex::new(BlockCache::new(self.cache_bytes(nshards) as usize));
+        let cache = Mutex::new(BlockCache::new(
+            self.cache_bytes(nshards) as usize,
+            self.decode_work_cap(),
+        ));
         std::thread::scope(|s| -> Result<()> {
             let mut hs = Vec::new();
             for w in 0..nshards {
@@ -2622,6 +2717,7 @@ impl Archive {
             let c = cache.lock().unwrap();
             report.blocks_decoded = c.decodes;
             report.stored_blocks = c.stored;
+            report.decoded_bytes = c.work;
         }
         report.verified = true;
         report.seconds = t0.elapsed().as_secs_f64();
@@ -2629,6 +2725,13 @@ impl Archive {
     }
 
     /// One decoded block, from the cache when another member already asked for it.
+    ///
+    /// A history block is decoded through [`Archive::decode_chain`] rather than on its own,
+    /// with the cache as its `fill`: the chain decodes its predecessors regardless, and
+    /// handing them to the cache is what stops the next run from decoding them again.
+    /// Requesting one block at a time and dropping the prefix is quadratic in the block
+    /// index - a chunk-mapped `mid`/`max` archive primes every block from its predecessor,
+    /// so `n` runs cost about `n²/2` decodes instead of `n`.
     fn cached_block(&self, cache: &Mutex<BlockCache>, block: usize) -> Result<Arc<Vec<u8>>> {
         if let Some(b) = cache.lock().unwrap().get(block) {
             return Ok(b);
@@ -2639,13 +2742,22 @@ impl Archive {
         if let Some(b) = cache.lock().unwrap().get(block) {
             return Ok(b);
         }
-        let mut got = self.read_blocks_parallel(&[block], 1, self.budget.0)?;
-        let bytes = Arc::new(
-            got.pop()
-                .ok_or(Error::Corrupt("a block that was asked for did not decode"))?,
-        );
+        let mut f = File::open(&self.path)
+            .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
+        let hd = self.block_header_at(&mut f, block)?;
+        let bytes = if hd.flags & format::BLOCK_FLAG_HISTORY != 0 {
+            let mut chain = self.decode_chain(&mut f, &[block], Some(cache))?;
+            Arc::new(
+                chain
+                    .remove(&block)
+                    .ok_or(Error::Corrupt("a block that was asked for did not decode"))?,
+            )
+        } else {
+            let mut scratch = PayloadScratch::new();
+            Arc::new(self.decode_payload(&mut f, &hd, None, &mut scratch)?)
+        };
         let stored = self.index.blocks[block].codec == codec::CODEC_STORE;
-        cache.lock().unwrap().put(block, bytes.clone(), stored);
+        cache.lock().unwrap().put(block, bytes.clone(), stored)?;
         Ok(bytes)
     }
 
@@ -2816,7 +2928,10 @@ impl Archive {
         h: &mut Xxh64,
         written: &mut u64,
     ) -> Result<()> {
-        let cache = Mutex::new(BlockCache::new(self.cache_bytes(1) as usize));
+        let cache = Mutex::new(BlockCache::new(
+            self.cache_bytes(1) as usize,
+            self.decode_work_cap(),
+        ));
         for sp in spans {
             let block = self.cached_block(&cache, sp.block)?;
             let a = sp.block_off as usize;
