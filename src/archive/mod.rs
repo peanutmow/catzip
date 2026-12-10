@@ -101,3 +101,137 @@ pub(crate) fn take_staging(path: &std::path::Path) -> crate::Result<std::fs::Fil
     }
     o.open(path).map_err(|e| refused(&e))
 }
+
+/// Re-open a staging file this run already took, for another slice of the same member.
+///
+/// [`take_staging`] makes the *name* this run's; this is the second handle an extraction
+/// takes on the same name when a worker's handle cache is full (4,096 open files is the
+/// cache's whole budget, so a 4,097-member tree re-opens every member once). A second
+/// handle is not a second claim, so it has to carry the same authority as the first: on
+/// Windows the file is opened with `FILE_SHARE_READ` alone, exactly as `take_staging` opens
+/// it, or the name stops being uncontrollable in the one window it is most exposed -
+/// between the create pass and the rename that makes the member visible.
+pub(crate) fn open_staging_for_write(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(FILE_SHARE_READ);
+    }
+    o.open(path)
+}
+
+/// The staging name is a claim, and the claim is what a *handle* enforces.
+///
+/// `a regression test` proves the end-to-end half (a hard link at the name keeps its
+/// bytes, a directory refuses the run, two runs into one destination produce one archive).
+/// These two are the half underneath it, which nothing pinned before: the share mode the
+/// staging file is opened with is the only thing on Windows that makes "the file at this
+/// name is another run's" answerable instead of guessed, and it is a one-line property of
+/// this module. A change here that nobody notices is a change that silently re-opens the
+/// two-run interleaving an earlier sweep closed.
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            // Under the crate's own `target/`, not the system temp directory: this suite
+            // runs on hosts where `%TEMP%` is not writable for the test process, and a
+            // scratch directory has to be somewhere the test can fail for its own reason.
+            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("staging-scratch")
+                .join(format!("{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).expect("a scratch directory under target/");
+            Scratch(p)
+        }
+        fn at(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A *name* another handle holds cannot be taken: not by unlinking it, not by
+    /// `create_new`, which is the whole of what `take_staging` promises the writer.
+    #[test]
+    fn a_taken_staging_name_cannot_be_taken_again() {
+        let s = Scratch::new("taken");
+        let p = s.at("out.cat.part");
+        let held = take_staging(&p).expect("the name is free");
+        assert!(p.exists());
+
+        // What a second run does, in the order it does it.
+        let unlink = fs::remove_file(&p);
+        assert!(
+            unlink.is_err(),
+            "a staging name this run took was unlinked out from under it: {unlink:?}"
+        );
+        let create = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p);
+        assert!(
+            create.is_err(),
+            "a second run created the name a first run still holds"
+        );
+        drop(held);
+        // And once this run lets go, the name is only a name again.
+        fs::remove_file(&p).expect("the name is free once the handle is closed");
+        assert!(!p.exists());
+    }
+
+    /// The same, for the *second* handle an extraction takes on a staging file it already
+    /// owns - the re-open a worker does when its handle cache is full, which is the
+    /// ordinary path for any tree with more than 4,096 members.
+    ///
+    /// Before this, that re-open used the default share mode (`read | write | delete`), so
+    /// while a worker was writing a member a concurrent extract into the same destination
+    /// could unlink the staging file and create its own - and this run's `commit` then
+    /// renamed *that* file into place, with exit status 0. The create-pass handle denies
+    /// exactly that; a handle that replaces it has to deny it too.
+    #[test]
+    fn a_staging_file_reopened_for_writing_keeps_the_name() {
+        let s = Scratch::new("reopen");
+        let p = s.at("member.bin.cat-partial");
+        let first = take_staging(&p).expect("the name is free");
+        drop(first);
+        let writing = open_staging_for_write(&p).expect("our own staging file re-opens");
+        assert_eq!(
+            writing.metadata().map(|m| m.len()).unwrap_or(1),
+            0,
+            "the re-open is on the file we created"
+        );
+        let unlink = fs::remove_file(&p);
+        assert!(
+            unlink.is_err(),
+            "a staging file this run re-opened for writing was unlinked out from under it: \
+             {unlink:?} - the re-open has to deny delete sharing, as `take_staging` does"
+        );
+        drop(writing);
+        fs::remove_file(&p).expect("the name is free once the handle is closed");
+        assert!(!p.exists());
+    }
+
+    /// The control for both: an ordinary file nobody holds is removable, so the two tests
+    /// above fail on the share mode and not on the directory or the filesystem.
+    #[test]
+    fn an_unheld_file_in_the_same_directory_is_removable() {
+        let s = Scratch::new("control");
+        let p = s.at("free.tmp");
+        fs::write(&p, b"x").unwrap();
+        fs::remove_file(&p).expect("an unheld file must be removable");
+        let _ = Path::new(&p);
+    }
+}

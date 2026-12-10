@@ -942,9 +942,7 @@ impl Staged {
             return self.create(i, dest, mtime);
         }
         let path = self.write_path(dest);
-        OpenOptions::new()
-            .write(true)
-            .open(&path)
+        crate::archive::open_staging_for_write(&path)
             .map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))
     }
 
