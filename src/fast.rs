@@ -535,7 +535,7 @@ fn merge_token_stream(st: &[u8], lit: &[u8]) -> Option<Vec<u8>> {
 /// holds an unspecified prefix of one and the caller is expected to fail.
 ///
 /// `#[doc(hidden)]` seam for `a measurement probe`: the round-8 note prices this walk as a
-/// stage of its own (12 % of a method-14 block), and a probe that timed its own copy of
+/// stage of its own (15 % of a method-14 block), and a probe that timed its own copy of
 /// the grammar would price the copy. Every caller inside the crate is unchanged, and
 /// nothing about the stream this writes depends on the seam.
 #[doc(hidden)]
@@ -1064,7 +1064,9 @@ fn decode_tokens<const WIDE: bool>(
                 actual: out.len() - start + lit_len,
             });
         }
-        out.extend_from_slice(&body[ip..ip + lit_len]);
+        if lit_len != 0 {
+            out.extend_from_slice(&body[ip..ip + lit_len]);
+        }
         ip += lit_len;
         // A token with no following offset ends the block (LZ4 convention).
         if ip >= body.len() {
@@ -1108,7 +1110,14 @@ fn decode_tokens<const WIDE: bool>(
         // is the whole cost of decoding a token stream. `copy_match` doubles the
         // available pattern for overlapping matches, so a distance-1 run costs
         // log2(len) copies rather than `len`.
-        crate::lz::copy_match(out, offset, len);
+        if offset >= len {
+            // The common case: the pattern does not overlap the match, so one copy
+            // is the whole match. `copy_match` chunks the overlap case.
+            let pattern = out.len() - offset;
+            out.extend_from_within(pattern..pattern + len);
+        } else {
+            crate::lz::copy_match(out, offset, len);
+        }
     }
     if out.len() - start != token_len {
         return Err(Error::LengthMismatch {
