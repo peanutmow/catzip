@@ -1698,11 +1698,16 @@ impl Archive {
                 Some(k) => k,
                 None => break,
             };
-            let len = match read_varint_stream(&mut r)? {
-                Some(v) => v as usize,
+            let (len, header) = match read_varint_stream(&mut r)? {
+                Some(v) => v,
                 None => return Err(Error::Truncated),
             };
-            at += 1 + varint_len(len as u64) + len as u64;
+            let len = len as usize;
+            // `header`, the bytes the varint occupied, not its minimal length: see
+            // `read_varint_stream`. With canonical encoding they are the same number,
+            // and counting what the reader consumed is the version that cannot drift
+            // back into disagreeing with the stream position.
+            at += 1 + header + len as u64;
             if at > end {
                 return Err(Error::Corrupt("record runs past the block region"));
             }
@@ -2776,34 +2781,50 @@ fn read_u8<R: io::Read>(r: &mut R) -> Result<Option<u8>> {
     }
 }
 
-/// Read a varint from a stream, or `None` when the stream ends before it starts.
-fn read_varint_stream<R: io::Read>(r: &mut R) -> Result<Option<u64>> {
+/// Read a varint from a stream, with the number of bytes it occupied.
+///
+/// The count is part of the answer, not something the caller recomputes:
+/// `recovery_map` walks the record region and bounds the walk with
+/// `at + 1 + <header> + len <= index_off`, and `varint_len(value)` is the same
+/// number as the bytes consumed only while the encoding is canonical. Counting the
+/// minimum for a longer encoding measured `at` against a position the reader had
+/// already passed, so the bound that decides whether a record runs into the index
+/// region was computed from a length the writer never used.
+///
+/// The encoding is canonical here for the same reason it is in
+/// [`crate::varint::read_varint`], and the format specification §1 makes it normative: a writer MUST
+/// use the shortest form and a reader MUST reject a longer one, "so the encoding is
+/// canonical and two archives that decode to the same records have the same bytes".
+/// No encoder in this tree writes a longer form (`write_varint` cannot), so the check
+/// refuses nothing this build can produce. The 64-bit guard is that function's too:
+/// ten groups carry 70 bits, so the tenth may hold only bit 63.
+fn read_varint_stream<R: io::Read>(r: &mut R) -> Result<Option<(u64, u64)>> {
     let mut shift = 0u32;
     let mut out = 0u64;
+    let mut used = 0u64;
     loop {
         let b = match read_u8(r)? {
             Some(b) => b,
-            None if shift == 0 => return Ok(None),
+            None if used == 0 => return Ok(None),
             None => return Err(Error::Truncated),
         };
-        out |= ((b & 0x7f) as u64) << shift;
+        used += 1;
+        let payload = (b & 0x7f) as u64;
+        if shift == 63 && payload > 1 {
+            return Err(Error::Corrupt("varint overflows 64 bits"));
+        }
+        out |= payload << shift;
         if b & 0x80 == 0 {
-            return Ok(Some(out));
+            if payload == 0 && shift != 0 {
+                return Err(Error::Corrupt("non-canonical varint"));
+            }
+            return Ok(Some((out, used)));
         }
         shift += 7;
         if shift > 63 {
             return Err(Error::Corrupt("varint is too long"));
         }
     }
-}
-
-fn varint_len(mut v: u64) -> u64 {
-    let mut n = 1;
-    while v >= 0x80 {
-        v >>= 7;
-        n += 1;
-    }
-    n
 }
 
 /// Parse a skippable record body as a recovery record, or `None` if it is some
@@ -2897,6 +2918,56 @@ mod tests {
         assert_eq!(decode_slots(100, 1 << 40), 1);
         assert_eq!(decode_slots(10 << 30, 1 << 30), 10);
         assert!(decode_slots(8 << 30, 1 << 30) > decode_slots(2 << 30, 1 << 30));
+    }
+
+    /// the format specification §1: "A *writer* MUST use the shortest form and a *reader* MUST reject a
+    /// longer one for the same value - a redundant final group of zero, i.e. `0x80
+    /// 0x00` for 0 - so the encoding is canonical and two archives that decode to the
+    /// same records have the same bytes." The in-memory reader enforces that
+    /// (`varint::read_varint`); this streaming one accepted every longer form, and it
+    /// is the one `recovery_map` walks the record region with.
+    #[test]
+    fn a_non_canonical_stream_varint_is_refused() {
+        for bytes in [
+            vec![0x80u8, 0x00],           // 0 written as 0x80 0x00
+            vec![0x82, 0x00],             // 2 written as 0x82 0x00
+            vec![0x81, 0x80, 0x00],       // 1 written with two redundant groups
+            vec![0xff, 0xff, 0x00],       // 16383 written with a redundant group
+        ] {
+            let mut c = io::Cursor::new(bytes.clone());
+            match read_varint_stream(&mut c) {
+                Err(Error::Corrupt(_)) => {}
+                other => panic!("{bytes:02x?} must be refused, got {other:?}"),
+            }
+        }
+    }
+
+    /// Ten groups carry 70 bits, so the tenth may hold only bit 63: `varint::read_varint`
+    /// refuses a payload above 1 there, and this one shifted it in and kept whatever
+    /// landed in the word. `recovery_map` then computed its end bound from the
+    /// truncated value.
+    #[test]
+    fn a_stream_varint_that_overflows_64_bits_is_refused() {
+        let mut bytes = vec![0xffu8; 9];
+        bytes.push(0x7f);
+        let mut c = io::Cursor::new(bytes);
+        match read_varint_stream(&mut c) {
+            Err(Error::Corrupt(_)) => {}
+            other => panic!("an over-wide varint must be refused, got {other:?}"),
+        }
+    }
+
+    /// The record walk's bound is a file offset, so the reader has to report the
+    /// bytes the varint actually occupied: `varint_len(value)` is the same number
+    /// only while the encoding is canonical, and a walk that counts the minimum
+    /// measures `at` against a position the reader has already passed.
+    #[test]
+    fn a_stream_varint_reports_the_bytes_it_consumed() {
+        let mut c = io::Cursor::new(vec![0x80u8, 0x01, 0x00, 0xff, 0x7f]);
+        assert_eq!(read_varint_stream(&mut c).unwrap(), Some((128, 2)));
+        assert_eq!(read_varint_stream(&mut c).unwrap(), Some((0, 1)));
+        assert_eq!(read_varint_stream(&mut c).unwrap(), Some((16383, 2)));
+        assert_eq!(read_varint_stream(&mut c).unwrap(), None);
     }
 }
 

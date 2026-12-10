@@ -102,6 +102,16 @@ impl<'a> BitReader<'a> {
 }
 
 /// Huffman code lengths for `counts`, never longer than `LIMIT`.
+///
+/// The contract: a symbol whose count is not zero has a length of at least one.
+/// `0` means "this symbol does not occur" to everything downstream - [`codes`]
+/// skips it, `build_decode_table` leaves its slots empty, `decode` reports an empty
+/// slot as `undecodable code` - and [`encode`] writes `put(code, 0)`, which writes
+/// *no bits at all*. So a used symbol with length 0 does not cost ratio, it
+/// desynchronises the stream: `encode` returns `Some`, `decode` returns `Ok`, and
+/// the bytes are not the input. Nothing in the type says so;
+/// `unlimited_lengths` clamps every used leaf with `depth.max(1)` and [`encode`]
+/// re-checks it, because that is the only place both halves of the claim meet.
 fn lengths(counts: &[u32; 256]) -> [u8; 256] {
     let mut freqs = *counts;
     for _ in 0..24 {
@@ -224,6 +234,14 @@ pub fn encode(data: &[u8]) -> Option<Vec<u8>> {
         counts[b as usize] += 1;
     }
     let lens = lengths(&counts);
+    // The one check that the table covers its input; see [`lengths`]. A used symbol
+    // with length 0 is written as *no bits*, so the stream desynchronises while both
+    // ends report success - the block digest is the only thing that would ever notice,
+    // and it notices as "your archive is corrupt". Declining the block costs the
+    // Huffman stage and keeps the data. No tree this file builds can fail this.
+    if data.iter().any(|&b| lens[b as usize] == 0) {
+        return None;
+    }
     let codes = codes(&lens);
     let mut w = BitWriter::new();
     w.out.reserve(data.len() / 2 + 256);
@@ -365,6 +383,65 @@ mod tests {
     #[test]
     fn refuses_tiny_blocks() {
         assert!(encode(&vec![7u8; 100]).is_none());
+    }
+
+    /// A symbol that occurs must have a code.
+    ///
+    /// `0` in the length table means "this symbol is not in the stream": `codes` skips
+    /// it and [`encode`] writes `put(code, 0)`, which is no bits at all. A used symbol
+    /// given length 0 therefore does not cost ratio, it desynchronises the stream, and
+    /// both ends report success. `unlimited_lengths` clamps every used leaf to
+    /// `depth.max(1)`, so nothing assigns a zero today; this is what would notice if
+    /// something did, and these are the shapes a rewrite of the tree trips over first.
+    #[test]
+    fn every_symbol_that_occurs_has_a_code() {
+        fn counts_of(data: &[u8]) -> [u32; 256] {
+            let mut c = [0u32; 256];
+            for &b in data {
+                c[b as usize] += 1;
+            }
+            c
+        }
+        let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+        cases.push(("one symbol", vec![b'q'; 40_000]));
+        let mut skew = vec![b'a'; 40_000];
+        for b in 0..255u32 {
+            skew.push(b as u8);
+        }
+        cases.push(("one dominant, 255 singletons", skew));
+        cases.push(("two symbols", (0..40_000u32).map(|i| (i % 2) as u8).collect()));
+        let mut x = 0x9e37_79b9u32;
+        cases.push((
+            "hash-shaped",
+            (0..40_000)
+                .map(|_| {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (x >> 24) as u8
+                })
+                .collect(),
+        ));
+        for (name, data) in cases {
+            let counts = counts_of(&data);
+            let lens = lengths(&counts);
+            for (s, &c) in counts.iter().enumerate() {
+                assert_eq!(
+                    c > 0,
+                    lens[s] > 0,
+                    "{name}: symbol {s} occurs {c} times and has code length {}",
+                    lens[s]
+                );
+            }
+            // And the encoder must not write a hole either: the first 256 bytes of its
+            // output *are* the table, indexed by symbol.
+            if let Some(coded) = encode(&data) {
+                for &b in &data {
+                    assert!(
+                        coded[b as usize] > 0,
+                        "{name}: the emitted table gives symbol {b} no code"
+                    );
+                }
+            }
+        }
     }
 }
 
