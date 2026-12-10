@@ -508,22 +508,38 @@ pub fn price_dist(m: &DistModel, dist: u32) -> u32 {
         if (slot as usize) < DIST_MODEL_END {
             c += tree_price_reverse(&m.low[slot as usize], num_direct, offset);
         } else {
-            // Exactly what the coder emits: `num_direct - 4` direct bits, the other
-            // four going through the align tree below.
+            // A deliberate four-bit **over**-charge on every distance past 128 bytes:
+            // the coder emits `num_direct - 4` direct bits plus four through the align
+            // tree (`encode_dist`, this file, line 477), so the honest term is
+            // `(num_direct - 4) * 16` and this line charges 64 price units more than the
+            // coder spends. That is a bias, not a bug, and it is load-bearing.
             //
-            // This line used to read `num_direct * 16`, a deliberate four-bit
-            // over-charge on every distance past 128 bytes. That bias was measured at
-            // the time as worth **0.414 %** of the archive (62,160,908 B against
-            // 62,418,115 B) - because some *other* price in the model was too low, and
-            // it was the literal: the parser priced one literal table where the coder
-            // emits a blend (see `price_literal_pmix`). With the literal priced
-            // exactly, the honest distance term is worth another **0.43 %** rather
-            // than costing 0.41 %: at the `balanced` point, ten tuning corpora, exact
-            // literal price, 100 vs 120 literal percent byte-identical, the honest
-            // term takes the mean from -0.474 % to -0.899 % and the worst corpus from
-            // +0.235 % to -0.167 %. The two biases were compensating; there is nothing
-            // left to compensate, so the honest price ships.
-            c += (num_direct - 4) * 16; // direct bits cost exactly 1 bit each
+            // `3392d86` made it honest on the argument that pricing the literal coder
+            // exactly (`price_literal_pmix`) had removed the low price this was
+            // compensating for. It had not. Harness quick-tier slices, `balanced`,
+            // archive bytes, against the frozen baseline (`af17e1c` / `cat_base.exe`):
+            // enwik8 2,436,132 -> 2,441,721 (+0.229 %), silesia 2,427,317 -> 2,436,340
+            // (+0.372 %), versioned 832,417 -> 834,444 (+0.244 %), json 564,736 ->
+            // 565,042 (+0.054 %) - and `mid`/`max` unchanged, because their CM lane wins
+            // those blocks and never sees this price. The three text rows are the whole
+            // round-3 `balanced` regression.
+            //
+            // Keeping the exact literal price *and* the bias is better than both: the
+            // same four slices give 2,432,828 / 2,423,336 / 823,937 / 564,883 - smaller
+            // than the honest term on all four (-0.36 %, -0.53 %, -1.26 %, -0.03 %) and
+            // smaller than the frozen baseline on three. So the literal half of
+            // `3392d86` is a real gain worth about -0.14 % on enwik8 at `balanced`, and
+            // the distance half was the mistake.
+            //
+            // Why a correct price is worse than a biased one: the parse is a heuristic
+            // over prices that are still low elsewhere (the coder's adaptation, the
+            // align tree's own updates, the literal multiplier at 120), so the honest
+            // term makes far matches look cheaper than they pay and the DP takes them.
+            // The old comment on this line said exactly this - "some other price in this
+            // model is still too low. Re-tune them together if this is ever revisited; do
+            // not 'fix' this line" - and it was right. Re-tune the whole price model
+            // together, or leave the four bits alone.
+            c += num_direct * 16;
             c += tree_price_reverse(&m.align, 4, offset & 15);
         }
     }
