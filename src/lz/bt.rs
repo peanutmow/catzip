@@ -172,10 +172,23 @@ impl BtFinder {
             }
             let shown = len.min(max_len);
             if shown > best_len {
-                out.push((shown as u32, dist as u32));
-                best_len = shown;
-                if best_len >= limit || best_len >= self.nice_len {
-                    break;
+                // `len` starts from `min(len0, len1)`, a bracket inherited from the
+                // path, so it is only as trustworthy as the tree's ordering is. Verify
+                // what is about to be *reported*, from byte zero, exactly as
+                // `find_and_insert` does and for the same reason: a tree that is
+                // subtly out of order may still send the walk down the wrong subtree
+                // (that costs ratio, which is recoverable) but it must not produce a
+                // match whose bytes do not match (that encodes self-consistently and
+                // decodes to the wrong bytes). One memcmp per new best; a new best is
+                // rare, since the length strictly increases and there are at most
+                // `max_len / 2` of them per search.
+                let shown = Self::verify_len(data, c, pos, shown, limit);
+                if shown > best_len {
+                    out.push((shown as u32, dist as u32));
+                    best_len = shown;
+                    if best_len >= limit || best_len >= self.nice_len {
+                        break;
+                    }
                 }
             }
             if len >= limit {
@@ -915,6 +928,66 @@ mod tests {
         f.find(&data, origin + 1, 273, &mut out);
         for &(_, d) in out.iter() {
             assert!(d as usize <= 1, "candidate before the origin: {d}");
+        }
+    }
+    /// A tree that is out of order makes `find` prune by a prefix it does not have,
+    /// and `min(len0, len1)` then hands the next node a *claim* rather than a
+    /// measurement. The walk extends that claim with real bytes, so a node that
+    /// shares nothing with the search key is reported as a long match when the bytes
+    /// past the false prefix happen to agree with it. That is the failure this
+    /// module records ("showed up as matches whose bytes did not match, not as a
+    /// crash"), and it is why `find_and_insert` re-measures every length it reports.
+    /// `find` did not.
+    ///
+    /// The tree below is planted rather than grown: `insert` and `find_and_insert`
+    /// cannot build one this broken, which is the point. The test pins that `find`'s
+    /// *output* is verified instead of trusted, so a change to the tie rule or to the
+    /// splice can cost ratio and never a fabricated match.
+    #[test]
+    fn a_reported_match_is_a_real_match_even_when_the_tree_is_out_of_order() {
+        let mut data = vec![b'.'; 96];
+        // The search key.
+        data[40..48].copy_from_slice(b"MNOPQRST");
+        // 4 shares two bytes with the key and sorts before it, so the walk goes right.
+        data[4..12].copy_from_slice(b"MNAAAAAA");
+        // 10 shares two bytes and sorts after it, so the walk goes left: both brackets
+        // are set and the next node inherits `min(2, 2) = 2`.
+        data[10..18].copy_from_slice(b"MNZAAAAA");
+        // 20 shares *nothing* with the key, but from its offset 2 on its bytes are the
+        // key's from offset 2 on - so extending the inherited bracket by real bytes
+        // reports a match whose first two bytes are wrong.
+        data[20..28].copy_from_slice(b"xxOPQRST");
+
+        let mut f = BtFinder::new(data.len(), 1 << 16, 273, 40, 0);
+        // Legal nodes first, so `head` and `son` have the shape the tree keeps.
+        for p in [2usize, 4, 10, 20] {
+            f.insert(&data, p);
+        }
+        // Then the two crossings, in the slots the search at 40 descends into.
+        let h = f.hash(&data, 40);
+        f.head[h] = 4;
+        f.son[4][1] = 10;
+        f.son[10][0] = 20;
+        f.son[20] = [NIL, NIL];
+
+        // The audit reports the lie whichever way the walk is written; that is what it
+        // is for.
+        assert!(
+            f.find_audit(&data, 40, 273).is_some(),
+            "the planted order break has to be visible to `find_audit`"
+        );
+
+        let mut out = Vec::new();
+        f.find(&data, 40, 273, &mut out);
+        for &(len, dist) in out.iter() {
+            let (l, d) = (len as usize, dist as usize);
+            assert!(d <= 40, "candidate before the start: {d}");
+            assert!(
+                data[40..40 + l] == data[40 - d..40 - d + l],
+                "reported ({l}, {d}) is not a match: {:?} against {:?}",
+                String::from_utf8_lossy(&data[40..40 + l]),
+                String::from_utf8_lossy(&data[40 - d..40 - d + l])
+            );
         }
     }
 }
