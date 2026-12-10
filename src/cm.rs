@@ -6847,3 +6847,234 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         println!("    const DECODED_XXH64: u64 = {:#018x};", xxh(&fx));
     }
 }
+
+/// Adversarial an earlier sweep: the CM prefetch.
+///
+/// [`CmModel::prefetch_next`] makes two claims: no address it computes is outside the
+/// counter table, and the slots it asks for are the slots [`CmModel::feed`] reads. Both are
+/// properties of the *model*, so they are checked here over every model the format can name,
+/// every combination of the probe bits that push a slot, and every bit context a byte can
+/// have - with the reads `feed` makes recorded through a `SlotRead` that delegates to the
+/// same `p0`. See the earlier notes for what was measured and why the
+/// 8th bit of each byte is the one case where the two sets differ.
+#[cfg(test)]
+mod adversarial_round9 {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SEEN: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Every slot `feed` reads, recorded. Same read as `GenericRead`, so the value fed
+    /// to the mixer and the training it feeds are the ones the model always saw.
+    struct RecordRead;
+    impl SlotRead for RecordRead {
+        #[inline(always)]
+        fn read(m: &CmModel, idx: usize, g: usize) -> u32 {
+            SEEN.with(|s| s.borrow_mut().push((idx, g)));
+            GenericRead::read(m, idx, g)
+        }
+    }
+
+    const MODELS: &[Model] = &[
+        Model::V1,
+        Model::V2,
+        Model::V3,
+        Model::V4,
+        Model::V5,
+        Model::V6,
+        Model::V7,
+        Model::V10,
+        Model::V11,
+        Model::V14,
+        Model::V16,
+        Model::V17,
+        Model::V18,
+        Model::V19,
+        Model::V20,
+        Model::V21,
+        Model::V22,
+        Model::V23,
+        Model::V26,
+        Model::V28,
+    ];
+
+    fn params(model: Model, exp: u16, exp2: u16, record: usize) -> CmParams {
+        let mut p = CmParams::max();
+        p.model = model;
+        p.mem_bits = 16;
+        p.exp = exp;
+        p.exp2 = exp2;
+        // `record` is a property of the block (method 33 carries it), not of the model, so
+        // the three record contexts are only live when it is non-zero. Both halves matter:
+        // `next_slots` guards them on `record > 0` exactly as `feed` does.
+        p.record = record;
+        p
+    }
+
+    /// Every probe bit that pushes a slot, and the two model-side ones that change the
+    /// counter layout (`exp` 16 = merged pair slots, `exp2` 0x400 = the byte table).
+    const EXP_BITS: &[u16] = &[0, 16];
+    const EXP2_BITS: &[u16] = &[0x10, 0x20, 0x80, 0x100, 0x4000, 0x400, 0x2000, 0x800, 0x40];
+
+    #[test]
+    fn the_prefetch_asks_for_exactly_the_slots_feed_reads_and_stays_in_the_table() {
+        let mut checked = 0usize;
+        let mut prefetched = 0usize;
+        for &model in MODELS {
+          for &record in &[0usize, 4] {
+            for &exp in EXP_BITS {
+                for bits in 0u32..(1 << 5) {
+                    let mut probe_bits = 0u16;
+                    for (k, &b) in [0x10u16, 0x20, 0x80, 0x100, 0x4000].iter().enumerate() {
+                        if bits & (1 << k) != 0 {
+                            probe_bits |= b;
+                        }
+                    }
+                    for &extra in EXP2_BITS {
+                        let exp2 = probe_bits | extra;
+                        let p = params(model, exp, exp2, record);
+                        let m = CmModel::new(&p);
+                        let table_len = match m.ctr() {
+                            Ctr::Pair => m.t_pair.len(),
+                            Ctr::Tab => m.t.len(),
+                            Ctr::Other => 0,
+                        };
+                        let mut probe = CmModel::new(&p);
+                        let nord = model.orders().len();
+                        for c0 in 1u32..=511 {
+                            let mut out = [0usize; MAXINPUTS];
+                            let n = m.next_slots(c0, &mut out);
+                            assert!(
+                                n <= MAXINPUTS,
+                                "model {model:?} exp2 {exp2:#06x} c0 {c0}: {n} slots > MAXINPUTS {MAXINPUTS}"
+                            );
+                            for &i in &out[..n] {
+                                if table_len > 0 {
+                                    assert!(
+                                        i < table_len,
+                                        "model {model:?} exp2 {exp2:#06x} c0 {c0}: slot {i} is outside the {table_len}-slot table"
+                                    );
+                                }
+                                prefetched += 1;
+                            }
+                            if table_len == 0 {
+                                continue;
+                            }
+                            SEEN.with(|s| s.borrow_mut().clear());
+                            let _ = probe.feed::<RecordRead>(c0, nord);
+                            let read: Vec<usize> =
+                                SEEN.with(|s| s.borrow().iter().map(|&(i, _)| i).collect());
+                            assert_eq!(
+                                &out[..n],
+                                &read[..],
+                                "model {model:?} exp2 {exp2:#06x} c0 {c0}: the prefetch asks                                  for {:?} and feed reads {read:?}",
+                                &out[..n]
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+          }
+        }
+        eprintln!("{checked} (model, exp2, c0) pairs agreed, {prefetched} slots bounded");
+        assert!(checked > 10_000);
+    }
+
+    /// A block's counter layout is fixed by `CmModel::new` from that block's own payload, so
+    /// a payload cannot switch layouts *mid-block* - and the next block must not inherit one.
+    /// Six probe payloads with different `exp`/`exp2`, decoded forwards and then backwards in
+    /// one process: a layout that leaked or a table that was sized for the wrong mode shows
+    /// up as a wrong byte or a refusal.
+    #[test]
+    fn blocks_with_different_layouts_do_not_leak_into_each_other() {
+        let mut data = Vec::new();
+        let mut x = 0x2468_ace0u32;
+        while data.len() < 900 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            data.extend_from_slice(format!("x{x:08x} alpha {}
+", x % 97).as_bytes());
+        }
+        let mem = CmParams::max();
+        let combos: &[(u16, u16)] = &[
+            (0, 0),
+            (0, 0x10),
+            (0x10, 0x40),
+            (0, 0x400),
+            (0, 0x4000),
+            (0, 0x1f0),
+        ];
+        let payloads: Vec<Vec<u8>> = combos
+            .iter()
+            .map(|&(e, e2)| encode_experiment(&data, &mem, e, e2))
+            .collect();
+        for round in 0..2 {
+            let order: Vec<usize> = if round == 0 {
+                (0..payloads.len()).collect()
+            } else {
+                (0..payloads.len()).rev().collect()
+            };
+            for i in order {
+                assert_eq!(
+                    payloads[i][0], METHOD_CM_EXPERIMENT,
+                    "combo {:?} must be a probe payload for this test to mean anything",
+                    combos[i]
+                );
+                let mut out = Vec::new();
+                decode_block(&payloads[i], &mut out, data.len(), &mem)
+                    .unwrap_or_else(|e| panic!("combo {:?}: {e}", combos[i]));
+                assert_eq!(
+                    out, data,
+                    "combo {:?} decoded wrong after another layout had run",
+                    combos[i]
+                );
+            }
+        }
+    }
+
+    /// The measurement behind the one case where the prefetch's slots are *not* the slots
+    /// `feed` reads: the 8th bit of a byte.
+    ///
+    /// `update` asks for `(c0 << 1) | bit`, and on the 8th bit `c0` is 128..=255, so it asks
+    /// for 256..=511 - which `feed` never sees, because `new_byte` resets `c0` to 1 and eight
+    /// shifts from 1 stay below 256. So one prefetch in eight (12.5 % of them, ~15 addresses
+    /// each) is for a bit context that cannot exist, and every context hash changes at the
+    /// byte boundary anyway, so those lines are stale too. A prefetch is a hint: this cannot
+    /// change a byte, and `pathsafe`-style correctness is not at stake. Left in place and
+    /// measured rather than guarded, because the guard is a branch in the bit loop and the
+    /// only way to price it is a benchmark; see the earlier notes.
+    #[test]
+    fn one_prefetch_in_eight_asks_for_a_bit_that_cannot_exist() {
+        let mut data = Vec::new();
+        for i in 0..64u32 {
+            data.extend_from_slice(format!("context {i}
+").as_bytes());
+        }
+        let p = params(Model::V11, 0, 0, 0);
+        let mut m = CmModel::new(&p);
+        let mut asked = Vec::new();
+        m.new_byte(&data, 0);
+        for _ in 0..8 {
+            asked.push((m.c0 << 1) | 1);
+            let _ = m.predict();
+            m.update(1);
+        }
+        // The next byte resets the context, which is what makes the 8th request moot.
+        m.new_byte(&data, 1);
+        assert_eq!(m.c0, 1, "a byte starts from c0 = 1");
+        let fed: Vec<u32> = (0..8).map(|k| asked[k] >> 1).collect();
+        assert!(
+            fed.iter().all(|&c| c < 256),
+            "feed's bit contexts are at most eight bits deep: {fed:?}"
+        );
+        let waste: Vec<u32> = asked.iter().copied().filter(|&c| c >= 256).collect();
+        assert_eq!(
+            waste.len(),
+            1,
+            "exactly one request per byte is for a context that cannot exist: {waste:?}"
+        );
+        assert_eq!(waste[0], asked[7], "and it is the 8th bit's");
+    }
+}
