@@ -116,7 +116,7 @@ impl Entry {
         // Only a member with content has a span, and only a member that starts in the block
         // its predecessor ended in can code one field instead of two.
         let same_block = prev_span
-            .filter(|p| self.kind == EntryKind::File && !self.dedup && self.size > 0)
+            .filter(|_| self.kind == EntryKind::File && !self.dedup && self.size > 0)
             .filter(|p| p.block == self.first_block)
             .filter(|p| self.first_offset >= p.end);
         if same_block.is_some() {

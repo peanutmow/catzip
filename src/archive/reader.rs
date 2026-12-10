@@ -2865,7 +2865,6 @@ impl Archive {
     ) -> Result<()> {
         let mut f = File::open(&self.path)
             .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
-        let header_len = self.block_header_len();
         let last = spans[spans.len() - 1].block;
         let mut first = spans[0].block;
         let mut steps = 0usize;
