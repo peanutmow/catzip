@@ -6471,7 +6471,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
     /// Prints the digests the two tests above assert. This is how the table is
     /// re-measured after an intended format change; the suite does not run it.
     #[test]
-    #[ignore = "regenerates the pin table; run with --ignored --nocapture"]
+    #[ignore]
     fn dump_the_pin_table() {
         let fx = fixture();
         println!("    const PINS: &[(u8, usize, u64)] = &[");
