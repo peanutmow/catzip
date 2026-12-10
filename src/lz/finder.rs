@@ -260,36 +260,6 @@ impl MatchFinder {
         self.h4_dist = h4_dist;
     }
 
-    /// Is the candidate at `c` plausibly longer than `best_len` (1-based `best_len >= 1`)?
-    ///
-    /// The walk may only skip a node whose match cannot beat `best_len`. To beat it
-    /// the candidate must agree with `pos` on every byte `0..=best_len`, so the two
-    /// bytes *ending* at `best_len` are a necessary condition - and rejecting on a
-    /// disagreement there is sound. The classic one-byte test at `best_len` (LZMA's
-    /// `HC4`) proves the same thing only when that single byte happens to differ, and
-    /// on text the same byte recurs constantly, so it lets a full length compare
-    /// through on most nodes. The second byte is one more load from the cache line
-    /// the first one already touched, and the compare is one `u16` per side.
-    ///
-    /// Widening the window *forward* instead (`best_len + 1`) is unsound and was
-    /// measured as such: the byte after `best_len` may differ while the match is
-    /// still longer, and rejecting on it cost 0.56 % of the archive on a 4 MiB
-    /// enwik8 block. Backwards is the direction that is a necessary condition.
-    ///
-    /// `best_len == 1` tests bytes 0 and 1, which for a two-byte minimum match is not
-    /// merely necessary but exact, so the same expression covers it (`at = 0`).
-    #[inline]
-    fn beats(data: &[u8], c: usize, pos: usize, best_len: usize, limit: usize) -> bool {
-        // The clamp is load-bearing: the 2-byte table's candidate can be `limit` long
-        // (a match that runs to the end of the block), and `best_len == limit` would
-        // otherwise index one past the slice. With `best_len >= limit` no node can
-        // beat it, so any answer here is sound.
-        let bl = best_len.min(limit - 1);
-        let at = bl - 1;
-        u16::from_le_bytes([data[c + at], data[c + at + 1]])
-            == u16::from_le_bytes([data[pos + at], data[pos + at + 1]])
-    }
-
     #[inline]
     pub(crate) fn match_len(data: &[u8], a: usize, b: usize, limit: usize) -> usize {
         // `a < b`; both start at their own offsets, compare forward. The chain walk
@@ -465,7 +435,6 @@ impl MatchFinder {
                 NO_POS
             };
             while cand != NO_POS && remaining > 0 {
-                crate::stats::bump(crate::stats::Counter::FinderSteps, 1);
                 #[cfg(feature = "probe-stats")]
                 {
                     self.probes.set(self.probes.get() + 1);
@@ -478,9 +447,8 @@ impl MatchFinder {
                 if d > self.max_dist {
                     break;
                 }
-                if Self::beats(data, c, pos, best_len, limit) {
+                if data[c + best_len.min(limit - 1)] == data[pos + best_len.min(limit - 1)] {
                     let len = Self::match_len(data, c, pos, limit);
-                    crate::stats::bump(crate::stats::Counter::FinderCmpBytes, len as u64);
                     if len > best_len {
                         out.push((len as u32, d as u32));
                         best_len = len;
@@ -510,7 +478,6 @@ impl MatchFinder {
             NO_POS
         };
         while cand != NO_POS && remaining > 0 {
-            crate::stats::bump(crate::stats::Counter::FinderSteps, 1);
             #[cfg(feature = "probe-stats")]
             {
                 self.probes.set(self.probes.get() + 1);
@@ -527,9 +494,8 @@ impl MatchFinder {
                 break;
             }
             // Cheap reject: hash collision or too short to beat the frontier.
-            if Self::beats(data, c, pos, best_len, limit) {
+            if data[c + best_len.min(limit - 1)] == data[pos + best_len.min(limit - 1)] {
                 let len = Self::match_len(data, c, pos, limit);
-                crate::stats::bump(crate::stats::Counter::FinderCmpBytes, len as u64);
                 if len > best_len {
                     // Chain candidates get older as we walk, so both length
                     // and distance grow: every entry is Pareto-relevant.
@@ -855,81 +821,6 @@ mod tests {
                 assert!(d as usize <= 16);
             }
             mf.insert(&data, pos);
-        }
-    }
-
-    /// The two-byte cheap reject can only skip a node that cannot beat `best_len`.
-    ///
-    /// That is the whole claim behind the change, so it is checked directly rather
-    /// than trusted: over deterministic pseudo-random data and every (position,
-    /// candidate, best_len) triple, a `false` from `beats` must be followed by a true
-    /// match length of at most `best_len`. If that ever failed, `find` would drop a
-    /// candidate and the archive would move - which is exactly what the forward-wide
-    /// version of this test did (0.56 % of bytes on a 4 MiB enwik8 block).
-    #[test]
-    fn the_cheap_reject_never_hides_a_longer_match() {
-        // A small xorshift, so the corpus is fixed but not a run of one byte.
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut byte = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 33) as u8
-        };
-        // Shared prefixes on purpose: a reject that is wrong only on repeats is a
-        // reject that is wrong on text, which is where this codec is used.
-        let mut data: Vec<u8> = Vec::new();
-        while data.len() < 192 {
-            if data.len() > 32 && byte() % 3 == 0 {
-                let from = (byte() as usize) % (data.len() - 8);
-                let n = 4 + (byte() as usize) % 24;
-                let chunk: Vec<u8> = data[from..(from + n).min(data.len() - 8)].to_vec();
-                data.extend_from_slice(&chunk);
-            } else {
-                data.push(byte());
-            }
-        }
-        let n = data.len();
-        let mut checked = 0u32;
-        for pos in 1..n {
-            for c in 0..pos {
-                let max = (n - pos).min(64);
-                for best_len in 1..max {
-                    let limit = max.max(2);
-                    if best_len >= limit {
-                        continue;
-                    }
-                    if !MatchFinder::beats(&data, c, pos, best_len, limit) {
-                        let len = MatchFinder::match_len(&data, c, pos, limit);
-                        assert!(
-                            len <= best_len,
-                            "reject hid a longer match at pos {pos}, cand {c},                              best_len {best_len}: len {len}"
-                        );
-                        checked += 1;
-                    }
-                }
-            }
-        }
-        assert!(checked > 1000, "the sweep rejected too few to prove anything");
-    }
-
-    /// `beats` is asked with `best_len == limit` (a two-byte candidate that runs to
-    /// the end of the block) and must not read past the slice.
-    #[test]
-    fn the_cheap_reject_survives_best_len_at_the_limit() {
-        let data: Vec<u8> = (0..64u8).collect();
-        for limit in 2..=8usize {
-            for pos in 1..data.len() {
-                let limit = limit.min(data.len() - pos);
-                if limit < 2 {
-                    continue;
-                }
-                for c in 0..pos {
-                    // The full-length case: best_len == limit.
-                    let _ = MatchFinder::beats(&data, c, pos, limit, limit);
-                    let _ = MatchFinder::beats(&data, c, pos, limit + 7, limit);
-                }
-            }
         }
     }
 
