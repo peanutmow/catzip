@@ -629,9 +629,13 @@ pub struct ExtractReport {
     pub bytes: u64,
     pub blocks_decoded: usize,
     pub blocks_read: usize,
-    /// Bytes this call actually decoded, summed over every block it had to produce -
-    /// including the predecessors a history chain decodes, and any block a chunk map made
-    /// it decode more than once.
+    /// Payload bytes this call decoded.
+    ///
+    /// On the paths that decode through a block cache - every archive with a chunk map,
+    /// and `extract_to` (what `--stdout` calls) - the count is what the run actually
+    /// spent: every re-decode a map forces, and every history predecessor decoded on the
+    /// way, because they all pass through that cache. The block-by-block path counts the
+    /// blocks it asked for.
     ///
     /// This is the number the memory budget does not bound. A chunk map whose runs
     /// alternate between more blocks than the cache holds decodes a whole block per run,
