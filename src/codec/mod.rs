@@ -2739,6 +2739,42 @@ pub fn lz_balanced() -> lz::LzParams {
     p.lit_mix_inputs = 3;
     p.lit_sse = true;
     p.dp_slots = 2;
+    // The price pair, and why it is a *pair*. The parse priced one literal table
+    // under a 20 % over-charge (`literal_price_percent`) while the coder emitted a
+    // blend of three refined by an APM, and it charged every far distance a
+    // deliberate 64-unit over-charge. The two compensated for each other, and for
+    // the wrong literal. `3392d86` priced the literal exactly (`price_literal_pmix`)
+    // and removed the distance over-charge, and lost ratio: `mid`/`max` never read
+    // either price, but `balanced` asked for a *correct* distance term, and a
+    // heuristic parse over prices that are low elsewhere reads that as "far matches
+    // are cheap". `adv/lanes` restored the over-charge and kept the exact literal,
+    // which was better than both. An earlier sweep finished the thought: with the literal
+    // priced exactly, the *multiplier* is the remaining fudge, and dropping it
+    // together with the over-charge is the corner of the grid.
+    //
+    // Measured, `balanced`, harness quick-tier slices, pooled archive bytes over the
+    // ten tuning corpora, against 14,260,156 B for the shipped (120, 64):
+    //
+    // | multiplier | bias 0 | bias 16 | bias 64 |
+    // |---:|---:|---:|---:|
+    // | 90 | 14,197,682 | | |
+    // | 95 | 14,182,420 | | |
+    // | 100 | **14,179,779** | 14,178,865 | 14,311,918 |
+    // | 105 | 14,175,825 | | |
+    // | 110 | 14,221,408 | | 14,267,914 |
+    // | 120 | 14,317,229 | | 14,260,156 |
+    //
+    // (100, 0) is -0.564 % there, and it holds off the tuning slices: -0.539 % on the
+    // eight full trees (`csv` -1.84 %, `canterbury` -1.13 %, `versioned` -0.74 %,
+    // `smallfiles` -0.64 %, `json` -0.44 %, `binaries` -0.39 %, `tree` -0.39 %,
+    // `logs` -0.09 %) and -0.390 % on 32 MiB prefixes of `enwik8`/`silesia`. 105 and
+    // bias 16 are 0.03 % and 0.006 % smaller than (100, 0) and split by corpus (105
+    // wins on the table-shaped three and loses on all seven text corpora), which is
+    // noise rather than a tuning point: 100 and 0 are the two values that mean
+    // something. Encoder-only - the coder is untouched, so this moves the archive a
+    // given input produces and changes nothing a reader can see.
+    p.literal_price_percent = 100;
+    p.dist_price_bias = 0;
     p
 }
 
@@ -3497,6 +3533,74 @@ mod tests {
         assert!(enc.stored_bytes(&text).len() < text.len());
     }
 
+
+    /// A deterministic 256 KiB of prose-shaped text, built here rather than borrowed.
+    ///
+    /// A pin on `include_str!`-ed source is a pin that changes whenever the file it
+    /// quotes is edited - `parallel_candidates_still_encode_both` can afford that
+    /// because it compares two payloads against each other, not against a constant.
+    /// This fixture has to be independent of the tree, or the number below would move
+    /// every time somebody rewrote a comment in `codec/mod.rs`.
+    fn price_fixture() -> Vec<u8> {
+        const WORDS: [&str; 16] = [
+            "compress", "archive", "block", "dictionary", "literal", "match", "distance",
+            "length", "price", "parse", "encoder", "table", "window", "offset", "stream",
+            "symbol",
+        ];
+        let mut data = Vec::with_capacity(256 * 1024 + 64);
+        let mut x: u32 = 0x1234_5678;
+        while data.len() < 256 * 1024 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            data.extend_from_slice(WORDS[(x >> 5) as usize % WORDS.len()].as_bytes());
+            if x & 0x300 == 0 {
+                data.push(b' ');
+            } else {
+                data.extend_from_slice(b", ");
+            }
+            if x & 7 == 0 {
+                data.push(b'\n');
+            }
+        }
+        data
+    }
+
+    /// The shipped `balanced` price pair, pinned on data the tree cannot change.
+    ///
+    /// `codec::lz_balanced()` is a different lane from `LzParams::balanced()` (the
+    /// dictionary path, pinned by `lz::tests::exact_literal_price_pins_the_balanced_parse`):
+    /// this one runs the three-table literal blend plus the APM, so it is the parse
+    /// `--profile balanced` really emits, and an earlier sweep moved it from (120, 64) to
+    /// (100, 0) - the coder's own literal price times the identity, and the coder's
+    /// own direct-bit term with no over-charge. Measured -0.564 % of archive on the
+    /// tuning pool and -0.539 % on the full trees; the grid, and the reason the two
+    /// settings cannot be tuned apart, are on `lz_balanced` and `models::price_dist`.
+    ///
+    /// The byte count is the point of the pin: a price change that moves the parse has
+    /// to be justified across the corpora, not re-blessed here. All three settings are
+    /// distinguishable on this fixture - (100, 0) 26,319 B, (120, 64) 26,639 B,
+    /// (100, 64) 27,016 B - in the same order the corpora put them in: the pair lands
+    /// smallest, the shipped-but-one in the middle, and the honest literal with the
+    /// over-charge kept is the largest, which is why half the change is a regression.
+    #[test]
+    fn the_balanced_profile_pins_its_price_pair() {
+        let data = price_fixture();
+        let lz = lz_balanced();
+        assert_eq!(
+            (lz.literal_price_percent, lz.dist_price_bias),
+            (100, 0),
+            "the shipped balanced pair moved"
+        );
+        let enc = encode(&data, Profile::Balanced);
+        assert_eq!(enc.codec, CODEC_LZ, "balanced must pick the LZ lane here");
+        assert_eq!(
+            enc.payload.len(),
+            26_319,
+            "the balanced parse moved: {} bytes",
+            enc.payload.len()
+        );
+    }
 
     /// The two candidate passes are both run when the schedule allows them to overlap.
     ///
