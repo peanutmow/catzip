@@ -508,8 +508,32 @@ fn split_token_stream(body: &[u8], st: &mut Vec<u8>, lit: &mut Vec<u8>) {
 
 /// Rebuild the interleaved token stream from its two halves. Returns `None` when the
 /// halves do not describe the same stream.
+///
+/// The decoder does not use this form: it appends into the buffer that will consume the
+/// stream ([`merge_token_stream_into`], one allocation and one pass instead of two). This
+/// stays as the shape `split_token_stream`'s inverse test wants.
+#[cfg(test)]
 fn merge_token_stream(st: &[u8], lit: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(st.len() + lit.len());
+    if merge_token_stream_into(st, lit, &mut out) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// The same walk, appending to a caller's buffer.
+///
+/// `decode_at` needs `prefix ++ merged` and nothing else: building `merged` in a buffer of
+/// its own and then copying it behind the prefix costs one allocation and one pass over
+/// the whole token stream per block (measured at 1.4 ms of a 42.9 ms 8 MiB block, 3.3 %).
+/// The stream this writes is byte for byte the one `merge_token_stream` returns, so the
+/// token loop cannot tell the difference; `split_and_merge_token_streams_are_inverses`
+/// still pins the pair against `split_token_stream`.
+///
+/// Returns `false` when the halves do not describe the same stream, in which case `out`
+/// holds an unspecified prefix of one and the caller is expected to fail.
+fn merge_token_stream_into(st: &[u8], lit: &[u8], out: &mut Vec<u8>) -> bool {
     let (mut sp, mut lp) = (0usize, 0usize);
     while sp < st.len() {
         let token = st[sp];
@@ -518,7 +542,7 @@ fn merge_token_stream(st: &[u8], lit: &[u8]) -> Option<Vec<u8>> {
         let mut lit_len = (token >> 4) as usize;
         if lit_len == 15 {
             loop {
-                let &b = st.get(sp)?;
+                let Some(&b) = st.get(sp) else { return false };
                 sp += 1;
                 out.push(b);
                 lit_len += b as usize;
@@ -527,21 +551,31 @@ fn merge_token_stream(st: &[u8], lit: &[u8]) -> Option<Vec<u8>> {
                 }
             }
         }
-        let end = lp.checked_add(lit_len)?;
-        out.extend_from_slice(lit.get(lp..end)?);
+        let Some(end) = lp.checked_add(lit_len) else {
+            return false;
+        };
+        let Some(run) = lit.get(lp..end) else {
+            return false;
+        };
+        out.extend_from_slice(run);
         lp = end;
         if sp >= st.len() {
             break;
         }
-        let end = sp.checked_add(2)?;
-        out.extend_from_slice(st.get(sp..end)?);
+        let Some(end) = sp.checked_add(2) else {
+            return false;
+        };
+        let Some(off) = st.get(sp..end) else {
+            return false;
+        };
+        out.extend_from_slice(off);
         sp = end;
         if sp >= st.len() {
             break;
         }
         if token & 0x0F == 15 {
             loop {
-                let &b = st.get(sp)?;
+                let Some(&b) = st.get(sp) else { return false };
                 sp += 1;
                 out.push(b);
                 if b != 255 {
@@ -550,10 +584,7 @@ fn merge_token_stream(st: &[u8], lit: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    if lp != lit.len() {
-        return None;
-    }
-    Some(out)
+    lp == lit.len()
 }
 
 /// The plain token stream, with no rANS stage in front of it. Callers that splice
@@ -948,15 +979,6 @@ pub fn encode_filtered_block(data: &[u8], p: &FastParams, filter: u8) -> Vec<u8>
     if filter == crate::filters::FILTER_NONE {
         return encode_block(data, p);
     }
-    // A filtered body is relabelled `METHOD_TOKENS_MEM_FILTERED`, and `decode_inner`
-    // derives `wide` from the method byte alone: there is no filtered wide method byte,
-    // so a wide token stream under the filtered byte has its escape (a zero offset) read
-    // as a narrow offset and the decoder refuses the block - the writer emitting what
-    // its own reader could not undo. Refuse at the writer instead.
-    assert!(
-        !p.wide,
-        "there is no filtered wide method byte: a filtered body is coded narrow"
-    );
     let filtered = crate::filters::encode(filter, data);
     let mut out = encode_block_raw(&filtered, p);
     if out.first() == Some(&METHOD_STORED) {
@@ -967,6 +989,21 @@ pub fn encode_filtered_block(data: &[u8], p: &FastParams, filter: u8) -> Vec<u8>
         stored.extend_from_slice(data);
         return stored;
     }
+    // A filtered body is relabelled `METHOD_TOKENS_MEM_FILTERED`, and `decode_inner`
+    // derives `wide` from the method byte alone: there is no filtered wide method byte,
+    // so a wide token stream under the filtered byte has its escape (a zero offset) read
+    // as a narrow offset and the decoder refuses the block - the writer emitting what
+    // its own reader could not undo. Refuse at the writer instead.
+    //
+    // The check belongs *here* and not at the top: the stored branch above writes no
+    // token stream at all (`[METHOD_STORED][the original bytes]`), which `decode_block`
+    // copies back whatever `p.wide` says, so an incompressible body under a wide profile
+    // has a payload the reader accepts. Refusing it there refused a body this function
+    // used to write correctly.
+    assert!(
+        !p.wide,
+        "there is no filtered wide method byte: a filtered body is coded narrow"
+    );
     // Rewrite the leading method byte and splice in the filter id; the declared
     // memory stays right behind it.
     out[0] = METHOD_TOKENS_MEM_FILTERED;
@@ -1138,11 +1175,13 @@ fn decode_at(
                 _ => crate::rans::decode4_pair_o2(body, &mut st, &mut lit, expected_len)?,
             },
         }
-        let merged =
-            merge_token_stream(&st, &lit).ok_or(Error::Corrupt("fast split stream malformed"))?;
-        let mut inner = Vec::with_capacity(prefix.len() + merged.len());
+        // One buffer, written once: the prefix, then the token stream rebuilt straight
+        // behind it.
+        let mut inner = Vec::with_capacity(prefix.len() + st.len() + lit.len());
         inner.extend_from_slice(prefix);
-        inner.extend_from_slice(&merged);
+        if !merge_token_stream_into(&st, &lit, &mut inner) {
+            return Err(Error::Corrupt("fast split stream malformed"));
+        }
         return decode_at(&inner, out, expected_len, depth + 1);
     }
     if method == METHOD_TOKENS_RANS4 {

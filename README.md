@@ -88,7 +88,7 @@ only and `#![forbid(unsafe_code)]`; `cargo build` there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 555 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 556 tests: unit + round-trip + corruption + fuzz smoke
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 cargo test --release --features stats --test fast_work   # 1 more: counted work, not time
 ```

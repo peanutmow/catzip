@@ -315,6 +315,50 @@ pub fn decode(payload: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usize
 mod tests {
     use super::*;
 
+    /// The decoder walks the two halves as two passes and takes each literal context from
+    /// registers (`lit_ctx`) instead of from the slices (`ctx`). The two must agree at
+    /// *every* position - one disagreement moves a byte and the archive stops being the
+    /// same archive - so this walks every position of a stream pair, for all three rules,
+    /// including the `split % ILV` offsets the decoder rotates the chains by and the
+    /// boundary symbol where `ClassCtx` reads through into the structure half.
+    #[test]
+    fn scalar_ctx_matches_the_slice_rule() {
+        fn check<C: PairCtx>() {
+            for split in [0usize, 1, 2, 3, 4, 5, 7, 8, 97, 2000] {
+                let st: Vec<u8> = (0..split).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+                let lit: Vec<u8> = (0..(3000 - split))
+                    .map(|i| ((i * 91 + 7) & 0xff) as u8)
+                    .collect();
+                let first: Vec<u8> = (0..lit.len()).map(|i| ((i * 13) & 1) as u8).collect();
+                let mut prev = 0u8;
+                let mut p1 = if C::LIT_FROM_ST {
+                    st.last().copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut p2 = 0u8;
+                for i in 0..st.len() + lit.len() {
+                    let want = C::ctx(&st, &lit, i, st.len(), &first);
+                    let got = if i < st.len() {
+                        let c = (prev >> 5) as usize;
+                        prev = st[i];
+                        c
+                    } else {
+                        let j = i - st.len();
+                        let c = C::lit_ctx(p1, p2, first[j]);
+                        p2 = p1;
+                        p1 = lit[j];
+                        c
+                    };
+                    assert_eq!(want, got, "context {i} of {split}+{}", lit.len());
+                }
+            }
+        }
+        check::<ClassCtx>();
+        check::<StateCtx>();
+        check::<Order2Ctx>();
+    }
+
     /// The encoder replaced `state / f` with a reciprocal, so the reciprocal has to be
     /// exact for every frequency the model can emit and every state the coder can hold
     /// - not "usually right": one wrong quotient moves a byte and the payload stops
@@ -725,6 +769,10 @@ mod tests {
 /// table per state and the state registers fit in a register file.
 pub const ILV: usize = 4;
 
+/// `decode_pair` walks the four chains with the four states in named locals, which is the
+/// same schedule only while four is the interleave.
+const _: () = assert!(ILV == 4, "the unrolled pair decoder assumes four chains");
+
 /// Entropy-code `data` over [`ILV`] interleaved states.
 pub fn encode4(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < MIN_INPUT {
@@ -1134,6 +1182,19 @@ pub trait PairCtx {
     const N: usize;
     /// Context of concatenated symbol `i`; `first` is the literal-half state map.
     fn ctx(a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8]) -> usize;
+    /// The same rule as [`PairCtx::ctx`] applies past `split`, in scalar form: the
+    /// literal half's own last two bytes and the run flag, and nothing else.
+    ///
+    /// [`ctx`](PairCtx::ctx) is the definition and stays the encoder's; this is the
+    /// decoder's, because a decoder that walks the two halves as two passes *has* those
+    /// values in registers and re-reading three slice positions per symbol is what its
+    /// inner loop was spending half its time on. `scalar_ctx_matches_the_slice_rule` pins
+    /// the two against each other at every position of a random stream.
+    fn lit_ctx(p1: u8, p2: u8, st: u8) -> usize;
+    /// True when the literal half's first symbol reads *through* the boundary into the
+    /// structure half (`ClassCtx`'s historical rule, one model over `a ++ b`), false when
+    /// the half starts cold (method 14's rules are order-2 over the literal stream alone).
+    const LIT_FROM_ST: bool;
     /// Derive the literal-half state map from the decoded structure half.
     fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>>;
 }
@@ -1170,6 +1231,14 @@ impl PairCtx for ClassCtx {
         };
         (if i >= split { 8 } else { 0 }) | (prev >> 5) as usize
     }
+
+    #[inline]
+    fn lit_ctx(p1: u8, _p2: u8, _st: u8) -> usize {
+        // `(class << 3) | (prev >> 5)` with the class bit already set.
+        8 | (p1 >> 5) as usize
+    }
+
+    const LIT_FROM_ST: bool = true;
 
     fn prepare(_st: &[u8], _max: usize) -> Option<Vec<u8>> {
         Some(Vec::new())
@@ -1213,6 +1282,13 @@ impl PairCtx for StateCtx {
         8 + (p1 >> 5) as usize + ((st & 1) << 3)
     }
 
+    #[inline]
+    fn lit_ctx(p1: u8, _p2: u8, st: u8) -> usize {
+        8 + (p1 >> 5) as usize + (((st & 1) as usize) << 3)
+    }
+
+    const LIT_FROM_ST: bool = false;
+
     fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>> {
         crate::fast::lit_run_flags(st, max)
     }
@@ -1251,6 +1327,13 @@ impl PairCtx for Order2Ctx {
         // `st` is masked for the same boundary reason as in [`StateCtx`].
         8 + (p1 >> 5) as usize + (((p2 >> 7) as usize) << 3) + ((st & 1) << 4)
     }
+
+    #[inline]
+    fn lit_ctx(p1: u8, p2: u8, st: u8) -> usize {
+        8 + (p1 >> 5) as usize + (((p2 >> 7) as usize) << 3) + (((st & 1) as usize) << 4)
+    }
+
+    const LIT_FROM_ST: bool = false;
 
     fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>> {
         crate::fast::lit_run_flags(st, max)
@@ -1436,54 +1519,123 @@ fn decode_pair<C: PairCtx>(
     if at != payload.len() {
         return Err(Error::Corrupt("rans pair: trailing bytes"));
     }
-    let mut pulled = [0usize; ILV];
+    let dec: &[u32] = &tables.dec;
     a.reserve_exact(split);
     b.reserve_exact(n - split);
-    let mut first: Vec<u8> = Vec::new();
-    let mut prepared = false;
+
+    // One symbol off one of the four interleaved chains.
+    //
+    // The four states, the four body cursors and the context history are locals, so the
+    // chain lives in registers: `$s` and `$body` are the caller's per-state local and
+    // `$c` is the context, computed from scalars the caller already holds. The body
+    // cursor is a *shrinking slice* rather than an index into `bodies[k]`, which takes
+    // the bounds check off the renormalisation path: `split_first` cannot read out of
+    // bounds by construction, and it cannot disagree with the declared length either.
     macro_rules! step {
-        ($k:expr, $i:expr) => {{
-            let c = C::ctx(&a[..], &b[..], $i, split, &first);
-            let slot = (states[$k] & (TOT - 1)) as usize;
-            let packed = tables.dec[c * TOT as usize + slot];
+        ($s:expr, $body:expr, $c:expr, $out:expr) => {{
+            let slot = ($s & (TOT - 1)) as usize;
+            let packed = dec[$c * TOT as usize + slot];
             let sym = (packed >> SLOT_SYM_SHIFT) as u8;
             let start = (packed >> SLOT_START_SHIFT) & SLOT_MASK;
             let f = packed & SLOT_MASK;
-            states[$k] = f * (states[$k] >> PROB_BITS) + slot as u32 - start;
-            while states[$k] < RANS_L {
-                let byte = match bodies[$k].get(pulled[$k]) {
-                    Some(&b) => b,
+            let mut state = f * ($s >> PROB_BITS) + (slot as u32 - start);
+            while state < RANS_L {
+                match $body.split_first() {
+                    Some((&byte, rest)) => {
+                        $body = rest;
+                        state = (state << 8) | byte as u32;
+                    }
                     None => return Err(Error::Corrupt("rans pair: body underrun")),
-                };
-                pulled[$k] += 1;
-                states[$k] = (states[$k] << 8) | byte as u32;
+                }
             }
-            if $i < split {
-                a.push(sym);
-            } else {
-                b.push(sym);
-            }
+            $s = state;
+            $out.push(sym);
+            sym
         }};
     }
+
+    // ---- the structure half -------------------------------------------------------
+    // Symbols `0..split`, all structure bytes, one pass, one output stream. The rule is
+    // `prev >> 5` for every context class - `PairCtx::ctx` returns exactly that before
+    // `split` - so no rule is consulted here at all.
+    let mut s = states;
+    let mut body = bodies;
+    let mut prev = 0u8;
     let mut i = 0usize;
-    while i < n {
-        if C::LIT > 8 && !prepared && i >= split {
-            first = match C::prepare(&a[..], n - split) {
-                Some(f) => f,
-                None => return Err(Error::Corrupt("rans pair: literal state map malformed")),
-            };
-            if first.len() != n - split {
-                return Err(Error::Corrupt("rans pair: literal state map length"));
-            }
-            prepared = true;
-        }
-        match i % ILV {
-            0 => step!(0, i),
-            1 => step!(1, i),
-            2 => step!(2, i),
-            _ => step!(3, i),
-        }
+    while split - i >= ILV {
+        prev = step!(s[0], body[0], (prev >> 5) as usize, a);
+        prev = step!(s[1], body[1], (prev >> 5) as usize, a);
+        prev = step!(s[2], body[2], (prev >> 5) as usize, a);
+        prev = step!(s[3], body[3], (prev >> 5) as usize, a);
+        i += ILV;
+    }
+    while i < split {
+        prev = match i % ILV {
+            0 => step!(s[0], body[0], (prev >> 5) as usize, a),
+            1 => step!(s[1], body[1], (prev >> 5) as usize, a),
+            2 => step!(s[2], body[2], (prev >> 5) as usize, a),
+            _ => step!(s[3], body[3], (prev >> 5) as usize, a),
+        };
         i += 1;
+    }
+
+    // ---- the literal half ---------------------------------------------------------
+    // Symbols `split..n`. Its context needs the half's own two previous bytes and the run
+    // flag; all three are carried across the loop instead of being read back from a
+    // slice. The map is derived once from the structure half, which is complete by now -
+    // the same `prepare` call, no longer buried in a per-symbol branch.
+    let map = if C::LIT > 8 && n > split {
+        let map = match C::prepare(&a[..], n - split) {
+            Some(f) => f,
+            None => return Err(Error::Corrupt("rans pair: literal state map malformed")),
+        };
+        if map.len() != n - split {
+            return Err(Error::Corrupt("rans pair: literal state map length"));
+        }
+        map
+    } else {
+        Vec::new()
+    };
+    let mut first: &[u8] = &map;
+    // The literal half continues the chain where the structure half stopped, so its first
+    // symbol belongs to chain `split % ILV`, not 0: rotate the chains - state and body
+    // cursor together - instead of paying a modulo per symbol.
+    let rot = split % ILV;
+    s.rotate_left(rot);
+    body.rotate_left(rot);
+    // `ClassCtx` reads the last structure byte across the boundary; method 14's literal
+    // rules start the half cold, because `b[j-1]` is 0 at j == 0.
+    let mut p1 = if C::LIT_FROM_ST {
+        a.last().copied().unwrap_or(0)
+    } else {
+        0
+    };
+    let mut p2 = 0u8;
+    let mut m = 0usize;
+    macro_rules! lit_step {
+        ($k:expr) => {{
+            let st = first.first().copied().unwrap_or(0);
+            first = first.get(1..).unwrap_or(&[]);
+            let sym = step!(s[$k], body[$k], C::lit_ctx(p1, p2, st), b);
+            p2 = p1;
+            p1 = sym;
+        }};
+    }
+    while n - split - m >= ILV {
+        lit_step!(0);
+        lit_step!(1);
+        lit_step!(2);
+        lit_step!(3);
+        m += ILV;
+    }
+    while m < n - split {
+        match m % ILV {
+            0 => lit_step!(0),
+            1 => lit_step!(1),
+            2 => lit_step!(2),
+            _ => lit_step!(3),
+        }
+        m += 1;
     }
     Ok(())
 }
