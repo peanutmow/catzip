@@ -19,13 +19,46 @@ pub struct BlockDesc {
     pub filter: u8,
 }
 
+/// What the index's digest table holds, which is a property of the *archive's* version and
+/// therefore travels beside the bytes rather than inside them (`the format specification` §5.5).
+///
+/// The table is the one part of the index that is not compressible and not derivable, so its
+/// shape is also the biggest per-member cost in a small archive: eight bytes for every entry
+/// (1.0-1.7), for every file member (1.8), or for every block (1.9).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DigestLayout {
+    /// 1.0-1.7: one slot per entry, directories and symlinks included, `digest_count` first.
+    #[default]
+    Dense,
+    /// 1.8: one slot per **file** member, `digest_count` first.
+    Sparse,
+    /// 1.9: one slot per **block**, over the block's *decoded* bytes, and the count is
+    /// `block_count` - so the table has no length field of its own.
+    PerBlock,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Index {
     pub blocks: Vec<BlockDesc>,
+    /// The digest table, in the layout `layout` names: one slot per entry, per file member,
+    /// or per block.
     pub digests: Vec<u64>,
+    pub layout: DigestLayout,
 }
 
 impl Index {
+    /// The digest of block `i`'s decoded bytes, when this archive carries them.
+    ///
+    /// `None` for 1.0-1.8 archives, which carry content digests per member instead: their
+    /// members are checked after the bytes are written (see `reader::Archive::extract`),
+    /// where a 1.9 archive is checked before.
+    pub fn block_digest(&self, i: usize) -> Option<u64> {
+        match self.layout {
+            DigestLayout::PerBlock => self.digests.get(i).copied(),
+            _ => None,
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(self.blocks.len() * 8 + self.digests.len() * 8 + 16);
         write_varint(&mut b, self.blocks.len() as u64);
@@ -36,7 +69,11 @@ impl Index {
             b.push(d.codec);
             b.push(d.filter);
         }
-        write_varint(&mut b, self.digests.len() as u64);
+        // A per-block table is exactly as long as the block list, so it carries no count:
+        // one varint less, and one fewer thing a reader has to check against the rest.
+        if self.layout != DigestLayout::PerBlock {
+            write_varint(&mut b, self.digests.len() as u64);
+        }
         for d in &self.digests {
             b.extend_from_slice(&d.to_le_bytes());
         }
@@ -45,7 +82,7 @@ impl Index {
         b
     }
 
-    pub fn decode(buf: &[u8]) -> Result<Self> {
+    pub fn decode(buf: &[u8], layout: DigestLayout) -> Result<Self> {
         if buf.len() > MAX_INDEX_BYTES as usize {
             return Err(Error::Corrupt("index too large"));
         }
@@ -89,7 +126,12 @@ impl Index {
                 filter,
             });
         }
-        let ndig = read_varint(body, &mut p)?;
+        let ndig = if layout == DigestLayout::PerBlock {
+            // The table is exactly one slot per block, and the count is not carried.
+            nblocks
+        } else {
+            read_varint(body, &mut p)?
+        };
         if ndig > MAX_BLOCKS * 4 {
             return Err(Error::Corrupt("index declares too many digests"));
         }
@@ -102,7 +144,11 @@ impl Index {
             digests.push(u64::from_le_bytes(body[p..p + 8].try_into().unwrap()));
             p += 8;
         }
-        Ok(Index { blocks, digests })
+        Ok(Index {
+            blocks,
+            digests,
+            layout,
+        })
     }
 
     /// Prefix sums of raw block lengths: byte position of block `i` in the
@@ -143,15 +189,49 @@ mod tests {
                 },
             ],
             digests: vec![1, 2, 3],
+            layout: DigestLayout::Sparse,
         };
         let b = idx.encode();
-        let d = Index::decode(&b).unwrap();
+        let d = Index::decode(&b, DigestLayout::Sparse).unwrap();
         assert_eq!(d.blocks.len(), 2);
         assert_eq!(d.blocks[1].record_offset, 2000);
         assert_eq!(d.digests, vec![1, 2, 3]);
         let mut bad = b;
         bad[3] ^= 1;
-        assert!(Index::decode(&bad).is_err());
+        assert!(Index::decode(&bad, DigestLayout::Sparse).is_err());
+    }
+
+    /// 1.9: the table is one slot per block and carries no count, so the payload length
+    /// says how long it is. A table that is short, long, or read under the wrong layout is
+    /// a refusal rather than a table read one slot off.
+    #[test]
+    fn a_per_block_table_is_implied_by_the_block_count() {
+        let idx = Index {
+            blocks: vec![
+                BlockDesc { record_offset: 30, raw_len: 4096, stored_len: 1000, codec: 2, filter: 0 },
+                BlockDesc { record_offset: 5000, raw_len: 4096, stored_len: 900, codec: 2, filter: 0 },
+            ],
+            digests: vec![0xAA, 0xBB],
+            layout: DigestLayout::PerBlock,
+        };
+        let b = idx.encode();
+        let d = Index::decode(&b, DigestLayout::PerBlock).unwrap();
+        assert_eq!(d.digests, vec![0xAA, 0xBB]);
+        assert_eq!(d.block_digest(1), Some(0xBB));
+        assert_eq!(d.block_digest(2), None);
+        // Read as a per-member table the same bytes are a different thing entirely: the
+        // first eight digest bytes would become a count. Either way it is refused.
+        assert!(Index::decode(&b, DigestLayout::Sparse).is_err());
+        let mut short = b.clone();
+        short.truncate(b.len() - 9);
+        assert!(Index::decode(&short, DigestLayout::PerBlock).is_err());
+        // A 1.0-1.8 table read as a per-block one is refused on length, not just misread.
+        let dense = Index {
+            layout: DigestLayout::Sparse,
+            ..idx
+        };
+        let db = dense.encode();
+        assert!(Index::decode(&db, DigestLayout::PerBlock).is_err());
     }
 
     #[test]
@@ -162,6 +242,7 @@ mod tests {
                 BlockDesc { record_offset: 9, raw_len: 20, stored_len: 9, codec: 0, filter: 0 },
             ],
             digests: vec![],
+            layout: DigestLayout::Dense,
         };
         assert_eq!(idx.block_starts(), vec![0, 10, 30]);
     }

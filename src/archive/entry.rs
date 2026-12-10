@@ -63,7 +63,16 @@ pub struct Entry {
     pub dedup: bool,
     pub link: String,
     /// Per-entry content digest: computed on write, read from the index.
+    ///
+    /// A 1.9 archive carries no per-member table (`the format specification` §5.5), so a reader leaves this
+    /// zero and every member's bytes are covered by its blocks' digests instead. The writer
+    /// still fills it: it is how the packing pass proves that a member did not change between
+    /// the digest pass and the pass that read its bytes.
     pub digest: u64,
+    /// The entry whose bytes this one reuses, when `dedup` and the archive declares
+    /// `DEDUP_BY_INDEX` (1.9). `None` for every other entry, and for every archive before
+    /// 1.9, where a reader finds the original by `(size, content digest)` instead.
+    pub dedup_original: Option<u32>,
 }
 
 impl Entry {
@@ -89,7 +98,13 @@ impl Entry {
     /// archive (measured: 101.7 kB of metadata inside 2.77 MB). Adjacent entries
     /// share a directory and usually a timestamp, so both are worth coding as
     /// differences, and `mode` only ever needs the low 12 bits in practice.
-    pub fn encode_compact(&self, out: &mut Vec<u8>, prev_path: &str, prev_mtime: i64) {
+    pub fn encode_compact(
+        &self,
+        out: &mut Vec<u8>,
+        prev_path: &str,
+        prev_mtime: i64,
+        dedup_by_index: bool,
+    ) {
         // Kind in bits 0-1, dedupe in bit 2. `ENTRY_FLAG_DEDUP` is bit 0 of the
         // 1.0 record, where it sits in its own byte; here it would collide with the
         // kind, so the compact record numbers its own flag bit.
@@ -118,14 +133,39 @@ impl Entry {
         let delta = self.mtime.wrapping_sub(prev_mtime);
         write_varint(out, zigzag(delta));
         write_varint(out, self.size);
-        write_varint(out, self.first_block);
-        write_varint(out, self.first_offset);
+        // A `dedup` entry has no span of its own: it reuses an earlier entry's bytes, and
+        // before 1.9 a reader found that entry by `(size, content digest)`. The index of the
+        // entry says the same thing in one varint and does not need a digest table to be
+        // looked up in, which is what lets a 1.9 archive stop carrying one (`the format specification` §4 I6).
+        match self.dedup_original {
+            Some(original) if dedup_by_index => {
+                write_varint(out, original as u64);
+            }
+            #[allow(unreachable_patterns)]
+            _ if dedup_by_index && self.dedup => {
+                // A writer bug, caught here rather than shipped: the record has one varint
+                // where the span used to be, so an entry with no original would be read
+                // back as a different member. The reader refuses it either way (the entry
+                // it named has the wrong kind, size or position), never silently.
+                debug_assert!(false, "a dedup entry needs dedup_original under DEDUP_BY_INDEX");
+                write_varint(out, 0);
+            }
+            _ => {
+                write_varint(out, self.first_block);
+                write_varint(out, self.first_offset);
+            }
+        }
         write_varint(out, self.link.len() as u64);
         out.extend_from_slice(self.link.as_bytes());
     }
 
     /// Decode a [`encode_compact`] body against the predecessor it was coded from.
-    pub fn decode_compact(buf: &[u8], prev_path: &str, prev_mtime: i64) -> Result<Self> {
+    pub fn decode_compact(
+        buf: &[u8],
+        prev_path: &str,
+        prev_mtime: i64,
+        dedup_by_index: bool,
+    ) -> Result<Self> {
         let mut p = 0usize;
         let flags = *buf.first().ok_or(Error::Truncated)?;
         p += 1;
@@ -158,8 +198,22 @@ impl Entry {
         let delta = unzigzag(read_varint(buf, &mut p)?);
         let mtime = prev_mtime.wrapping_add(delta);
         let size = read_varint(buf, &mut p)?;
-        let first_block = read_varint(buf, &mut p)?;
-        let first_offset = read_varint(buf, &mut p)?;
+        // A dedup entry in a `DEDUP_BY_INDEX` archive carries the entry it reuses in place
+        // of a span, and its span is filled in from that entry by the caller once every
+        // entry is in hand (`reader::walk_metadata`).
+        let (first_block, first_offset, dedup_original) = if dedup && dedup_by_index {
+            let original = read_varint(buf, &mut p)?;
+            if original > u32::MAX as u64 {
+                return Err(Error::Corrupt("dedup original out of range"));
+            }
+            (0, 0, Some(original as u32))
+        } else {
+            (
+                read_varint(buf, &mut p)?,
+                read_varint(buf, &mut p)?,
+                None,
+            )
+        };
         let link_len = read_varint(buf, &mut p)? as usize;
         if link_len > format::MAX_PATH_BYTES {
             return Err(Error::Corrupt("entry link length out of range"));
@@ -179,6 +233,7 @@ impl Entry {
             dedup,
             link,
             digest: 0,
+            dedup_original,
         })
     }
 
@@ -241,6 +296,7 @@ impl Entry {
             dedup: flags & ENTRY_FLAG_DEDUP != 0,
             link,
             digest: 0,
+            dedup_original: None,
         })
     }
 }
@@ -262,6 +318,7 @@ mod tests {
             dedup: true,
             link: String::new(),
             digest: 0,
+            dedup_original: None,
         };
         let mut buf = Vec::new();
         e.encode(&mut buf);
@@ -307,21 +364,35 @@ mod compact_tests {
     use super::*;
 
     fn round_trip(entries: &[Entry]) {
+        round_trip_in(entries, false);
+        round_trip_in(entries, true);
+    }
+
+    fn round_trip_in(entries: &[Entry], dedup_by_index: bool) {
         let mut prev_path = String::new();
         let mut prev_mtime = 0i64;
         for want in entries {
             let mut buf = Vec::new();
-            want.encode_compact(&mut buf, &prev_path, prev_mtime);
-            let got = Entry::decode_compact(&buf, &prev_path, prev_mtime).expect("decode");
+            want.encode_compact(&mut buf, &prev_path, prev_mtime, dedup_by_index);
+            let got = Entry::decode_compact(&buf, &prev_path, prev_mtime, dedup_by_index)
+                .expect("decode");
             assert_eq!(got.path, want.path);
             assert_eq!(got.kind, want.kind);
             assert_eq!(got.size, want.size);
-            assert_eq!(got.first_block, want.first_block);
-            assert_eq!(got.first_offset, want.first_offset);
+            // A dedup entry under `DEDUP_BY_INDEX` carries no span of its own: the reader
+            // fills it in from the entry it names (the record codec does not, and must not,
+            // invent one here).
+            if !(dedup_by_index && want.dedup) {
+                assert_eq!(got.first_block, want.first_block);
+                assert_eq!(got.first_offset, want.first_offset);
+            }
             assert_eq!(got.mode, want.mode);
             assert_eq!(got.mtime, want.mtime);
             assert_eq!(got.dedup, want.dedup);
             assert_eq!(got.link, want.link);
+            if dedup_by_index && want.dedup {
+                assert_eq!(got.dedup_original, want.dedup_original);
+            }
             prev_path.clear();
             prev_path.push_str(&want.path);
             prev_mtime = want.mtime;
@@ -340,6 +411,7 @@ mod compact_tests {
             dedup: false,
             link: String::new(),
             digest: 0,
+            dedup_original: None,
         }
     }
 
@@ -351,8 +423,8 @@ mod compact_tests {
         a.mtime = 1_700_000_000;
         let mut abuf = Vec::new();
         let mut bbuf = Vec::new();
-        a.encode_compact(&mut abuf, "", 0);
-        b.encode_compact(&mut bbuf, &a.path, a.mtime);
+        a.encode_compact(&mut abuf, "", 0, false);
+        b.encode_compact(&mut bbuf, &a.path, a.mtime, false);
         // 17 shared bytes mean the second entry stores only ".bak": one flags
         // byte, two varints for the path, four suffix bytes, then mode, the mtime
         // delta, size, block, offset and the empty link - 14 bytes in all, against
@@ -366,6 +438,7 @@ mod compact_tests {
         let mut a = entry("a/b/c.txt");
         a.mtime = 1_000_000;
         a.dedup = true;
+        a.dedup_original = Some(0);
         let mut b = entry("a/b/c.txt");
         b.mtime = 999_000; // older than its predecessor
         b.dedup = false;
@@ -381,12 +454,38 @@ mod compact_tests {
         round_trip(&[a, b]);
     }
 
+    /// 1.9: a dedup entry carries the entry it reuses in place of a span, so it is one
+    /// varint shorter than the same entry in a 1.8 archive and the round trip has to give
+    /// back the original and *not* a span.
+    #[test]
+    fn a_dedup_entry_names_its_original_instead_of_a_span() {
+        let a = entry("dir/one.txt");
+        let mut b = entry("dir/two.txt");
+        b.dedup = true;
+        b.first_block = 9;
+        b.first_offset = 12345;
+        let mut old = Vec::new();
+        b.encode_compact(&mut old, &a.path, a.mtime, false);
+        let mut new = Vec::new();
+        b.dedup_original = Some(7);
+        b.encode_compact(&mut new, &a.path, a.mtime, true);
+        assert!(new.len() < old.len(), "the index form must be smaller");
+        let got = Entry::decode_compact(&new, &a.path, a.mtime, true).unwrap();
+        assert!(got.dedup);
+        assert_eq!(got.dedup_original, Some(7));
+        assert_eq!((got.first_block, got.first_offset), (0, 0), "no span of its own");
+        // The same bytes read as a 1.8 entry are a different record: the original index
+        // would be the block and the link length would come from what follows it.
+        assert!(Entry::decode_compact(&new, &a.path, a.mtime, false).is_err()
+            || Entry::decode_compact(&new, &a.path, a.mtime, false).unwrap().dedup_original.is_none());
+    }
+
     #[test]
     fn a_corrupt_prefix_length_is_refused_not_allocated() {
         let a = entry("abc");
         let mut buf = Vec::new();
-        a.encode_compact(&mut buf, "", 0);
+        a.encode_compact(&mut buf, "", 0, false);
         buf[1] = 200; // shared prefix far longer than the predecessor
-        assert!(Entry::decode_compact(&buf, "abc", 0).is_err());
+        assert!(Entry::decode_compact(&buf, "abc", 0, false).is_err());
     }
 }

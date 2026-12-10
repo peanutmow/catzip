@@ -1200,6 +1200,10 @@ struct DataWriter<'a> {
     w: BufWriter<Sink<'a>>,
     pos: u64,
     blocks: Vec<BlockDesc>,
+    /// XXH64 of every block's *decoded* bytes, in block order: the index's digest table as
+    /// of 1.9 (`the format specification` §5.5). Hashed here, while the bytes are in hand, so a reader never
+    /// has to trust a member's span for it.
+    raw_digests: Vec<u64>,
     per_codec: [usize; 5],
     /// The plan cut one block per version of a detected series, so the fast lane may take
     /// its predecessor as history (see `encode_window`).
@@ -1278,8 +1282,10 @@ impl<'a> DataWriter<'a> {
         self.w.flush().map_err(io)?;
         let header = format::Header {
             major: format::VERSION_MAJOR,
-            minor: minor.max(format::VERSION_MINOR_SPARSE_DIGESTS),
-            required_features: required | features::SPARSE_DIGESTS,
+            minor: minor.max(format::VERSION_MINOR_BLOCK_DIGESTS),
+            required_features: required
+                | features::BLOCK_DIGESTS
+                | features::DEDUP_BY_INDEX,
             header_bytes: format::HEADER_BYTES as u32,
         };
         let end = self.pos;
@@ -1482,6 +1488,7 @@ impl<'a> DataWriter<'a> {
                 codec: enc.codec,
                 filter: enc.filter,
             });
+            self.raw_digests.push(crate::xxh64::xxh64(&raw));
             self.pos += record_len;
             self.per_codec[enc.codec as usize] += 1;
             if enc.history {
@@ -2223,7 +2230,11 @@ fn write_archive(
     .clamp(64 << 10, format::MAX_BLOCK_RAW as usize);
     // ---- plan -------------------------------------------------------------
     let mut entries: Vec<Entry> = Vec::with_capacity(scanned.len());
-    let mut digests: Vec<u64> = Vec::with_capacity(scanned.len());
+    // The 1.9 index carries one digest per **block** over the block's decoded bytes, not
+    // one per member: 8 bytes for every block instead of 8 for every file, which on the
+    // `tiny` fixture is 8 B instead of 144 B of an 845 B archive. The per-member hashes
+    // still exist (`Entry::digest`), but only inside this process: they are how the data
+    // pass proves a member did not change between the digest pass and the read.
     let mut block_raw: Vec<u32> = Vec::new();
     let mut cur: usize = 0;
     let mut dedupe_map: HashMap<(u64, u64), usize> = HashMap::new();
@@ -2342,6 +2353,7 @@ fn write_archive(
             dedup: false,
             link: s.link.clone(),
             digest: 0,
+            dedup_original: None,
         };
         let mut digest = 0u64;
         let align = per_file || (large_align && s.size >= 4 << 20);
@@ -2354,6 +2366,11 @@ fn write_archive(
                         e.first_block = p.first_block;
                         e.first_offset = p.first_offset;
                         e.dedup = true;
+                        // 1.9 writes this instead of the span: the entry it reuses, by
+                        // index. It is what lets the index stop carrying a content digest
+                        // per member - the reader no longer has to find the original by
+                        // hashing every member it walks past (`the format specification` §4 I6).
+                        e.dedup_original = Some(prev as u32);
                         dedup_saved += s.size;
                     } else {
                         dedupe_map.insert((s.size, digest), entries.len());
@@ -2370,9 +2387,6 @@ fn write_archive(
         // tree - and nothing ever read it: every verification compares a file's hash,
         // and `list --long` printed the zero verbatim. The entry count that the table
         // no longer implies is in `META_END`, under the region digest.
-        if s.kind == EntryKind::File {
-            digests.push(digest);
-        }
         entries.push(e);
     }
     if cur > 0 {
@@ -2545,7 +2559,7 @@ fn write_archive(
     // A stream declares now what a file can patch later (see `create_stream`).
     let (head_minor, head_features) = if streaming {
         // A stream declares now what a file can patch later.
-        let mut feats = features::SPARSE_DIGESTS;
+        let mut feats = features::BLOCK_DIGESTS | features::DEDUP_BY_INDEX;
         // 1.3: the metadata uses the front-coded entry record below, so the minor
         // version has to say so even for a stream that cannot be patched later.
         let mut minor = format::VERSION_MINOR_COMPACT;
@@ -2567,9 +2581,12 @@ fn write_archive(
             // A stream cannot patch its header, so it declares the anchor flag up front.
             minor = minor.max(format::VERSION_MINOR_ANCHOR);
         }
-        (minor.max(format::VERSION_MINOR_SPARSE_DIGESTS), feats)
+        (minor.max(format::VERSION_MINOR_BLOCK_DIGESTS), feats)
     } else {
-        (format::VERSION_MINOR_SPARSE_DIGESTS, features::SPARSE_DIGESTS)
+        (
+            format::VERSION_MINOR_BLOCK_DIGESTS,
+            features::BLOCK_DIGESTS | features::DEDUP_BY_INDEX,
+        )
     };
     // The region is built before the header so that packing it can raise the minor
     // version: a stream cannot seek back to patch a field it got wrong.
@@ -2581,7 +2598,7 @@ fn write_archive(
     let mut prev_mtime = 0i64;
     for e in &entries {
         let mut body = Vec::new();
-        e.encode_compact(&mut body, &prev_path, prev_mtime);
+        e.encode_compact(&mut body, &prev_path, prev_mtime, true);
         format::record_header(kinds::ENTRY_COMPACT, body.len(), &mut meta);
         meta.extend_from_slice(&body);
         prev_path.clear();
@@ -2663,11 +2680,12 @@ fn write_archive(
         head_features |= features::EXOTIC_PATHS;
         head_minor = head_minor.max(format::VERSION_MINOR_EXOTIC);
     }
-    // The sparse digest table is what this writer always emits, so the bit is always
-    // set: a 1.7 reader has to refuse the archive at the header rather than read a
-    // digest table one entry too short.
-    head_features |= features::SPARSE_DIGESTS;
-    head_minor = head_minor.max(format::VERSION_MINOR_SPARSE_DIGESTS);
+    // The per-block digest table is what this writer always emits, and a dedup entry always
+    // names its original by index, so both bits are always set: a 1.8 reader has to refuse
+    // the archive at the header rather than read a digest table of the wrong shape and a
+    // dedup entry's span out of the middle of a record.
+    head_features |= features::BLOCK_DIGESTS | features::DEDUP_BY_INDEX;
+    head_minor = head_minor.max(format::VERSION_MINOR_BLOCK_DIGESTS);
     let header = format::Header {
         major: format::VERSION_MAJOR,
         minor: head_minor,
@@ -2741,6 +2759,7 @@ fn write_archive(
         group_count: 0,
         group_index: 0,
         blocks: Vec::with_capacity(block_raw.len()),
+        raw_digests: Vec::with_capacity(block_raw.len()),
         per_codec: [0; 5],
     };
     // For the `CAT_POOL_TRACE` diagnostic: how many blocks of the charge above fit in the
@@ -2889,10 +2908,12 @@ fn write_archive(
     dw.write_parity()?;
     let per_codec = dw.per_codec;
     let blocks_written = dw.blocks;
+    let block_digests = dw.raw_digests;
     let mut w = dw.w;
     let index = Index {
         blocks: blocks_written,
-        digests,
+        digests: block_digests,
+        layout: crate::archive::index::DigestLayout::PerBlock,
     };
     let index_body = index.encode();
     let index_off = dw.pos;
@@ -3238,6 +3259,7 @@ mod header_patch_tests {
             let mut dw = DataWriter {
                 w: BufWriter::new(Sink::File(&mut f)),
                 pos: HEADER_BYTES as u64,
+                raw_digests: Vec::new(),
                 series_plan: false,
                 history_tail: Vec::new(),
                 anchor_tail: None,
@@ -3320,11 +3342,12 @@ mod header_patch_tests {
     fn a_patch_with_nothing_declared_is_byte_identical_to_the_old_rebuild() {
         for (history, pq, anchor) in [(true, false, false), (false, true, false), (true, true, true)] {
             let h = patched(0, format::VERSION_MINOR_META, history, pq, anchor);
-            // Every archive this version writes declares `SPARSE_DIGESTS`, so that bit is
+            // Every archive this version writes declares the 1.9 digest bits, so they are
             // part of the rebuilt word even when nothing late was used: the patch and a
             // plain rebuild still have to agree byte for byte.
-            let mut want = features::SPARSE_DIGESTS;
-            let mut want_minor = format::VERSION_MINOR_META.max(format::VERSION_MINOR_SPARSE_DIGESTS);
+            let mut want = features::BLOCK_DIGESTS | features::DEDUP_BY_INDEX;
+            let mut want_minor =
+                format::VERSION_MINOR_META.max(format::VERSION_MINOR_BLOCK_DIGESTS);
             if history {
                 want |= features::HISTORY;
                 want_minor = want_minor.max(format::VERSION_MINOR_HISTORY);

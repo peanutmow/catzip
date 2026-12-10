@@ -43,6 +43,16 @@ pub const VERSION_MINOR_EXOTIC: u16 = 7;
 /// directory and a symlink have no bytes of their own, so their slot was a constant
 /// zero that no reader ever compared against anything.
 pub const VERSION_MINOR_SPARSE_DIGESTS: u16 = 8;
+/// 1.9: the index's digest table holds one XXH64 per **block**, over the block's *decoded*
+/// bytes, and a `dedup` entry names the entry it reuses by index.
+///
+/// The two are one revision because they are one idea: the archive stops carrying a digest
+/// per member and starts proving the decoded stream per block. A member's bytes are a slice
+/// of blocks that all verified, so the guarantee a reader gets is unchanged in strength
+/// (XXH64, 2^-64) and arrives *before* the bytes are written instead of after. What it
+/// stops costing is the per-member table: 8 B for every file member, on a `tiny` archive
+/// 144 B of 845.
+pub const VERSION_MINOR_BLOCK_DIGESTS: u16 = 9;
 
 /// 1.4: the metadata region may be a single `META_PACK` record whose body is one
 /// codec payload. A reader that does not know kind 6 stops (it is a *required*
@@ -88,7 +98,33 @@ pub mod features {
     /// uses neither keeps the feature word (and the bytes) it has today. Bit 4 is taken
     /// by `SPARSE_DIGESTS` since exp/blocklayout; this one moved up to 5.
     pub const FAST_SPLIT_CODED: u32 = 1 << 5;
-    pub const KNOWN: u32 = CDC | HISTORY | PQ | EXOTIC_PATHS | SPARSE_DIGESTS | FAST_SPLIT_CODED;
+    /// The index's digest table holds one slot per **block**, over the block's decoded
+    /// bytes, and the table has no count of its own (minor 9). A reader that assumed a
+    /// per-member table would read a table of a different length and a different meaning,
+    /// so this is a required bit and not a convention: a 1.8 reader refuses the archive at
+    /// the header instead of slicing members out of bytes it never verified.
+    ///
+    /// Why the digest moved to the block: a member digest proves the bytes of *one* member
+    /// and costs 8 bytes for every member, which is the whole per-member floor on an archive
+    /// of small files (`tiny`: 144 B of 845). The block covers the same bytes once, at 8
+    /// bytes per block, and is checked before a byte is written rather than after the file
+    /// is complete. Nothing is weakened: it is the same XXH64 over the same content, and a
+    /// member is a slice of blocks that each verified.
+    pub const BLOCK_DIGESTS: u32 = 1 << 6;
+    /// A `dedup` entry names the entry it reuses by **index** (minor 9), instead of relying
+    /// on a reader to find the original by `(size, content digest)`. Without a per-member
+    /// digest table there is no content key left to look one up by, and a key that is a
+    /// digest is a weaker claim than an index anyway: `the format specification` §4 I6 says the entry reuses
+    /// an *earlier entry's* bytes, so the archive may as well say which one.
+    pub const DEDUP_BY_INDEX: u32 = 1 << 7;
+    pub const KNOWN: u32 = CDC
+        | HISTORY
+        | PQ
+        | EXOTIC_PATHS
+        | SPARSE_DIGESTS
+        | FAST_SPLIT_CODED
+        | BLOCK_DIGESTS
+        | DEDUP_BY_INDEX;
 }
 
 /// Record kinds. 0x00..0x7f are required: a reader that does not know one must
