@@ -636,15 +636,24 @@ fn staging_path(dest: &Path) -> PathBuf {
 struct Staged {
     /// Destination of every member this run has started, by entry index. Filled by the
     /// create pass, which resolves the destination anyway, so the commit loop does not
-    /// walk the path a second time.
+    /// walk the path a second time. A member is removed from this map the moment it is
+    /// committed (or the time it carries is applied), so the map is also the list of
+    /// staging files a failure still has to delete - it used to be a second `Vec` that was
+    /// searched once per member.
     dests: Mutex<HashMap<usize, PathBuf>>,
     /// Stored mtime of every member this run has created, by entry index. Restoring it has
     /// to happen on the *staging* file: the rename is what puts the member in place, and
     /// renaming does not touch the time (the format specification 2.3 stores it; the writer has recorded it
     /// since 1.0 and the reader used to drop it on the floor).
+    ///
+    /// An entry leaves this map as soon as the time has been applied - which is done on a
+    /// handle the extraction already holds (the staging file's own handle, at the last
+    /// write, or the create handle for an empty member) instead of opening the file a
+    /// second time just to stamp it. That extra open/close cost 315-570 ms of a 2.0-3.9 s
+    /// extraction of the 1,554- and 2,925-member corpora; see
+    /// the earlier notes. A member whose slices never reach its declared
+    /// size keeps its entry and is still stamped by `commit`.
     mtimes: Mutex<HashMap<usize, i64>>,
-    /// Staging files in existence, so a failure can delete every one of them.
-    parts: Mutex<Vec<PathBuf>>,
 }
 
 impl Staged {
@@ -654,7 +663,6 @@ impl Staged {
         let part = staging_path(dest);
         let f = File::create(&part)
             .map_err(|e| Error::Io(format!("create {}: {e}", part.display())))?;
-        self.parts.lock().unwrap().push(part);
         self.dests.lock().unwrap().insert(i, dest.to_path_buf());
         if mtime != 0 {
             self.mtimes.lock().unwrap().insert(i, mtime);
@@ -667,16 +675,28 @@ impl Staged {
         self.dests.lock().unwrap().get(&i).cloned()
     }
 
+    /// Stamp entry `i` with its stored time on a handle the caller already holds, and
+    /// forget the entry so `commit` does not open the file again. `handle` must be the
+    /// staging file's own handle, opened for writing.
+    fn stamp_mtime(&self, i: usize, handle: &File) {
+        let mtime = self.mtimes.lock().unwrap().remove(&i);
+        if let Some(mtime) = mtime {
+            apply_mtime(handle, mtime);
+        }
+    }
+
     /// Move one verified member into place and forget its staging file.
     fn commit(&self, i: usize) -> Result<()> {
-        let Some(dest) = self.dest(i) else {
+        let Some(dest) = self.dests.lock().unwrap().remove(&i) else {
             return Ok(());
         };
         let part = staging_path(&dest);
         // The mtime goes on before the rename, while the bytes are still at a path this
         // run owns: a rename preserves the time on both platforms, and setting it after
-        // the member is visible would leave a window where a watcher sees "now".
-        if let Some(&mtime) = self.mtimes.lock().unwrap().get(&i) {
+        // the member is visible would leave a window where a watcher sees "now". The
+        // common path applied it at the last write; this is the fallback for a member
+        // whose bytes never reached the size the metadata declares.
+        if let Some(mtime) = self.mtimes.lock().unwrap().remove(&i) {
             if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part) {
                 apply_mtime(&f, mtime);
             }
@@ -688,14 +708,13 @@ impl Staged {
                 dest.display()
             ))
         })?;
-        self.parts.lock().unwrap().retain(|p| *p != part);
         Ok(())
     }
 
     /// Delete every staging file this extraction has not committed.
     fn discard(&self) {
-        for p in self.parts.lock().unwrap().drain(..) {
-            let _ = fs::remove_file(&p);
+        for (_i, dest) in self.dests.lock().unwrap().drain() {
+            let _ = fs::remove_file(staging_path(&dest));
         }
     }
 }
@@ -2193,6 +2212,12 @@ impl Archive {
                             // opens per file (one to create, one to write), which made
                             // single-threaded extraction 42 % slower than the serial
                             // version it replaced even while the parallel one won.
+                            if e.size == 0 {
+                                // No slice will ever arrive, so this is the only handle
+                                // this member gets: apply its time here and let `commit`
+                                // skip the open it used to spend on it.
+                                staged.stamp_mtime(i, &fh);
+                            }
                             if shard.cached.len() < cache_cap {
                                 shard.cached.insert(i, (fh, 0));
                             }
@@ -2334,6 +2359,16 @@ impl Archive {
                                     }
                                     f.write_all(&block[a..z])
                                         .map_err(|err| Error::Io(format!("write: {err}")))?;
+                                    // The member's stored time goes on here, while the
+                                    // handle is open and the file is still at its staging
+                                    // path: the last slice is the only moment an open
+                                    // handle and a complete file coincide. `commit` used to
+                                    // open the file again just to stamp it, which was
+                                    // 315-570 ms of a 2.0-3.9 s extraction of the 1.5k- and
+                                    // 2.9k-member corpora.
+                                    if sl.file_off + sl.len == self.entries[sl.entry].size {
+                                        staged.stamp_mtime(sl.entry, &f);
+                                    }
                                     shard
                                         .cached
                                         .insert(sl.entry, (f, sl.file_off + sl.len));
@@ -2518,7 +2553,9 @@ impl Archive {
                             // A zero-length member still has to exist on disk; its
                             // digest is the digest of nothing.
                             if !verify_only {
-                                drop(staged.create(i, &dest, e.mtime)?);
+                                let fh = staged.create(i, &dest, e.mtime)?;
+                                staged.stamp_mtime(i, &fh);
+                                drop(fh);
                             }
                         } else {
                             let mut f = if verify_only {
@@ -2546,6 +2583,11 @@ impl Archive {
                                         .map_err(|err| Error::Io(format!("write: {err}")))?;
                                     at = sp.file_off + sp.len;
                                 }
+                            }
+                            // Same rule as the block pass: the stored time goes on while
+                            // the handle is open, so `commit` never reopens the file.
+                            if let Some(f) = f.as_ref() {
+                                staged.stamp_mtime(i, f);
                             }
                             // Closed before the digest is checked: the rename that makes
                             // this member visible cannot move a file a handle still holds
