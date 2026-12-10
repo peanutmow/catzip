@@ -1361,15 +1361,30 @@ impl<'a> LiteralCoder<'a> {
 
     /// Price of a literal coded with no matched-literal predictor - the case the DP
     /// shares across every slot in a state below 7, which is why it is priced once
-    /// per position rather than once per slot. `m1` is the order-1 table slice for
+    /// per position rather than once per slot. `m1` is the order-1 table row for
     /// this position, already resolved by the caller.
-    fn bare_price(&self, m1: &[Prob], prev: u8, prev2: u8, byte: u8) -> u32 {
+    ///
+    /// Three arms, and which one a profile reaches is worth reading the flags for:
+    /// `codec::lz_balanced()` and `lz_max()` set `lit_mix` and `lit_sse`, so
+    /// `--profile balanced` and `--profile max` pay the three-input blend plus the
+    /// APM; `LzParams::balanced()` - the dictionary path's params - takes the
+    /// two-table sum below; the plain tree is what a lane with neither flag gets.
+    /// This dispatch is the whole of what the exact literal price costs the parse,
+    /// and it is one call per position (0.75-0.90 per input byte, measured), not
+    /// one per parse move: the DP reuses the bare price from every live slot.
+    ///
+    /// A `[state][256]` row cache was built and rejected on those counts: within a
+    /// chunk the price depends on the order-1 *and* order-2 contexts, so the state
+    /// is `2^lc * 256` (16,384 at `lc = 6`), the DP uses a state 4-21 times before
+    /// the next snapshot invalidates it, and pricing the whole 256-byte row costs
+    /// 32 single-byte prices. See the earlier notes §6.
+    fn bare_price(&self, m1: &[Prob; LIT_SIZE], prev: u8, prev2: u8, byte: u8) -> u32 {
         if self.lit_mix {
             let b2 = LzModels::lit2_offset(prev2);
             let b3 = crate::lz::models::joint_offset(prev, prev2);
             let apm = if self.lit_sse { Some(self.apm) } else { None };
-            let m2 = &self.lit2[b2..b2 + LIT_SIZE];
-            let m3 = &self.lit3[b3..b3 + LIT_SIZE];
+            let m2 = lit_row(&self.lit2[b2..b2 + LIT_SIZE]);
+            let m3 = lit_row(&self.lit3[b3..b3 + LIT_SIZE]);
             if self.lit_mix_inputs >= 3 {
                 crate::lz::models::price_literal_pmix::<3>(m1, m2, m3, self.pmix, apm, byte)
             } else {
@@ -1377,10 +1392,25 @@ impl<'a> LiteralCoder<'a> {
             }
         } else if self.mixed_literals {
             let b2 = LzModels::lit2_offset(prev2);
-            crate::lz::models::price_literal_mixed(m1, &self.lit2[b2..b2 + LIT_SIZE], byte)
+            crate::lz::models::price_literal_mixed(m1, lit_row(&self.lit2[b2..b2 + LIT_SIZE]), byte)
         } else {
             price_literal(m1, None, byte)
         }
+    }
+}
+
+/// One literal table row as a fixed-size array.
+///
+/// The price loops index a row by the bit-tree node they walk, and a slice's
+/// per-access bounds check was paid eight times per literal on the parse's
+/// literal price (as it was on [`encode_literal_pmix`]'s encode side before that
+/// took `&mut [Prob; LIT_SIZE]`). The length is a constant here, so the check is
+/// one comparison for the whole row instead of one per bit.
+#[inline(always)]
+fn lit_row(t: &[Prob]) -> &[Prob; LIT_SIZE] {
+    match t.first_chunk::<LIT_SIZE>() {
+        Some(row) => row,
+        None => unreachable!("a literal row is LIT_SIZE probabilities"),
     }
 }
 
@@ -1614,12 +1644,12 @@ impl<'a> Snapshot<'a> {
         // With a matched-literal predictor the coder falls back to the plain bit tree
         // (`Enc::literal`'s last arm), so the price must too; without one it runs
         // whichever mixture the lane was built with.
-        let table = &self.lit[ctx..ctx + LIT_SIZE];
+        let row = lit_row(&self.lit[ctx..ctx + LIT_SIZE]);
         let bare = match match_byte {
-            Some(_) => price_literal(table, match_byte, data[pos]),
+            Some(_) => price_literal(row, match_byte, data[pos]),
             None => {
                 let prev2 = if pos > 1 { data[pos - 2] } else { 0 };
-                self.coder.bare_price(table, prev, prev2, data[pos])
+                self.coder.bare_price(row, prev, prev2, data[pos])
             }
         };
         p.price(self.is_match[state][pos_state], 0) + bare * self.literal_price_percent / 100
@@ -1639,7 +1669,7 @@ impl<'a> Snapshot<'a> {
         let prev2 = if pos > 1 { data[pos - 2] } else { 0 };
         let ctx = self.lit_offset(prev, pos);
         self.coder
-            .bare_price(&self.lit[ctx..ctx + LIT_SIZE], prev, prev2, data[pos])
+            .bare_price(lit_row(&self.lit[ctx..ctx + LIT_SIZE]), prev, prev2, data[pos])
     }
 
     /// The [`Snapshot::price_literal_at`] total for a `bare` already computed by

@@ -346,6 +346,25 @@ impl Prices {
         self.0[(p >> 5) as usize & 127] as u32
     }
 
+    /// Price of coding `bit` when the probabilities the coder blends **sum** to
+    /// `s` on the 11-bit scale (`0..=4096`).
+    ///
+    /// The two-input literal mixture emits exactly that sum (`mix`, which clamps
+    /// it to the 12-bit scale), so pricing it used to be a clamp in the blend
+    /// followed by `price12`'s own clamp and complement - three clamps and a
+    /// select per coded bit, eight times per literal, in the parser's inner loop.
+    /// All but one are no-ops at the ends: `s` clamps to `1..=4095` either way, so
+    /// the complement can be taken on the raw sum and clamped once.
+    ///
+    /// Exhaustively equal to `price12(mix(p1, p2), bit)` for every `s` in
+    /// `0..=4096` and both bits (`sum_price_folds_the_blend_exactly`), which is
+    /// every value the sum can take.
+    #[inline]
+    pub fn price12_sum(&self, s: u32, bit: u32) -> u32 {
+        let p = if bit == 0 { s } else { 4096 - s.min(4096) };
+        self.0[((p.clamp(1, 4095) >> 5) as usize) & 127] as u32
+    }
+
     /// Price of coding `symbol` through an MSB-first bit tree.
     pub fn price_tree(&self, tree: &[Prob], nbits: u32, symbol: u32) -> u32 {
         let mut m = 1usize;
@@ -489,6 +508,26 @@ mod tests {
             RangeDecoder::new(&[1, 0, 0, 0, 0]),
             Err(Error::Corrupt(_))
         ));
+    }
+
+    /// The folded index is the blend and the price lookup it used to take, for
+    /// every sum two 11-bit probabilities can produce. This is what makes the
+    /// inner-loop shortcut safe: `s` carries all a 1:1 two-input blend has, so an
+    /// exhaustive pass over `0..=4096` covers every literal, every bit, and every
+    /// state the parser can price.
+    #[test]
+    fn sum_price_folds_the_blend_exactly() {
+        let p = prices();
+        for s in 0u32..=4096 {
+            for bit in [0u32, 1] {
+                let q = s.clamp(1, 4095);
+                assert_eq!(
+                    p.price12_sum(s, bit),
+                    p.price12(q, bit),
+                    "sum {s} bit {bit}: the folded price moved"
+                );
+            }
+        }
     }
 
     #[test]

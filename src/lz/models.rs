@@ -898,17 +898,30 @@ pub fn price_literal(probs: &[Prob], match_byte: Option<u8>, byte: u8) -> u32 {
 /// Price of one literal through the historical two-table `mix` coder
 /// ([`encode_literal_mixed`]).
 ///
-/// The blend is an average of two 11-bit probabilities and therefore lives on the
-/// 12-bit scale the range coder's `encode_bit_prob` takes, so this prices with
-/// [`Prices::price12`] on the same table.
-pub fn price_literal_mixed(m1: &[Prob], m2: &[Prob], byte: u8) -> u32 {
+/// The blend is the *sum* of two 11-bit probabilities - the same event's
+/// probability on the 12-bit scale the range coder takes, since `PROB_TOTAL` is
+/// 2048 and the mixture is coded on 4096 - so the blend and its price collapse
+/// into one bucket index and one load ([`Prices::price12_sum`]). It used to spend
+/// three clamps and a select per coded bit on values only the ends can
+/// distinguish.
+///
+/// This is the two-table lane: `LzParams::balanced()` (`src/lz/mod.rs`), which
+/// the dictionary path uses, and nothing that `--profile balanced` ships. That
+/// profile runs `codec::lz_balanced()`, whose `lit_mix`/`lit_sse` flags select
+/// [`price_literal_pmix`] with three inputs and the APM, so the fold above buys
+/// that lane nothing. What both lanes get from here is the row type.
+///
+/// The rows are `&[Prob; LIT_SIZE]` rather than slices, so the per-bit index
+/// (`symbol < 0x100`) is provably in range and the bounds check leaves the loop -
+/// the same reason [`encode_literal_pmix`] takes arrays.
+pub fn price_literal_mixed(m1: &[Prob; LIT_SIZE], m2: &[Prob; LIT_SIZE], byte: u8) -> u32 {
     let p = prices();
     let mut symbol: usize = 1;
     let mut total = 0;
     for i in (0..8).rev() {
         let bit = ((byte >> i) & 1) as u32;
-        let q = mix(m1[symbol] as u32, m2[symbol] as u32);
-        total += p.price12(q, bit);
+        let s = m1[symbol] as u32 + m2[symbol] as u32;
+        total += p.price12_sum(s, bit);
         symbol = (symbol << 1) | bit as usize;
     }
     total
@@ -923,9 +936,9 @@ pub fn price_literal_mixed(m1: &[Prob], m2: &[Prob], byte: u8) -> u32 {
 /// mixer and the APM are read-only here, exactly as the per-chunk snapshot reads
 /// them: the chunk this prices is encoded after the parse.
 pub fn price_literal_pmix<const N: usize>(
-    m1: &[Prob],
-    m2: &[Prob],
-    m3: &[Prob],
+    m1: &[Prob; LIT_SIZE],
+    m2: &[Prob; LIT_SIZE],
+    m3: &[Prob; LIT_SIZE],
     pmix: &ProbMix,
     apm: Option<&Apm>,
     byte: u8,
@@ -1136,17 +1149,18 @@ mod tests {
             *p = 200 + ((i * 37) % 1600) as u16;
         }
         let byte = 0xA5;
+        let row: &[Prob; LIT_SIZE] = m.as_slice().try_into().expect("one row");
         let single = price_literal(&m, None, byte);
         let mut pm = ProbMix::new(JOINT_CTXS, 2);
         for ctx in 0..JOINT_CTXS {
             pm.w[ctx] = 256;
         }
-        assert_eq!(price_literal_pmix::<2>(&m, &m, &m, &pm, None, byte), single);
+        assert_eq!(price_literal_pmix::<2>(row, row, row, &pm, None, byte), single);
         // A fresh APM is the identity until it learns (`apm_is_the_identity_until_
         // it_learns`), so including it cannot move the price either.
         let apm = Apm::new();
         assert_eq!(
-            price_literal_pmix::<2>(&m, &m, &m, &pm, Some(&apm), byte),
+            price_literal_pmix::<2>(row, row, row, &pm, Some(&apm), byte),
             single
         );
     }
@@ -1162,13 +1176,54 @@ mod tests {
             *p = if i % 3 == 0 { 300 } else { 1800 };
         }
         let byte = 0x3C;
+        let row1: &[Prob; LIT_SIZE] = m1.as_slice().try_into().expect("one row");
+        let row2: &[Prob; LIT_SIZE] = m2.as_slice().try_into().expect("one row");
         let single = price_literal(&m1, None, byte);
         let pm = ProbMix::new(JOINT_CTXS, 2);
-        let mixed = price_literal_pmix::<2>(&m1, &m2, &m1, &pm, None, byte);
+        let mixed = price_literal_pmix::<2>(row1, row2, row1, &pm, None, byte);
         assert_ne!(
             single, mixed,
             "the blended price ignored the order-2 table: {single} == {mixed}"
         );
+    }
+
+    /// The parse's literal price, against the arithmetic it is a shortcut for,
+    /// spelled out bit by bit: `mix` the two counts, clamp to the coder's 12-bit
+    /// scale, then [`Prices::price12`]. The parse may not be cheaper *and*
+    /// different - a price that moves one comparison moves the archive - so this
+    /// compares whole 8-bit prices over tables that exercise both ends of the
+    /// probability range and every tree node.
+    #[test]
+    fn blended_literal_price_is_the_coder_it_prices() {
+        let mut m1 = vec![PROB_INIT; LIT_SIZE];
+        let mut m2 = vec![PROB_INIT; LIT_SIZE];
+        for i in 0..LIT_SIZE {
+            m1[i] = (1 + (i * 7919) % 2047) as u16;
+            m2[i] = (1 + (i * 104_729) % 2047) as u16;
+        }
+        // the ends: a table certain of 0 and one certain of 1, where every clamp
+        // in the folded index has to agree with the three it replaced.
+        m1[1] = 0;
+        m2[1] = PROB_TOTAL as u16;
+        m1[2] = PROB_TOTAL as u16;
+        m2[2] = 0;
+        let row1: &[Prob; LIT_SIZE] = m1.as_slice().try_into().expect("one row");
+        let row2: &[Prob; LIT_SIZE] = m2.as_slice().try_into().expect("one row");
+        let p = prices();
+        for byte in 0..=255u8 {
+            let mut want = 0;
+            let mut symbol = 1usize;
+            for i in (0..8).rev() {
+                let bit = ((byte >> i) & 1) as u32;
+                want += p.price12(mix(row1[symbol] as u32, row2[symbol] as u32), bit);
+                symbol = (symbol << 1) | bit as usize;
+            }
+            assert_eq!(
+                price_literal_mixed(row1, row2, byte),
+                want,
+                "byte {byte:#04x}: the priced literal is not the blended one"
+            );
+        }
     }
 
     #[test]
