@@ -1607,7 +1607,8 @@ fn cm_dense_payload(
     // +0.35 % on silesia, against -0.12 % on json and 0.000 % (byte-identical) on canterbury
     // and csv - a net loss on the corpus set, so the layer is `max`/`ultra`'s again.
     // A candidate can only be added for free; replacing one has to be measured against the
-    // lane it displaces. `a regression test` pins the text bytes against a silent repeat.
+    // lane it displaces. The policy is pinned by
+    // `mid_does_not_trade_its_candidate_for_the_mixer_layer`.
     let layered = second_layer_lane(profile);
     let third_sel = |d: &[u8]| {
         if layered {

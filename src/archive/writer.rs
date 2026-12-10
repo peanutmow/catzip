@@ -70,10 +70,11 @@ pub fn plan_threads() -> usize {
 /// `(cap×(target-1), cap×target)`, and the extra one is a sliver. enwik8 is exactly there at
 /// `mid` on a 24-core machine - 100,000,000 B, cap 8 MiB (`Profile::block_size`), target
 /// 12 - so the plan asked for `floor(100e6/12) = 8,333,333 B` blocks: 13 of them, twelve full
-/// and a **4-byte** thirteenth (`12 x 8,333,333 = 99,999,996`), and an archive of 21,988,132 B
-/// against 21,928,573 B when the 8 MiB cap is named outright (`-b 8M`). +0.27 % of archive for
-/// a geometry the pool does not need, since `ceil(95.4 MiB / 8 MiB) = 12` blocks is already
-/// `target` - and the 4-byte block costs a full model warm-up to store 4 bytes.
+/// and a **4-byte** thirteenth (`12 x 8,333,333 = 99,999,996`). Measured with the rest of the
+/// build held constant, that geometry costs 21,988,132 B against 21,982,746 B for the same
+/// 12-block corpus at the cap: +5,386 B, +0.025 %. Small, but it buys nothing - the cap
+/// already gives `ceil(95.4 MiB / 8 MiB) = 12` blocks, which is `target` - and the 4-byte
+/// block costs a full model warm-up to store 4 bytes.
 ///
 /// So the cap wins as soon as it yields `target` blocks: the plan then leaves the geometry
 /// alone and the pool still gets one block per lane (`target = width / lanes`, and each
