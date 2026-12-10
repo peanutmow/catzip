@@ -312,7 +312,8 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
         // context, through the same `priced` arithmetic `pair_cost` uses, so the prices,
         // and therefore the plan, cannot move.
         let best = if state.is_empty() {
-            // No flags to price the literal rules with: the baseline rule is the plan.
+            // No flags to price the literal rules with: the baseline rule is the plan,
+            // exactly as before this was ever fused.
             (
                 crate::rans::pair_cost::<crate::rans::ClassCtx>(&st, &lit, &[]),
                 0u8,
@@ -323,9 +324,6 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
             for (cost, plan) in [(prices[1], 1u8), (prices[2], 2u8)] {
                 if cost < b.0 {
                     b = (cost, plan);
-                }
-            }
-            b
                 }
             }
             b
