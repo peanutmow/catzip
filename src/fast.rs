@@ -533,7 +533,13 @@ fn merge_token_stream(st: &[u8], lit: &[u8]) -> Option<Vec<u8>> {
 ///
 /// Returns `false` when the halves do not describe the same stream, in which case `out`
 /// holds an unspecified prefix of one and the caller is expected to fail.
-fn merge_token_stream_into(st: &[u8], lit: &[u8], out: &mut Vec<u8>) -> bool {
+///
+/// `#[doc(hidden)]` seam for `a measurement probe`: the round-8 note prices this walk as a
+/// stage of its own (12 % of a method-14 block), and a probe that timed its own copy of
+/// the grammar would price the copy. Every caller inside the crate is unchanged, and
+/// nothing about the stream this writes depends on the seam.
+#[doc(hidden)]
+pub fn merge_token_stream_into(st: &[u8], lit: &[u8], out: &mut Vec<u8>) -> bool {
     let (mut sp, mut lp) = (0usize, 0usize);
     while sp < st.len() {
         let token = st[sp];
