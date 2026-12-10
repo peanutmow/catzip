@@ -527,7 +527,7 @@ fn resolve_identity(path: &Path) -> Option<PathBuf> {
 }
 fn walk_one(root: &Path, outputs: &[PathBuf]) -> Result<WalkNode> {
     let md = fs::symlink_metadata(root)
-        .map_err(|e| Error::Io(format!("stat {}: {e}", root.display())))?;
+        .map_err(|e| Error::io(format!("stat {}: {e}", root.display()), &e))?;
     let ft = md.file_type();
     let mut member = Scanned {
         disk: root.to_path_buf(),
@@ -541,7 +541,7 @@ fn walk_one(root: &Path, outputs: &[PathBuf]) -> Result<WalkNode> {
     let mut children: Vec<(String, PathBuf)> = Vec::new();
     if ft.is_symlink() {
         let target = fs::read_link(root)
-            .map_err(|e| Error::Io(format!("readlink {}: {e}", root.display())))?;
+            .map_err(|e| Error::io(format!("readlink {}: {e}", root.display()), &e))?;
         member.kind = EntryKind::Symlink;
         member.link = target
             .to_str()
@@ -552,9 +552,9 @@ fn walk_one(root: &Path, outputs: &[PathBuf]) -> Result<WalkNode> {
     if ft.is_dir() {
         member.kind = EntryKind::Dir;
         for item in fs::read_dir(root)
-            .map_err(|e| Error::Io(format!("read_dir {}: {e}", root.display())))?
+            .map_err(|e| Error::io(format!("read_dir {}: {e}", root.display()), &e))?
         {
-            let item = item.map_err(|e| Error::Io(format!("read_dir: {e}")))?;
+            let item = item.map_err(|e| Error::io(format!("read_dir: {e}"), &e))?;
             let name = item
                 .file_name()
                 .into_string()
@@ -677,7 +677,7 @@ const DEDUPE_MIN_REMOVED_PCT: u64 = 5;
 
 /// Read a whole small file and hash it, keeping the bytes for the payload pass.
 fn hash_file_keep(path: &Path) -> Result<(u64, Vec<u8>)> {
-    let bytes = fs::read(path).map_err(|e| Error::Io(format!("read {}: {e}", path.display())))?;
+    let bytes = fs::read(path).map_err(|e| Error::io(format!("read {}: {e}", path.display()), &e))?;
     let mut h = Xxh64::new();
     h.update(&bytes);
     Ok((h.digest(), bytes))
@@ -719,11 +719,11 @@ fn similar_slices(a: &[u8], b: &[u8]) -> u32 {
 fn similar_files(a: &Path, b: &Path) -> Result<u32> {
     const PREFIX: u64 = 8 << 20;
     fn head(path: &Path) -> Result<Vec<u8>> {
-        let f = File::open(path).map_err(|e| Error::Io(format!("open {}: {e}", path.display())))?;
+        let f = File::open(path).map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
         let mut buf = Vec::with_capacity(1 << 20);
         f.take(PREFIX)
             .read_to_end(&mut buf)
-            .map_err(|e| Error::Io(format!("read {}: {e}", path.display())))?;
+            .map_err(|e| Error::io(format!("read {}: {e}", path.display()), &e))?;
         Ok(buf)
     }
     Ok(similar_slices(&head(a)?, &head(b)?))
@@ -736,7 +736,7 @@ fn hash_file(path: &Path) -> Result<u64> {
 /// Hash a file, optionally feeding at most `take` bytes of it into the shape
 /// probe. The digest always covers the whole file.
 fn hash_file_probed(path: &Path, probe: Option<(&mut DupProbe, u64)>) -> Result<u64> {
-    let mut f = File::open(path).map_err(|e| Error::Io(format!("open {}: {e}", path.display())))?;
+    let mut f = File::open(path).map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
     let mut h = Xxh64::new();
     // Sized to the file, capped at the old figure: a tree of small files was paying a
     // 1 MiB allocation, and a 1 MiB first touch of it, to read a few kilobytes - 1723
@@ -751,7 +751,7 @@ fn hash_file_probed(path: &Path, probe: Option<(&mut DupProbe, u64)>) -> Result<
     loop {
         let n = f
             .read(&mut buf)
-            .map_err(|e| Error::Io(format!("read {}: {e}", path.display())))?;
+            .map_err(|e| Error::io(format!("read {}: {e}", path.display()), &e))?;
         if n == 0 {
             break;
         }
@@ -1277,10 +1277,10 @@ impl<'a> DataWriter<'a> {
         match self.w.get_mut() {
             Sink::File(f) => {
                 f.seek(SeekFrom::Start(0))
-                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                    .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
                 f.write_all(&header.encode()).map_err(io)?;
                 f.seek(SeekFrom::Start(end))
-                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                    .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
             }
             // A stream declared them already, because it had to.
             Sink::Stream(_) => {}
@@ -1632,7 +1632,7 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     let part = PathBuf::from(part);
     let written = {
         let mut f = File::create(&part)
-            .map_err(|e| Error::Io(format!("create {}: {e}", part.display())))?;
+            .map_err(|e| Error::io(format!("create {}: {e}", part.display()), &e))?;
         let r = write_archive(Sink::File(&mut f), Some(archive), &outputs, inputs, opts);
         if r.is_err() {
             drop(f);
@@ -1643,7 +1643,10 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     };
     fs::rename(&part, archive).map_err(|e| {
         let _ = fs::remove_file(&part);
-        Error::Io(format!("rename {} -> {}: {e}", part.display(), archive.display()))
+        Error::io(
+            format!("rename {} -> {}: {e}", part.display(), archive.display()),
+            &e,
+        )
     })?;
     let mut summary = written?;
     summary.archive_bytes = fs::metadata(archive).map(|m| m.len()).unwrap_or(summary.archive_bytes);
@@ -1715,7 +1718,7 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
                 o.memory = share;
                 s.spawn(move || {
                     let attempt = File::create(&tmp)
-                        .map_err(|e| Error::Io(format!("create {}: {e}", tmp.display())))
+                        .map_err(|e| Error::io(format!("create {}: {e}", tmp.display()), &e))
                         // The candidate is the archive for this pass: `write_archive` stats
                         // that path at the end for the byte count, and uses it to keep the
                         // output out of the input walk - both have to name the file actually
@@ -1737,7 +1740,7 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
             .into_iter()
             .map(|h| {
                 h.join()
-                    .unwrap_or_else(|_| Err(Error::Io("geometry candidate panicked".into())))
+                    .unwrap_or_else(|_| Err(Error::io_text("geometry candidate panicked")))
             })
             .collect()
     });
@@ -1753,7 +1756,7 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
     }
     if candidates.is_empty() {
         // Nothing was written, so leave whatever the destination held alone.
-        return Err(first_err.unwrap_or_else(|| Error::Io("no candidate archive".into())));
+        return Err(first_err.unwrap_or_else(|| Error::io_text("no candidate archive")));
     }
     let mut best = 0usize;
     for (i, (_, s)) in candidates.iter().enumerate() {
@@ -1764,7 +1767,7 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
     for (i, (tmp, _)) in candidates.iter().enumerate() {
         if i == best {
             fs::rename(tmp, archive)
-                .map_err(|e| Error::Io(format!("rename {}: {e}", tmp.display())))?;
+                .map_err(|e| Error::io(format!("rename {}: {e}", tmp.display()), &e))?;
         } else {
             let _ = fs::remove_file(tmp);
         }
@@ -2406,7 +2409,7 @@ fn write_archive(
             match std::fs::read(&s.disk) {
                 Ok(bytes) => {
                     if crate::xxh64::xxh64(&bytes) != e.digest {
-                        return Err(Error::Io(format!(
+                        return Err(Error::io_text(format!(
                             "{} changed while packing (digest mismatch)",
                             s.disk.display()
                         )));
@@ -2415,7 +2418,7 @@ fn write_archive(
                     builder.feed(&bytes)?;
                 }
                 Err(err) => {
-                    return Err(Error::Io(format!("read {}: {err}", s.disk.display())));
+                    return Err(Error::io(format!("read {}: {err}", s.disk.display()), &err));
                 }
             }
         }
@@ -2750,7 +2753,7 @@ fn write_archive(
                 // read through 1 MiB of `chunk` was the second copy and showed up in
                 // `fast`, whose fill is not thread bound).
                 let mut fh = File::open(&s.disk)
-                    .map_err(|err| Error::Io(format!("open {}: {err}", s.disk.display())))?;
+                    .map_err(|err| Error::io(format!("open {}: {err}", s.disk.display()), &err))?;
                 while block_id < block_raw.len() {
                     let target = block_raw[block_id] as usize;
                     let space = target - buf.len();
@@ -2758,7 +2761,7 @@ fn write_archive(
                     let n = Read::by_ref(&mut fh)
                         .take(space as u64)
                         .read_to_end(&mut buf)
-                        .map_err(|err| Error::Io(format!("read {}: {err}", s.disk.display())))?;
+                        .map_err(|err| Error::io(format!("read {}: {err}", s.disk.display()), &err))?;
                     if n == 0 {
                         break;
                     }
@@ -2782,7 +2785,7 @@ fn write_archive(
             }
         }
         if hasher.digest() != e.digest {
-            return Err(Error::Io(format!(
+            return Err(Error::io_text(format!(
                 "{} changed while packing (digest mismatch)",
                 s.disk.display()
             )));
@@ -2807,9 +2810,7 @@ fn write_archive(
     }
     dw.patch_header_features()?;
     if !buf.is_empty() || block_id != block_raw.len() {
-        return Err(Error::Io(
-            "internal: block plan and data pass disagree".into(),
-        ));
+        return Err(Error::io_text("internal: block plan and data pass disagree"));
     }
 
     // ---- index ------------------------------------------------------------
@@ -2871,7 +2872,7 @@ fn write_archive(
 }
 
 fn io(e: std::io::Error) -> Error {
-    Error::Io(format!("write: {e}"))
+    Error::io(format!("write: {e}"), &e)
 }
 
 #[cfg(test)]

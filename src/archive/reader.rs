@@ -344,7 +344,7 @@ fn check_data_tiling(
     let mut next = 0usize;
     while at < data_end {
         f.seek(SeekFrom::Start(at))
-            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+            .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
         // Longest record header: one kind byte plus a ten-byte varint.
         let want = ((data_end - at).min(11)) as usize;
         let mut hdr = [0u8; 11];
@@ -530,7 +530,7 @@ impl DirCache {
         if self.made.contains(path) {
             return Ok(());
         }
-        fs::create_dir_all(path).map_err(|e| Error::Io(format!("mkdir: {e}")))?;
+        fs::create_dir_all(path).map_err(|e| Error::io(format!("mkdir: {e}"), &e))?;
         self.made.insert(path.to_path_buf());
         Ok(())
     }
@@ -662,7 +662,7 @@ impl Staged {
     fn create(&self, i: usize, dest: &Path, mtime: i64) -> Result<File> {
         let part = staging_path(dest);
         let f = File::create(&part)
-            .map_err(|e| Error::Io(format!("create {}: {e}", part.display())))?;
+            .map_err(|e| Error::io(format!("create {}: {e}", part.display()), &e))?;
         self.dests.lock().unwrap().insert(i, dest.to_path_buf());
         if mtime != 0 {
             self.mtimes.lock().unwrap().insert(i, mtime);
@@ -702,11 +702,10 @@ impl Staged {
             }
         }
         fs::rename(&part, &dest).map_err(|e| {
-            Error::Io(format!(
-                "rename {} -> {}: {e}",
-                part.display(),
-                dest.display()
-            ))
+            Error::io(
+                format!("rename {} -> {}: {e}", part.display(), dest.display()),
+                &e,
+            )
         })?;
         Ok(())
     }
@@ -743,10 +742,10 @@ fn apply_mtime(f: &File, mtime: i64) {
 impl Archive {
     pub fn open(path: &Path) -> Result<Self> {
         let mut f = File::open(path)
-            .map_err(|e| Error::Io(format!("open {}: {e}", path.display())))?;
+            .map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
         let len = f
             .metadata()
-            .map_err(|e| Error::Io(format!("stat {}: {e}", path.display())))?
+            .map_err(|e| Error::io(format!("stat {}: {e}", path.display()), &e))?
             .len();
         if len < (format::HEADER_BYTES + format::FOOTER_BYTES) as u64 {
             return Err(Error::Truncated);
@@ -756,7 +755,7 @@ impl Archive {
         let header = format::Header::parse(&hb)?;
 
         f.seek(SeekFrom::End(-(format::FOOTER_BYTES as i64)))
-            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+            .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
         let mut fb = [0u8; format::FOOTER_BYTES];
         f.read_exact(&mut fb).map_err(|_| Error::Truncated)?;
         let footer = format::Footer::parse(&fb)?;
@@ -791,7 +790,7 @@ impl Archive {
 
         // index record
         f.seek(SeekFrom::Start(footer.index_off))
-            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+            .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
         let mut ib = vec![0u8; footer.index_len as usize];
         f.read_exact(&mut ib).map_err(|_| Error::Truncated)?;
         let mut q = 0usize;
@@ -846,7 +845,7 @@ impl Archive {
 
         // metadata
         f.seek(SeekFrom::Start(footer.meta_off))
-            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+            .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
         let mut mb = vec![0u8; footer.meta_len as usize];
         f.read_exact(&mut mb).map_err(|_| Error::Truncated)?;
         let copy = find_meta_copy(&mb);
@@ -1083,14 +1082,14 @@ impl Archive {
     /// from its predecessor? One seek, meant for `info` and tests.
     pub fn block_uses_dict_anchor(&self, block: usize) -> Result<bool> {
         let mut f = File::open(&self.path)
-            .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
+            .map_err(|e| Error::io(format!("open {}: {e}", self.path.display()), &e))?;
         let h = self.block_header_at(&mut f, block)?;
         Ok(h.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0)
     }
 
     pub fn block_uses_history(&self, block: usize) -> Result<bool> {
         let mut f = File::open(&self.path)
-            .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
+            .map_err(|e| Error::io(format!("open {}: {e}", self.path.display()), &e))?;
         let h = self.block_header_at(&mut f, block)?;
         Ok(h.flags & format::BLOCK_FLAG_HISTORY != 0)
     }
@@ -1134,7 +1133,7 @@ impl Archive {
             .get(block)
             .ok_or(Error::Corrupt("block index out of range"))?;
         f.seek(SeekFrom::Start(d.record_offset))
-            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+            .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
         let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
         f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
         let h = format::BlockHeader::parse(&hb)?;
@@ -1247,7 +1246,7 @@ impl Archive {
             if h.codec == crate::codec::CODEC_CM || h.codec == crate::codec::CODEC_PQ {
                 let mut prefix = [0u8; 12];
                 f.seek(SeekFrom::Start(off + format::BLOCK_HEADER_BYTES as u64))
-                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                    .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
                 let got = f.read(&mut prefix).map_err(|_| Error::Truncated)?;
                 let declared = if h.codec == crate::codec::CODEC_PQ {
                     crate::pq::declared_memory(&prefix[..got])
@@ -1263,7 +1262,7 @@ impl Archive {
         // have asked for, so decoding it once here is what makes the wave sound.
         let (a_off, a_h) = self.header_and_offset(f, 0)?;
         f.seek(SeekFrom::Start(a_off + format::BLOCK_HEADER_BYTES as u64))
-            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+            .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
         let mut scratch = PayloadScratch::new();
         let anchor: Vec<u8> = self.decode_payload(f, &a_h, None, &mut scratch)?;
         let mut out: Vec<Option<Vec<u8>>> = (0..n).map(|_| None).collect();
@@ -1277,7 +1276,7 @@ impl Archive {
                     continue;
                 }
                 f.seek(SeekFrom::Start(*off + format::BLOCK_HEADER_BYTES as u64))
-                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                    .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
                 let dict = if h.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0 {
                     Some(Self::anchor_window(&anchor))
                 } else {
@@ -1301,7 +1300,7 @@ impl Archive {
                         let mut f = match File::open(&self.path) {
                             Ok(f) => f,
                             Err(e) => {
-                                *err.lock().unwrap() = Some(Error::Io(format!("open: {e}")));
+                                *err.lock().unwrap() = Some(Error::io(format!("open: {e}"), &e));
                                 return;
                             }
                         };
@@ -1322,7 +1321,7 @@ impl Archive {
                             };
                             let res = f
                                 .seek(SeekFrom::Start(*off + format::BLOCK_HEADER_BYTES as u64))
-                                .map_err(|e| Error::Io(format!("seek: {e}")))
+                                .map_err(|e| Error::io(format!("seek: {e}"), &e))
                                 .and_then(|_| self.decode_payload(&mut f, h, dict, &mut scratch));
                             match res {
                                 Ok(raw) => slots.lock().unwrap()[i] = Some(raw),
@@ -1430,7 +1429,7 @@ impl Archive {
                 // the reader already found that header (`block_header_at` checked it).
                 let at = self.index.blocks[cur].record_offset + format::BLOCK_HEADER_BYTES as u64;
                 f.seek(SeekFrom::Start(at))
-                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                    .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
             }
             let raw = self.decode_payload(f, &h, dict, &mut scratch)?;
             if anchor_raw.is_none() {
@@ -1459,7 +1458,7 @@ impl Archive {
         // Any block with a history prefix puts its neighbours in the same decode
         // chain, so that case walks the run in order instead of in parallel.
         let mut f = File::open(&self.path)
-            .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
+            .map_err(|e| Error::io(format!("open {}: {e}", self.path.display()), &e))?;
         let mut chained = false;
         // A block primed from the archive's anchor is *not* a chain link: once the anchor
         // is decoded, every such block is independent, which is the whole point of the
@@ -1520,7 +1519,7 @@ impl Archive {
             let mut scratch = PayloadScratch::new();
             for (i, (off, h)) in headers.iter().enumerate() {
                 f.seek(SeekFrom::Start(off + format::BLOCK_HEADER_BYTES as u64))
-                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                    .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
                 out[i] = Some(self.decode_payload(&mut f, h, None, &mut scratch)?);
             }
         } else {
@@ -1534,7 +1533,7 @@ impl Archive {
                         let mut f = match File::open(&self.path) {
                             Ok(f) => f,
                             Err(e) => {
-                                *err.lock().unwrap() = Some(Error::Io(format!("open: {e}")));
+                                *err.lock().unwrap() = Some(Error::io(format!("open: {e}"), &e));
                                 return;
                             }
                         };
@@ -1546,7 +1545,7 @@ impl Archive {
                             let (off, h) = &headers[i];
                             let res = f
                                 .seek(SeekFrom::Start(*off + format::BLOCK_HEADER_BYTES as u64))
-                                .map_err(|e| Error::Io(format!("seek: {e}")))
+                                .map_err(|e| Error::io(format!("seek: {e}"), &e))
                                 .and_then(|_| self.decode_payload(&mut f, h, None, &mut scratch));
                             match res {
                                 Ok(v) => slots.lock().unwrap()[i] = Some(v),
@@ -1598,7 +1597,7 @@ impl Archive {
             let mut f = match File::open(&self.path) {
                 Ok(f) => f,
                 Err(e) => {
-                    *err.lock().unwrap() = Some(Error::Io(format!("open: {e}")));
+                    *err.lock().unwrap() = Some(Error::io(format!("open: {e}"), &e));
                     return;
                 }
             };
@@ -1614,7 +1613,7 @@ impl Archive {
                 let d = &self.index.blocks[b];
                 let checked = (|| -> Result<usize> {
                     f.seek(SeekFrom::Start(d.record_offset))
-                        .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                        .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
                     let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
                     f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
                     let h = format::BlockHeader::parse(&hb)?;
@@ -1665,12 +1664,12 @@ impl Archive {
     /// the caller has to know when a group has two.
     pub fn check_blocks(&self) -> Result<Vec<usize>> {
         let mut bad = Vec::new();
-        let mut f = File::open(&self.path).map_err(|e| Error::Io(format!("open: {e}")))?;
+        let mut f = File::open(&self.path).map_err(|e| Error::io(format!("open: {e}"), &e))?;
         let mut scratch = PayloadScratch::new();
         for (b, d) in self.index.blocks.iter().enumerate() {
             let ok = (|| -> Result<bool> {
                 f.seek(SeekFrom::Start(d.record_offset))
-                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                    .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
                 let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
                 f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
                 let h = format::BlockHeader::parse(&hb)?;
@@ -1706,9 +1705,9 @@ impl Archive {
         if end <= start {
             return Ok(Vec::new());
         }
-        let mut f = File::open(&self.path).map_err(|e| Error::Io(format!("open: {e}")))?;
+        let mut f = File::open(&self.path).map_err(|e| Error::io(format!("open: {e}"), &e))?;
         f.seek(SeekFrom::Start(start))
-            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+            .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
         let mut r = io::BufReader::with_capacity(1 << 16, f);
         let mut groups = Vec::new();
         let mut at = start;
@@ -1732,7 +1731,7 @@ impl Archive {
             }
             if kind != kinds::SKIP {
                 io::copy(&mut (&mut r).take(len as u64), &mut io::sink())
-                    .map_err(|e| Error::Io(format!("skip: {e}")))?;
+                    .map_err(|e| Error::io(format!("skip: {e}"), &e))?;
                 continue;
             }
             let mut body = vec![0u8; len];
@@ -1768,7 +1767,7 @@ impl Archive {
         let t0 = Instant::now();
         let n = self.index.blocks.len();
         let mut report = RepairReport::default();
-        let mut f = File::open(&self.path).map_err(|e| Error::Io(format!("open: {e}")))?;
+        let mut f = File::open(&self.path).map_err(|e| Error::io(format!("open: {e}"), &e))?;
         let mut hdr: Vec<Option<format::BlockHeader>> = Vec::with_capacity(n);
         let mut payloads: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
         // Readable is not the same as sound: a damaged block still has bytes to
@@ -1778,7 +1777,7 @@ impl Archive {
             let d = &self.index.blocks[b];
             let read = (|| -> Result<(format::BlockHeader, Vec<u8>)> {
                 f.seek(SeekFrom::Start(d.record_offset))
-                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
+                    .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
                 let mut hb = [0u8; format::BLOCK_HEADER_BYTES];
                 f.read_exact(&mut hb).map_err(|_| Error::Truncated)?;
                 let h = format::BlockHeader::parse(&hb)?;
@@ -1915,17 +1914,17 @@ impl Archive {
         // Copy, then patch only the damaged payloads. Every other byte of the
         // archive - including its index and footer - is carried over untouched,
         // because a repair cannot change a length.
-        fs::copy(&self.path, out).map_err(|e| Error::Io(format!("copy: {e}")))?;
+        fs::copy(&self.path, out).map_err(|e| Error::io(format!("copy: {e}"), &e))?;
         {
             let mut w = File::options()
                 .write(true)
                 .open(out)
-                .map_err(|e| Error::Io(format!("open {out:?}: {e}")))?;
+                .map_err(|e| Error::io(format!("open {out:?}: {e}"), &e))?;
             for (b, bytes) in &rebuilt {
                 let at = self.index.blocks[*b].record_offset + format::BLOCK_HEADER_BYTES as u64;
                 w.seek(SeekFrom::Start(at))
-                    .map_err(|e| Error::Io(format!("seek: {e}")))?;
-                w.write_all(bytes).map_err(|e| Error::Io(format!("write: {e}")))?;
+                    .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
+                w.write_all(bytes).map_err(|e| Error::io(format!("write: {e}"), &e))?;
                 report.fixed.push(*b);
             }
         }
@@ -2035,7 +2034,7 @@ impl Archive {
         };
         if !verify_only {
             fs::create_dir_all(outdir)
-                .map_err(|e| Error::Io(format!("create {}: {e}", outdir.display())))?;
+                .map_err(|e| Error::io(format!("create {}: {e}", outdir.display()), &e))?;
         }
         // One `create_dir_all` per member is a syscall plus a path walk per entry,
         // and on a tree of thousands of files the same handful of directories is
@@ -2198,7 +2197,7 @@ impl Archive {
                                 // Only the first member of a directory pays for it.
                                 if shard.parents.insert(parent.to_path_buf()) {
                                     fs::create_dir_all(parent)
-                                        .map_err(|err| Error::Io(format!("mkdir: {err}")))?;
+                                        .map_err(|err| Error::io(format!("mkdir: {err}"), &err))?;
                                 }
                             }
                             let fh = staged.create(i, &dest, e.mtime)?;
@@ -2346,19 +2345,19 @@ impl Archive {
                                                 .write(true)
                                                 .open(&part)
                                                 .map_err(|err| {
-                                                    Error::Io(format!(
-                                                        "open {}: {err}",
-                                                        part.display()
-                                                    ))
+                                                    Error::io(
+                                                        format!("open {}: {err}", part.display()),
+                                                        &err,
+                                                    )
                                                 })?
                                         }
                                     };
                                     if sl.file_off != 0 {
                                         f.seek(SeekFrom::Start(sl.file_off))
-                                            .map_err(|err| Error::Io(format!("seek: {err}")))?;
+                                            .map_err(|err| Error::io(format!("seek: {err}"), &err))?;
                                     }
                                     f.write_all(&block[a..z])
-                                        .map_err(|err| Error::Io(format!("write: {err}")))?;
+                                        .map_err(|err| Error::io(format!("write: {err}"), &err))?;
                                     // The member's stored time goes on here, while the
                                     // handle is open and the file is still at its staging
                                     // path: the last slice is the only moment an open
@@ -2396,7 +2395,7 @@ impl Archive {
                     Some((chunk, handle)) => {
                         cur_raw = handle
                             .join()
-                            .map_err(|_| Error::Io("decode worker panicked".into()))??;
+                            .map_err(|_| Error::io_text("decode worker panicked"))??;
                         cur_chunk = chunk;
                     }
                     None => break,
@@ -2543,7 +2542,7 @@ impl Archive {
                             if let Some(parent) = dest.parent() {
                                 if parents.insert(parent.to_path_buf()) {
                                     fs::create_dir_all(parent)
-                                        .map_err(|err| Error::Io(format!("mkdir: {err}")))?;
+                                        .map_err(|err| Error::io(format!("mkdir: {err}"), &err))?;
                                 }
                             }
                         }
@@ -2577,10 +2576,10 @@ impl Archive {
                                 if let Some(f) = f.as_mut() {
                                     if sp.file_off != at {
                                         f.seek(SeekFrom::Start(sp.file_off))
-                                            .map_err(|err| Error::Io(format!("seek: {err}")))?;
+                                            .map_err(|err| Error::io(format!("seek: {err}"), &err))?;
                                     }
                                     f.write_all(&block[a..z])
-                                        .map_err(|err| Error::Io(format!("write: {err}")))?;
+                                        .map_err(|err| Error::io(format!("write: {err}"), &err))?;
                                     at = sp.file_off + sp.len;
                                 }
                             }
@@ -2695,7 +2694,7 @@ impl Archive {
         written: &mut u64,
     ) -> Result<()> {
         let mut f = File::open(&self.path)
-            .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
+            .map_err(|e| Error::io(format!("open {}: {e}", self.path.display()), &e))?;
         let last = spans[spans.len() - 1].block;
         let mut first = spans[0].block;
         let mut steps = 0usize;
@@ -2759,7 +2758,7 @@ impl Archive {
                     return Err(Error::Corrupt("span outside decoded block"));
                 }
                 sink.write_all(&raw[a..z])
-                    .map_err(|err| Error::Io(format!("write: {err}")))?;
+                    .map_err(|err| Error::io(format!("write: {err}"), &err))?;
                 h.update(&raw[a..z]);
                 *written += sp.len;
                 si += 1;
@@ -2791,7 +2790,7 @@ impl Archive {
                 return Err(Error::Corrupt("span outside decoded block"));
             }
             sink.write_all(&block[a..z])
-                .map_err(|err| Error::Io(format!("write: {err}")))?;
+                .map_err(|err| Error::io(format!("write: {err}"), &err))?;
             h.update(&block[a..z]);
             *written += sp.len;
         }
@@ -2802,7 +2801,7 @@ impl Archive {
 #[cfg(unix)]
 fn make_symlink(target: &str, dest: &Path) -> Result<()> {
     std::os::unix::fs::symlink(target, dest)
-        .map_err(|e| Error::Io(format!("symlink {}: {e}", dest.display())))
+        .map_err(|e| Error::io(format!("symlink {}: {e}", dest.display()), &e))
 }
 
 #[cfg(windows)]
@@ -2810,7 +2809,7 @@ fn make_symlink(target: &str, dest: &Path) -> Result<()> {
     // Windows needs Developer Mode or a privilege; report it instead of silently
     // writing a regular file with the link text.
     std::os::windows::fs::symlink_file(target, dest)
-        .map_err(|e| Error::Io(format!("symlink {}: {e} (needs Developer Mode)", dest.display())))
+        .map_err(|e| Error::io(format!("symlink {}: {e} (needs Developer Mode)", dest.display()), &e))
 }
 
 /// Read one byte, or `None` at a clean end of file.
@@ -2819,7 +2818,7 @@ fn read_u8<R: io::Read>(r: &mut R) -> Result<Option<u8>> {
     match r.read(&mut b) {
         Ok(0) => Ok(None),
         Ok(_) => Ok(Some(b[0])),
-        Err(e) => Err(Error::Io(format!("read: {e}"))),
+        Err(e) => Err(Error::io(format!("read: {e}"), &e)),
     }
 }
 
