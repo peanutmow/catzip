@@ -733,6 +733,11 @@ pub struct Knobs {
     pub hash_bits: Option<u32>,
     /// Chain steps per position in the fast lane's parser (`--depth`). Encoder-only.
     pub depth: Option<u32>,
+    /// The writer has spare workers, so a block may run its candidate passes at the
+    /// same time instead of one after the other. Scheduling only: every candidate is
+    /// still encoded over the whole block and the smallest payload still wins, so the
+    /// archive is byte-identical either way.
+    pub parallel: bool,
     /// `-l/--level`, when the caller set one. The level picks a profile and a block
     /// geometry, and inside the ratio lanes it now also picks how many CM model
     /// candidates are worth a pass: before this, `-p mid -l 1` cost exactly the wall
@@ -984,17 +989,50 @@ pub fn encode_with_history(
             depth: knobs.depth.unwrap_or(fast::FastParams::fast().depth).clamp(1, 4096),
             ..fast::FastParams::fast()
         };
-        let mut best = fast::encode_block(&filtered, &fp);
-        if let Some((tok, one)) = &tokenised {
-            let t = if *one {
-                fast::encode_tokenised_block_1b(tok, filtered.len(), &fp)
-            } else {
-                fast::encode_tokenised_block(tok, filtered.len(), &fp)
-            };
-            if !t.is_empty() && t.len() < best.len() {
-                best = t;
+        // The two candidates are pure functions of `filtered` and the token stream, and
+        // the winner is decided by `payload.len()` - so they may run side by side, and
+        // the archive cannot change. On the text corpora the word lane is forced on
+        // every block, so this is two full token+rANS passes that used to queue.
+        let best = match &tokenised {
+            Some((tok, one)) if knobs.parallel => {
+                let flat = &filtered;
+                std::thread::scope(|s| {
+                    let tok_h = s.spawn(|| {
+                        let t = if *one {
+                            fast::encode_tokenised_block_1b(tok, flat.len(), &fp)
+                        } else {
+                            fast::encode_tokenised_block(tok, flat.len(), &fp)
+                        };
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t)
+                        }
+                    });
+                    let mut best = fast::encode_block(flat, &fp);
+                    if let Some(Some(t)) = tok_h.join().ok() {
+                        if t.len() < best.len() {
+                            best = t;
+                        }
+                    }
+                    best
+                })
             }
-        }
+            _ => {
+                let mut best = fast::encode_block(&filtered, &fp);
+                if let Some((tok, one)) = &tokenised {
+                    let t = if *one {
+                        fast::encode_tokenised_block_1b(tok, filtered.len(), &fp)
+                    } else {
+                        fast::encode_tokenised_block(tok, filtered.len(), &fp)
+                    };
+                    if !t.is_empty() && t.len() < best.len() {
+                        best = t;
+                    }
+                }
+                best
+            }
+        };
         // `fast` used to re-encode a table the column gate had already refused here, on
         // the theory that the gate prices both forms with `rans` off while the payload
         // codes with it on, so the gate could turn down a form the payload would have
@@ -1070,24 +1108,66 @@ pub fn encode_with_history(
             // 64 MiB dictionary and an optimal parse. Gating this pass on the token lane
             // measured +0.739 % on the media corpus (176,326,385 -> 177,630,085 B), so the
             // pass is paid unconditionally, as it was before.
-            let mut lz_payload = lz::encode_block(&filtered, &lz_balanced());
-            // A gated block has no LZ payload at all, and the tokenised candidate is a
-            // second LZ pass over the same bytes - it cannot say anything the plain pass
-            // did not. `lz_payload.is_empty()` is therefore the gate's own flag, and the
-            // comparison below tests it rather than `0 < fast_payload.len()`, which would
-            // hand an empty payload the win.
-            if let Some((tok, one)) = &tokenised {
-                if !lz_payload.is_empty() {
-                    let t = if *one {
-                        lz::encode_tokenised_words_block_1b(tok, filtered.len(), &lz_balanced())
-                    } else {
-                        lz::encode_tokenised_words_block(tok, filtered.len(), &lz_balanced())
-                    };
-                    if !t.is_empty() && t.len() < lz_payload.len() {
-                        lz_payload = t;
-                    }
+            //
+            // Both passes are pure functions of `filtered` and the token stream, and the
+            // winner is decided by `payload.len()`, so when the writer has a worker to
+            // spare they run together instead of queueing (encode-hot 2/2). Same
+            // payloads, same `min`, therefore the same archive; with the pool already
+            // full the schedule is the serial one below, unchanged.
+            let lz_payload = match &tokenised {
+                Some((tok, one)) if knobs.parallel => {
+                    let flat = &filtered;
+                    let p = lz_balanced();
+                    std::thread::scope(|s| {
+                        let tok_h = s.spawn(|| {
+                            let t = if *one {
+                                lz::encode_tokenised_words_block_1b(tok, flat.len(), &p)
+                            } else {
+                                lz::encode_tokenised_words_block(tok, flat.len(), &p)
+                            };
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some(t)
+                            }
+                        });
+                        let mut best = lz::encode_block(flat, &p);
+                        // `is_empty` is the gate's own flag (see above): a block the
+                        // cheap lane had to store must not take a tokenised payload
+                        // either, so the second pass' answer is dropped here exactly
+                        // as the serial path drops it by never asking.
+                        if !best.is_empty() {
+                            if let Some(Some(t)) = tok_h.join().ok() {
+                                if t.len() < best.len() {
+                                    best = t;
+                                }
+                            }
+                        }
+                        best
+                    })
                 }
-            }
+                _ => {
+                    let mut lz_payload = lz::encode_block(&filtered, &lz_balanced());
+                    // A gated block has no LZ payload at all, and the tokenised candidate is a
+                    // second LZ pass over the same bytes - it cannot say anything the plain pass
+                    // did not. `lz_payload.is_empty()` is therefore the gate's own flag, and the
+                    // comparison below tests it rather than `0 < fast_payload.len()`, which would
+                    // hand an empty payload the win.
+                    if let Some((tok, one)) = &tokenised {
+                        if !lz_payload.is_empty() {
+                            let t = if *one {
+                                lz::encode_tokenised_words_block_1b(tok, filtered.len(), &lz_balanced())
+                            } else {
+                                lz::encode_tokenised_words_block(tok, filtered.len(), &lz_balanced())
+                            };
+                            if !t.is_empty() && t.len() < lz_payload.len() {
+                                lz_payload = t;
+                            }
+                        }
+                    }
+                    lz_payload
+                }
+            };
             if !lz_payload.is_empty()
                 && lz_payload.len() < fast_payload.len()
                 && lz_payload.len() < data.len()
@@ -3202,6 +3282,78 @@ mod tests {
         assert!(enc.stored_bytes(&text).len() < text.len());
     }
 
+
+    /// The two candidate passes are both run when the schedule allows them to overlap.
+    ///
+    /// Three properties. The parallel payload equals the serial one, so the schedule
+    /// cannot change an archive. The fixture really does have a second candidate that
+    /// wins - otherwise "both ran" would be unobservable. And the winner is smaller
+    /// than the plain candidate alone, which is the evidence that the tokenised job
+    /// actually ran: a scope that dropped it would leave the plain payload.
+    #[test]
+    fn parallel_candidates_still_encode_both() {
+        // The crate's own source: the "tree" shape, where the word lane is measured to
+        // win (the earlier notes §2.105: tree -2.79 % at `fast`). `include_str!` keeps
+        // the fixture deterministic and needs no corpus on disk.
+        let mut data = Vec::new();
+        for src in [
+            include_str!("mod.rs"),
+            include_str!("../lz/mod.rs"),
+            include_str!("../cm.rs"),
+        ] {
+            data.extend_from_slice(src.as_bytes());
+        }
+        let (tok1, _two_len) = filters::words_encode_1b_with_two_len(&data);
+        let tok2 = filters::words_encode(&data);
+        let nonzero = |v: Vec<u8>| if v.is_empty() { usize::MAX } else { v.len() };
+
+        let mut saw_a_second_candidate = false;
+        for profile in [Profile::Fast, Profile::Balanced] {
+            let (plain, word) = if profile == Profile::Fast {
+                let fp = fast::FastParams {
+                    rans: true,
+                    ..fast::FastParams::fast()
+                };
+                (
+                    fast::encode_block(&data, &fp).len(),
+                    nonzero(fast::encode_tokenised_block_1b(&tok1, data.len(), &fp))
+                        .min(nonzero(fast::encode_tokenised_block(&tok2, data.len(), &fp))),
+                )
+            } else {
+                let p = lz_balanced();
+                (
+                    lz::encode_block(&data, &p).len(),
+                    nonzero(lz::encode_tokenised_words_block_1b(&tok1, data.len(), &p))
+                        .min(nonzero(lz::encode_tokenised_words_block(&tok2, data.len(), &p))),
+                )
+            };
+            if word < plain {
+                saw_a_second_candidate = true;
+            }
+            let mut k = Knobs::default();
+            k.parallel = true;
+            let serial =
+                encode_with_history(&data, profile, None, WordMode::Auto, Knobs::default());
+            let par = encode_with_history(&data, profile, None, WordMode::Auto, k);
+            assert_eq!(
+                par.payload, serial.payload,
+                "{:?}: the parallel schedule changed the payload",
+                profile
+            );
+            assert_eq!(par.codec, serial.codec);
+            assert!(
+                par.payload.len() < plain,
+                "{:?}: the payload must beat the plain candidate alone ({} vs {}), so a second candidate ran",
+                profile,
+                par.payload.len(),
+                plain
+            );
+        }
+        assert!(
+            saw_a_second_candidate,
+            "the fixture must give at least one profile a tokenised candidate that wins"
+        );
+    }
     #[test]
     fn store_roundtrip() {
         let data = b"nothing to see here".repeat(10);
