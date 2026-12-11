@@ -222,6 +222,26 @@ pub const MM_CONTINUE2: u16 = 0x0400;
 /// Probe only: build the line lane on the merged pair slots (`Model::V29`) rather than
 /// the plain line model, so the ladder's own winner can be swept.
 pub const MM_PROBE_V29: u16 = 0x0800;
+/// The 6-byte match table is read as a set of [`MATCH_BUCKET`]-way buckets instead of one
+/// slot per hash: every still-live candidate in the bucket is verified and the *longest*
+/// one is followed, rather than whichever was inserted last.
+///
+/// The shipped policy is "the most recent occurrence of the last six bytes", which on
+/// repeat-heavy data is a near neighbour that is right for six bytes and wrong on the
+/// seventh, while the repeat that is still running sits in the same slot, unseen.
+/// [`MM_CONTINUE`] recovers a match *once it is running*; this recovers the running one
+/// *at the point it starts*, which is the other half of the same defect.
+///
+/// The total table is the same size either way - a bucket of `k` shares one hash field
+/// fewer instead of more slots - so no payload declaring this switch allocates more.
+pub const MM_BUCKET: u16 = 0x1000;
+/// The same, with two candidates per bucket instead of four: one hash bit less instead
+/// of two, which is the cheaper side of the same trade and is what the two depths are
+/// for. Exactly one of the two bits may be set.
+pub const MM_BUCKET2: u16 = 0x2000;
+/// How many candidates one bucket holds when neither bit is set. Only a default: the
+/// depth is a field of the model (`CmModel::match_bucket`) because two depths are swept.
+pub const MATCH_BUCKET: usize = 4;
 
 /// Verified length a fresh match needs for each [`MM_VERIFY_SHIFT`] setting.
 pub const MM_VERIFY: [usize; 4] = [6, 8, 12, 16];
@@ -592,6 +612,24 @@ const LINE_COL_EXP2: u16 = 0x10 | 0x80 | 0x1000 | 0x2000 | 0x4000;
 /// and `csv` are the two where 82 is still the winner on a slice: 83 is 64 and 64 bytes
 /// larger there, which is why this is a candidate and not a replacement.
 pub const METHOD_CM_LINE_COL_MM: u8 = 83;
+/// Method 85: method 80's lane with a [`MATCH_BUCKET`]-way bucket at 2^24 match slots
+/// ([`encode_line_pair_mm_bucket_block`]).
+///
+/// Two changes to 80's match model and nothing else. The table is the 2^24 pair 74/81
+/// already declare - the line lane was the one pair lane pinned at 2^20, which costs
+/// -0.29 % on `enwik8` and -0.19 % on `silesia` on its own. And the table is read as
+/// buckets of four, so the model follows the *longest* of the four most recent
+/// occurrences of the six-byte context instead of the most recent one.
+pub const METHOD_CM_LINE_PAIR_BM_BUCKET: u8 = 85;
+/// Method 85 with 80's 2^20 match tables instead of the 2^24 pair
+/// ([`encode_line_pair_mm_bucket_small_block`]).
+///
+/// The pair exists for the same reason 74/75 and 80/81 do: the table a block can afford
+/// is a function of its length, and a method byte has to name one. `ultra` offers 83 on
+/// the blocks of 8 MiB and up and 86 below, so a block gets the bucket either way and the
+/// pool plan's charge - which prices a 2^24 pair exactly where the block is 8 MiB or
+/// larger - stays exact in both cases.
+pub const METHOD_CM_LINE_PAIR_BUCKET: u8 = 86;
 
 /// V23 line lane plus the second mixer layer (method 68).
 /// The line lane over a column-transposed table (method 71). Declines - returns a stored
@@ -767,6 +805,60 @@ pub fn encode_second_layer_mm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     p.exp3 = MM_CONTINUE | MM_CONTINUE2;
     p.big_match = true;
     encode_body(data, &p, METHOD_CM_SECOND_LAYER_BM_MM)
+}
+
+/// Method 80's lane with the 2^24 match tables and a [`MATCH_BUCKET`]-way bucket
+/// ([`METHOD_CM_LINE_PAIR_BM_BUCKET`], method 83).
+///
+/// Every context, counter, switch and selector is method 80's; the two differences are in
+/// the match model and both are described there. Measured with `a measurement probe` on the
+/// whole-corpus fixture (the concatenated member stream, so one block) at 2^27 counters,
+/// payload bytes, against method 80 on the same bytes:
+///
+/// | corpus | m80 | m83 | delta |
+/// |---|---:|---:|---:|
+/// | `enwik8` | 1,797,582 | **1,790,973** | **-0.368 %** |
+/// | `silesia` | 1,769,465 | **1,764,369** | **-0.288 %** |
+/// | `tree` | 457,003 | **456,356** | **-0.142 %** |
+/// | `smallfiles` | 474,000 | **473,334** | **-0.141 %** |
+/// | `canterbury` | 369,358 | 369,694 | +0.091 % |
+/// | `json` | 368,254 | 368,352 | +0.027 % |
+///
+/// Two corpora pay, which is why this is a candidate beside 80 and not a replacement: the
+/// archive compares them by size, so a block it does not help keeps the payload it had.
+pub fn encode_line_pair_mm_bucket_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = 0x10;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET;
+    p.big_match = true;
+    encode_body(data, &p, METHOD_CM_LINE_PAIR_BM_BUCKET)
+}
+
+/// [`encode_line_pair_mm_bucket_block`] with 80's 2^20 match tables
+/// ([`METHOD_CM_LINE_PAIR_BUCKET`], method 84): the same lane and the same bucket, for the
+/// blocks too small for the 2^24 pair the pool plan charges only to blocks of 8 MiB and up.
+///
+/// Measured the same way, against method 80 on the same bytes:
+///
+/// | corpus | m80 | m84 | delta |
+/// |---|---:|---:|---:|
+/// | `logs` | 306,279 | **305,770** | **-0.166 %** |
+/// | `tree` | 457,003 | **456,302** | **-0.153 %** |
+/// | `smallfiles` | 474,000 | **473,340** | **-0.139 %** |
+/// | `enwik8` | 1,797,582 | **1,795,997** | -0.088 % |
+/// | `versioned` | 557,127 | 557,276 | +0.027 % |
+/// | `csv` | 518,392 | 518,461 | +0.013 % |
+/// | `json` | 368,254 | 368,473 | +0.059 % |
+/// | `canterbury` | 369,358 | 369,696 | +0.091 % |
+pub fn encode_line_pair_mm_bucket_small_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = 0x10;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET;
+    encode_body(data, &p, METHOD_CM_LINE_PAIR_BUCKET)
 }
 
 /// The line lane on pair counters with the column contexts, the second first-layer
@@ -1923,6 +2015,7 @@ fn method_big_match(method: u8) -> bool {
             | METHOD_CM_SECOND_LAYER_BM
             | METHOD_CM_LINE_LAYER_BM
             | METHOD_CM_SECOND_LAYER_BM_MM
+            | METHOD_CM_LINE_PAIR_BM_BUCKET
     )
 }
 
@@ -1934,6 +2027,9 @@ fn method_exp3(method: u8) -> u16 {
     match method {
         METHOD_CM_LINE_PAIR_MM | METHOD_CM_SECOND_LAYER_BM_MM | METHOD_CM_LINE_COL_MM => {
             MM_CONTINUE | MM_CONTINUE2
+        }
+        METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => {
+            MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET
         }
         _ => 0,
     }
@@ -1978,10 +2074,13 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         METHOD_CM_LINE_LAYER | METHOD_CM_LINE_LAYER_BM => Some((SELECTOR_EXP, LAYER_EXP2)),
         METHOD_CM_PAIR_LAYER | METHOD_CM_PAIR_LAYER_BM => Some((0, LAYER_EXP2)),
         METHOD_CM_V27_INDIRECT => Some((0, 0x10)),
-        METHOD_CM_LINE_IND | METHOD_CM_COLUMN | METHOD_CM_LINE_PAIR
-        | METHOD_CM_LINE_TS | METHOD_CM_LINE_PAIR_MM => {
-            Some((SELECTOR_EXP, 0x10))
-        }
+        METHOD_CM_LINE_IND
+        | METHOD_CM_COLUMN
+        | METHOD_CM_LINE_PAIR
+        | METHOD_CM_LINE_TS
+        | METHOD_CM_LINE_PAIR_MM
+        | METHOD_CM_LINE_PAIR_BM_BUCKET
+        | METHOD_CM_LINE_PAIR_BUCKET => Some((SELECTOR_EXP, 0x10)),
         METHOD_CM_SECOND_LAYER_BM_MM => Some((LAYER_EXP, LAYER_EXP2)),
         METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM => Some((SELECTOR_EXP, LINE_COL_EXP2)),
         _ => None,
@@ -2551,6 +2650,13 @@ pub struct CmModel {
     prev_word: u32,
     match_h: Vec<u32>,
     match_mask: usize,
+    /// Candidates per bucket when [`MM_BUCKET`]/[`MM_BUCKET2`] is on, zero when off.
+    /// `match_h` is read as `1 << match_bits` slots either way: the bucket index is
+    /// `log2(depth)` hash bits shorter, so the table is the same size and no payload
+    /// declaring this switch allocates more.
+    match_bucket: usize,
+    /// `(1 << match_bits) / match_bucket - 1`; zero when the bucket is off.
+    match_bucket_mask: usize,
     match_pos: usize,
     match_len: usize,
     match_byte: u8,
@@ -2645,6 +2751,15 @@ fn hash_history(data: &[u8], pos: usize, order: usize, salt: u32) -> u32 {
 /// 20/22/24/25/26 slots inside one build; those payloads carry the switch byte, so
 /// the decoder reproduces the same table without the archive format learning a knob
 /// that no shipped method uses.
+fn match_bucket_depth(exp3: u16) -> usize {
+    match (exp3 & MM_BUCKET != 0, exp3 & MM_BUCKET2 != 0) {
+        (true, true) => 0,
+        (true, false) => MATCH_BUCKET,
+        (false, true) => 2,
+        (false, false) => 0,
+    }
+}
+
 fn match_bits_for(p: &CmParams) -> u32 {
     if p.exp & 0x1000 != 0 {
         return 24;
@@ -2818,6 +2933,11 @@ impl CmModel {
             prev_word: 0,
             match_h: vec![u32::MAX; 1 << match_bits],
             match_mask: (1 << match_bits) - 1,
+            match_bucket: match_bucket_depth(p.exp3),
+            match_bucket_mask: {
+                let d = match_bucket_depth(p.exp3);
+                if d == 0 { 0 } else { ((1usize << match_bits) / d) - 1 }
+            },
             match_pos: 0,
             match_len: 0,
             match_byte: 0,
@@ -3076,19 +3196,53 @@ impl CmModel {
             for &b in &data[pos - 6..pos] {
                 mh = (mh ^ b as u32).wrapping_mul(0x0100_0193);
             }
-            let slot = (mh as usize) & self.match_mask;
-            let cand = self.match_h[slot] as usize;
-            self.match_h[slot] = pos as u32;
-            if cand != u32::MAX as usize && cand < pos {
-                let mut l = 0usize;
-                while l < 255 && l < cand && l < pos && data[cand - l - 1] == data[pos - l - 1] {
-                    l += 1;
+            if self.match_bucket != 0 {
+                // The same table, read as buckets of `self.match_bucket`: every candidate
+                // the bucket still holds is verified and the longest one wins. Both sides
+                // run this identical loop over identical state, so the choice is part of
+                // the payload's meaning, not a heuristic the decoder has to guess.
+                let base =
+                    (((mh as usize) >> 2) & self.match_bucket_mask) * self.match_bucket;
+                let mut best_cand = u32::MAX as usize;
+                let mut best_len = 0usize;
+                for k in 0..self.match_bucket {
+                    let cand = self.match_h[base + k] as usize;
+                    if cand == u32::MAX as usize || cand >= pos {
+                        continue;
+                    }
+                    let mut l = 0usize;
+                    while l < 255 && l < cand && l < pos && data[cand - l - 1] == data[pos - l - 1] {
+                        l += 1;
+                    }
+                    if l > best_len {
+                        best_len = l;
+                        best_cand = cand;
+                    }
                 }
-                if l >= self.match_min {
-                    self.match_pos = cand;
-                    self.match_len = l;
-                    self.match_byte = data[cand];
+                // Round-robin replacement keyed on the position, so no per-bucket counter
+                // has to be allocated - or agreed on by a decoder.
+                self.match_h[base + (pos & (self.match_bucket - 1))] = pos as u32;
+                if best_cand != u32::MAX as usize && best_len >= self.match_min {
+                    self.match_pos = best_cand;
+                    self.match_len = best_len;
+                    self.match_byte = data[best_cand];
                     self.match_ok = true;
+                }
+            } else {
+                let slot = (mh as usize) & self.match_mask;
+                let cand = self.match_h[slot] as usize;
+                self.match_h[slot] = pos as u32;
+                if cand != u32::MAX as usize && cand < pos {
+                    let mut l = 0usize;
+                    while l < 255 && l < cand && l < pos && data[cand - l - 1] == data[pos - l - 1] {
+                        l += 1;
+                    }
+                    if l >= self.match_min {
+                        self.match_pos = cand;
+                        self.match_len = l;
+                        self.match_byte = data[cand];
+                        self.match_ok = true;
+                    }
                 }
             }
         }
@@ -5303,6 +5457,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_LINE_IND => Model::V23,
         METHOD_CM_LINE_PAIR | METHOD_CM_LINE_TS | METHOD_CM_LINE_PAIR_MM => Model::V29,
         METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM => Model::V29,
+        METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => Model::V29,
         METHOD_CM_SECOND_LAYER_BM_MM => Model::V11,
         METHOD_CM_COLUMN => Model::V23,
         METHOD_CM_TUNED_V24_PAIR_BM => Model::V11,
@@ -5379,6 +5534,8 @@ fn params_for_method(method: u8) -> Option<CmParams> {
             | METHOD_CM_SECOND_LAYER_BM_MM
             | METHOD_CM_LINE_COL
             | METHOD_CM_LINE_COL_MM
+            | METHOD_CM_LINE_PAIR_BM_BUCKET
+            | METHOD_CM_LINE_PAIR_BUCKET
             | METHOD_CM_EXPERIMENT
             | METHOD_CM_DICT_PAIR
     );
@@ -5430,6 +5587,8 @@ fn params_for_method(method: u8) -> Option<CmParams> {
                 | METHOD_CM_SECOND_LAYER_BM_MM
                 | METHOD_CM_LINE_COL
                 | METHOD_CM_LINE_COL_MM
+                | METHOD_CM_LINE_PAIR_BM_BUCKET
+                | METHOD_CM_LINE_PAIR_BUCKET
                 | METHOD_CM_EXPERIMENT
                 | METHOD_CM_DICT_PAIR
         );
@@ -6264,6 +6423,129 @@ mod tests {
             "the continuing pointer must be smaller on repeats: 81 {} B against 74 {} B",
             on.len(),
             off.len()
+        );
+    }
+
+    /// Methods 83 and 84 are method 80's lane with the bucket, at the two table sizes
+    /// 80 and 81 already declare.
+    ///
+    /// Four things are asserted, and they are the four that make this shippable: each id
+    /// names the table size the pool plan charges (so a block cannot be handed the 2^24
+    /// pair where the plan priced 2^20), each round-trips exactly, the bucket *off* is the
+    /// shipped lane byte for byte (so no existing payload changes meaning), and the switch
+    /// moves bytes on repeat-heavy input (so the bit is live rather than decorative).
+    #[test]
+    fn the_bucket_lanes_round_trip_at_the_table_size_their_byte_names() {
+        let data = repeated_block();
+        let p = CmParams {
+            mem_bits: 18,
+            ..CmParams::max()
+        };
+        // What 80's lane codes, for the comparison below.
+        let m80 = encode_line_pair_mm_block(&data, &p);
+        assert_eq!(m80[0], METHOD_CM_LINE_PAIR_MM);
+
+        for (method, big) in [(METHOD_CM_LINE_PAIR_BUCKET, false), (METHOD_CM_LINE_PAIR_BM_BUCKET, true)]
+        {
+            let enc = if big {
+                encode_line_pair_mm_bucket_block(&data, &p)
+            } else {
+                encode_line_pair_mm_bucket_small_block(&data, &p)
+            };
+            assert_eq!(enc[0], method);
+            let mut back = Vec::new();
+            decode_block(&enc, &mut back, data.len(), &p)
+                .unwrap_or_else(|e| panic!("method {method} decodes: {e:?}"));
+            assert_eq!(back, data, "method {method} must round-trip exactly");
+            // The declared figure recovers the table size, at the width the byte names.
+            let mut at = 1usize;
+            let declared = crate::varint::read_varint(&enc, &mut at).expect("declared bytes");
+            assert_eq!(
+                mem_bits_from_declared(declared, Model::V29, big),
+                18,
+                "method {method}: the declared memory must recover the table size"
+            );
+            assert_eq!(
+                method_big_match(method),
+                big,
+                "method {method}: the table size is a property of the byte"
+            );
+            // 80's table size is what 84 keeps and 83 does not.
+            let declared_80 = {
+                let mut at = 1usize;
+                crate::varint::read_varint(&m80, &mut at).expect("declared bytes")
+            };
+            if !big {
+                assert_eq!(
+                    declared, declared_80,
+                    "method 84 must declare exactly the memory method 80 does"
+                );
+            }
+        }
+
+        // The byte has to reconstruct the *whole* parameter set the encoder used, field by
+        // field - not merely a set that happens to code the same bytes on one fixture.
+        // A lane whose `sharp_apm` or `mixer_lr` the byte does not name still round-trips
+        // through `decode_block` in this module (both sides read `params_for_method`) while
+        // dying at the container's first block with "compressed stream truncated"; that is
+        // exactly how a stale build of this branch shipped a 458,780 B `tree` archive
+        // nothing could read, so the comparison is written out rather than assumed.
+        for (method, big) in [(METHOD_CM_LINE_PAIR_BUCKET, false), (METHOD_CM_LINE_PAIR_BM_BUCKET, true)]
+        {
+            let mut built = adaptive_params(Model::V29, &p);
+            built.sharp_apm = true;
+            built.exp = SELECTOR_EXP;
+            built.exp2 = 0x10;
+            built.exp3 = MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET;
+            built.big_match = big;
+            let lane = payload_params(method, decoder_mem_bytes(&built.clamped()))
+                .unwrap_or_else(|| panic!("method {method} names a parameter record"));
+            assert_eq!(lane.model, built.model, "method {method}");
+            assert_eq!(lane.mem_bits, built.mem_bits, "method {method}");
+            assert_eq!(lane.exp, built.exp, "method {method}");
+            assert_eq!(lane.exp2, built.exp2, "method {method}");
+            assert_eq!(lane.exp3, built.exp3, "method {method}");
+            assert_eq!(lane.big_match, built.big_match, "method {method}");
+            assert_eq!(lane.sharp_apm, built.sharp_apm, "method {method}");
+            assert_eq!(lane.adaptive, built.adaptive, "method {method}");
+            assert_eq!(lane.mixer_lr, built.mixer_lr, "method {method}");
+            assert_eq!(lane.rate, built.rate, "method {method}");
+            assert_eq!(lane.match_conf, built.match_conf, "method {method}");
+            assert_eq!(lane.sse_weights, built.sse_weights, "method {method}");
+        }
+
+        // The bucket *off* is method 80, byte for byte, through the probe channel: this is
+        // the proof that the switch is inert unless a byte names it.
+        let mut probe = adaptive_params(Model::V29, &p);
+        probe.sharp_apm = true;
+        let no_bucket = encode_experiment3(
+            &data,
+            &probe,
+            SELECTOR_EXP,
+            0x10,
+            MM_PROBE_V29 | MM_CONTINUE | MM_CONTINUE2,
+        );
+        assert_eq!(
+            coded_body(&m80, 1),
+            coded_body(&no_bucket, 4),
+            "with the bucket switch clear, method 80 must be the probe configuration"
+        );
+        // And it is not cosmetic: the bucket moves the payload on this fixture.
+        let m84 = encode_line_pair_mm_bucket_small_block(&data, &p);
+        assert_ne!(
+            m80.len(),
+            m84.len(),
+            "the bucket must move bytes on repeat-heavy input"
+        );
+        // A depth is one bit or the other, never both - and never something a payload can
+        // ask for that the encoder would not build.
+        assert_eq!(match_bucket_depth(0), 0);
+        assert_eq!(match_bucket_depth(MM_BUCKET), MATCH_BUCKET);
+        assert_eq!(match_bucket_depth(MM_BUCKET2), 2);
+        assert_eq!(
+            match_bucket_depth(MM_BUCKET | MM_BUCKET2),
+            0,
+            "two depths at once is no bucket, on both sides"
         );
     }
 
@@ -8240,6 +8522,8 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (81, 265, 0x1da5bedd79f362bf),
         (82, 231, 0x9f80f53773b7ba93),
         (83, 231, 0x94b9ae54b633ece0),
+        (85, 254, 0xe3e8d1dec3ec9a15),
+        (86, 254, 0x0c1bd50b4001ccf9),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
