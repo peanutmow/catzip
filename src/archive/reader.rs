@@ -762,6 +762,32 @@ struct PayloadScratch {
 
 const PAYLOAD_SCRATCH_MAX: usize = 8 << 20;
 
+/// One decode worker's archive handle and payload buffer, kept for a whole extraction.
+///
+/// `read_blocks_parallel` used to open the archive and allocate a scratch buffer
+/// inside every worker of every call, and the extract pipeline calls it once per
+/// chunk. At 1 MiB blocks that is two or three calls and nothing; at 64 KiB blocks a
+/// 63 MB archive is 1000 blocks, 24 of them per chunk, so the same 2 ms read was paying
+/// 42 x 24 `CreateFile` calls and 42 x 24 fresh payload buffers. Neither the handle nor
+/// the buffer depends on the chunk, so they are opened once and lent out per chunk -
+/// only one chunk decodes at a time, which is what makes a mutex enough.
+struct DecodePool {
+    slots: Vec<(File, PayloadScratch)>,
+}
+
+impl DecodePool {
+    fn open(path: &Path, n: usize) -> Result<Self> {
+        let n = n.max(1);
+        let mut slots = Vec::with_capacity(n);
+        for _ in 0..n {
+            let f = File::open(path)
+                .map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
+            slots.push((f, PayloadScratch::new()));
+        }
+        Ok(DecodePool { slots })
+    }
+}
+
 impl PayloadScratch {
     fn new() -> Self {
         Self {
@@ -1929,6 +1955,7 @@ impl Archive {
         wanted: &[usize],
         threads: usize,
         budget: u64,
+        pool: &Mutex<DecodePool>,
     ) -> Result<Vec<Vec<u8>>> {
         let n = wanted.len();
         if n == 0 {
@@ -2006,33 +2033,28 @@ impl Archive {
             let next = AtomicUsize::new(0);
             let slots: Mutex<Vec<Option<Vec<u8>>>> = Mutex::new(out);
             let err: Mutex<Option<Error>> = Mutex::new(None);
+            let mut borrowed = pool.lock().unwrap();
             std::thread::scope(|s| {
-                for _ in 0..threads {
-                    s.spawn(|| {
-                        let mut scratch = PayloadScratch::new();
-                        let mut f = match File::open(&self.path) {
-                            Ok(f) => f,
+                for (f, scratch) in borrowed.slots.iter_mut().take(threads) {
+                    let next = &next;
+                    let slots = &slots;
+                    let err = &err;
+                    let headers = &headers;
+                    s.spawn(move || loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let (off, h) = &headers[i];
+                        let res = f
+                            .seek(SeekFrom::Start(*off + header_len))
+                            .map_err(|e| Error::io(format!("seek: {e}"), &e))
+                            .and_then(|_| self.decode_payload(f, h, None, scratch));
+                        match res {
+                            Ok(v) => slots.lock().unwrap()[i] = Some(v),
                             Err(e) => {
-                                *err.lock().unwrap() = Some(Error::io(format!("open: {e}"), &e));
+                                *err.lock().unwrap() = Some(e);
                                 return;
-                            }
-                        };
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            if i >= n {
-                                break;
-                            }
-                            let (off, h) = &headers[i];
-                            let res = f
-                                .seek(SeekFrom::Start(*off + header_len))
-                                .map_err(|e| Error::io(format!("seek: {e}"), &e))
-                                .and_then(|_| self.decode_payload(&mut f, h, None, &mut scratch));
-                            match res {
-                                Ok(v) => slots.lock().unwrap()[i] = Some(v),
-                                Err(e) => {
-                                    *err.lock().unwrap() = Some(e);
-                                    return;
-                                }
                             }
                         }
                     });
@@ -2767,6 +2789,13 @@ impl Archive {
             threads.max(1).min(by_bytes).max(1)
         };
         let chunk_at = |i: usize| -> Vec<usize> { wanted[i..(i + window).min(wanted.len())].to_vec() };
+        // The decode workers' handles and payload buffers, opened once for the whole walk
+        // rather than once per chunk: see `DecodePool`. Never more of them than the walk has
+        // blocks - a 13-file corpus packed at 64 KiB is 11 blocks and does not need a
+        // 24-handle set, and opening one costs a `CreateFile` that an on-access scanner
+        // inspects.
+        let decode_pool =
+            Mutex::new(DecodePool::open(&self.path, threads.max(1).min(wanted.len().max(1)))?);
         std::thread::scope(|scope| -> Result<()> {
             // Chunk 0 is decoded before the loop; inside it the decode of chunk N+1 is
             // spawned before the write of chunk N and joined after it, so the two phases
@@ -2776,7 +2805,9 @@ impl Archive {
             // threads: the shape of a 50/50 serial split.
             let mut idx = 0usize;
             let mut cur_chunk = chunk_at(0);
-            let mut cur_raw = self.read_blocks_parallel(&cur_chunk, threads, self.budget.0)?;
+            let pool = &decode_pool;
+            let mut cur_raw =
+                self.read_blocks_parallel(&cur_chunk, threads, self.budget.0, pool)?;
             loop {
                 for &k in &cur_chunk {
                     let desc = &self.index.blocks[k];
@@ -2794,7 +2825,7 @@ impl Archive {
                     Some((
                         next,
                         scope.spawn(move || {
-                            self.read_blocks_parallel(&mine, threads, self.budget.0)
+                            self.read_blocks_parallel(&mine, threads, self.budget.0, pool)
                         }),
                     ))
                 } else {
