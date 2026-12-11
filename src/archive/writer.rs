@@ -2200,7 +2200,26 @@ fn write_archive(
         false
     };
     let speed_floor = match opts.profile {
-        Profile::Fast => 1 << 20,
+        // 512 KiB, and it is a *speed* floor rather than a ratio one. `fast` kept 1 MiB from
+        // an earlier sweep, when its payload was the plain token stream and 1 MiB was sized against
+        // `media`'s mixed content: one block per lane at 1 MiB fills a 24-core pool only from
+        // a 24 MiB corpus, and eight of the nine tuning corpora are smaller than that, so the
+        // pool ran at 5-15 of 24 workers. The lane now also picks the rANS and Huffman
+        // payloads (methods 12-14), which cost several times more per byte than the token
+        // stream did, so a starved pool costs more than it did in an earlier sweep.
+        //
+        // Paired A/B at `-T 24` over the nine tuning corpora, alternating arm by arm, three
+        // reps, everything else in the build held constant (1 MiB floor + 8 MiB fill gate
+        // against 512 KiB + 2 MiB): pooled **pack 55.8 -> 71.1 MB/s (+27 %)**, extract
+        // 161.9 -> 169.7 MB/s (+4.8 %), pooled ratio 3.540 -> 3.490 (-1.4 %), archive bytes
+        // +1.44 %. Per corpus the pack column gains on seven of nine: csv +58 %, versioned
+        // +59 %, smallfiles +21 %, logs and tree +14 %, json and enwik8 +12-13 %, canterbury
+        // +0.5 %, binaries -2.6 %. Two corpora get *smaller* (canterbury 734,218 -> 716,072 B,
+        // versioned 1,206,493 -> 1,175,688 B) because a smaller block lets the chooser decide
+        // per region, which is the same mechanism an earlier sweep measured in the other direction.
+        // 256 KiB was also tried: faster still on four corpora and slower on five (`json`
+        // 105.6 -> 89.8 MB/s), for another 3 % of ratio, so the ladder stops at 512.
+        Profile::Fast => 512 << 10,
         Profile::Balanced => 2 << 20,
         // `mid` and `max` run two candidate passes per block, so the pool fills at half the
         // thread count and a block per thread oversubscribes it: `tree` at `-T 24` packs in
@@ -2221,10 +2240,18 @@ fn write_archive(
         Profile::Mid | Profile::Max => 8 << 20,
         _ => usize::MAX,
     };
-    // Below 8 MiB there is nothing to fill: the pool would get two blocks of a megabyte
+    // Below this there is nothing to fill: the pool would get two blocks of a megabyte
     // each and the run is dominated by fixed cost, which measured *slower* (canterbury at
     // `-T 24`: 399,704 B in 9.0 s before, 372,567 B in 10.4 s after), so a small corpus
-    // keeps one block.
+    // keeps one block. That was measured on the ratio lanes, whose per-block cost is a
+    // model warm-up; the `fast` lane's is a fraction of that, and its corpora are the small
+    // ones - seven of the nine tuning corpora are under 8 MiB, so under the old gate they
+    // were never split at all. It therefore fills from 2 MiB, where a corpus still gets
+    // four blocks at the 512 KiB floor.
+    //
+    // This gate and the floor above moved together, and the paired A/B quoted there is the
+    // pair of them, not one at a time: at 4.2 MB (`smallfiles`) the two arms plan 5 and 9
+    // blocks, so an arm that moved only the gate would be the control.
     // A version series is the exception, and it is why this arm reads `!version_series`: the
     // `large_align` rule below cuts one block per version anyway, so the *version* is the
     // unit of parallelism there, not the block size. Shrinking the block under a version
@@ -2232,10 +2259,14 @@ fn write_archive(
     // alignment away - measured on `versioned` at `max` with 24 threads: 16 blocks,
     // 4,244,311 B, 12.466:1 against 8 blocks, 600,xxx B, 92.803:1 for the same corpus and
     // profile at one thread. The pool still fills: eight versions are eight blocks.
+    let fill_from: u64 = match opts.profile {
+        Profile::Fast => 2 << 20,
+        _ => 8 << 20,
+    };
     let thread_sized = if auto_block
         && !version_series
         && speed_floor != usize::MAX
-        && total_bytes >= (8 << 20)
+        && total_bytes >= fill_from
     {
         thread_sized_block(total_bytes, opts.profile, plan_threads(), speed_floor)
     } else {
