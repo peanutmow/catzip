@@ -102,6 +102,17 @@ impl Archive {
         self.index.layout == crate::archive::index::DigestLayout::PerBlock
     }
 
+    /// True when the archive carries a chunk map, so extraction walks members against a
+    /// cache of decoded blocks ([`Archive::extract_chunked`]) rather than walking blocks.
+    ///
+    /// The two walks are different code and the path rules are asserted on both, so a test
+    /// fixture has to be able to say which one it will take - the same reason
+    /// [`Archive::block_digests`] is public. Read from the metadata region, which is where
+    /// `open` found it.
+    pub fn has_chunk_map(&self) -> bool {
+        self.cdc.is_some()
+    }
+
     /// The width of a block header on disk: 12 in a 1.9 archive (`LEAN_BLOCKS`), 32 before.
     ///
     /// Public because a tool that walks the data region - a sweep, an attribution, a repair
@@ -2540,7 +2551,14 @@ impl Archive {
         // The block-major path below would then feed a member's hasher out of order;
         // it walks members instead, on decoded blocks pulled from a cache.
         if self.cdc.is_some() {
-            return self.extract_chunked(outdir, &selected, threads, verify_only, staged, report);
+            return self.extract_chunked(
+                &selected,
+                threads,
+                verify_only,
+                staged,
+                &mut parents,
+                report,
+            );
         }
 
         // Files: compute their slices into blocks.
@@ -3027,13 +3045,32 @@ impl Archive {
     /// shares a chunk, which is what the map was written for. Members are spread
     /// across workers by index, so two workers may decode the same block at the same
     /// time; that is a duplicate of work, never of output.
+    ///
+    /// The directories are the block-major path's problem-solving again: this walk used to
+    /// resolve each member's whole path on the worker, so a member paid a `symlink_metadata`
+    /// per component (`pathsafe::destination`) and its worker paid a `create_dir_all` per
+    /// directory it happened to touch - the 5.8-stats-per-member profile
+    /// the earlier notes removed from the block path in an earlier sweep, left in
+    /// place here because this walk was kept in its more paranoid form. It now takes the
+    /// same [`pathsafe::Parents`] pass: every directory proved and created once on the
+    /// calling thread before a worker exists, and each worker starts from a clone, so a
+    /// member's path costs one hash lookup per component and one stat of its own name.
+    ///
+    /// The security argument is the same one, and it is not weaker here: the proof is per
+    /// *run*, the member's own name is still stat'ed on the worker that creates the file,
+    /// and a link this run creates still invalidates the answers under it (`Parents::forget`,
+    /// run by the symlink pass before this one starts). The window that widens - a directory
+    /// swapped for a link by another process between the pass and the write - is the one
+    /// `Parents` documents and an earlier sweep attacked; it is not widened further by anything
+    /// here, and the in-archive shape is still refused
+    /// (`a regression test`).
     fn extract_chunked(
         &self,
-        outdir: &Path,
         selected: &[usize],
         threads: usize,
         verify_only: bool,
         staged: &Staged,
+        parents: &mut pathsafe::Parents,
         mut report: ExtractReport,
     ) -> Result<ExtractReport> {
         let t0 = Instant::now();
@@ -3071,28 +3108,36 @@ impl Archive {
             self.cache_bytes(nshards) as usize,
             self.decode_work_cap(),
         ));
+        // Every directory a member will be written into, proved and created once, here, on
+        // this thread, and before the workers exist - the same pass the block-major path
+        // runs, and for the same reason: a member then pays a lookup per component instead
+        // of a `symlink_metadata` per component and a `create_dir_all` per worker that
+        // touched its parent.
+        //
+        // Directories, never files: a member's file still appears only when its first span
+        // arrives, so a refused archive still leaves no member behind (the format specification §9). What it
+        // can leave is the empty directories this pass created, which §9.1 states for the
+        // block path and which is now also true here.
+        if !verify_only {
+            for &i in &files {
+                parents.parent_dir(&self.entries[i].path)?;
+            }
+        }
         std::thread::scope(|s| -> Result<()> {
             let mut hs = Vec::new();
             for w in 0..nshards {
                 let files = &files;
                 let cache = &cache;
+                // One copy of the proved set per worker, so the member path below takes no
+                // lock and no syscall beyond the member's own name.
+                let mut shard = parents.clone();
                 hs.push(s.spawn(move || -> Result<()> {
-                    let mut parents: std::collections::HashSet<PathBuf> =
-                        std::collections::HashSet::new();
                     for (n, &i) in files.iter().enumerate() {
                         if n % nshards != w {
                             continue;
                         }
                         let e = &self.entries[i];
-                        let dest = pathsafe::destination(outdir, &e.path)?;
-                        if !verify_only {
-                            if let Some(parent) = dest.parent() {
-                                if parents.insert(parent.to_path_buf()) {
-                                    fs::create_dir_all(parent)
-                                        .map_err(|err| Error::io_text(format!("mkdir: {err}")))?;
-                                }
-                            }
-                        }
+                        let dest = shard.destination(&e.path)?;
                         let mut h = Xxh64::new();
                         let spans = self.spans(i);
                         if spans.is_empty() {
