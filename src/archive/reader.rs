@@ -929,16 +929,18 @@ impl Staged {
     /// member's 35 bytes, and `extract` reported success (`a regression test`).
     ///
     /// In [`WriteMode::Direct`] the path is the destination itself, and a destination is
-    /// the caller's to replace - the extraction says so - so this stays `File::create` and
+    /// the caller's to replace - the extraction says so - so this is a plain create and it
     /// does not move the old file aside first. That difference is the whole point of
     /// having a staging name: `<dest>.cat-partial` is a name this run promises to own,
-    /// `<dest>` is one it admits to overwriting.
+    /// `<dest>` is one it admits to overwriting. The create is
+    /// [`crate::archive::create_member`], which refuses a reparse point at that name as
+    /// part of opening it (the format specification §6), so no separate stat precedes it.
     fn create(&self, i: usize, dest: &Path, mtime: i64) -> Result<File> {
         let path = self.write_path(dest);
         let f = match self.mode {
             WriteMode::Stage => take_staging(&path)?,
-            WriteMode::Direct => File::create(&path)
-                .map_err(|e| Error::io(format!("create {}: {e}", path.display()), &e))?,
+            // One open, and the open is what refuses a link at the member's own name.
+            WriteMode::Direct => crate::archive::create_member(&path)?,
         };
         self.dests.lock().unwrap().insert(i, dest.to_path_buf());
         if mtime != 0 {
