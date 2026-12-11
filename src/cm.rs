@@ -200,6 +200,32 @@ pub const METHOD_CM_TUNED_V24_PAIR_BM: u8 = 58;
 /// without it: json -1.25 %, a source tree -1.16 %, enwik8 -0.85 %, csv -0.81 %.
 pub const SELECTOR_EXP: u16 = 32;
 
+// ------------------------------------------------------- the match-model switches
+//
+// These live in the third switch word (`exp3`, bits 7..=15, the rate experiments having
+// claimed 0..=6) because `exp` and `exp2` are both full and because that is the word a
+// probe can carry. A shipped payload carries them in its method byte instead: the
+// continuing match model decodes to different bytes, so it is part of what the payload
+// *means* and cannot be a knob (the format specification §5.1.3).
+
+/// The match model keeps its pointer and advances it, instead of re-deriving a match
+/// from the hash at every byte boundary. See [`CmModel::new_byte`].
+pub const MM_CONTINUE: u16 = 0x0080;
+/// Bits 8..=9: minimum verified length before a fresh hash hit is trusted, as
+/// `[6, 8, 12, 16][(exp3 >> 8) & 3]`. Six is the shipped rule, i.e. "the hashed context
+/// agreed and nothing more".
+pub const MM_VERIFY_SHIFT: u32 = 8;
+pub const MM_VERIFY_MASK: u16 = 0x0300;
+/// The second candidate (`match2`, the 12-byte hash) continues too, so the two pointers
+/// both track long repeats instead of one tracking and one sniffing.
+pub const MM_CONTINUE2: u16 = 0x0400;
+/// Probe only: build the line lane on the merged pair slots (`Model::V29`) rather than
+/// the plain line model, so the ladder's own winner can be swept.
+pub const MM_PROBE_V29: u16 = 0x0800;
+
+/// Verified length a fresh match needs for each [`MM_VERIFY_SHIFT`] setting.
+pub const MM_VERIFY: [usize; 4] = [6, 8, 12, 16];
+
 /// V24 state-pair with the sharpened mixer selector.
 pub const METHOD_CM_TUNED_V25_STATE_PAIR: u8 = 62;
 /// V24 state-pair, 2^24 match tables, sharpened mixer selector.
@@ -494,6 +520,19 @@ pub const METHOD_CM_COLUMN: u8 = 71;
 /// [`encode_line_pair_block`] for the measurement that promoted it.
 pub const METHOD_CM_LINE_PAIR: u8 = 78;
 
+/// Method 78's lane with the **continuing** match model: `[uvar mem][stream]`, model
+/// `V29`, the same two switch words, and a match model that keeps its pointer (see
+/// [`encode_line_pair_mm_block`]).
+pub const METHOD_CM_LINE_PAIR_MM: u8 = 79;
+/// Method 74's lane with the **continuing** match model.
+///
+/// 79 is the line lane's twin and this is the second-layer lane's, because they are the
+/// two lanes the ultra ladder actually wins blocks with: 79 on the text and source-tree
+/// corpora, 80 on `binaries`, where a 15 MiB block of executables is not line-structured
+/// and V11's nine orders on the merged pair slot beat the line contexts. Same pair of
+/// tables as 74 (2^24 slots, declared in the byte exactly as 74/75 declare theirs).
+pub const METHOD_CM_SECOND_LAYER_BM_MM: u8 = 80;
+
 /// V23 line lane plus the second mixer layer (method 68).
 /// The line lane over a column-transposed table (method 71). Declines - returns a stored
 /// payload - when the block is not a fixed-schema table.
@@ -560,6 +599,56 @@ pub fn encode_line_pair_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     p.exp = SELECTOR_EXP;
     p.exp2 = 0x10;
     encode_body(data, &p, METHOD_CM_LINE_PAIR)
+}
+
+/// The line lane on merged pair counters with the **continuing** match model
+/// ([`METHOD_CM_LINE_PAIR_MM`], method 79).
+///
+/// Every context, both switch words and the counter scheme are [`METHOD_CM_LINE_PAIR`]'s.
+/// The one difference is the match model: a live pointer is carried forward instead of
+/// being re-derived from the hash at every byte (see [`MM_CONTINUE`] and
+/// `CmModel::new_byte`), so a long repeat keeps one pointer for its whole length and the
+/// mixer is told how long it has been right. On full-corpus fixtures at 2^27 counters,
+/// against method 78 on the same bytes:
+///
+/// | corpus | m78 | m79 | delta |
+/// |---|---:|---:|---:|
+/// | `tree` | 474,755 | **457,003** | **-3.74 %** |
+/// | `smallfiles` | 492,482 | **474,000** | **-3.75 %** |
+/// | `canterbury` | 373,070 | **369,358** | **-0.99 %** |
+/// | `enwik8` | 1,814,869 | **1,797,582** | **-0.95 %** |
+/// | `logs` | 306,801 | **306,279** | -0.17 % |
+/// | `json` | 368,014 | 368,254 | +0.07 % |
+///
+/// `json` is the one corpus that pays, which is why this is a *candidate* beside 78 and
+/// not a replacement for it: the archive compares the two by size, so a block it does not
+/// help keeps the payload it had.
+pub fn encode_line_pair_mm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = 0x10;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+    encode_body(data, &p, METHOD_CM_LINE_PAIR_MM)
+}
+
+/// Method 74's lane - V11's nine orders and the line-agnostic contexts on merged pair
+/// counters, the sharpened selector, and the learned second mixer layer - with the
+/// **continuing** match model ([`METHOD_CM_SECOND_LAYER_BM_MM`]).
+///
+/// The lane itself is unchanged; only the match model is. On the `binaries` fixture
+/// (15.2 MiB of executables, BCJ2-filtered the way the container filters them) at 2^27
+/// counters, against the same lane with the shipped model: 4,563,054 -> **4,532,783 B
+/// (-0.66 %)**, and it is the smallest payload any lane writes on those bytes - the line
+/// pair lane at 2^24 is 4,544,728 and at 2^20 4,556,733.
+pub fn encode_second_layer_mm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V11, mem);
+    p.sharp_apm = true;
+    p.exp = LAYER_EXP;
+    p.exp2 = LAYER_EXP2;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+    p.big_match = true;
+    encode_body(data, &p, METHOD_CM_SECOND_LAYER_BM_MM)
 }
 
 pub fn encode_line_layer_block(data: &[u8], mem: &CmParams, big_match: bool) -> Vec<u8> {
@@ -774,7 +863,12 @@ pub fn encode_experiment3(data: &[u8], mem: &CmParams, exp: u16, exp2: u16, exp3
     // lane's V5 contexts, or the binary lane's V6 (V5 plus the wide sparse pairs).
     // The second switch word carries the V26 depth switch, which is why it is not
     // here: `exp` has no bit left.
-    let model = if exp2 & 0x200 != 0 {
+    let model = if exp3 & MM_PROBE_V29 != 0 {
+        // Probe switch: the *pair-counter* line lane (method 78's model), so a
+        // match-model change can be priced on the lane the ladder actually wins with
+        // rather than on the plain line model.
+        Model::V29
+    } else if exp2 & 0x200 != 0 {
         // Probe switch: the line lane, so the indirect model can be measured on top of
         // the lane that actually wins the structured corpora.
         Model::V23
@@ -1629,7 +1723,19 @@ fn method_big_match(method: u8) -> bool {
             | METHOD_CM_TUNED_V25_PAIR_BM_STATE
             | METHOD_CM_SECOND_LAYER_BM
             | METHOD_CM_LINE_LAYER_BM
+            | METHOD_CM_SECOND_LAYER_BM_MM
     )
+}
+
+/// The third switch word a method byte *is*: the match-model switches are part of what a
+/// payload means, so a shipped lane carries them here rather than in an `exp` word the
+/// payload does not have room for. Zero for every other method, which is why an archive
+/// written before this function existed is unaffected.
+fn method_exp3(method: u8) -> u16 {
+    match method {
+        METHOD_CM_LINE_PAIR_MM | METHOD_CM_SECOND_LAYER_BM_MM => MM_CONTINUE | MM_CONTINUE2,
+        _ => 0,
+    }
 }
 
 /// Recover the counter-table size from the declared decoder memory.
@@ -1671,9 +1777,10 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         METHOD_CM_LINE_LAYER | METHOD_CM_LINE_LAYER_BM => Some((SELECTOR_EXP, LAYER_EXP2)),
         METHOD_CM_PAIR_LAYER | METHOD_CM_PAIR_LAYER_BM => Some((0, LAYER_EXP2)),
         METHOD_CM_V27_INDIRECT => Some((0, 0x10)),
-        METHOD_CM_LINE_IND | METHOD_CM_COLUMN | METHOD_CM_LINE_PAIR => {
+        METHOD_CM_LINE_IND | METHOD_CM_COLUMN | METHOD_CM_LINE_PAIR | METHOD_CM_LINE_PAIR_MM => {
             Some((SELECTOR_EXP, 0x10))
         }
+        METHOD_CM_SECOND_LAYER_BM_MM => Some((LAYER_EXP, LAYER_EXP2)),
         _ => None,
     }
 }
@@ -1823,6 +1930,10 @@ fn payload_params(method: u8, declared: u64) -> Option<CmParams> {
     if let Some((exp, exp2)) = method_switches(method) {
         p.exp = exp;
         p.exp2 = exp2;
+        // The third word travels with the other two: a byte that carries no switches
+        // leaves `exp3` at zero, and the probe method's own `exp3` (read from its
+        // payload) is never overwritten by this.
+        p.exp3 = method_exp3(method);
     }
     Some(p)
 }
@@ -2224,10 +2335,17 @@ pub struct CmModel {
     match_len: usize,
     match_byte: u8,
     match_ok: bool,
+    /// Does this model carry the live pointer forward (see [`MM_CONTINUE`])?
+    match_continue: bool,
+    /// Verified length a fresh hash hit needs before it is trusted ([`MM_VERIFY`]).
+    match_min: usize,
+    /// Does the second candidate carry its pointer forward as well ([`MM_CONTINUE2`])?
+    match2_continue: bool,
     // Second match model (V4): a 12-byte hash, so its matches are longer and
     // more reliable but rarer.
     match2_h: Vec<u32>,
     match2_mask: usize,
+    match2_pos: usize,
     match2_len: usize,
     match2_byte: u8,
     match2_ok: bool,
@@ -2484,8 +2602,12 @@ impl CmModel {
             match_len: 0,
             match_byte: 0,
             match_ok: false,
+            match_continue: p.exp3 & MM_CONTINUE != 0,
+            match_min: MM_VERIFY[((p.exp3 & MM_VERIFY_MASK) >> MM_VERIFY_SHIFT) as usize],
+            match2_continue: p.exp3 & MM_CONTINUE2 != 0,
             match2_h: vec![u32::MAX; 1 << match_bits],
             match2_mask: (1 << match_bits) - 1,
+            match2_pos: 0,
             match2_len: 0,
             match2_byte: 0,
             match2_ok: false,
@@ -2675,9 +2797,34 @@ impl CmModel {
         self.c0 = 1;
         self.bitpos = 0;
         self.prev_byte = if pos > 0 { data[pos - 1] } else { 0 };
+        // The two match candidates, at a byte boundary.
+        //
+        // The shipped policy re-derives each candidate from its hash *every* byte and
+        // never carries one forward, so the pointer it follows is always the most recent
+        // occurrence of the last `order` bytes. On repeat-heavy data that is a near
+        // neighbour that is right for the length of one short 6-gram and then wrong,
+        // while the long repeat that is still running sits further back in the same slot
+        // and is never visited: `match_len` therefore reads 6..10 in the middle of a
+        // 2 KiB repeat, and the mixer - whose whole job is to learn how much a match of
+        // a given length is worth - is told there is nothing to trust.
+        //
+        // With `MM_CONTINUE` the pointer is kept: the byte that just finished was the
+        // one it predicted, so it advances by one and the candidate is *not* re-derived.
+        // A wrong prediction kills the candidate and the same call falls through to a
+        // fresh lookup, so the model is dead for exactly the byte that killed it, never
+        // longer (which is the recovery the hash-per-byte policy was buying in the first
+        // place, at the price of never keeping a long match).
+        let (prev_ok, prev_byte) = (self.match_ok, self.match_byte);
+        let (prev2_ok, prev2_byte) = (self.match2_ok, self.match2_byte);
         self.match_ok = false;
         self.match2_ok = false;
-        if self.model.has_match2() && pos >= MATCH2_ORDER {
+        if self.match2_continue && prev2_ok && pos > 0 && data[pos - 1] == prev2_byte {
+            self.match2_pos += 1;
+            self.match2_len = (self.match2_len + 1).min(1 << 16);
+            self.match2_ok = true;
+            self.match2_byte = data[self.match2_pos];
+        }
+        if self.model.has_match2() && !self.match2_ok && pos >= MATCH2_ORDER {
             let mut mh: u32 = 0x811C_9DC5 ^ 0x1234_5677;
             for &b in &data[pos - MATCH2_ORDER..pos] {
                 mh = (mh ^ b as u32).wrapping_mul(0x0100_0193);
@@ -2694,10 +2841,17 @@ impl CmModel {
                     self.match2_len = l;
                     self.match2_byte = data[cand];
                     self.match2_ok = true;
+                    self.match2_pos = cand;
                 }
             }
         }
-        if pos >= 6 {
+        if self.match_continue && prev_ok && pos > 0 && data[pos - 1] == prev_byte {
+            self.match_pos += 1;
+            self.match_len = (self.match_len + 1).min(1 << 16);
+            self.match_ok = true;
+            self.match_byte = data[self.match_pos];
+        }
+        if !self.match_ok && pos >= 6 {
             let mut mh: u32 = 0x811C_9DC5;
             for &b in &data[pos - 6..pos] {
                 mh = (mh ^ b as u32).wrapping_mul(0x0100_0193);
@@ -2710,7 +2864,7 @@ impl CmModel {
                 while l < 255 && l < cand && l < pos && data[cand - l - 1] == data[pos - l - 1] {
                     l += 1;
                 }
-                if l >= 6 {
+                if l >= self.match_min {
                     self.match_pos = cand;
                     self.match_len = l;
                     self.match_byte = data[cand];
@@ -4918,7 +5072,8 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_LINE_LAYER | METHOD_CM_LINE_LAYER_BM => Model::V23,
         METHOD_CM_V27_INDIRECT => Model::V28,
         METHOD_CM_LINE_IND => Model::V23,
-        METHOD_CM_LINE_PAIR => Model::V29,
+        METHOD_CM_LINE_PAIR | METHOD_CM_LINE_PAIR_MM => Model::V29,
+        METHOD_CM_SECOND_LAYER_BM_MM => Model::V11,
         METHOD_CM_COLUMN => Model::V23,
         METHOD_CM_TUNED_V24_PAIR_BM => Model::V11,
         METHOD_CM_WIDE_V18_STATE => Model::V18,
@@ -4989,6 +5144,8 @@ fn params_for_method(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_IND
             | METHOD_CM_COLUMN
             | METHOD_CM_LINE_PAIR
+            | METHOD_CM_LINE_PAIR_MM
+            | METHOD_CM_SECOND_LAYER_BM_MM
             | METHOD_CM_EXPERIMENT
             | METHOD_CM_DICT_PAIR
     );
@@ -5035,6 +5192,8 @@ fn params_for_method(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_IND
                 | METHOD_CM_COLUMN
                 | METHOD_CM_LINE_PAIR
+                | METHOD_CM_LINE_PAIR_MM
+                | METHOD_CM_SECOND_LAYER_BM_MM
                 | METHOD_CM_EXPERIMENT
                 | METHOD_CM_DICT_PAIR
         );
@@ -5238,7 +5397,9 @@ fn decode_inner(
             return Err(Error::Corrupt("experimental switches out of range"));
         }
         params.exp3 = exp3 as u16;
-        if exp2 & 0x200 != 0 {
+        if exp3 & MM_PROBE_V29 as u64 != 0 {
+            params.model = Model::V29;
+        } else if exp2 & 0x200 != 0 {
             params.model = Model::V23;
         } else if exp2 & 8 != 0 {
             params.model = Model::V26;
@@ -5253,6 +5414,7 @@ fn decode_inner(
     if let Some((exp, exp2)) = method_switches(method) {
         params.exp = exp;
         params.exp2 = exp2;
+        params.exp3 = method_exp3(method);
     }
     // The two big-match methods carry their table size in the byte, and the declared
     // memory follows from it, so the decoder rebuilds the same tables the encoder used.
@@ -5710,6 +5872,137 @@ mod tests {
         // payload, which is what the sweep measured.
         let unrated = encode_experiment3(&data, &probe, probe.exp, probe.exp2, 0);
         assert_ne!(unrated.len(), via_probe.len(), "the rate word must move bytes");
+    }
+
+    /// Skip the method byte and `n` header varints, so two payloads with different header
+    /// widths can be compared on their coded stream.
+    fn coded_body(payload: &[u8], n: usize) -> &[u8] {
+        let mut at = 1usize;
+        for _ in 0..n {
+            crate::varint::read_varint(payload, &mut at).expect("header varint");
+        }
+        &payload[at..]
+    }
+
+    /// A block with long repeats, built the way a corpus has them: one passage, then the
+    /// same passage again with a handful of edits.
+    fn repeated_block() -> Vec<u8> {
+        const WORDS: [&str; 10] = [
+            "the", "match", "model", "pointer", "repeat", "block", "context", "byte", "of", "and",
+        ];
+        let mut passage = Vec::new();
+        let mut x = 0x2545_F491u32;
+        while passage.len() < 6_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            passage.extend_from_slice(WORDS[(x % 10) as usize].as_bytes());
+            passage.push(if x & 0x100 != 0 { b' ' } else { 10 });
+        }
+        let mut data = Vec::new();
+        for copy in 0..3u32 {
+            let mut part = passage.clone();
+            // Three edits per copy: a pure triple would be a run, which even a 1-byte
+            // context predicts, and the match model would not be what is measured.
+            for k in 0..3usize {
+                let at = (997 + k * 1531 + copy as usize * 613) % part.len();
+                part[at] = b'#' + (copy as u8 % 7) + k as u8;
+            }
+            data.extend_from_slice(&part);
+        }
+        data
+    }
+
+    /// The continuing match model, on the two lanes it ships on.
+    ///
+    /// Three things are asserted, and they are the three that make this shippable: the
+    /// switch *on* is a smaller payload on repeat-heavy bytes, the switch *off* is the
+    /// shipped lane byte for byte (so no existing payload changes meaning), and the
+    /// method byte is the switch pair it claims to be (a lane that does not reproduce the
+    /// probe configuration is a lane nobody can sweep again).
+    #[test]
+    fn the_continuing_match_model_is_a_win_and_the_switch_off_is_the_shipped_lane() {
+        let data = repeated_block();
+        let p = CmParams {
+            mem_bits: 20,
+            ..CmParams::max()
+        };
+        let mut probe = adaptive_params(Model::V23, &p);
+        probe.sharp_apm = true;
+        probe.exp = SELECTOR_EXP;
+        probe.exp2 = 0x10;
+
+        // 78's lane, and the same lane with the continuing model.
+        let off = encode_line_pair_block(&data, &p);
+        let on = encode_line_pair_mm_block(&data, &p);
+        assert_eq!(on[0], METHOD_CM_LINE_PAIR_MM);
+        let mut back = Vec::new();
+        decode_block(&on, &mut back, data.len(), &p).expect("method 79 decodes");
+        assert_eq!(back, data, "method 79 must round-trip exactly");
+        assert!(
+            on.len() < off.len(),
+            "the continuing pointer must be smaller on repeats: 79 {} B against 78 {} B",
+            on.len(),
+            off.len()
+        );
+
+        // The switch is exactly the difference: `exp3` with the V29 selector and no
+        // match-model bit reproduces method 78's stream, and with both bits set it
+        // reproduces method 79's. The probe headers are a different width from the
+        // method byte's, so the comparison is on the coded body.
+        let as_78 = encode_experiment3(&data, &probe, SELECTOR_EXP, 0x10, MM_PROBE_V29);
+        assert_eq!(
+            coded_body(&off, 1),
+            coded_body(&as_78, 4),
+            "with the match-model switch clear, method 78 must be the probe configuration"
+        );
+        let as_79 = encode_experiment3(
+            &data,
+            &probe,
+            SELECTOR_EXP,
+            0x10,
+            MM_PROBE_V29 | MM_CONTINUE | MM_CONTINUE2,
+        );
+        assert_eq!(
+            coded_body(&on, 1),
+            coded_body(&as_79, 4),
+            "method 79 must be the probe configuration with both continue bits"
+        );
+        // And the switch is not cosmetic on this fixture: it moves the payload.
+        assert_ne!(off.len(), on.len(), "the switch must move bytes");
+    }
+
+    /// Method 80 is method 74's lane with the same one switch, and it still declares the
+    /// 2^24 match tables the byte promises.
+    #[test]
+    fn the_second_layer_twin_is_method_74_with_the_continuing_model() {
+        let data = repeated_block();
+        let p = CmParams {
+            mem_bits: 18,
+            ..CmParams::max()
+        };
+        let off = encode_second_layer_block(&data, &p, true);
+        let on = encode_second_layer_mm_block(&data, &p);
+        assert_eq!(off[0], METHOD_CM_SECOND_LAYER_BM);
+        assert_eq!(on[0], METHOD_CM_SECOND_LAYER_BM_MM);
+        let mut back = Vec::new();
+        decode_block(&on, &mut back, data.len(), &p).expect("method 80 decodes");
+        assert_eq!(back, data, "method 80 must round-trip exactly");
+        // The header is the same shape as 74's, and the declared figure still recovers
+        // the counter table size - the match tables are the 2^24 pair for both.
+        let mut at = 1usize;
+        let declared = crate::varint::read_varint(&on, &mut at).expect("declared bytes");
+        assert_eq!(
+            mem_bits_from_declared(declared, Model::V11, true),
+            18,
+            "method 80's declared memory must recover the table size it was built at"
+        );
+        assert!(
+            on.len() < off.len(),
+            "the continuing pointer must be smaller on repeats: 80 {} B against 74 {} B",
+            on.len(),
+            off.len()
+        );
     }
 
     /// A block primed with the tail of its predecessor must round-trip through the
@@ -7241,6 +7534,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         if method_big_match(method) {
             p.big_match = true;
         }
+        p.exp3 = method_exp3(method);
         if is_record(method) {
             p.record = RECORD;
         }
@@ -7409,6 +7703,8 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (74, 265, 0xb91233ad2feafe3a),
         (75, 267, 0x120c35dad7bc3104),
         (78, 253, 0xbdd05cfc8c72d209),
+        (79, 254, 0xf19814511bd35a35),
+        (80, 265, 0xd5f699c10d54c824),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
