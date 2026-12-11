@@ -704,9 +704,18 @@ const KEEP_MAX_TOTAL: u64 = 64 << 20;
 /// sits between the losing measurement and the winning ones with room on both sides.
 const DEDUPE_MIN_REMOVED_PCT: u64 = 5;
 
-/// Read a whole small file and hash it, keeping the bytes for the payload pass.
-fn hash_file_keep(path: &Path) -> Result<(u64, Vec<u8>)> {
-    let bytes = fs::read(path).map_err(|e| Error::io(format!("read {}: {e}", path.display()), &e))?;
+/// Read a whole small file, keeping the bytes for the payload pass, and hash them when
+/// the plan needs a content key.
+///
+/// `hash` is false for a member that cannot dedupe against anything (see `key_needed`
+/// below): the read is still worth its wall clock because it is what the payload pass
+/// would otherwise do, but the XXH64 over it answers no question anybody asks.
+fn read_file_keep(path: &Path, hash: bool) -> Result<(u64, Vec<u8>)> {
+    let bytes =
+        fs::read(path).map_err(|e| Error::io(format!("read {}: {e}", path.display()), &e))?;
+    if !hash {
+        return Ok((0, bytes));
+    }
     let mut h = Xxh64::new();
     h.update(&bytes);
     Ok((h.digest(), bytes))
@@ -1456,6 +1465,10 @@ fn pool_give(pool: &BlockPool, v: Vec<u8>) {
 struct BlockFeed<'a> {
     scanned: &'a [Scanned],
     entries: &'a [Entry],
+    /// Which members the digest pass computed a *content key* for (`key_needed`). A
+    /// member without one has no digest to compare against, so this pass does not hash it
+    /// and `close_member` checks its length instead - see `close_member`.
+    keyed: &'a [bool],
     /// Members the digest pass kept in memory (`KEEP_MAX_FILE`).
     kept: &'a [Option<Vec<u8>>],
     /// `--dedupe-chunks`: the unique chunk stream replaces the per-file pass, with its
@@ -1480,7 +1493,13 @@ struct Member<'a> {
     bytes: Option<&'a [u8]>,
     at: usize,
     file: Option<File>,
-    hasher: Xxh64,
+    /// `Some` only for a member the plan holds a content key for. `None` is a member whose
+    /// key would answer nothing, and hashing it here would be a second pass over its bytes
+    /// to compare against a value nobody computed.
+    hasher: Option<Xxh64>,
+    /// Bytes handed to a block from this member, which is what the length contract in
+    /// `close_member` is checked against.
+    consumed: u64,
     /// Index into `entries`, or `UNIQUE_MEMBER` for the chunk stream, which has no entry
     /// and therefore no digest to check.
     entry: usize,
@@ -1493,6 +1512,7 @@ impl<'a> BlockFeed<'a> {
     fn new(
         scanned: &'a [Scanned],
         entries: &'a [Entry],
+        keyed: &'a [bool],
         kept: &'a [Option<Vec<u8>>],
         unique: Option<&'a [u8]>,
         plan: &'a [u32],
@@ -1501,6 +1521,7 @@ impl<'a> BlockFeed<'a> {
         BlockFeed {
             scanned,
             entries,
+            keyed,
             kept,
             unique: unique.map(|u| (u, 0)),
             plan,
@@ -1548,7 +1569,10 @@ impl<'a> BlockFeed<'a> {
                 Some(bytes) => {
                     let take = space.min(bytes.len() - m.at);
                     out.extend_from_slice(&bytes[m.at..m.at + take]);
-                    m.hasher.update(&bytes[m.at..m.at + take]);
+                    if let Some(h) = m.hasher.as_mut() {
+                        h.update(&bytes[m.at..m.at + take]);
+                    }
+                    m.consumed += take as u64;
                     m.at += take;
                     exhausted = m.at == bytes.len();
                 }
@@ -1562,7 +1586,10 @@ impl<'a> BlockFeed<'a> {
                         .map_err(|err| {
                             Error::io(format!("read {}: {err}", disk.display()), &err)
                         })?;
-                    m.hasher.update(&out[start..]);
+                    if let Some(h) = m.hasher.as_mut() {
+                        h.update(&out[start..]);
+                    }
+                    m.consumed += n as u64;
                     exhausted = n == 0;
                 }
             }
@@ -1588,7 +1615,8 @@ impl<'a> BlockFeed<'a> {
                     bytes: Some(&bytes[at..]),
                     at: 0,
                     file: None,
-                    hasher: Xxh64::new(),
+                    hasher: None,
+                    consumed: 0,
                     entry: UNIQUE_MEMBER,
                 }));
             }
@@ -1604,12 +1632,14 @@ impl<'a> BlockFeed<'a> {
             }
             // `kept` is empty when the digest pass could not afford the cache, so it is
             // looked up, never indexed.
+            let hasher = self.keyed[idx].then(Xxh64::new);
             if let Some(data) = self.kept.get(idx).and_then(|o| o.as_deref()) {
                 return Ok(Some(Member {
                     bytes: Some(data),
                     at: 0,
                     file: None,
-                    hasher: Xxh64::new(),
+                    hasher,
+                    consumed: 0,
                     entry: idx,
                 }));
             }
@@ -1619,17 +1649,28 @@ impl<'a> BlockFeed<'a> {
                 bytes: None,
                 at: 0,
                 file: Some(fh),
-                hasher: Xxh64::new(),
+                hasher,
+                consumed: 0,
                 entry: idx,
             }));
         }
         Ok(None)
     }
 
-    /// Retire the open member: check its digest against the plan's and drop the handle.
+    /// Retire the open member: check it against the plan and drop the handle.
     ///
-    /// The check is the writer's proof that a member did not change between the digest
-    /// pass and this read, so it moves with the read rather than staying behind.
+    /// A member the digest pass computed a content key for is checked against that key,
+    /// which is the writer's proof that it did not change between that pass and this read.
+    ///
+    /// A member *without* a key was read exactly once - this is the read - so there is no
+    /// earlier observation to disagree with and no window for a change to hide in. What
+    /// this pass still owes is that the member is the length the plan budgeted for it: a
+    /// member that grew between the walk and now would otherwise hand its tail to the next
+    /// member's blocks, and one that shrank is caught by the plan running out of input
+    /// (`block plan and data pass disagree`). Same error a digest mismatch would have
+    /// raised, one field earlier, and nothing is written that the block digests do not
+    /// cover - every byte of a block is hashed into the index whether or not its member
+    /// has a key.
     fn close_member(&mut self) -> Result<()> {
         let Some(m) = self.member.take() else {
             return Ok(());
@@ -1637,11 +1678,26 @@ impl<'a> BlockFeed<'a> {
         if m.entry == UNIQUE_MEMBER {
             return Ok(());
         }
-        if m.hasher.digest() != self.entries[m.entry].digest {
-            return Err(Error::io_text(format!(
-                "{} changed while packing (digest mismatch)",
-                self.scanned[m.entry].disk.display()
-            )));
+        let want = self.entries[m.entry].size;
+        match m.hasher {
+            Some(h) => {
+                if h.digest() != self.entries[m.entry].digest {
+                    return Err(Error::io_text(format!(
+                        "{} changed while packing (digest mismatch)",
+                        self.scanned[m.entry].disk.display()
+                    )));
+                }
+            }
+            None => {
+                if m.consumed != want {
+                    return Err(Error::io_text(format!(
+                        "{} changed while packing (length {} -> {})",
+                        self.scanned[m.entry].disk.display(),
+                        want,
+                        m.consumed
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -2554,6 +2610,47 @@ fn write_archive(
     // mismatch otherwise, so a single-file input used to fail its integrity check
     // ("changed while packing") at every profile that does not run the probe.
     let any_file = scanned.iter().any(|s| s.kind == EntryKind::File);
+    // Which members need a content digest at all.
+    //
+    // A content digest has exactly two readers, and neither is the container: it is the
+    // whole-file dedupe key, and it is what `BlockFeed::close_member` compares the
+    // payload pass's own read against. The key is looked up as `(size, digest)`, so a
+    // member can only ever match another member of *exactly the same size* - which makes
+    // the rule: a member whose size is unique among the file members has no key to match,
+    // and no later member of its size will ever look it up, because there is none. For
+    // that member the digest is an answer to no question, and hashing it is a pass over
+    // every input byte that changes nothing.
+    //
+    // That matters at a speed lane because the digest pass shards per *file*: a corpus
+    // that is one big file runs it on one thread however many `-T` asked for
+    // (`bigrand`: one 60 MB member, so `min(threads, 1)`), and it is ~27 % of that pack's
+    // wall clock (the measurement log §2.127).
+    //
+    // Skipping the *lookup and the insert* as well as the hash is what keeps this a
+    // provable no-op rather than a change: the map is written only by members that are
+    // `key_needed`, and read only by members that are `key_needed`, because same size
+    // implies same multiplicity. The archive it writes is byte-identical.
+    //
+    // The probe path (`want_probe`) keeps every digest: there the read is already
+    // happening for the shape statistic, so the hash is a by-product, and `series_guard`
+    // reads the digests of a same-sized group, which is `key_needed` by construction.
+    let mut size_hist: HashMap<u64, u32> = HashMap::new();
+    if opts.dedupe && !want_probe {
+        for s in &scanned {
+            if s.kind == EntryKind::File && s.size > 0 {
+                *size_hist.entry(s.size).or_insert(0) += 1;
+            }
+        }
+    }
+    let key_needed: Vec<bool> = scanned
+        .iter()
+        .map(|s| {
+            want_probe
+                || (s.kind == EntryKind::File
+                    && s.size > 0
+                    && size_hist.get(&s.size).copied().unwrap_or(0) >= 2)
+        })
+        .collect();
     // Keep the small members' bytes from the digest pass so the payload pass can
     // take them from memory. The sizes are already known, so whether the cache
     // fits is a decision made once, before any thread starts - no atomics, and a
@@ -2575,19 +2672,28 @@ fn write_archive(
         let err: Mutex<Option<Error>> = Mutex::new(None);
         if keep_small {
             std::thread::scope(|s| {
-                for ((dslice, sslice), kslice) in file_digests
+                for (((dslice, sslice), kslice), nslice) in file_digests
                     .chunks_mut(chunk)
                     .zip(scanned.chunks(chunk))
                     .zip(kept.chunks_mut(chunk))
+                    .zip(key_needed.chunks(chunk))
                 {
                     let err = &err;
                     s.spawn(move || {
-                        for (i, (d, sf)) in dslice.iter_mut().zip(sslice.iter()).enumerate() {
+                        for (i, ((d, sf), &needed)) in dslice
+                            .iter_mut()
+                            .zip(sslice.iter())
+                            .zip(nslice.iter())
+                            .enumerate()
+                        {
                             if sf.kind != EntryKind::File {
                                 continue;
                             }
                             if sf.size <= KEEP_MAX_FILE {
-                                match hash_file_keep(&sf.disk) {
+                                // Kept either way: the payload pass takes these from
+                                // memory instead of opening them again, which is a saving
+                                // the digest decision has no say in.
+                                match read_file_keep(&sf.disk, needed) {
                                     Ok((v, bytes)) => {
                                         *d = v;
                                         kslice[i] = Some(bytes);
@@ -2597,6 +2703,9 @@ fn write_archive(
                                         return;
                                     }
                                 }
+                                continue;
+                            }
+                            if !needed {
                                 continue;
                             }
                             match hash_file(&sf.disk) {
@@ -2612,11 +2721,19 @@ fn write_archive(
             });
         } else {
             std::thread::scope(|s| {
-                for (dslice, sslice) in file_digests.chunks_mut(chunk).zip(scanned.chunks(chunk)) {
+                for ((dslice, sslice), nslice) in file_digests
+                    .chunks_mut(chunk)
+                    .zip(scanned.chunks(chunk))
+                    .zip(key_needed.chunks(chunk))
+                {
                     let err = &err;
                     s.spawn(move || {
-                        for (d, sf) in dslice.iter_mut().zip(sslice.iter()) {
-                            if sf.kind != EntryKind::File {
+                        for ((d, sf), &needed) in dslice
+                            .iter_mut()
+                            .zip(sslice.iter())
+                            .zip(nslice.iter())
+                        {
+                            if sf.kind != EntryKind::File || !needed {
                                 continue;
                             }
                             match hash_file(&sf.disk) {
@@ -2977,26 +3094,30 @@ fn write_archive(
         };
         let mut digest = 0u64;
         let align = per_file || (large_align && s.size >= 4 << 20);
+        // `--dedupe` looks a member up in the map only when it has a key, and it has a key
+        // only when another member shares its size - so the map holds exactly the members
+        // that can match and exactly the members that can be matched. A member with a
+        // unique size takes both halves of that exchange out, which is why the digest pass
+        // does not have to read it (`key_needed`).
+        let can_dedupe = opts.dedupe && key_needed[entries.len()] && s.size > 0;
         if s.kind == EntryKind::File {
             digest = file_digests[entries.len()];
             if s.size > 0 {
-                if opts.dedupe {
-                    if let Some(&prev) = dedupe_map.get(&(s.size, digest)) {
-                        let p = &entries[prev];
-                        e.first_block = p.first_block;
-                        e.first_offset = p.first_offset;
-                        e.dedup = true;
-                        // 1.9 writes this instead of the span: the entry it reuses, by
-                        // index. It is what lets the index stop carrying a content digest
-                        // per member - the reader no longer has to find the original by
-                        // hashing every member it walks past (`the format specification` §4 I6).
-                        e.dedup_original = Some(prev as u32);
-                        dedup_saved += s.size;
-                    } else {
-                        dedupe_map.insert((s.size, digest), entries.len());
-                        allocate(&mut e, s.size, &mut block_raw, &mut cur, block_size, align);
-                    }
+                if !can_dedupe {
+                    allocate(&mut e, s.size, &mut block_raw, &mut cur, block_size, align);
+                } else if let Some(&prev) = dedupe_map.get(&(s.size, digest)) {
+                    let p = &entries[prev];
+                    e.first_block = p.first_block;
+                    e.first_offset = p.first_offset;
+                    e.dedup = true;
+                    // 1.9 writes this instead of the span: the entry it reuses, by
+                    // index. It is what lets the index stop carrying a content digest
+                    // per member - the reader no longer has to find the original by
+                    // hashing every member it walks past (`the format specification` §4 I6).
+                    e.dedup_original = Some(prev as u32);
+                    dedup_saved += s.size;
                 } else {
+                    dedupe_map.insert((s.size, digest), entries.len());
                     allocate(&mut e, s.size, &mut block_raw, &mut cur, block_size, align);
                 }
             }
@@ -3103,10 +3224,26 @@ fn write_archive(
             }
             match std::fs::read(&s.disk) {
                 Ok(bytes) => {
-                    if crate::xxh64::xxh64(&bytes) != e.digest {
+                    // This read is a *second* read of a member when the plan holds a key
+                    // for it, so the key is what proves the member did not change
+                    // underneath the chunker. A member without one is read here and then
+                    // never again (the payload pass takes the unique stream), so all this
+                    // owes is that its length is the one the entries and the block plan
+                    // were built from - a different length would slice every member after
+                    // it out of the wrong place in the logical stream.
+                    if key_needed[idx] {
+                        if crate::xxh64::xxh64(&bytes) != e.digest {
+                            return Err(Error::io_text(format!(
+                                "{} changed while packing (digest mismatch)",
+                                s.disk.display()
+                            )));
+                        }
+                    } else if bytes.len() as u64 != e.size {
                         return Err(Error::io_text(format!(
-                            "{} changed while packing (digest mismatch)",
-                            s.disk.display()
+                            "{} changed while packing (length {} -> {})",
+                            s.disk.display(),
+                            e.size,
+                            bytes.len()
                         )));
                     }
                     fed += bytes.len() as u64;
@@ -3479,6 +3616,7 @@ fn write_archive(
         let mut feed = BlockFeed::new(
             &scanned,
             &entries,
+            &key_needed,
             &kept,
             cdc_unique.as_ref().map(|u| u.as_slice()),
             &block_raw,
