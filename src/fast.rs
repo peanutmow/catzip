@@ -1038,6 +1038,21 @@ pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> R
     res
 }
 
+/// Which shape of the token loop each instantiation ships. Constants, so the probe and the
+/// decoder cannot disagree about what is shipped and a measurement build flips one place.
+/// See [`decode_tokens`] for the shapes and the earlier notes for the
+/// table they were chosen from.
+///
+/// They differ on purpose. The empty-run tier (bit 0) with the register-held length (bit 1)
+/// is shape 3, and it is a win on **every** corpus in the narrow instantiation - that is the
+/// one a `fast` archive carries, because `FastParams::fast()` is `wide: false`. In the wide
+/// instantiation the tier prefers shape 11 (the general path on the register too), which is
+/// faster than shape 3 on three corpora and **2.7 % slower on json**, so the wide
+/// instantiation keeps the round-8 loop: a lane the format supports is not worth a
+/// corpus-sized regression for gains on three others.
+const LOOP_SHAPE_NARROW: u8 = 3;
+const LOOP_SHAPE_WIDE: u8 = 0;
+
 /// The token loop itself, instantiated twice: `WIDE` is a compile-time constant, so
 /// the narrow reader compiles to exactly the loop it had before the distance escape
 /// existed, with no per-match branch. Measured on `cat test` over enwik8 (100 MB,
@@ -1045,19 +1060,97 @@ pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> R
 /// even on archives with no escape in them, which the objective forbids. `inline`
 /// matters: without it the narrow instantiation is a call around the hot loop and
 /// measured 4 % slower than the pre-escape decoder.
+///
+/// `SHAPE` is the second compile-time axis: an earlier sweep measured that 71 % of enwik8's tokens
+/// carry an empty literal run and no extension byte, and that the loop costs 11-14 ns per
+/// token on every corpus whatever it moves - so the shape of the dispatch, not the bytes,
+/// is what is left. It is a bitmask of compile-time constants, so each bit is dead code
+/// where it is clear, and no shape costs a branch it did not already have. The whole
+/// mechanism is measurement scaffolding: [`LOOP_SHAPE`] picks one and the rest are never
+/// instantiated, which is why the shipped build carries exactly one loop.
+///
+/// * bit 0 - a tier for the empty-literal-run token (`token < 15` is exactly "literal
+///   nibble 0, match nibble below 15"): three contiguous bytes of `body` behind one bounds
+///   test, with every other token going to the general path.
+/// * bit 1 - the produced length held in a register across the tier instead of reloaded
+///   from the `Vec` header for each of the three checks that want it. Needs bit 0.
+/// * bit 2 - the match-length extension's common case (a single byte below 255) read
+///   straight-line instead of as the first iteration of a loop.
+/// * bit 3 - the general path holds the produced length in a register too, advancing it by
+///   the exact sum of the two appends. (Bit 2 is *not* implied by bit 3: bit 2 without the
+///   register is `4`, and with it `12`.)
+///
+/// Shapes measured: 0, 1, 3, 4, 7, 8, 11. the earlier notes has the
+/// table, the controls and the two shapes that lost.
 #[inline]
-fn decode_tokens<const WIDE: bool>(
+fn decode_tokens<const WIDE: bool, const SHAPE: u8>(
     body: &[u8],
     out: &mut Vec<u8>,
     start: usize,
     token_len: usize,
 ) -> Result<()> {
+    // Bit 1: bytes this loop has produced, i.e. `out.len() - start` as the tier believes
+    // it. The tier advances it on every token it takes, and the general path resynchronises
+    // it from the `Vec` at the end of every token it takes, so it can never drift - and it
+    // is only ever allowed to be *behind*, never ahead, because every tier test is
+    // one-sided: a stale-low value rejects a token the tier could have taken, and a
+    // stale-high one would take a token it must not.
+    // Bit 3 makes the register authoritative for the general path as well, so whenever
+    // either bit is set the tier must read and advance the same register or the two
+    // paths would disagree about how much of the block has been produced.
+    let reg: bool = SHAPE & 2 != 0 || SHAPE & 8 != 0;
+    let mut olen = 0usize;
     let mut ip = 0usize;
     loop {
+        if SHAPE & 1 != 0 {
+            // ---- the empty-literal-run tier, 71 % of enwik8's tokens -----------------
+            // `token < 15` is the exact condition (an earlier sweep, §1.2): the high nibble is the
+            // literal length, so it is 0, and the low nibble is the match length, below
+            // 15 - no literal run, no extension byte on either nibble. Such a token is
+            // three contiguous bytes of `body`, so one test of `ip + 3` replaces the
+            // token read's bound, the literal-run bound and the two offset reads'.
+            // Everything the tier cannot prove exactly - the distance escape, an offset
+            // past the block, a block that ends here, any budget this token would break -
+            // falls through to the general path, which produces the same error or the same
+            // bytes it would have produced for shape 0.
+            if ip + 3 <= body.len() {
+                let token = body[ip];
+                if token < 15 {
+                    let off = body[ip + 1] as usize | (body[ip + 2] as usize) << 8;
+                    let len = token as usize + MIN_MATCH;
+                    let produced = if reg { olen } else { out.len() - start };
+                    // `off != 0` is required of both instantiations, not just the wide one:
+                    // in the narrow stream a zero offset is corruption, and falling through
+                    // to the general path is what returns the same `Corrupt` the round-8
+                    // loop returns. In the wide stream it is the escape, and the general
+                    // path is where the three escape bytes are read.
+                    if off != 0 && off <= produced && produced + len <= token_len {
+                        let pattern = out.len() - off;
+                        if off >= len {
+                            out.extend_from_within(pattern..pattern + len);
+                        } else {
+                            crate::lz::copy_match(out, off, len);
+                        }
+                        if reg {
+                            olen = produced + len;
+                        }
+                        ip += 3;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Bit 3: the general path reads the produced length from the register as well.
+        // `g0` is the block's produced length at the top of this token, so every check
+        // below is the same comparison against the same quantity it was before - only the
+        // reload from the `Vec` header is gone, and it is replaced at the end of the token
+        // by the exact sum of the two appends.
+        let g0 = if reg { olen } else { out.len() - start };
         let token = *body.get(ip).ok_or(Error::Truncated)?;
         ip += 1;
         let mut lit_len = (token >> 4) as usize;
         if lit_len == 15 {
+
             loop {
                 let b = *body.get(ip).ok_or(Error::Truncated)?;
                 ip += 1;
@@ -1070,7 +1163,7 @@ fn decode_tokens<const WIDE: bool>(
         if ip + lit_len > body.len() {
             return Err(Error::Truncated);
         }
-        if out.len() - start + lit_len > token_len {
+        if g0 + lit_len > token_len {
             return Err(Error::OutputOverrun {
                 expected: token_len,
                 actual: out.len() - start + lit_len,
@@ -1096,22 +1189,45 @@ fn decode_tokens<const WIDE: bool>(
                 + (b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16);
             ip += 3;
         }
-        if offset == 0 || offset > out.len() - start {
+        // `g0 + lit_len` is the block's produced length here, whichever path filled `g0`:
+        // the literal run has already been appended. Same quantity, one register.
+        if offset == 0 || offset > g0 + lit_len {
             return Err(Error::Corrupt("fast codec offset out of range"));
         }
         let mut match_len = (token & 0x0F) as usize;
         if match_len == 15 {
-            loop {
+            if SHAPE & 4 != 0 {
+                // A token whose match nibble is 15 carries at least one extension byte, and
+                // in almost every such token it carries exactly one: 34,766 of enwik8's
+                // 984,079 tokens, 47 % of json's. Read it straight-line and enter the loop
+                // only when it says another byte follows, so the common case is one load,
+                // one bounds test and one compare instead of a loop header's worth of each.
                 let b = *body.get(ip).ok_or(Error::Truncated)?;
                 ip += 1;
                 match_len += b as usize;
-                if b != 255 {
-                    break;
+                if b == 255 {
+                    loop {
+                        let b = *body.get(ip).ok_or(Error::Truncated)?;
+                        ip += 1;
+                        match_len += b as usize;
+                        if b != 255 {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                loop {
+                    let b = *body.get(ip).ok_or(Error::Truncated)?;
+                    ip += 1;
+                    match_len += b as usize;
+                    if b != 255 {
+                        break;
+                    }
                 }
             }
         }
         let len = match_len + MIN_MATCH;
-        if out.len() - start + len > token_len {
+        if g0 + lit_len + len > token_len {
             return Err(Error::OutputOverrun {
                 expected: token_len,
                 actual: out.len() - start + len,
@@ -1125,10 +1241,19 @@ fn decode_tokens<const WIDE: bool>(
         if offset >= len {
             // The common case: the pattern does not overlap the match, so one copy
             // is the whole match. `copy_match` chunks the overlap case.
-            let pattern = out.len() - offset;
+            let pattern = start + g0 + lit_len - offset;
             out.extend_from_within(pattern..pattern + len);
         } else {
             crate::lz::copy_match(out, offset, len);
+        }
+        // Bit 3: this token appended exactly `lit_len` and then `len` bytes, so the
+        // register is advanced by the sum instead of reloaded from the `Vec`.
+        // Bit 1 without bit 3: the reload is one load per general token, not per tier
+        // token, so the 71 % of tokens the tier takes straight through never pay it.
+        if SHAPE & 8 != 0 {
+            olen = g0 + lit_len + len;
+        } else if reg {
+            olen = out.len() - start;
         }
     }
     if out.len() - start != token_len {
@@ -1138,6 +1263,84 @@ fn decode_tokens<const WIDE: bool>(
         });
     }
     Ok(())
+}
+
+/// `#[doc(hidden)]` seam for `a measurement probe`: the token loop is 22-31 % of a method-9/13/14
+/// block, and an earlier sweep showed the merge walk had to be given a name the probe can call
+/// before its price could be trusted - a probe that times its own copy of a stage prices
+/// the copy (the earlier notes §1.1). This is that name for the loop.
+///
+/// It is the sequence `decode_at` runs for a token stream and nothing else: the same
+/// `reserve_exact`, the same `expected_len > 0` guard, the same two instantiations of
+/// [`decode_tokens`]. `body` is the token stream behind its own prefix, `expected_len` the
+/// block length `decode_at` passes down as `token_len` (never the stream's own length).
+///
+/// Nothing about the stream this writes depends on the seam, and every caller inside the
+/// crate is unchanged.
+#[doc(hidden)]
+pub fn decode_token_stream_into(
+    body: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: usize,
+    wide: bool,
+) -> Result<()> {
+    let start = out.len();
+    out.reserve_exact(expected_len.min(64 << 20));
+    if expected_len > 0 {
+        if wide {
+            decode_tokens::<true, LOOP_SHAPE_WIDE>(body, out, start, expected_len)?;
+        } else {
+            decode_tokens::<false, LOOP_SHAPE_NARROW>(body, out, start, expected_len)?;
+        }
+    }
+    Ok(())
+}
+
+/// The same seam over every loop shape at once, for an A/B inside one process.
+///
+/// `feature = "token-ablate"` only, and never a shipped build: it exists so that two
+/// shapes of [`decode_tokens`] can be timed against each other on the same input, in the
+/// same process, alternating - which is the only way this box resolves a 2 % difference
+/// (`a measurement probe` does the same for the CM bit loop, and an earlier sweep for the prefetch).
+/// The shape is chosen outside the loop, so the row is the loop and not a selector.
+#[cfg(feature = "token-ablate")]
+#[doc(hidden)]
+pub fn decode_token_stream_shape_into(
+    body: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: usize,
+    wide: bool,
+    shape: u8,
+) -> Result<()> {
+    macro_rules! run {
+        ($w:literal, $s:literal) => {{
+            let start = out.len();
+            out.reserve_exact(expected_len.min(64 << 20));
+            if expected_len > 0 {
+                decode_tokens::<$w, $s>(body, out, start, expected_len)?;
+            }
+            Ok(())
+        }};
+    }
+    match (wide, shape) {
+        (true, 0) => run!(true, 0),
+        (true, 1) => run!(true, 1),
+        (true, 3) => run!(true, 3),
+        (true, 4) => run!(true, 4),
+        (true, 7) => run!(true, 7),
+        (true, 8) => run!(true, 8),
+        (true, 11) => run!(true, 11),
+        (true, 12) => run!(true, 12),
+        (false, 0) => run!(false, 0),
+        (false, 1) => run!(false, 1),
+        (false, 3) => run!(false, 3),
+        (false, 4) => run!(false, 4),
+        (false, 7) => run!(false, 7),
+        (false, 8) => run!(false, 8),
+        (false, 11) => run!(false, 11),
+        (false, 12) => run!(false, 12),
+        _ => Err(Error::Corrupt("unknown token loop shape")),
+    }
 }
 
 fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Result<()> {
@@ -1290,9 +1493,9 @@ fn decode_at(
     out.reserve_exact(expected_len.min(64 << 20));
     if expected_len > 0 {
         if wide {
-            decode_tokens::<true>(body, out, start, token_len)?;
+            decode_tokens::<true, LOOP_SHAPE_WIDE>(body, out, start, token_len)?;
         } else {
-            decode_tokens::<false>(body, out, start, token_len)?;
+            decode_tokens::<false, LOOP_SHAPE_NARROW>(body, out, start, token_len)?;
         }
         if filter != crate::filters::FILTER_NONE {
             crate::filters::decode(filter, &mut out[start..]);
@@ -1672,6 +1875,29 @@ mod tests {
                 "filter {filter} must roundtrip through the fast lane"
             );
         }
+    }
+
+    /// A zero offset in a narrow token stream is corruption, and it must be an error -
+    /// not a hang.
+    ///
+    /// `decode_tokens`' empty-literal-run tier takes the token and its two offset bytes as
+    /// three contiguous bytes. A zero offset there means "no distance", so the tier's copy
+    /// would be `pattern = out.len() - 0` and `copy_match(out, 0, len)`, whose first chunk
+    /// is `len.min(0) == 0`: the loop never advances. The tier therefore requires a
+    /// non-zero offset of *both* instantiations - narrow corruption and the wide escape
+    /// alike - and falls through to the general path, which is what returns the `Corrupt`
+    /// this test pins. Reachable only from a corrupt payload, which is exactly the case
+    /// the decoder is required not to hang on.
+    #[test]
+    fn a_zero_offset_token_is_refused() {
+        let mut p = vec![METHOD_TOKENS_MEM];
+        crate::varint::write_varint(&mut p, decoder_mem_bytes(8));
+        // Token 1: literal nibble 0 (empty run), match nibble 1, then offset 0.
+        p.extend_from_slice(&[1, 0, 0]);
+        let mut out = Vec::new();
+        let err = decode_block(&p, &mut out, 8).expect_err("offset 0 must be refused");
+        assert!(matches!(err, Error::Corrupt(_)), "got {err:?}");
+        assert!(out.is_empty(), "a refused block must not leave output");
     }
 
     #[test]
