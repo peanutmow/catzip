@@ -995,6 +995,50 @@ fn per_block_bytes(profile: Profile, block_size: usize) -> usize {
     }
 }
 
+/// Wall-clock split of a pack, printed by `write_archive` when `CAT_PHASE_TRACE` is set.
+///
+/// The four phases are the ones the writer has always had, so the numbers say which of
+/// them a change has to move: `walk` (the directory tree), `digest` (every input byte hashed
+/// before the plan, which is also where the series probe runs), `plan` (block geometry and
+/// the entry table) and `data` (read, encode, write). A speed lane's ceiling is the sum of
+/// the serial ones, so this is the first thing to read before optimising a scheduler.
+struct PhaseTrace {
+    at: Instant,
+    on: bool,
+    marks: Vec<(&'static str, f64)>,
+}
+
+impl PhaseTrace {
+    fn new() -> Self {
+        PhaseTrace {
+            at: Instant::now(),
+            on: std::env::var_os("CAT_PHASE_TRACE").is_some(),
+            marks: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, what: &'static str) {
+        if !self.on {
+            return;
+        }
+        let now = Instant::now();
+        self.marks.push((what, now.duration_since(self.at).as_secs_f64() * 1e3));
+        self.at = now;
+    }
+
+    fn report(&self) {
+        if !self.on {
+            return;
+        }
+        let body: Vec<String> = self
+            .marks
+            .iter()
+            .map(|(n, ms)| format!("{n}={ms:.1}ms"))
+            .collect();
+        eprintln!("phases: {}", body.join(" "));
+    }
+}
+
 /// Pool instrumentation, printed by `write_archive` when `CAT_POOL_TRACE` is set.
 ///
 /// A starved pool is invisible in wall time - it looks like a slow codec - so the
@@ -1004,6 +1048,32 @@ static POOL_MAX_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 static POOL_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static POOL_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static POOL_WINDOWS: AtomicUsize = AtomicUsize::new(0);
+/// Blocks encoded, and the pool's busy and available time in nanoseconds, for the
+/// utilisation column. `busy / (workers x window wall)` is what fraction of the workers a
+/// window actually used, which is the number a block size has to be judged by: two
+/// geometries can take the same wall time with the pool at 90 % and at 40 %.
+static POOL_BLOCKS: AtomicUsize = AtomicUsize::new(0);
+static POOL_BUSY_NS: AtomicUsize = AtomicUsize::new(0);
+static POOL_AVAIL_NS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether `CAT_POOL_TRACE` asked for the scheduler counters, read once.
+///
+/// The inflight pair used to be unconditional, which put four contended atomic
+/// read-modify-writes on a shared cache line in every block's path - in the one place a
+/// speed lane cannot afford them. The counters are a diagnostic, so they are paid for only
+/// when the diagnostic is on.
+fn pool_trace() -> bool {
+    static ON: AtomicUsize = AtomicUsize::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("CAT_POOL_TRACE").is_some();
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
 
 fn encode_window(
     blocks: &[(u32, Vec<u8>)],
@@ -1080,38 +1150,128 @@ fn encode_window(
             })
             .collect();
     }
-    let next = AtomicUsize::new(0);
-    let slots: Mutex<Vec<Option<codec::Encoded>>> = Mutex::new((0..n).map(|_| None).collect());
-    // Pool instrumentation (`CAT_POOL_TRACE=1`): how many blocks of this window are
-    // actually being encoded at the same time. Wall time cannot tell a pool that runs
-    // 16 of 24 workers from one that runs 24 - a starved pool just looks like a slow
-    // codec - so the number is counted here and reported by `write_archive`.
-    let inflight = AtomicUsize::new(0);
-    POOL_WORKERS.fetch_max(threads.min(n), Ordering::Relaxed);
-    POOL_WINDOW.fetch_max(n, Ordering::Relaxed);
-    POOL_WINDOWS.fetch_add(1, Ordering::Relaxed);
-    std::thread::scope(|s| {
-        for _ in 0..threads.min(n) {
-            let inflight = &inflight;
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= n {
-                    break;
-                }
-                POOL_MAX_INFLIGHT.fetch_max(inflight.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
-                let enc =
-                    codec::encode_with_history(&blocks[i].1, profile, history_for(i), words, knobs);
-                inflight.fetch_sub(1, Ordering::Relaxed);
-                slots.lock().unwrap()[i] = Some(enc);
-            });
+    let workers = threads.min(n);
+    // One block is a pure function of its bytes, its history and the knobs, so *which*
+    // worker encodes it cannot change a byte - only when. That is what makes the claim
+    // policy a free variable, and `CAT_CLAIM` is the seam that puts both policies in one
+    // binary so they can be measured against each other in one window:
+    //
+    //   0 (default)  the shared queue: one `fetch_add` per block, and a mutex to publish
+    //                the payload into its slot.
+    //   1            a per-worker stride: worker `w` takes blocks `w, w + workers, ...`,
+    //                collects them in its own `Vec` and hands it back at join. No atomic,
+    //                no lock. This is the variant that answers "is the queue the cost?"
+    //                from the other side: if a strided pool and a claimed pool measure the
+    //                same, the queue was never the cost.
+    let stride = std::env::var("CAT_CLAIM")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        == Some(1);
+    let trace = pool_trace();
+    let encode_one = |i: usize| {
+        codec::encode_with_history(&blocks[i].1, profile, history_for(i), words, knobs)
+    };
+    let t_window = Instant::now();
+    let out: Vec<codec::Encoded> = if stride {
+        let parts: Vec<Vec<(usize, codec::Encoded)>> = std::thread::scope(|s| {
+            let mut hs = Vec::with_capacity(workers);
+            for w in 0..workers {
+                let encode_one = &encode_one;
+                hs.push(s.spawn(move || {
+                    let mut mine: Vec<(usize, codec::Encoded)> = Vec::new();
+                    let mut busy = 0usize;
+                    let mut i = w;
+                    while i < n {
+                        // The clock is read only when the trace asked for it: two
+                        // `Instant::now()` calls per block are ~50 ns, which is nothing in a
+                        // 4 MiB block and 0.003 % of a 64 KiB one, but a speed lane does not
+                        // pay for a counter nobody reads.
+                        let t = trace.then(Instant::now);
+                        let enc = encode_one(i);
+                        if let Some(t) = t {
+                            busy += t.elapsed().as_nanos() as usize;
+                        }
+                        mine.push((i, enc));
+                        i += workers;
+                    }
+                    if trace {
+                        POOL_BUSY_NS.fetch_add(busy, Ordering::Relaxed);
+                        POOL_BLOCKS.fetch_add(mine.len(), Ordering::Relaxed);
+                    }
+                    mine
+                }));
+            }
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut slots: Vec<Option<codec::Encoded>> = (0..n).map(|_| None).collect();
+        for (i, enc) in parts.into_iter().flatten() {
+            slots[i] = Some(enc);
         }
-    });
-    slots
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|o| o.unwrap())
-        .collect()
+        slots.into_iter().map(|o| o.unwrap()).collect()
+    } else {
+        let next = AtomicUsize::new(0);
+        let slots: Mutex<Vec<Option<codec::Encoded>>> =
+            Mutex::new((0..n).map(|_| None).collect());
+        // Pool instrumentation (`CAT_POOL_TRACE=1`): how many blocks of this window are
+        // actually being encoded at the same time. Wall time cannot tell a pool that runs
+        // 16 of 24 workers from one that runs 24 - a starved pool just looks like a slow
+        // codec - so the number is counted here and reported by `write_archive`.
+        let inflight = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let inflight = &inflight;
+                let encode_one = &encode_one;
+                let next = &next;
+                let slots = &slots;
+                s.spawn(move || {
+                    let mut busy = 0usize;
+                    let mut done = 0usize;
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        if trace {
+                            POOL_MAX_INFLIGHT.fetch_max(
+                                inflight.fetch_add(1, Ordering::Relaxed) + 1,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        let t = trace.then(Instant::now);
+                        let enc = encode_one(i);
+                        if let Some(t) = t {
+                            busy += t.elapsed().as_nanos() as usize;
+                        }
+                        done += 1;
+                        if trace {
+                            inflight.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        slots.lock().unwrap()[i] = Some(enc);
+                    }
+                    if trace {
+                        POOL_BUSY_NS.fetch_add(busy, Ordering::Relaxed);
+                        POOL_BLOCKS.fetch_add(done, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        slots
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|o| o.unwrap())
+            .collect()
+    };
+    if trace {
+        POOL_WORKERS.fetch_max(workers, Ordering::Relaxed);
+        POOL_WINDOW.fetch_max(n, Ordering::Relaxed);
+        POOL_WINDOWS.fetch_add(1, Ordering::Relaxed);
+        POOL_AVAIL_NS.fetch_add(
+            t_window.elapsed().as_nanos() as usize * workers,
+            Ordering::Relaxed,
+        );
+    }
+    out
 }
 
 fn allocate(
@@ -1161,20 +1321,45 @@ enum Sink<'a> {
     Stream(Box<dyn Write + 'a>),
 }
 
+/// `CAT_SINK=null` turns every write into a no-op, which is how the write phase is priced:
+/// the archive is still built, byte for byte, it just goes nowhere. A measurement seam, not
+/// a mode - the file it "writes" is empty and the summary reports its real length.
+fn sink_null() -> bool {
+    static ON: AtomicUsize = AtomicUsize::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = matches!(std::env::var("CAT_SINK").as_deref(), Ok("null"));
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
 impl Write for Sink<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if sink_null() {
+            return Ok(buf.len());
+        }
         match self {
             Sink::File(f) => f.write(buf),
             Sink::Stream(w) => w.write(buf),
         }
     }
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        if sink_null() {
+            return Ok(());
+        }
         match self {
             Sink::File(f) => f.write_all(buf),
             Sink::Stream(w) => w.write_all(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
+        if sink_null() {
+            return Ok(());
+        }
         match self {
             Sink::File(f) => f.flush(),
             Sink::Stream(w) => w.flush(),
@@ -1182,31 +1367,235 @@ impl Write for Sink<'_> {
     }
 }
 
-/// Seal a block that has just been filled in `buf`: charge its memory against the
-/// window budget, flush the window when it is full, and queue the bytes for the packer.
-/// `buf` comes back empty with room for the next block.
+/// The data pass's block source: cuts the plan's blocks out of the inputs, in plan order.
+///
+/// This was the body of the data pass, interleaved with the encoder: read a block, read
+/// until the window is full, encode the whole window, write it, repeat. That made the
+/// input read a phase *of* the writer, so the read of window N+1 could not start until
+/// window N had been written - which is invisible at `ultra` (a 1 MB/s decode beside a
+/// 40-400 MB/s write) and is the whole cost at a speed lane, where encode, read and write
+/// are all in the same order of magnitude.
+///
+/// Pulling the source out of the loop costs nothing in bytes: a block is cut at the same
+/// plan offsets, from the same members in the same order, and the per-member digest is
+/// computed over the same bytes as before.
+struct BlockFeed<'a> {
+    scanned: &'a [Scanned],
+    entries: &'a [Entry],
+    /// Members the digest pass kept in memory (`KEEP_MAX_FILE`).
+    kept: &'a [Option<Vec<u8>>],
+    /// `--dedupe-chunks`: the unique chunk stream replaces the per-file pass, with its
+    /// own cursor because it is one stream and not a list of members.
+    unique: Option<(&'a [u8], usize)>,
+    /// The plan: every block's raw length, in archive order.
+    plan: &'a [u32],
+    /// The next block of `plan` and the next member to open.
+    next_block: usize,
+    next_member: usize,
+    /// The member being consumed, if one is open. A block may span members, so this
+    /// survives between `next_block` calls.
+    member: Option<Member<'a>>,
+}
+
+/// One member being cut into blocks, and the hash the plan's digest check uses.
+struct Member<'a> {
+    /// The member's bytes when they are already in memory (the digest pass kept them, or
+    /// they are the unique chunk stream); `None` means they come from `file`.
+    bytes: Option<&'a [u8]>,
+    at: usize,
+    file: Option<File>,
+    hasher: Xxh64,
+    /// Index into `entries`, or `UNIQUE_MEMBER` for the chunk stream, which has no entry
+    /// and therefore no digest to check.
+    entry: usize,
+}
+
+/// The `Member::entry` of the unique chunk stream (`--dedupe-chunks`).
+const UNIQUE_MEMBER: usize = usize::MAX;
+
+impl<'a> BlockFeed<'a> {
+    fn new(
+        scanned: &'a [Scanned],
+        entries: &'a [Entry],
+        kept: &'a [Option<Vec<u8>>],
+        unique: Option<&'a [u8]>,
+        plan: &'a [u32],
+    ) -> Self {
+        BlockFeed {
+            scanned,
+            entries,
+            kept,
+            unique: unique.map(|u| (u, 0)),
+            plan,
+            next_block: 0,
+            next_member: 0,
+            member: None,
+        }
+    }
+
+    /// The next block of the plan, or `None` when the plan is exhausted.
+    ///
+    /// A block is cut at `plan[i]` bytes, which is where the plan says it ends; a member
+    /// boundary does not end a block, exactly as before, so a tree of small files still
+    /// packs into the same solid blocks.
+    fn next_block(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(&want) = self.plan.get(self.next_block) else {
+            // The plan is done, but the member that filled its last block is still open
+            // and still owes its digest check - that check is the writer's proof that the
+            // member did not change between the digest pass and this read, so it must not
+            // be skipped for the last one.
+            self.close_member()?;
+            return Ok(None);
+        };
+        let target = want as usize;
+        let mut out: Vec<u8> = Vec::with_capacity(target);
+        while out.len() < target {
+            if self.member.is_none() {
+                self.member = self.open_member()?;
+                if self.member.is_none() {
+                    // The inputs ran out before the plan did. The old loop left the
+                    // half-filled buffer alone and reported this at the end of the pass;
+                    // the same condition is an error here because there is no buffer to
+                    // leave behind.
+                    return Err(Error::io_text("internal: block plan and data pass disagree"));
+                }
+            }
+            // The open member is taken out of `self` for the duration of the fill: the
+            // error paths need `scanned` and `entries` at the same time, and a block may
+            // span members, so it goes back (or is retired) at the end of each step.
+            let mut m = self.member.take().unwrap();
+            let space = target - out.len();
+            let exhausted;
+            match m.bytes {
+                Some(bytes) => {
+                    let take = space.min(bytes.len() - m.at);
+                    out.extend_from_slice(&bytes[m.at..m.at + take]);
+                    m.hasher.update(&bytes[m.at..m.at + take]);
+                    m.at += take;
+                    exhausted = m.at == bytes.len();
+                }
+                None => {
+                    let start = out.len();
+                    let disk = &self.scanned[m.entry].disk;
+                    let fh = m.file.as_mut().unwrap();
+                    let n = Read::by_ref(fh)
+                        .take(space as u64)
+                        .read_to_end(&mut out)
+                        .map_err(|err| {
+                            Error::io(format!("read {}: {err}", disk.display()), &err)
+                        })?;
+                    m.hasher.update(&out[start..]);
+                    exhausted = n == 0;
+                }
+            }
+            if exhausted {
+                self.member = Some(m);
+                self.close_member()?;
+            } else {
+                self.member = Some(m);
+            }
+        }
+        self.next_block += 1;
+        Ok(Some(out))
+    }
+
+    /// Open the next member that contributes bytes, or `None` when there are none left.
+    fn open_member(&mut self) -> Result<Option<Member<'a>>> {
+        // The chunk stream is the whole input when it is present, and it has no entries:
+        // its bytes are the unique chunks, in map order.
+        if let Some((bytes, at)) = self.unique {
+            if at < bytes.len() {
+                self.unique = Some((bytes, bytes.len()));
+                return Ok(Some(Member {
+                    bytes: Some(&bytes[at..]),
+                    at: 0,
+                    file: None,
+                    hasher: Xxh64::new(),
+                    entry: UNIQUE_MEMBER,
+                }));
+            }
+            return Ok(None);
+        }
+        while self.next_member < self.scanned.len() {
+            let idx = self.next_member;
+            self.next_member += 1;
+            let s = &self.scanned[idx];
+            let e = &self.entries[idx];
+            if s.kind != EntryKind::File || e.dedup || e.size == 0 {
+                continue;
+            }
+            // `kept` is empty when the digest pass could not afford the cache, so it is
+            // looked up, never indexed.
+            if let Some(data) = self.kept.get(idx).and_then(|o| o.as_deref()) {
+                return Ok(Some(Member {
+                    bytes: Some(data),
+                    at: 0,
+                    file: None,
+                    hasher: Xxh64::new(),
+                    entry: idx,
+                }));
+            }
+            let fh = File::open(&s.disk)
+                .map_err(|err| Error::io(format!("open {}: {err}", s.disk.display()), &err))?;
+            return Ok(Some(Member {
+                bytes: None,
+                at: 0,
+                file: Some(fh),
+                hasher: Xxh64::new(),
+                entry: idx,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Retire the open member: check its digest against the plan's and drop the handle.
+    ///
+    /// The check is the writer's proof that a member did not change between the digest
+    /// pass and this read, so it moves with the read rather than staying behind.
+    fn close_member(&mut self) -> Result<()> {
+        let Some(m) = self.member.take() else {
+            return Ok(());
+        };
+        if m.entry == UNIQUE_MEMBER {
+            return Ok(());
+        }
+        if m.hasher.digest() != self.entries[m.entry].digest {
+            return Err(Error::io_text(format!(
+                "{} changed while packing (digest mismatch)",
+                self.scanned[m.entry].disk.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Charge a block against the window budget, flush the window when it is full, and
+/// queue the bytes for the packer.
+///
+/// The block's bytes arrive already cut (`BlockFeed`): the data pass used to own one
+/// reused buffer and hand it back here, which made the read a phase of the writer and
+/// the writer a phase of the read. `block` is the block's own allocation now, so the
+/// feeder can run ahead of this call on another thread.
 #[allow(clippy::too_many_arguments)]
 fn seal_block(
     dw: &mut DataWriter<'_>,
     pending: &mut Vec<(u32, Vec<u8>)>,
     pending_mem: &mut u64,
-    buf: &mut Vec<u8>,
-    block_id: &mut usize,
+    block: Vec<u8>,
     per_block: usize,
     opts: &Options,
     threads: usize,
     window: usize,
-    block_size: usize,
     cm_tables: usize,
 ) -> Result<()> {
-    let target = buf.len();
+    let target = block.len();
     let mut estimate = per_block as u64;
     // The PAQ lane's charge follows the gate that *starts* the lane, not a different
     // proxy: `ultra` runs it on every block of 4 MiB or more, `max` on the line-dense
     // trial (`codec::pq_block_memory`). Charging it only for `prose_like` blocks let a
     // binaries or media block at `ultra` hold a gigabyte the pool had not been told
     // about; charging it nowhere at `max` did the same for every trial block.
-    let pq = crate::codec::pq_block_memory(opts.profile, buf);
+    let pq = crate::codec::pq_block_memory(opts.profile, &block);
     if pq > 0 {
         estimate = pq + (target as u64) * 3;
     }
@@ -1214,10 +1603,8 @@ fn seal_block(
         dw.flush_window(pending, opts, threads, cm_tables)?;
         *pending_mem = 0;
     }
-    pending.push((target as u32, std::mem::take(buf)));
+    pending.push((target as u32, block));
     *pending_mem += estimate;
-    buf.reserve(block_size);
-    *block_id += 1;
     Ok(())
 }
 
@@ -1955,7 +2342,13 @@ fn write_archive(
     refuse_self_input(inputs, outputs)?;
     let streaming = archive.is_none();
 
+    // `CAT_PHASE_TRACE=1`: where a pack's wall clock goes, in the four phases the
+    // writer has always had. A starved pool and a serial pre-pass look identical from
+    // outside - both read as "the codec is slow" - so the split is printed instead of
+    // inferred. Diagnostic only: nothing here touches a byte of the archive.
+    let mut phase = PhaseTrace::new();
     let mut scanned: Vec<Scanned> = walk_parallel(inputs, outputs, opts.threads)?;
+    phase.mark("walk");
 
     // Normalize and reject duplicates early: two members with one name would make
     // extraction order-dependent.
@@ -2166,6 +2559,7 @@ fn write_archive(
         }
         (most_copied_pm, seen_text && seen_binary)
     };
+    phase.mark("digest");
     let (most_copied_pm, mixed_content) = most_copied_pm;
 
     // A version series is several large files of exactly the same size, and at
@@ -2826,6 +3220,7 @@ fn write_archive(
     let meta_len = meta.len() as u64;
     let pos = meta_off + meta_len;
 
+    phase.mark("plan");
     // ---- data -------------------------------------------------------------
     let threads = opts.threads.max(1);
     // Bytes of encoder state per input byte, measured by the engines: the LZ
@@ -2900,138 +3295,142 @@ fn write_archive(
     // memory rather than an average: the PAQ lane's 512 MiB per prose block is charged to
     // the blocks that will use it and to nothing else.
     let mut pending_mem: u64 = 0;
-    let mut buf: Vec<u8> = Vec::with_capacity(block_size);
-    let mut block_id = 0usize;
-
-    if let Some(unique) = cdc_unique.as_ref() {
-        // The unique chunk stream replaces the per-file pass: same block plan, same
-        // packing, different bytes. The entry offsets in the metadata still index the
-        // logical stream, which the map on the reader's side restores.
-        let mut part = unique.as_slice();
-        while !part.is_empty() {
-            let target = block_raw[block_id] as usize;
-            let space = target - buf.len();
-            let take = space.min(part.len());
-            buf.extend_from_slice(&part[..take]);
-            part = &part[take..];
-            if buf.len() == target {
-                seal_block(
-                    &mut dw,
-                    &mut pending,
-                    &mut pending_mem,
-                    &mut buf,
-                    &mut block_id,
-                    per_block,
-                    opts,
-                    threads,
-                    window,
-                    block_size,
-                    cm_tables,
-                )?;
+    // ---- the pipeline -----------------------------------------------------
+    // The three phases of the data pass are read, encode and write. They used to be
+    // strictly serial - a window was read, then encoded, then written - which cost
+    // nothing at `ultra`, where encode is 40-400x the other two, and cost the whole
+    // profile at a speed lane, where a stored block is a memcpy in and a memcpy out.
+    //
+    // The read now runs on its own thread, one queue depth ahead of the pool: while the
+    // pool encodes window N and this thread writes it, the feeder has already cut the
+    // blocks of window N+1. The queue is bounded, so the read stops when it is one depth
+    // ahead instead of racing the pool for memory, and `depth` is what the pool's own
+    // budget has *spare* after the window it already admitted - on `ultra` the answer is
+    // often zero blocks, which leaves the ratio lanes on the schedule they were measured
+    // on.
+    //
+    // Two things are deliberately not overlapped. The write: a block's payload may *be* its
+    // raw bytes, so a writer thread would need those buffers to outlive the encoder, and the
+    // measured share is small (`CAT_SINK=null` prices it: the same pack with every write
+    // turned into a no-op). And the encoder, because the pool is what the write waits for
+    // anyway - the stage to hide behind a write is the read, which is the one with no
+    // dependency on it.
+    //
+    // The reader needs a core, and that is the rule this follows: it runs when the caller
+    // asked for fewer threads than the machine has, and not when the pool already holds
+    // every core - a prefetch thread there is a `-T 24` run with 25 runnable threads.
+    //
+    // Measured both ways on the tuning corpora (`an earlier benchmark`, `phases.log`,
+    // paired, alternating, under the harness lock): at `-T 1` the overlap is a win - data
+    // phase of the 63 MB stored corpus 75.0 -> 57.1 ms, pack pooled **+7 %** (median +0.1,
+    // mean +6.0, stderr 4.9) and **+13.8 % +- 6.0** on that corpus alone - while at `-T 24`,
+    // where the reader has to take a core from the pool, two windows read it as -1.8 % +- 2.0
+    // and +3.1 % +- 6.7: the sign is not resolvable, so the pool keeps its cores.
+    //
+    // `CAT_PIPE` is the seam: `0` runs the same code on the calling thread, `1` forces the
+    // thread on at any width. An unset or unknown value is the shipped policy.
+    let pipe = std::env::var("CAT_PIPE").ok().and_then(|v| v.parse::<u32>().ok());
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(threads);
+    let pipe_on = match pipe {
+        Some(0) => false,
+        Some(1) => true,
+        _ => threads < cores,
+    };
+    let spare = by_memory.saturating_sub(window);
+    let depth = if pipe_on {
+        window.min(threads.max(1)).min(spare)
+    } else {
+        0
+    };
+    {
+        let mut feed = BlockFeed::new(
+            &scanned,
+            &entries,
+            &kept,
+            cdc_unique.as_ref().map(|u| u.as_slice()),
+            &block_raw,
+        );
+        let seal = |block: Vec<u8>,
+                    dw: &mut DataWriter<'_>,
+                    pending: &mut Vec<(u32, Vec<u8>)>,
+                    pending_mem: &mut u64|
+         -> Result<()> {
+            seal_block(
+                dw,
+                pending,
+                pending_mem,
+                block,
+                per_block,
+                opts,
+                threads,
+                window,
+                cm_tables,
+            )
+        };
+        if depth == 0 {
+            while let Some(block) = feed.next_block()? {
+                seal(block, &mut dw, &mut pending, &mut pending_mem)?;
             }
-        }
-    }
-    for (idx, s) in scanned.iter().enumerate() {
-        let e = &entries[idx];
-        if cdc_unique.is_some() || s.kind != EntryKind::File || e.dedup || e.size == 0 {
-            continue;
-        }
-        let mut hasher = Xxh64::new();
-        // The digest pass already had this member's bytes: take them from the cache
-        // instead of opening the file a second time.
-        let cached: Option<&[u8]> = kept.get(idx).and_then(|o| o.as_deref());
-        match cached {
-            Some(data) => {
-                hasher.update(data);
-                let mut part = data;
-                while !part.is_empty() {
-                    let target = block_raw[block_id] as usize;
-                    let space = target - buf.len();
-                    let take = space.min(part.len());
-                    buf.extend_from_slice(&part[..take]);
-                    part = &part[take..];
-                    if buf.len() == target {
-                        seal_block(
-                            &mut dw,
-                            &mut pending,
-                            &mut pending_mem,
-                            &mut buf,
-                            &mut block_id,
-                            per_block,
-                            opts,
-                            threads,
-                            window,
-                            block_size,
-                            cm_tables,
-                        )?;
+        } else {
+            // One producer, one consumer, and both ends survive an error: the feeder
+            // sends its failure before it stops, and a consumer that fails drops the
+            // receiver, which is what makes `send` return and the thread exit.
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>>>(depth);
+            std::thread::scope(|s| -> Result<()> {
+                s.spawn(move || loop {
+                    match feed.next_block() {
+                        Ok(Some(block)) => {
+                            if tx.send(Ok(block)).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => return,
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
                     }
+                });
+                for msg in rx {
+                    seal(msg?, &mut dw, &mut pending, &mut pending_mem)?;
                 }
-            }
-            None => {
-                // Read straight into the block buffer: those bytes are hashed, kept and
-                // packed, so an input byte is copied once instead of twice (the staging
-                // read through 1 MiB of `chunk` was the second copy and showed up in
-                // `fast`, whose fill is not thread bound).
-                let mut fh = File::open(&s.disk)
-                    .map_err(|err| Error::io(format!("open {}: {err}", s.disk.display()), &err))?;
-                while block_id < block_raw.len() {
-                    let target = block_raw[block_id] as usize;
-                    let space = target - buf.len();
-                    let start = buf.len();
-                    let n = Read::by_ref(&mut fh)
-                        .take(space as u64)
-                        .read_to_end(&mut buf)
-                        .map_err(|err| Error::io(format!("read {}: {err}", s.disk.display()), &err))?;
-                    if n == 0 {
-                        break;
-                    }
-                    hasher.update(&buf[start..]);
-                    if buf.len() == target {
-                        seal_block(
-                            &mut dw,
-                            &mut pending,
-                            &mut pending_mem,
-                            &mut buf,
-                            &mut block_id,
-                            per_block,
-                            opts,
-                            threads,
-                            window,
-                            block_size,
-                            cm_tables,
-                        )?;
-                    }
-                }
-            }
-        }
-        if hasher.digest() != e.digest {
-            return Err(Error::io_text(format!(
-                "{} changed while packing (digest mismatch)",
-                s.disk.display()
-            )));
+                Ok(())
+            })?;
         }
     }
     dw.flush_window(&mut pending, opts, threads, cm_tables)?;
+    phase.mark("data");
     if std::env::var_os("CAT_POOL_TRACE").is_some() {
         eprintln!(
-            "pool: profile={} threads={} block={}MiB per_block={}MiB by_memory={} window={} \
-             windows={} blocks_per_window<={} workers<={} max_inflight={}",
+            "pool: profile={} threads={} block={}KiB per_block={}MiB by_memory={} window={} \
+             depth={} windows={} blocks_per_window<={} workers<={} max_inflight={} \
+             blocks={} util={:.1}%",
             opts.profile.name(),
             threads,
-            block_size / (1 << 20),
+            block_size / 1024,
             per_block / (1 << 20),
             by_memory,
             window,
+            depth,
             POOL_WINDOWS.load(Ordering::Relaxed),
             POOL_WINDOW.load(Ordering::Relaxed),
             POOL_WORKERS.load(Ordering::Relaxed),
             POOL_MAX_INFLIGHT.load(Ordering::Relaxed),
+            POOL_BLOCKS.load(Ordering::Relaxed),
+            // Busy worker-time over available worker-time: the fraction of the pool a
+            // window actually used, which is the number a block size has to be judged by.
+            100.0 * POOL_BUSY_NS.load(Ordering::Relaxed) as f64
+                / (POOL_AVAIL_NS.load(Ordering::Relaxed).max(1) as f64),
         );
     }
     dw.patch_header_features()?;
-    if !buf.is_empty() || block_id != block_raw.len() {
-        return Err(Error::io_text("internal: block plan and data pass disagree"));
-    }
+    // No "plan and data pass disagree" check here any more: it was the half-filled buffer's
+    // report, and the buffer is gone. `BlockFeed::next_block` returns `None` only when the
+    // plan is exhausted and reports the same error, under the same message, the moment a
+    // member list cannot fill the block it is on - so an archive can still never be sealed
+    // with a short block, and it is refused earlier rather than later.
 
     // ---- index ------------------------------------------------------------
     dw.write_parity()?;
@@ -3067,6 +3466,8 @@ fn write_archive(
     w.write_all(&footer.encode()).map_err(io)?;
     w.flush().map_err(io)?;
     drop(w);
+    phase.mark("index");
+    phase.report();
     // The writer knows exactly how many bytes it wrote, so a failure to *stat* the
     // result must not turn a finished archive into an error. `create` re-reads the
     // length from the final path once the archive is in place.
