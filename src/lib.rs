@@ -21,6 +21,7 @@ pub mod varint;
 pub mod cm;
 pub mod fast;
 pub mod filters;
+pub mod logts;
 pub mod lz;
 pub mod huff;
 pub mod pq;

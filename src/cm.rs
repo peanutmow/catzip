@@ -562,6 +562,64 @@ pub fn encode_line_pair_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     encode_body(data, &p, METHOD_CM_LINE_PAIR)
 }
 
+/// The line-pair lane over a block whose per-line timestamps were replaced by their
+/// deltas (method 79).
+///
+/// The model is method 78's - same contexts, same counters, same switches - over the
+/// bytes [`crate::logts::encode`] produces instead of the block. Everything the lane
+/// knows about a line still holds: what is gone is the 24-byte timestamp text, which is
+/// 12 bytes more per line than the fixed-width delta that carries the same information,
+/// and whose digits are a series rather than symbols.
+///
+/// Why a method byte and not a filter: §5.2 is explicit that a delta predictor is a
+/// model of the stream, not a reversible byte transform, because it needs the first
+/// absolute value as state and an inverse that walks line by line. The payload is
+/// `[79][uvar mem][uvar delta_len][uvar first_ms][stream]`, where `delta_len` is the
+/// length of the transformed body (the block's own length is in the index, and the
+/// transform is a contraction whose size the reader cannot derive) and `first_ms` is
+/// the block's first timestamp in milliseconds from `1970-01-01T00:00:00.000Z`.
+///
+/// Measured at `ultra`, `an earlier benchmark` (5,083,864 B, 51,200 lines, one
+/// block): method 78 codes the raw block to 306,801 B and this id codes it to
+/// **298,813 B (-7,988, -2.60 %)** - the transformed stream, its own header and all. As
+/// archive bytes the corpus goes 307,096 -> **299,108 B** against `zpaq -m5`'s 297,542,
+/// i.e. +3.21 % -> **+0.53 %**, 84 % of the gap. A block whose lines are not all
+/// stamped declines here (`logts::encode` returns `None` and this returns a stored
+/// payload), so no other corpus reaches the model through it.
+pub const METHOD_CM_LINE_TS: u8 = 79;
+
+/// The line lane on pair counters, over the block's per-line timestamp deltas (method
+/// 79). Declines - returns a stored payload - when the block is not a stamped log.
+pub fn encode_line_ts_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let stored = |d: &[u8]| {
+        let mut out = Vec::with_capacity(d.len() + 1);
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(d);
+        out
+    };
+    let Some((stream, first_ms)) = crate::logts::encode(data) else {
+        return stored(data);
+    };
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = 0x10;
+    let p = &p.clamped();
+    let mut out = Vec::with_capacity(stream.len() / 3 + 32);
+    out.push(METHOD_CM_LINE_TS);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
+    // The transformed body is shorter than the block and the reader cannot derive it
+    // from the block's length, exactly as method 71's transposed body cannot.
+    crate::varint::write_varint(&mut out, stream.len() as u64);
+    crate::varint::write_varint(&mut out, first_ms);
+    let body_start = out.len();
+    encode_stream(&stream, p, &mut out);
+    if out.len() - body_start >= data.len() {
+        return stored(data);
+    }
+    out
+}
+
 pub fn encode_line_layer_block(data: &[u8], mem: &CmParams, big_match: bool) -> Vec<u8> {
     let mut p = adaptive_params(Model::V23, mem);
     p.sharp_apm = true;
@@ -1671,7 +1729,7 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         METHOD_CM_LINE_LAYER | METHOD_CM_LINE_LAYER_BM => Some((SELECTOR_EXP, LAYER_EXP2)),
         METHOD_CM_PAIR_LAYER | METHOD_CM_PAIR_LAYER_BM => Some((0, LAYER_EXP2)),
         METHOD_CM_V27_INDIRECT => Some((0, 0x10)),
-        METHOD_CM_LINE_IND | METHOD_CM_COLUMN | METHOD_CM_LINE_PAIR => {
+        METHOD_CM_LINE_IND | METHOD_CM_COLUMN | METHOD_CM_LINE_PAIR | METHOD_CM_LINE_TS => {
             Some((SELECTOR_EXP, 0x10))
         }
         _ => None,
@@ -4918,7 +4976,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_LINE_LAYER | METHOD_CM_LINE_LAYER_BM => Model::V23,
         METHOD_CM_V27_INDIRECT => Model::V28,
         METHOD_CM_LINE_IND => Model::V23,
-        METHOD_CM_LINE_PAIR => Model::V29,
+        METHOD_CM_LINE_PAIR | METHOD_CM_LINE_TS => Model::V29,
         METHOD_CM_COLUMN => Model::V23,
         METHOD_CM_TUNED_V24_PAIR_BM => Model::V11,
         METHOD_CM_WIDE_V18_STATE => Model::V18,
@@ -4989,6 +5047,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_IND
             | METHOD_CM_COLUMN
             | METHOD_CM_LINE_PAIR
+            | METHOD_CM_LINE_TS
             | METHOD_CM_EXPERIMENT
             | METHOD_CM_DICT_PAIR
     );
@@ -5035,6 +5094,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_IND
                 | METHOD_CM_COLUMN
                 | METHOD_CM_LINE_PAIR
+                | METHOD_CM_LINE_TS
                 | METHOD_CM_EXPERIMENT
                 | METHOD_CM_DICT_PAIR
         );
@@ -5208,6 +5268,15 @@ fn decode_inner(
     } else {
         0
     };
+    // The timestamp lane carries the same shape of extra state: the transformed body's
+    // length (the block's own length cannot recover it) and the block's first timestamp.
+    let (delta_len, first_ms) = if method == METHOD_CM_LINE_TS {
+        let len = crate::varint::read_varint(payload, &mut hpos)? as usize;
+        let first = crate::varint::read_varint(payload, &mut hpos)?;
+        (len, first)
+    } else {
+        (0, 0)
+    };
     let mut params = CmParams {
         exp2: 0,
         exp3: 0,
@@ -5270,6 +5339,14 @@ fn decode_inner(
             return Err(Error::Corrupt("column length out of range"));
         }
         column_len
+    } else if method == METHOD_CM_LINE_TS {
+        // The transform is a contraction - every line loses TS_LEN minus DELTA_WIDTH
+        // bytes - so a body that is not shorter than the block, or is too short to hold
+        // even one field, is refused before the coder runs.
+        if delta_len < crate::logts::DELTA_WIDTH || delta_len >= expected_len {
+            return Err(Error::Corrupt("timestamp delta length out of range"));
+        }
+        delta_len
     } else {
         expected_len
     };
@@ -5299,6 +5376,10 @@ fn decode_inner(
             return Err(Error::Corrupt("column transform length mismatch"));
         }
         decoded = restored;
+    }
+    if method == METHOD_CM_LINE_TS {
+        decoded = crate::logts::decode(&decoded, first_ms, expected_len)
+            .ok_or(Error::Corrupt("timestamp delta does not invert"))?;
     }
     if filter != crate::filters::FILTER_NONE {
         crate::filters::decode(filter, &mut decoded);
@@ -7148,11 +7229,13 @@ mod pinned_method_bytes {
     //! different bytes"), and the method-14 shift collision is the same failure
     //! class arriving through the shift rather than through the model.
     //!
-    //! The pins are xxh64 digests rather than byte dumps: 56 payloads would be
+    //! The pins are xxh64 digests rather than byte dumps: 57 payloads would be
     //! ~60 KiB of fixture that nobody can review. Each row is
-    //! `(method, payload_len, payload_xxh64)`. The *decoded* output is pinned once,
-    //! in [`DECODED_XXH64`], because every row decodes the same fixed input - the
-    //! method byte decides how the bytes are coded, never what they are.
+    //! `(method, payload_len, payload_xxh64)`. The *decoded* output is pinned per input
+    //! shape rather than per method, in [`DECODED_XXH64`] and [`TS_DECODED_XXH64`],
+    //! because the method byte decides how the bytes are coded and never what they are,
+    //! while the *input* is a fixture choice: one fixed-schema table for every lane, and
+    //! a stamped log for the one lane (79) whose transform declines anything else.
     //!
     //! [`fixture`], [`DICT`] and the parameters below are part of the pin: changing
     //! any of them changes every payload digest, and that is the point. If a change
@@ -7198,6 +7281,45 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
             ));
         }
         out.into_bytes()
+    }
+
+    /// The input method 79 is pinned against: a stamped log, because that lane's
+    /// transform declines anything else and a payload it declined is a *stored* payload,
+    /// which pins nothing about the model.
+    ///
+    /// It is the same shape the transform exists for - one canonical 24-byte timestamp at
+    /// the head of every line, monotone - at 48 lines, and its text is built by
+    /// [`crate::logts::text`], so a change to the canonical spelling moves this fixture
+    /// and every digest below it. That is the pin working, not a hole in it.
+    fn log_fixture() -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut ms = 1_730_000_000_206u64;
+        for i in 0..48u32 {
+            out.extend_from_slice(&crate::logts::text(ms));
+            out.extend_from_slice(
+                format!(
+                    " INFO [api-gateway] request completed status={} duration_ms={} bytes={}
+",
+                    200 + i % 5,
+                    1_000 + (i * 37) % 997,
+                    (i * 13) % 4_096
+                )
+                .as_bytes(),
+            );
+            ms += 3 + (i as u64 * 7) % 900;
+        }
+        out
+    }
+
+    /// The input method `method` is pinned against. One shape per transform: the
+    /// fixture above is a fixed-schema table (the column and record lanes need one) and
+    /// `log_fixture` is a stamped log (the timestamp lane needs one).
+    fn input_for(method: u8) -> Vec<u8> {
+        if method == METHOD_CM_LINE_TS {
+            log_fixture()
+        } else {
+            fixture()
+        }
     }
 
     /// The four method bytes that carry `[filter][uvar mem][stream]`.
@@ -7278,6 +7400,13 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
                 .expect("the fixture is a fixed-schema table, so the column lane takes it");
             crate::varint::write_varint(&mut out, transposed.len() as u64);
             coded = transposed;
+        } else if method == METHOD_CM_LINE_TS {
+            crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+            let (stream, first) = crate::logts::encode(data)
+                .expect("the fixture is a stamped log, so the timestamp lane takes it");
+            crate::varint::write_varint(&mut out, stream.len() as u64);
+            crate::varint::write_varint(&mut out, first);
+            coded = stream;
         } else if is_dictionary(method) {
             crate::varint::write_varint(&mut out, DICT_ID as u64);
             crate::varint::write_varint(&mut out, DICT.len() as u64);
@@ -7409,6 +7538,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (74, 265, 0xb91233ad2feafe3a),
         (75, 267, 0x120c35dad7bc3104),
         (78, 253, 0xbdd05cfc8c72d209),
+        (79, 396, 0x7b374f45080ceb25),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
@@ -7417,12 +7547,23 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
     /// and never what they are: every frozen id has to hand this exact block back.
     const DECODED_XXH64: u64 = 0xf8cc315f1b76fa76;
 
+    /// The digest of [`log_fixture`]: what method 79 has to hand back. A second value
+    /// because the timestamp lane is the one id that cannot code [`fixture`] - its
+    /// transform declines a block whose lines are not stamped, and a payload it declined
+    /// is a stored one.
+    const TS_DECODED_XXH64: u64 = 0xeef48eb076c584ee;
+
     #[test]
     fn every_frozen_method_id_matches_its_pinned_payload_and_decodes_the_pinned_bytes() {
-        let fx = fixture();
         let mut failures: Vec<String> = Vec::new();
         let mut regenerated: Vec<(u8, usize, u64)> = Vec::new();
         for &(method, len, hash) in PINS {
+            let fx = input_for(method);
+            let want = if method == METHOD_CM_LINE_TS {
+                TS_DECODED_XXH64
+            } else {
+                DECODED_XXH64
+            };
             let payload = build(method, &fx);
             regenerated.push((method, payload.len(), xxh(&payload)));
             match decode(method, &payload, fx.len()) {
@@ -7432,11 +7573,11 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
                             "method {method}: decoded byte {at} is {:#04x}, the fixture has {:#04x}",
                             back[at], fx[at]
                         ));
-                    } else if xxh(&back) != DECODED_XXH64 {
+                    } else if xxh(&back) != want {
                         failures.push(format!(
                             "method {method}: decoded bytes hash to {:#018x}, pinned {:#018x}",
                             xxh(&back),
-                            DECODED_XXH64
+                            want
                         ));
                     }
                 }
@@ -7501,19 +7642,20 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
     #[test]
     #[ignore]
     fn dump_the_pin_table() {
-        let fx = fixture();
         println!("    const PINS: &[(u8, usize, u64)] = &[");
         for m in 0..=255u8 {
             if model_for_method(m).is_err() {
                 continue;
             }
+            let fx = input_for(m);
             let payload = build(m, &fx);
             let back = decode(m, &payload, fx.len()).expect("decode");
             assert_eq!(back, fx, "method {m} does not round-trip");
             println!("        ({m}, {}, {:#018x}),", payload.len(), xxh(&payload));
         }
         println!("    ];");
-        println!("    const DECODED_XXH64: u64 = {:#018x};", xxh(&fx));
+        println!("    const DECODED_XXH64: u64 = {:#018x};", xxh(&fixture()));
+        println!("    const TS_DECODED_XXH64: u64 = {:#018x};", xxh(&log_fixture()));
     }
 }
 

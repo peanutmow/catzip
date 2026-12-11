@@ -1873,13 +1873,14 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// How many CM candidates the profile offers per block, and what they hold together.
 ///
 /// `ultra` runs five always (three `t_pair` lanes and two 2-byte ones) plus a sixth - the
-/// column lane - on a block whose slice trial asks for it (`cm_dense_payload`);
+/// column lane - on a block whose slice trial asks for it, and a seventh - the timestamp
+/// delta lane (79) - on a block whose lines are all stamped (`cm_dense_payload`);
 /// `max`/`mid` run two (`cm_dense_payload`'s shorter arm), the primary lane being a pair
 /// lane whenever the block looks dense. The counts are the *candidate set*, not the peak
 /// concurrency - that is the planner's job.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 7,
+        Profile::Ultra => 8,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1889,11 +1890,13 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
-        // The seven: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair (78)
-        // and the column lane (71). Four hold the 32-bit pair slot (V20, V24, the layer
-        // lanes, line-pair); the three plain-table lanes are V11, line-indirect and the
-        // column lane, and the last only runs where its slice trial fires - charged here
-        // as if it always did, which is the conservative side of a memory bound.
+        // The eight: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair (78),
+        // the column lane (71) and the timestamp delta lane (79). Five hold the 32-bit
+        // pair slot (V20, V24, the layer lanes, line-pair, the timestamp lane); the three
+        // plain-table lanes are V11, line-indirect and the column lane, and the last two
+        // only run where their gate fires - charged here as if they always did, which is
+        // the conservative side of a memory bound.
+        8 => 5 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         7 => 4 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         6 => 4 * cm::candidate_bytes(bits, big, true) + 2 * cm::candidate_bytes(bits, big, false),
         5 => 3 * cm::candidate_bytes(bits, big, true) + 2 * cm::candidate_bytes(bits, big, false),
@@ -1924,7 +1927,17 @@ pub struct PoolPlan {
 /// It is pure and deterministic, so the archive cannot depend on it: every candidate is
 /// still run and compared by length.
 pub fn plan_pool(profile: Profile, block_size: usize, threads: usize, budget: u64) -> PoolPlan {
-    let fixed = BLOCK_FIXED_BYTES + 2 * block_size as u64;
+    // The timestamp lane builds the transformed body once, before its pass, and holds it
+    // for the length of that pass: one more block's worth of bytes, on the one profile
+    // that offers the lane. Charged rather than assumed, for the same reason the
+    // candidate set is: `seal_block` reserves what this says.
+    let fixed = BLOCK_FIXED_BYTES
+        + 2 * block_size as u64
+        + if profile == Profile::Ultra {
+            block_size as u64
+        } else {
+            0
+        };
     let max_c = cm_candidate_count(profile);
     let one = cm_one_bytes(profile, block_size).max(1);
     if max_c <= 1 {
@@ -2316,7 +2329,16 @@ fn cm_dense_payload(
     // The line contexts on pair counters (method 78): the one lane the ladder was
     // missing, and the largest single move it had left at 2^27.
     let lp_job = || cm::encode_line_pair_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(7);
+    // The timestamp delta lane (method 79): the line-pair lane over a block whose per-line
+    // ISO-8601 timestamps were replaced by their fixed-width deltas. It is offered on the
+    // *bytes*, not on a slice: `logts::worth_it` is one allocation-free pass that answers
+    // yes only when every line of the whole block is stamped and monotone, so a block that
+    // merely starts with a date declines on its second line and pays nothing. The
+    // candidate is compared by size and last in the order, so a block where it ties keeps
+    // the payload it shipped with, and no corpus but a log reaches it.
+    let ts_worth = effort >= 3 && crate::logts::worth_it(filtered);
+    let ts_job = || cm::encode_line_ts_block(filtered, cmp);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(8);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2330,6 +2352,9 @@ fn cm_dense_payload(
     if column_worth {
         jobs.push(&col_job);
     }
+    if ts_worth {
+        jobs.push(&ts_job);
+    }
     let mut results = run_wave(&jobs, cm_tables).into_iter();
     let here = results.next().expect("primary lane");
     let other = (effort >= 2).then(|| results.next().expect("alt primary"));
@@ -2338,6 +2363,7 @@ fn cm_dense_payload(
     let ind = (effort >= 3).then(|| results.next().expect("line indirect"));
     let lp = (effort >= 3).then(|| results.next().expect("line pair"));
     let col = column_worth.then(|| results.next().expect("column lane"));
+    let ts = ts_worth.then(|| results.next().expect("line timestamp"));
     // The candidates above are the same five, compared in the same order: the selector on
     // the state-pair lane (0.8-1.3 % on 4 MiB slices, the measurement log §2.61) and the indirect
     // line lane (method 70: -0.81 % json, -0.83 % a source tree). `run_wave` runs them in
@@ -2375,6 +2401,12 @@ fn cm_dense_payload(
     // Method 71 over the transposed block: the lane `max` uses to win a table.
     best = match col {
         Some(c) if c.len() < best.len() => c,
+        _ => best,
+    };
+    // Method 79 over the timestamp-delta block. Last in the order on purpose: a block
+    // where two payloads tie keeps the one an earlier build wrote.
+    best = match ts {
+        Some(t) if t.len() < best.len() => t,
         _ => best,
     };
     // The tail - priming on the predecessor's tail, V23's line contexts, and the sharpened
@@ -3327,9 +3359,14 @@ mod tests {
             BLOCK_FIXED_BYTES + 2 * max_block as u64 + 2 * mx_pair
         );
         let ul = plan_pool(Profile::Ultra, 64 << 20, 24, budget);
+        // `ultra` also holds the timestamp lane's transformed body - one more block's
+        // worth, built before its pass and dropped after it - so its fixed term is three
+        // blocks and not the two every other profile pays.
         assert_eq!(
             ul.per_block,
-            BLOCK_FIXED_BYTES + (128 << 20) + 5 * cm_one_bytes(Profile::Ultra, 64 << 20)
+            BLOCK_FIXED_BYTES
+                + (192 << 20)
+                + 5 * cm_one_bytes(Profile::Ultra, 64 << 20)
         );
     }
 
