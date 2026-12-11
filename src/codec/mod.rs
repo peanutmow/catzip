@@ -2399,7 +2399,15 @@ fn cm_dense_payload(
     // `canterbury`, -0.84 % `enwik8` on 1 MiB slices against 78 - every one of the eight
     // corpora smaller, so it is a candidate and not a replacement.
     let lc_job = || cm::encode_line_col_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(11);
+    // Method 83: method 82's lane with method 80's continuing match model. The ladder grew
+    // 80 (78 + the continuing match) and 82 (78 + the four switches) as separate candidates,
+    // so a block had to choose between the match model and the switches and no payload had
+    // both. They stack, and 83 is smaller than *both* of its parents on all seven 1 MiB
+    // middle slices measured at 2^27 (-1.78 % pooled against 78); it is offered beside them
+    // and compared by size, so a block where it does not win - `json` and `csv` prefer 82 by
+    // 64 bytes on a slice - keeps the payload it had.
+    let lc_mm_job = || cm::encode_line_col_mm_block(filtered, cmp);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(12);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2415,6 +2423,7 @@ fn cm_dense_payload(
         }
         if lcol_worth {
             jobs.push(&lc_job);
+            jobs.push(&lc_mm_job);
         }
     }
     if column_worth {
@@ -2434,6 +2443,7 @@ fn cm_dense_payload(
     let mm_bm = (effort >= 3 && big_match)
         .then(|| results.next().expect("second layer, continuing match"));
     let lc = lcol_worth.then(|| results.next().expect("line col"));
+    let lc_mm = lcol_worth.then(|| results.next().expect("line col, continuing match"));
     let col = column_worth.then(|| results.next().expect("column lane"));
     let ts = ts_worth.then(|| results.next().expect("line timestamp"));
     // The candidates above are the same five, compared in the same order: the selector on
@@ -2482,6 +2492,12 @@ fn cm_dense_payload(
     // mixer. Compared after 78 and before the column lane, so a block neither beats keeps
     // the payload it already had, byte for byte.
     best = match lc {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    // Method 83, the same lane with the continuing match model. Compared immediately after
+    // its parent and by the same rule, so a block 82 wins keeps 82's payload.
+    best = match lc_mm {
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };
