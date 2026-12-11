@@ -2214,26 +2214,16 @@ fn write_archive(
         false
     };
     let speed_floor = match opts.profile {
-        // 512 KiB, and it is a *speed* floor rather than a ratio one. `fast` kept 1 MiB from
-        // an earlier sweep, when its payload was the plain token stream and 1 MiB was sized against
-        // `media`'s mixed content: one block per lane at 1 MiB fills a 24-core pool only from
-        // a 24 MiB corpus, and eight of the nine tuning corpora are smaller than that, so the
-        // pool ran at 5-15 of 24 workers. The lane now also picks the rANS and Huffman
-        // payloads (methods 12-14), which cost several times more per byte than the token
-        // stream did, so a starved pool costs more than it did in an earlier sweep.
-        //
-        // Paired A/B at `-T 24` over the nine tuning corpora, alternating arm by arm, three
-        // reps, everything else in the build held constant (1 MiB floor + 8 MiB fill gate
-        // against 512 KiB + 2 MiB): pooled **pack 55.8 -> 71.1 MB/s (+27 %)**, extract
-        // 161.9 -> 169.7 MB/s (+4.8 %), pooled ratio 3.540 -> 3.490 (-1.4 %), archive bytes
-        // +1.44 %. Per corpus the pack column gains on seven of nine: csv +58 %, versioned
-        // +59 %, smallfiles +21 %, logs and tree +14 %, json and enwik8 +12-13 %, canterbury
-        // +0.5 %, binaries -2.6 %. Two corpora get *smaller* (canterbury 734,218 -> 716,072 B,
-        // versioned 1,206,493 -> 1,175,688 B) because a smaller block lets the chooser decide
-        // per region, which is the same mechanism an earlier sweep measured in the other direction.
-        // 256 KiB was also tried: faster still on four corpora and slower on five (`json`
-        // 105.6 -> 89.8 MB/s), for another 3 % of ratio, so the ladder stops at 512.
-        Profile::Fast => 512 << 10,
+        // 1 MiB, and an earlier sweep is why. An earlier sweep measured 512 KiB from a 2 MiB gate on a
+        // contended box and read pooled pack +27 %; my own paired run on the merged tree
+        // (3 reps, 9 corpora, -T 24) reproduced the bytes (+1.4403 %) but not the claim:
+        // wall +33..+54 % on canterbury/versioned/csv/smallfiles, but **binaries -12.0 %,
+        // tree -3.6 %, logs -0.3 %** - and binaries is the corpus that dominates pack time.
+        // CPU per byte got worse on eight of nine (pooled CPU median -13.5 %, stderr 4.0),
+        // which is the per-block setup: the lane's payload is chooser + rANS, and 512 KiB
+        // pays that twice as often. Reverted (the gate with it); the idea belongs to
+        // `fastest`, whose ratio is free and whose payload has no model setup to pay.
+        Profile::Fast => 1 << 20,
         Profile::Balanced => 2 << 20,
         // `mid` and `max` run two candidate passes per block, so the pool fills at half the
         // thread count and a block per thread oversubscribes it: `tree` at `-T 24` packs in
@@ -2273,14 +2263,10 @@ fn write_archive(
     // alignment away - measured on `versioned` at `max` with 24 threads: 16 blocks,
     // 4,244,311 B, 12.466:1 against 8 blocks, 600,xxx B, 92.803:1 for the same corpus and
     // profile at one thread. The pool still fills: eight versions are eight blocks.
-    let fill_from: u64 = match opts.profile {
-        Profile::Fast => 2 << 20,
-        _ => 8 << 20,
-    };
     let thread_sized = if auto_block
         && !version_series
         && speed_floor != usize::MAX
-        && total_bytes >= fill_from
+        && total_bytes >= (8 << 20)
     {
         thread_sized_block(total_bytes, opts.profile, plan_threads(), speed_floor)
     } else {
@@ -3484,15 +3470,15 @@ mod header_patch_tests {
     fn a_patch_with_nothing_declared_is_byte_identical_to_the_old_rebuild() {
         for (history, pq, anchor) in [(true, false, false), (false, true, false), (true, true, true)] {
             let h = patched(0, format::VERSION_MINOR_META, history, pq, anchor);
-            // Every archive this version writes declares the 1.9 digest bits, so they are
-            // part of the rebuilt word even when nothing late was used: the patch and a
-            // plain rebuild still have to agree byte for byte.
+            // Every archive this version writes declares the 1.9 digest bits and the 1.10
+            // minor, so they are part of the rebuilt word even when nothing late was used:
+            // the patch and a plain rebuild still have to agree byte for byte.
             let mut want = features::BLOCK_DIGESTS
                 | features::DEDUP_BY_INDEX
                 | features::LEAN_BLOCKS
                 | features::SPAN_CONTINUATION;
             let mut want_minor =
-                format::VERSION_MINOR_META.max(format::VERSION_MINOR_BLOCK_DIGESTS);
+                format::VERSION_MINOR_META.max(format::VERSION_MINOR_BCJ2);
             if history {
                 want |= features::HISTORY;
                 want_minor = want_minor.max(format::VERSION_MINOR_HISTORY);
