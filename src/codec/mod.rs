@@ -1908,7 +1908,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// concurrency - that is the planner's job.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 8,
+        Profile::Ultra => 10,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1924,6 +1924,16 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
         // plain-table lanes are V11, line-indirect and the column lane, and the last two
         // only run where their gate fires - charged here as if they always did, which is
         // the conservative side of a memory bound.
+        // The ten: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair (78),
+        // line-pair with the continuing match model (80), second layer with the same
+        // model (81, big blocks only), the column lane (71) and the timestamp delta lane
+        // (79). Seven hold the 32-bit pair slot (V20, V24, the layer lanes, the two line
+        // pair lanes, 81 and 79); the three plain-table lanes are V11, line-indirect and
+        // the column lane, and the last two only run where their worth-trial fires -
+        // charged here as if it always did, which is the conservative side of a memory
+        // bound.
+        10 => 7 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
+        9 => 6 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         8 => 5 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         7 => 4 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         6 => 4 * cm::candidate_bytes(bits, big, true) + 2 * cm::candidate_bytes(bits, big, false),
@@ -1946,7 +1956,7 @@ pub struct PoolPlan {
 /// offer more than one candidate.
 ///
 /// The old charge per block was a constant that priced the candidate set at 2 bytes per
-/// slot; the shipped pair lanes allocate four, and `ultra` runs five candidates where the
+/// slot; the shipped pair lanes allocate four, and `ultra` runs nine candidates where the
 /// constant counted four, so the pool admitted 2-3x the memory the budget named. This
 /// picks the (window, allow) pair that maximises the number of candidate passes actually
 /// in flight - `window * allow`, capped by `slots` and by the thread count - subject to
@@ -2357,6 +2367,14 @@ fn cm_dense_payload(
     // The line contexts on pair counters (method 78): the one lane the ladder was
     // missing, and the largest single move it had left at 2^27.
     let lp_job = || cm::encode_line_pair_block(filtered, cmp);
+    // The two lanes that win blocks, with the *continuing* match model: method 80 is
+    // 78's twin and method 81 is 74's, each at the table size its twin already uses.
+    // Offered beside them and compared by size - the change is a win on the repeat-heavy
+    // corpora and a small loss on `json` - and a candidate that loses is discarded, so no
+    // block can grow. 80 keeps 74's gate (2^24 tables only once a block is big enough
+    // for a 2^24 pair of them to be free).
+    let mm_job = || cm::encode_line_pair_mm_block(filtered, cmp);
+    let mm_bm_job = || cm::encode_second_layer_mm_block(filtered, cmp);
     // The timestamp delta lane (method 79): the line-pair lane over a block whose per-line
     // ISO-8601 timestamps were replaced by their fixed-width deltas. It is offered on the
     // *bytes*, not on a slice: `logts::worth_it` is one allocation-free pass that answers
@@ -2366,7 +2384,7 @@ fn cm_dense_payload(
     // the payload it shipped with, and no corpus but a log reaches it.
     let ts_worth = effort >= 3 && crate::logts::worth_it(filtered);
     let ts_job = || cm::encode_line_ts_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(8);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(10);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2376,6 +2394,10 @@ fn cm_dense_payload(
         jobs.push(&sel_job);
         jobs.push(&ind_job);
         jobs.push(&lp_job);
+        jobs.push(&mm_job);
+        if big_match {
+            jobs.push(&mm_bm_job);
+        }
     }
     if column_worth {
         jobs.push(&col_job);
@@ -2390,6 +2412,9 @@ fn cm_dense_payload(
     let sel = (effort >= 3).then(|| results.next().expect("second layer"));
     let ind = (effort >= 3).then(|| results.next().expect("line indirect"));
     let lp = (effort >= 3).then(|| results.next().expect("line pair"));
+    let mm = (effort >= 3).then(|| results.next().expect("line pair, continuing match"));
+    let mm_bm = (effort >= 3 && big_match)
+        .then(|| results.next().expect("second layer, continuing match"));
     let col = column_worth.then(|| results.next().expect("column lane"));
     let ts = ts_worth.then(|| results.next().expect("line timestamp"));
     // The candidates above are the same five, compared in the same order: the selector on
@@ -2423,6 +2448,14 @@ fn cm_dense_payload(
     // The pair-counter line lane. Compared before the column lane, so a block neither
     // of them beats keeps the payload it already had, byte for byte.
     best = match lp {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    best = match mm {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    best = match mm_bm {
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };
@@ -3312,8 +3345,8 @@ mod tests {
                         let plan = plan_pool(profile, block, threads, budget);
                         assert!(plan.window >= 1, "{profile:?} {block} {budget}");
                         // The bound is the candidate set, which is what `wave_cost`
-                        // prices: `ultra` runs seven since method 78 and the column lane
-                        // both joined the ladder, and a plan may hold every one of them
+                        // prices: `ultra` runs nine since methods 80/81 joined 78 and
+                        // the column lane, and a plan may hold every one of them
                         // when the block is small enough for that many tables to fit.
                         assert!(
                             (1..=cm_candidate_count(profile)).contains(&plan.cm_tables),
