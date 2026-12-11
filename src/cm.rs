@@ -568,6 +568,31 @@ pub const METHOD_CM_LINE_COL: u8 = 82;
 /// and the indirect word model (bit 14).
 const LINE_COL_EXP2: u16 = 0x10 | 0x80 | 0x1000 | 0x2000 | 0x4000;
 
+/// Method 82's lane with the **continuing** match model (method 83): `[uvar mem][stream]`,
+/// model `V29`, the selector in `exp`, 82's five switch bits in `exp2` and the two
+/// continuing-match bits in `exp3`.
+///
+/// The ladder grew 80 (78 + continuing match) and 82 (78 + the four probe switches) as
+/// separate candidates, so every block had to choose between the match model and the
+/// switches and no payload had both. They stack: on 1 MiB middle slices at 2^27, whole
+/// slice as one block, against 78 and against both of its own parents -
+///
+/// | slice | 78 | 80 | 82 | **83** |
+/// |---|---:|---:|---:|---:|
+/// | `tree` | 168,986 | 165,868 | 166,213 | **163,384** |
+/// | `binaries` | 312,372 | 310,376 | 305,996 | **304,030** |
+/// | `canterbury` | 144,753 | 143,811 | 142,887 | **142,094** |
+/// | `enwik8` | 246,960 | 245,811 | 244,888 | **243,838** |
+/// | `json` | 91,741 | 91,834 | 91,508 | **91,572** |
+/// | `csv` | 109,588 | 109,704 | 109,339 | **109,403** |
+/// | `logs` | 66,278 | 66,189 | 66,152 | **66,054** |
+///
+/// 83 is smaller than *both* 80 and 82 on all seven and -1.78 % pooled against 78, so it
+/// is offered beside them and the ladder's compare-by-size drops whichever loses. `json`
+/// and `csv` are the two where 82 is still the winner on a slice: 83 is 64 and 64 bytes
+/// larger there, which is why this is a candidate and not a replacement.
+pub const METHOD_CM_LINE_COL_MM: u8 = 83;
+
 /// V23 line lane plus the second mixer layer (method 68).
 /// The line lane over a column-transposed table (method 71). Declines - returns a stored
 /// payload - when the block is not a fixed-schema table.
@@ -758,6 +783,18 @@ pub fn encode_line_col_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     encode_body(data, &p, METHOD_CM_LINE_COL)
 }
 
+/// Method 82's lane with the continuing match model (method 83), see
+/// [`METHOD_CM_LINE_COL_MM`]. The switch words are 82's plus the two match bits, so the
+/// two payloads differ only in how the match model finds its match after the first byte.
+pub fn encode_line_col_mm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = LINE_COL_EXP2;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+    encode_body(data, &p, METHOD_CM_LINE_COL_MM)
+}
+
 pub fn encode_line_layer_block(data: &[u8], mem: &CmParams, big_match: bool) -> Vec<u8> {
     let mut p = adaptive_params(Model::V23, mem);
     p.sharp_apm = true;
@@ -946,6 +983,59 @@ pub fn encode_experiment(data: &[u8], mem: &CmParams, exp: u16, exp2: u16) -> Ve
     encode_experiment3(data, mem, exp, exp2, 0)
 }
 
+/// Measurement-only overrides for the probe channel, applied to *both* the encoder and
+/// the method-41 decoder of the same process.
+///
+/// The probe's three switch words are carried in the payload, so a sweep of a model
+/// *switch* needs no rebuild and no environment. The knobs below are the ones with no
+/// bit left and no method byte of their own: the counter and mixer rates, the sharpened
+/// first SSE stage, `big_match` and the counter scheme. Putting them in an environment
+/// variable keeps them out of the payload - which is what makes them measurement-only -
+/// and is safe because the only caller that writes method 41 is `a measurement probe`, and
+/// that program decodes its own payload in the same process.
+///
+/// A payload written with any of them set therefore decodes only in the process that
+/// wrote it; nothing in an archive carries method 41 (`encode_experiment3` is the only
+/// writer and no chooser calls it). Same standing as `CM_ABLATE`/`CM_VARIANT`.
+///
+/// * `CM_PROBE_RATE` - the fixed counter shift, read only when `adaptive` is off.
+/// * `CM_PROBE_ADAPTIVE` - `0` selects the fixed-shift counters instead of the count-based
+///   ones, which is the only way to price `rate` on a pair lane at all: the pair slot
+///   adapts through `ADAPT_RECIP` whenever `adaptive` is set.
+/// * `CM_PROBE_LR` - the mixer learning-rate shift.
+/// * `CM_PROBE_SHARP_APM` - `0`/`1`, the sharpened first SSE stage.
+/// * `CM_PROBE_BIG_MATCH` - `0`/`1`, the 2^24 match tables.
+/// * `CM_PROBE_MATCH_CONF` - the match model's confidence scale.
+/// * `CM_PROBE_APM_RATE` - the APM/SSE adaptation shift.
+fn probe_overrides(p: &mut CmParams) {
+    if let Some(v) = probe_env("CM_PROBE_RATE") {
+        p.rate = v.clamp(1, 12);
+    }
+    if let Some(v) = probe_env("CM_PROBE_ADAPTIVE") {
+        p.adaptive = v != 0;
+    }
+    if let Some(v) = probe_env("CM_PROBE_LR") {
+        p.mixer_lr = v.clamp(1, 20);
+    }
+    if let Some(v) = probe_env("CM_PROBE_SHARP_APM") {
+        p.sharp_apm = v != 0;
+    }
+    if let Some(v) = probe_env("CM_PROBE_BIG_MATCH") {
+        p.big_match = v != 0;
+    }
+    if let Some(v) = probe_env("CM_PROBE_MATCH_CONF") {
+        p.match_conf = v.clamp(8, 200) as i32;
+    }
+    if let Some(v) = probe_env("CM_PROBE_APM_RATE") {
+        p.apm_rate = v.clamp(1, 12);
+    }
+}
+
+/// One `u32` probe override, or `None` when unset or unparseable.
+fn probe_env(name: &str) -> Option<u32> {
+    std::env::var(name).ok().and_then(|s| s.trim().parse().ok())
+}
+
 /// The three-word form of [`encode_experiment`]; see it for the payload layout and
 /// the two ways a probe payload is not a shipped one.
 pub fn encode_experiment3(data: &[u8], mem: &CmParams, exp: u16, exp2: u16, exp3: u16) -> Vec<u8> {
@@ -992,6 +1082,7 @@ pub fn encode_experiment3(data: &[u8], mem: &CmParams, exp: u16, exp2: u16, exp3
     p.exp2 = exp2;
     p.exp3 = exp3;
     p.mem_bits = mem_bits;
+    probe_overrides(&mut p);
     let mut out = Vec::with_capacity(data.len() / 3 + 32);
     out.push(METHOD_CM_EXPERIMENT);
     crate::varint::write_varint(&mut out, exp as u64);
@@ -1841,7 +1932,9 @@ fn method_big_match(method: u8) -> bool {
 /// written before this function existed is unaffected.
 fn method_exp3(method: u8) -> u16 {
     match method {
-        METHOD_CM_LINE_PAIR_MM | METHOD_CM_SECOND_LAYER_BM_MM => MM_CONTINUE | MM_CONTINUE2,
+        METHOD_CM_LINE_PAIR_MM | METHOD_CM_SECOND_LAYER_BM_MM | METHOD_CM_LINE_COL_MM => {
+            MM_CONTINUE | MM_CONTINUE2
+        }
         _ => 0,
     }
 }
@@ -1890,7 +1983,7 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
             Some((SELECTOR_EXP, 0x10))
         }
         METHOD_CM_SECOND_LAYER_BM_MM => Some((LAYER_EXP, LAYER_EXP2)),
-        METHOD_CM_LINE_COL => Some((SELECTOR_EXP, LINE_COL_EXP2)),
+        METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM => Some((SELECTOR_EXP, LINE_COL_EXP2)),
         _ => None,
     }
 }
@@ -5209,7 +5302,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_V27_INDIRECT => Model::V28,
         METHOD_CM_LINE_IND => Model::V23,
         METHOD_CM_LINE_PAIR | METHOD_CM_LINE_TS | METHOD_CM_LINE_PAIR_MM => Model::V29,
-        METHOD_CM_LINE_COL => Model::V29,
+        METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM => Model::V29,
         METHOD_CM_SECOND_LAYER_BM_MM => Model::V11,
         METHOD_CM_COLUMN => Model::V23,
         METHOD_CM_TUNED_V24_PAIR_BM => Model::V11,
@@ -5285,6 +5378,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_PAIR_MM
             | METHOD_CM_SECOND_LAYER_BM_MM
             | METHOD_CM_LINE_COL
+            | METHOD_CM_LINE_COL_MM
             | METHOD_CM_EXPERIMENT
             | METHOD_CM_DICT_PAIR
     );
@@ -5335,6 +5429,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_PAIR_MM
                 | METHOD_CM_SECOND_LAYER_BM_MM
                 | METHOD_CM_LINE_COL
+                | METHOD_CM_LINE_COL_MM
                 | METHOD_CM_EXPERIMENT
                 | METHOD_CM_DICT_PAIR
         );
@@ -5556,6 +5651,11 @@ fn decode_inner(
         } else if exp & 0x80 != 0 {
             params.model = Model::V6;
         }
+        // The knobs with no bit in any switch word, for the same reason and by the same
+        // variables as on the encoder side: see `probe_overrides`. A probe payload is
+        // only ever read back by the process that wrote it, so an environment variable
+        // is the whole of what keeps the two sides in step.
+        probe_overrides(&mut params);
     }
     // The method byte *is* the feature word for the lanes that carry switches there, and
     // one table holds it so the encoder, the decoder and the memory price cannot disagree
@@ -8139,6 +8239,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (80, 254, 0xef5fda707fc16b77),
         (81, 265, 0x1da5bedd79f362bf),
         (82, 231, 0x9f80f53773b7ba93),
+        (83, 231, 0x94b9ae54b633ece0),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
