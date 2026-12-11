@@ -121,6 +121,24 @@ pub const HISTORY_STRONG_PM: u32 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
+    /// The cheapest path in the crate, and the only profile that asks for nothing
+    /// but speed: the token lane with one hash probe per position, no entropy
+    /// stage, no filter, no word transform, no CM, no LZ parse, no history.
+    ///
+    /// `fast` is *not* this. It runs a 32-step chain, the one-step lazy parse and
+    /// the order-1 rANS stage (methods 12-14), and rANS is the single largest item
+    /// in its pack time. `fastest` writes the raw token stream instead: codec 1
+    /// methods 3/4 are a plain LZ4-class token stream with a declared decoder
+    /// memory and **no entropy stage** (§5.1.1), which a reader already decodes
+    /// with no model to rebuild. So the payload needs no new method byte, no new
+    /// feature bit and no format bump: every block is a payload this build's
+    /// reader - and every reader since 1.0 - already reads.
+    ///
+    /// The ratio is whatever one probe at depth 1 buys, which is why the profile is
+    /// called `fastest` and not `fast`: it is a speed profile, and its contract is
+    /// the two throughput columns, not the size column. `-l 0..3` still names
+    /// `fast`; nothing here changes another profile's bytes.
+    Fastest,
     /// Store, or the token lane. For backups of already-compressed data and for
     /// the fastest interactive use.
     Fast,
@@ -162,6 +180,7 @@ pub enum Profile {
 impl Profile {
     pub fn name(self) -> &'static str {
         match self {
+            Profile::Fastest => "fastest",
             Profile::Fast => "fast",
             Profile::Balanced => "balanced",
             Profile::Max => "max",
@@ -172,6 +191,15 @@ impl Profile {
 
     pub fn block_size(self) -> usize {
         match self {
+            // 256 KiB, and the sweep behind it is in the measurement log. The token lane at
+            // depth 1 costs a fixed number of bytes per *block* (the record header, the
+            // index entry, the block header, two digests' worth of tail) and nothing per
+            // block but the memset of the hash table, while the block is also the unit of
+            // parallelism on both sides: at 256 KiB a 3 MB corpus still fills the pool and
+            // a 100 MB one does not serialize a 24-thread extract. Bigger blocks buy ratio
+            // (`fast`'s 1 MiB is worth a few percent of size) and cost latency at the tail
+            // of a pool, and this profile does not sell ratio.
+            Profile::Fastest => 256 << 10,
             // 2 MiB keeps every block decodable at once on a small machine and
             // bounds the CM tables; CAT measured 4 MiB as its default and 64 MiB
             // as dedupe-hostile, so the profiles bracket that range.
@@ -768,6 +796,54 @@ pub fn encode(data: &[u8], profile: Profile) -> Encoded {
     encode_with_history(data, profile, None, WordMode::Auto, Knobs::default())
 }
 
+/// Hash buckets `fastest` asks the token parser for, as a power of two.
+///
+/// The parser fills `2^bits` four-byte slots before it looks at the first byte, so this is
+/// a *per block* cost where the parse is a per byte one: at the chosen 256 KiB geometry
+/// 2^15 is 128 KiB of memset against a 256 KiB block, and the sweep in the measurement log
+/// (2^15..2^20 at 256 KiB..4 MiB) is what puts the knee there. Bigger only pays on blocks
+/// bigger than the profile's own, which is why [`fastest_params`] scales it back down but
+/// never up.
+pub const FASTEST_HASH_BITS: u32 = 15;
+
+/// The `fastest` lane's parse: one hash probe per position and no stage behind it.
+///
+/// `depth: 1` is the whole of the parse. `fast` walks 32 candidates down the chain and
+/// pays for it in cache misses, which is where the second half of its pack time goes
+/// after the rANS stage; here the walk visits the head slot once and stop. The one-step
+/// lazy rule inside the shared token loop ([`fast::encode_tokens`]) still runs - it is
+/// part of the token lane's grammar, not a parameter - but it is bounded to four steps
+/// and only fires on a position that already matched, and the match it declines is the
+/// one the *next* probe finds.
+///
+/// `rans`/`huff`/`wide` off is what makes the payload a **method 3** raw token stream
+/// (§5.1.1): a declared decoder memory and the tokens, with no model, no frequencies and
+/// no renormalisation, so the reader spends its time expanding matches instead of
+/// rebuilding an entropy model. `split` is irrelevant without a stage in front of it and
+/// is left off so no reader has to consider it.
+///
+/// The hash table is sized to the block, not to the constant: past `2^bits <= len / 4`
+/// the buckets hold fewer than four positions each and the memset is the whole cost, and
+/// `-b` lets a caller hand this lane a block four times the profile's own.
+pub fn fastest_params(len: usize, knobs: &Knobs) -> fast::FastParams {
+    let scaled = (usize::BITS - (len.max(1)).leading_zeros()).saturating_sub(2);
+    let bits = match knobs.hash_bits {
+        Some(n) => n.clamp(12, 24),
+        None => FASTEST_HASH_BITS.min(scaled.max(12)),
+    };
+    fast::FastParams {
+        // One probe: the chain walk visits the head slot and stops.
+        depth: knobs.depth.unwrap_or(1).clamp(1, 4096),
+        hash_bits: bits,
+        // No entropy stage, no distance escape, no split coder: the payload is method 3.
+        rans: false,
+        huff: false,
+        wide: false,
+        split: false,
+        ..fast::FastParams::fast()
+    }
+}
+
 /// Encode one block, optionally letting the LZ lane reference the block that
 /// The encoder's experiment knobs, in one place.
 ///
@@ -921,19 +997,30 @@ pub fn encode_with_history(
     // default and `--huff` keeps asking for the other one (or for both, which then
     // keeps the smaller per block).
     let huff = knobs.huff;
-    let fp = fast::FastParams {
-        huff,
-        wide: knobs.wide,
-        rans,
-        hash_bits: knobs
-            .hash_bits
-            .unwrap_or(fast::DEFAULT_HASH_BITS)
-            .clamp(12, 24),
-        depth: knobs.depth.unwrap_or(fast::FastParams::fast().depth).clamp(1, 4096),
-        ..fast::FastParams::fast()
+    let fp = if profile == Profile::Fastest {
+        fastest_params(data.len(), &knobs)
+    } else {
+        fast::FastParams {
+            huff,
+            wide: knobs.wide,
+            rans,
+            hash_bits: knobs
+                .hash_bits
+                .unwrap_or(fast::DEFAULT_HASH_BITS)
+                .clamp(12, 24),
+            depth: knobs.depth.unwrap_or(fast::FastParams::fast().depth).clamp(1, 4096),
+            ..fast::FastParams::fast()
+        }
     };
 
-    let base = choose_filter(data);
+    // `fastest` applies no filter: the sniff is a 64 KiB scan and the BCJ pass is
+    // another full pass over the block, and both exist to make a *payload* smaller.
+    // This profile sells throughput, so the block is coded as it lies.
+    let base = if profile == Profile::Fastest {
+        FILTER_NONE
+    } else {
+        choose_filter(data)
+    };
     // On the LZ lanes a table is transposed, and *which* of the two column ids is used is
     // a size decision on the bytes that differ (`column_choice`).
     let column = match profile {
@@ -988,8 +1075,15 @@ pub fn encode_with_history(
     // prose sits at 87-88 %, so it never pays the extra pass.
     let tries_words = match words {
         WordMode::Off => false,
-        WordMode::Auto => matches!(profile, Profile::Fast | Profile::Balanced),
-        WordMode::Force => true,
+        // `fastest` has nothing to compare the transform against: it runs one candidate per
+        // block, so a tokenised stream would either replace the plain one unconditionally -
+        // and the transform loses on binaries and media - or be built and dropped, which is
+        // a whole extra pass for no decision. The profile's contract is one parse, so the
+        // word lane is off there, `--words` or not (README: the flag is documented for the
+        // two lanes that compare).
+        WordMode::Auto | WordMode::Force => !matches!(profile, Profile::Fastest)
+            && (matches!(words, WordMode::Force)
+                || matches!(profile, Profile::Fast | Profile::Balanced)),
     };
     // The word lane is the fast lane's one pass that runs before any candidate is
     // compared, so it is the one that needs an admission test rather than a size
@@ -1056,6 +1150,14 @@ pub fn encode_with_history(
         }
     }
     let fast_payload = {
+        // `fastest` asks for the token lane and nothing else: no column trial, no word
+        // stream, no second candidate to compare against, so the shared block below -
+        // which exists to arbitrate between them - is skipped whole. `filtered` borrows
+        // `data` at this profile (no filter is chosen above), so this is one parse of the
+        // block and one write of its tokens.
+        if profile == Profile::Fastest {
+            fast::encode_block(&filtered, &fp)
+        } else {
         // `huff` is opt-in (CLI `--huff`): the token stream goes through the Huffman
         // stage. `wide` is opt-in too (`--wide`): the same stream with a distance
         // escape past 64 KiB. `rans` is ON for the `fast` profile by decision (the
@@ -1123,10 +1225,35 @@ pub fn encode_with_history(
         // paying for when the gate's two prices were close (`column_choice` rejects at
         // 2 %); that is a margin plumbed out of the gate, not an unconditional encode.
         best
+        } // end of the arbitration between candidates: `fastest` returned before it
     };
     let fast_wins = fast_payload.len() + 1 < data.len();
 
     match profile {
+        Profile::Fastest => {
+            // One payload, one question: did the token stream shrink the block? The token
+            // lane's own stored form (method 0) would cost a method byte for the same
+            // bytes, so a block it cannot shrink becomes a codec-0 store instead - which
+            // is also the container's own rule (`Encoded::stored`), and the reason
+            // `fastest` on already-compressed data is a memcpy with a checksum.
+            //
+            // `fastest` deliberately does *not* spend the duplicate probe's verdict here.
+            // `fast` asks whether a block is one random region repeated and hands that to a
+            // greedy LZ pass, which is a full second encode for a ratio this profile does
+            // not sell; the block is stored and the bytes are the input's own.
+            if fast_payload.len() + 1 < data.len() {
+                Encoded {
+                    codec: CODEC_FAST,
+                    filter: FILTER_NONE,
+                    payload: fast_payload,
+                    reason: Reason::FastWon,
+                    history: false,
+                    anchor: false,
+                }
+            } else {
+                Encoded::stored(data, Reason::StoredIncompressible)
+            }
+        }
         Profile::Fast => {
             // A transposed table is a handful of very long runs, and the *cheapest* LZ parse
             // codes that far better than the fast coder: on the 20.1 MB csv corpus this takes
@@ -3849,6 +3976,59 @@ mod tests {
             }
             assert!(out.is_empty(), "filter {id} produced bytes before refusing");
         }
+    }
+
+    /// The `fastest` profile's whole contract, in one test: the payload it emits is a
+    /// **method 3** raw token stream (a declared decoder memory and the tokens, with no
+    /// entropy stage in front of it), the block header names no filter, and the bytes come
+    /// back. A reader that implements codec 1 method 3 - every reader since 1.0 - reads it.
+    ///
+    /// If a future change lets a stage back in (`rans: true`, methods 7/12/13/14) this test
+    /// fails on the method byte, which is the point: the profile's speed claim is the
+    /// absence of that stage, not a comment.
+    #[test]
+    fn the_fastest_profile_emits_a_bare_method_3_token_stream() {
+        let mut text = Vec::new();
+        while text.len() < 192 * 1024 {
+            text.extend_from_slice(
+                b"the compressor initialise the dictionary entries and then the parser                   walks the chain, one probe per position
+",
+            );
+        }
+        let enc = encode(&text, Profile::Fastest);
+        assert_eq!(enc.codec, CODEC_FAST, "fastest is the token lane");
+        assert_eq!(enc.filter, FILTER_NONE, "fastest applies no filter");
+        assert!(!enc.history, "fastest keeps independent blocks");
+        assert!(
+            matches!(enc.payload.first(), Some(&fast::METHOD_TOKENS_MEM)),
+            "expected method 3, got {:?}",
+            enc.payload.first()
+        );
+        let mut out = Vec::new();
+        decode_with_dict(enc.codec, enc.filter, &enc.payload, &mut out, text.len(), None)
+            .unwrap_or_else(|e| panic!("fastest payload must decode: {e:?}"));
+        assert_eq!(out, text, "fastest round-trip changed the bytes");
+
+        // The parse is one probe per position and no stage: the two facts the method byte
+        // above rests on.
+        let p = fastest_params(text.len(), &Knobs::default());
+        assert_eq!(p.depth, 1);
+        assert!(!p.rans && !p.huff && !p.wide);
+
+        // Already-compressed data goes to the container's store, not to a method-0 payload
+        // one byte larger than the block.
+        let mut noise = Vec::with_capacity(96 * 1024);
+        let mut x: u64 = 0x9E37_79B1_85EB_CA87;
+        while noise.len() < 96 * 1024 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            noise.extend_from_slice(&x.to_le_bytes());
+        }
+        noise.truncate(96 * 1024);
+        let enc = encode(&noise, Profile::Fastest);
+        assert_eq!(enc.codec, CODEC_STORE, "random data must store");
+        assert!(enc.payload.is_empty(), "a stored block owns no payload");
     }
 
     /// the format specification §5.1.1 method 0: the lanes' own stored form. No archive written by this

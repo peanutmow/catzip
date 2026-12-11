@@ -14,6 +14,7 @@ is the notes, generated from the benchmark JSONL.
 
 ```text
 cat compress backup.cat ~/projects -T 8          # balanced (default)
+cat compress quick.cat ~/projects --profile fastest   # the throughput lane: no entropy stage
 cat compress mid.cat ~/projects --profile mid    # LZ vs CM, 8 MiB blocks: 1.5-5x faster than max
 cat compress max.cat ~/projects --profile max    # LZ vs CM per block, smallest archive
 cat extract backup.cat -C /restore -T 8
@@ -78,7 +79,7 @@ there still resolves nothing.
 | Metadata | front-coded entry records (1.3), the whole region packed as one codec payload when that is smaller (1.4), and an optional unpacked copy (`--meta-copy`) so a damaged region does not lose the listing |
 | Block plan | one block per member only when at most 64 members carry a mixed file set with a median of 1 MiB or more, and only at `mid`/`max`/`ultra`; otherwise solid blocks of the profile's size; `--group-by-type` lays the payload out by member type instead of by path (re-measured: −1.0 % on Canterbury, −0.3 % on a 1,554-file tree at `balanced`, but +2.2 % on a binaries corpus at `max`, so it stays off) |
 | Word transform | `--words` replaces each repeated word with a one- or two-byte code in front of the `fast` and `balanced` lanes and keeps the smaller payload, so it cannot lose ratio: at `fast` −12.0 % on logs, −10.8 % on csv, −7.6 % on json, −4.6 % on a many-file tree, −3.6 % on enwik8, −2.1 % on Canterbury; at `balanced` −13.5 % on csv, −10.9 % on logs, −8.5 % on json. It is **on by default** — every block at `fast`, the blocks it collapses at `balanced` — costing +80 to +180 % pack time on text, and `--no-words` turns it off |
-| Profiles | `fast` (1 MiB blocks), `balanced` (8 MiB), `mid` (8 MiB, speed-first), `max` (32 MiB ceiling, 8 MiB in practice: the writer's speed floor holds it there on every corpus, ratio-first: the CM lane also takes executable blocks, which is worth +11.6 % on a binaries corpus), `ultra` (`max` plus 64 MiB blocks, and - when the geometry is left automatic and the input is above 8 MiB and at most 128 MiB - a second pack at 8 MiB with the smaller archive kept: that pass is worth 33.0 % on a version series and nothing measurable on a single framing file, and the two passes run concurrently (`-b` fixes one geometry and one pass); the PAQ lane runs beside the CM lane on prose and executables) |
+| Profiles | `fastest` (256 KiB blocks: the token stream at one hash probe per position with no entropy stage, no filter, no word transform, no history and no second candidate — codec 1 methods 3/4, which every reader since 1.0 already decodes. It is the only profile that sells throughput instead of size: 2.8x `fast`'s pack and 1.5x its extract, at 0.6x its ratio), `fast` (1 MiB blocks), `balanced` (8 MiB), `mid` (8 MiB, speed-first), `max` (32 MiB ceiling, 8 MiB in practice: the writer's speed floor holds it there on every corpus, ratio-first: the CM lane also takes executable blocks, which is worth +11.6 % on a binaries corpus), `ultra` (`max` plus 64 MiB blocks, and - when the geometry is left automatic and the input is above 8 MiB and at most 128 MiB - a second pack at 8 MiB with the smaller archive kept: that pass is worth 33.0 % on a version series and nothing measurable on a single framing file, and the two passes run concurrently (`-b` fixes one geometry and one pass); the PAQ lane runs beside the CM lane on prose and executables) |
 | Threads | block pool for compression and decompression; `-T` is a scheduling knob only — the block plan follows the machine's core count, so an archive is byte-identical at any thread count (`-b`/`--blocks`/`-l` fix the geometry outright). Extraction pipelines the decode of the next block chunk against the write of the current one |
 | Extraction disk | output only: no temp copy of the archive, no second copy of the output |
 | Random access | footer → index → entry's block run; `list` reads metadata only |
@@ -90,7 +91,7 @@ there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 626 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 627 tests: unit + round-trip + corruption + fuzz smoke
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 cargo test --release --features stats --test fast_work   # 1 more: counted work, not time
 ```

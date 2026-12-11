@@ -955,6 +955,11 @@ impl DupProbe {
 /// the arithmetic behind its number.
 fn per_block_bytes(profile: Profile, block_size: usize) -> usize {
     match profile {
+        // The token lane at depth 1 holds the block, its token buffer, the 2^15-slot hash
+        // head and the 64 KiB chain ring - and no parse tables, no model and no
+        // candidate copies. Three bytes per input byte is the block, its payload and the
+        // slack a `-b` override can spend on the ring.
+        Profile::Fastest => block_size * 3 + (1 << 20),
         Profile::Fast => block_size * 4 + (1 << 20),
         // `balanced` runs one `fast` pass and one LZ pass per block on the block's own
         // thread, so its footprint is the finder's: `prev` + `prev_long` at one u32 per
@@ -1873,6 +1878,11 @@ const META_CM_MAX: usize = 8 << 10;
 /// are coded and the smaller payload wins, so no archive can grow because of this.
 fn encode_meta(meta: &[u8], profile: Profile) -> codec::Encoded {
     match profile {
+        // The directory region is decoded *before* the first block and on the critical
+        // path of every extraction, so `fastest` codes it with the lane it uses for
+        // blocks: one token parse, no entropy stage. The CM trial every other speed
+        // profile pays here is a model build for a few kilobytes of path names.
+        Profile::Fastest => codec::encode(meta, Profile::Fastest),
         Profile::Max | Profile::Ultra => codec::encode(meta, Profile::Max),
         _ if meta.len() <= META_CM_MAX => {
             let token = codec::encode(meta, Profile::Fast);
@@ -2321,11 +2331,18 @@ fn write_archive(
     // expensively as the first. Given the cut, the predecessor's raw bytes and the XOR delta
     // that `max` already uses, every later version costs its own few kilobytes instead.
     // Numbers: the measurement log §2.125.
+    //
+    // `fastest` is excluded too, and for the plainest reason: it keeps no history, so the
+    // cut buys it nothing - the versions are already independent blocks - while it would
+    // replace the profile's own 256 KiB geometry with one block per version (megabytes),
+    // which is the wrong shape for a lane whose block is also the unit of parallelism on
+    // both sides. Its archive on the versioned corpus is larger than `fast`'s, and that is
+    // the trade the profile is named after.
     let large_align = version_series
         && (opts.block_size.is_none() || opts.series_align)
         && opts.blocks.is_none()
         && opts.level.is_none()
-        && !matches!(opts.profile, Profile::Balanced);
+        && !matches!(opts.profile, Profile::Balanced | Profile::Fastest);
     // `ultra`'s pinned 64 MiB is the wrong shape for a series: six near-identical versions
     // inside one block leave the matcher and the model far less than one version at a time.
     // Measured on `versioned`: 64 MiB 2,276,680 B, 16 MiB 914,316 B, 8 MiB 941,387 B, so the
