@@ -40,6 +40,11 @@ stats = []
 # Measurement only, NEVER a shipped build: `CM_ABLATE` (a bitmask) makes the CM bit loop
 # skip one stage at a time so a probe can price it. It changes the coded bits by design.
 cm-ablate = []
+# Measurement only, NEVER a shipped build: exposes every shape of the `fast` token loop
+# through one seam, so a probe can time two of them in the same process, alternating, on
+# the same input. It changes no stream and no archive byte; it only makes the alternative
+# shapes reachable. See the earlier notes.
+token-ablate = []
 
 [profile.release]
 opt-level = 3
