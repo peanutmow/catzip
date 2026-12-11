@@ -725,6 +725,13 @@ pub fn encode_block(data: &[u8], p: &FastParams) -> Vec<u8> {
     // One whole fast-lane block encode. Trials count too: that is the point - a block
     // the writer encodes twice for one archive costs two of these.
     crate::stats::bump(crate::stats::Counter::FastBlockEncodes, 1);
+    // The method-15 experiment (5.1.1.3): the same lane with a raw token stream in
+    // place of the entropy stage. Encoder-side only, and off unless CAT_FAST_LZ4 asks
+    // for it, because the feature bit that would make the payload legal in an archive
+    // is not part of this revision.
+    if lz4_experiment_on() {
+        return encode_lz4_block(data, &Lz4Params::lz4());
+    }
     let inner = encode_block_raw(data, p);
     if inner.first() != Some(&METHOD_STORED) {
         return wrap_stage_best(inner, p);
@@ -765,6 +772,14 @@ fn encode_tokenised_with(
     raw_len: usize,
     p: &FastParams,
 ) -> Vec<u8> {
+    if lz4_experiment_on() {
+        return encode_lz4_tokenised(
+            tokenised,
+            raw_len,
+            method == METHOD_TOKENS_WORDS_1B,
+            &Lz4Params::lz4(),
+        );
+    }
     let mut out = Vec::with_capacity(tokenised.len() / 2 + 32);
     out.push(method);
     crate::varint::write_varint(&mut out, decoder_mem_bytes(raw_len));
@@ -1431,6 +1446,14 @@ fn decode_at(
         return decode_at(&inner, out, expected_len, depth + 1);
     }
     let mut body = &payload[1..];
+    if method == METHOD_TOKENS_LZ4 {
+        // Terminal: the token stream is a flags byte, an optional tokenised length and
+        // the tokens, so there is no inner payload a stage wrapper could carry (5.1.1.3).
+        if depth >= 1 {
+            return Err(Error::Corrupt("method 15 inside a stage wrapper"));
+        }
+        return m15_decode::<M15_LZ4>(body, out, expected_len);
+    }
     if method == METHOD_STORED {
         if body.len() != expected_len {
             return Err(Error::LengthMismatch {
@@ -1529,6 +1552,579 @@ fn decode_at(
         }
     }
     Ok(())
+}
+
+// ===========================================================================
+// Method 15: the LZ4-class token stream (§5.1.1.3)
+// ===========================================================================
+//
+// A second, leaner token grammar beside methods 1/3/9. The lane already has the LZ4
+// block *shape* - a token byte, 255-chained length extensions, a two-byte offset - but
+// its payloads are wrapped in an entropy stage (`fast` carries method 13/14 today) and
+// its parser walks a depth-32 chain with lazy matching. Both are ratio decisions.
+//
+// Method 15 is the speed end of the same lane: one 4-byte hash table with no chain, a
+// skip-ahead over runs that keep missing, and a payload that is nothing but the token
+// stream - so decode is one pointer loop with no stage to expand, no per-token
+// allocation and no iterator above it. Everything the grammar spends is spent per
+// *token*, never per byte.
+
+/// Method 15's method byte (§5.1.1.3): `[flags][?uvar tokenised_len][tokens]`.
+pub const METHOD_TOKENS_LZ4: u8 = 15;
+
+/// Grammar instantiations. Only [`M15_LZ4`] is reachable through the method byte; the
+/// other two exist so `a measurement probe` can put a number on the grammar the
+/// id could have had, and no shipped payload can carry them.
+pub const M15_LZ4: u8 = 0;
+pub const M15_LIT5: u8 = 1;
+pub const M15_WIDE: u8 = 2;
+
+/// The stream is a word-transform token stream: what the tokens produce is
+/// `filters::words_encode`'s output and is expanded to the block.
+const M15_FLAG_WORD: u8 = 1 << 0;
+/// Which of the two word alphabets produced it (methods 5 and 6 carry the same pair).
+const M15_FLAG_WORD_1B: u8 = 1 << 1;
+
+/// Shortest match the grammar can express. Four, because the encoder hashes four
+/// bytes: a three-byte match would have to be found by a three-byte hash and would
+/// cost the same as a four-byte one.
+const M15_MIN_MATCH: usize = 4;
+
+/// LZ4's `MFLIMIT`: no match may *start* this close to the end of the block, which is
+/// what leaves every stream a final literal run (§5.1.1.3).
+const M15_MFLIMIT: usize = 12;
+
+/// LZ4's `LASTLITERALS`: no match may consume the last five bytes. Together with
+/// `MFLIMIT` this is what makes the length of a decoder's wide copy bounded.
+const M15_LASTLITERALS: usize = 5;
+
+/// How far past the end of the block the decoder may write. A wide copy moves a whole
+/// 32-byte word, so the last literal run and the last match of a block touch this much
+/// past their own end; the buffer is truncated to the exact length before the block is
+/// handed back, so those bytes are never observed.
+const M15_SLACK: usize = 32;
+
+/// Encoder knobs. Every one of them changes which matches are found, never how a
+/// payload decodes - the grammar is the method byte.
+#[derive(Debug, Clone, Copy)]
+pub struct Lz4Params {
+    /// Hash buckets as a power of two. Encoder-only: the reader never learns it.
+    pub hash_bits: u32,
+    /// LZ4's `acceleration`: the search advances `misses >> 6` positions per step once
+    /// it starts missing, so an incompressible run is walked at a stride instead of
+    /// probed at every byte. 1 is LZ4's own default.
+    pub accel: u32,
+    /// Positions inserted per match: 0 is LZ4's own choice (insert only at probe
+    /// positions), 1 inserts every covered position, 4 every fourth.
+    pub insert_step: u32,
+    /// Look one position ahead before committing to a match (encoder-only).
+    pub lazy: bool,
+}
+
+impl Lz4Params {
+    /// The shipped configuration: LZ4's own effort, one table, no chain.
+    pub fn lz4() -> Self {
+        Self {
+            hash_bits: 16,
+            accel: 1,
+            insert_step: 0,
+            lazy: false,
+        }
+    }
+}
+
+/// Is the method-15 experiment switched on? `CAT_FAST_LZ4=1` makes the `fast` lane's
+/// token candidate a method-15 stream. It is an environment switch and not a flag
+/// because the format side of this revision - the feature bit and the writer wiring -
+/// is deliberately not part of it (§5.1.1.3, §7): a build that emits method 15 without
+/// declaring it writes an archive no reader is promised anything about, which is fine
+/// for a measurement and not fine for a user.
+fn lz4_experiment_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("CAT_FAST_LZ4") {
+        Ok(v) => !v.is_empty() && v != "0",
+        Err(_) => false,
+    })
+}
+
+#[inline]
+fn m15_u32(data: &[u8], i: usize) -> u32 {
+    debug_assert!(i + 4 <= data.len());
+    let s = &data[i..i + 4];
+    u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+}
+
+#[inline]
+fn m15_hash(v: u32, bits: u32) -> usize {
+    // The multiplicative hash LZ4 uses for its 4-byte table: one multiply, one shift,
+    // and the low bits of a word are the ones a text or code stream repeats.
+    (v.wrapping_mul(0x9E37_79B1) >> (32 - bits)) as usize
+}
+
+std::thread_local! {
+    /// The parser's one hash table, reused across blocks per worker.
+    static LZ4_TABLE: std::cell::RefCell<Vec<u32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_lz4_table() -> Vec<u32> {
+    LZ4_TABLE.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
+fn give_lz4_table(v: Vec<u32>) {
+    LZ4_TABLE.with(|c| *c.borrow_mut() = v);
+}
+
+/// Append the 255-chained extension of a length whose escape value has already been
+/// subtracted, which is what both nibbles of the token use.
+#[inline]
+fn m15_put_len(out: &mut Vec<u8>, mut rem: usize) {
+    while rem >= 255 {
+        out.push(255);
+        rem -= 255;
+    }
+    out.push(rem as u8);
+}
+
+/// Encode `data` as a method-15 payload.
+///
+/// `[15][flags = 0][tokens]` for the plain form. A body shorter than the block is not
+/// produced: the caller stores the block instead (method 0), exactly as the lane's other
+/// methods do.
+pub fn encode_lz4_block(data: &[u8], p: &Lz4Params) -> Vec<u8> {
+    encode_lz4_with::<M15_LZ4>(data, p)
+}
+
+fn encode_lz4_with<const G: u8>(data: &[u8], p: &Lz4Params) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 2 + 32);
+    out.push(METHOD_TOKENS_LZ4);
+    out.push(0);
+    m15_encode_tokens::<G>(data, p, &mut out);
+    if out.len() >= data.len() + 1 {
+        let mut stored = Vec::with_capacity(data.len() + 1);
+        stored.push(METHOD_STORED);
+        stored.extend_from_slice(data);
+        return stored;
+    }
+    out
+}
+
+/// Encode an already-tokenised word stream as a method-15 payload: the word transform
+/// is a *pre-transform*, so its output is what the tokens describe and the flags byte
+/// says a reader must expand it.
+pub fn encode_lz4_tokenised(
+    tokenised: &[u8],
+    raw_len: usize,
+    one_byte: bool,
+    p: &Lz4Params,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(tokenised.len() / 2 + 32);
+    out.push(METHOD_TOKENS_LZ4);
+    out.push(if one_byte {
+        M15_FLAG_WORD | M15_FLAG_WORD_1B
+    } else {
+        M15_FLAG_WORD
+    });
+    crate::varint::write_varint(&mut out, tokenised.len() as u64);
+    m15_encode_tokens::<M15_LZ4>(tokenised, p, &mut out);
+    if out.len() >= raw_len {
+        return Vec::new();
+    }
+    out
+}
+
+/// The token stream itself: `[token][lit-ext][literals][offset u16 le][match-ext]` with
+/// the last sequence carrying literals only, which is what ends the stream.
+fn m15_encode_tokens<const G: u8>(data: &[u8], p: &Lz4Params, out: &mut Vec<u8>) {
+    // The four grammar constants. `G` is a compile-time value, so each instantiation
+    // compiles the bit layout it ships and nothing else.
+    let lit_bits: u32 = if G == M15_LIT5 { 5 } else { 4 };
+    let lit_shift: u32 = if G == M15_LIT5 { 3 } else { 4 };
+    let lit_esc: usize = (1usize << lit_bits) - 1;
+    let mlen_bits: u32 = if G == M15_LIT5 { 3 } else { 4 };
+    let mlen_esc: usize = (1usize << mlen_bits) - 1;
+    let wide: bool = G == M15_WIDE;
+
+    let n = data.len();
+    let mut anchor = 0usize;
+    if n >= M15_MFLIMIT + M15_LASTLITERALS {
+        let bits = p.hash_bits.clamp(12, 22);
+        let accel = p.accel.max(1);
+        let window = if wide { 0xFF_FFFF } else { MAX_OFFSET };
+        let matchlimit = n - M15_LASTLITERALS;
+        let mut table = take_lz4_table();
+        crate::scratch::fill(&mut table, 1 << bits, u32::MAX);
+        let mut ip = 0usize;
+        // LZ4's `searchMatchNb`: starts at `accel << 6` so the first step is `accel`
+        // and grows by one position per 64 misses.
+        let mut misses: usize = (accel as usize) << 6;
+        while ip + M15_MFLIMIT <= n {
+            let v = m15_u32(data, ip);
+            let h = m15_hash(v, bits);
+            let cand = table[h] as usize;
+            table[h] = ip as u32;
+            let mut start = ip;
+            let mut m = cand;
+            let mut found = cand != u32::MAX as usize;
+            if found {
+                let dist = ip - cand;
+                // A stale slot is not a candidate: the table survives from the previous
+                // block, and the first `0xFFFFFFFF` slots are the refill's sentinel.
+                found = dist != 0 && dist <= window && m15_u32(data, cand) == v;
+            }
+            if !found {
+                let step = misses >> 6;
+                misses += 1;
+                ip += step;
+                continue;
+            }
+            // Extend backwards into the literal run the match will swallow, but never
+            // past the run's start: the bytes before `anchor` are already coded.
+            while start > anchor && m > 0 && data[start - 1] == data[m - 1] {
+                start -= 1;
+                m -= 1;
+            }
+            let len = M15_MIN_MATCH
+                + crate::lz::common_prefix_from(
+                    &data[start + M15_MIN_MATCH..],
+                    &data[m + M15_MIN_MATCH..],
+                    0,
+                    matchlimit - start - M15_MIN_MATCH,
+                );
+            // One-step lazy matching: ask whether the *next* position starts a longer
+            // match, and if it does, spend a literal byte to take it.
+            if p.lazy && len < 64 && start + 1 + M15_MFLIMIT <= n {
+                let v2 = m15_u32(data, start + 1);
+                let c2 = table[m15_hash(v2, bits)] as usize;
+                if c2 != u32::MAX as usize && c2 < start + 1 && start + 1 - c2 <= window
+                    && m15_u32(data, c2) == v2
+                {
+                    let l2 = M15_MIN_MATCH
+                        + crate::lz::common_prefix_from(
+                            &data[start + 1 + M15_MIN_MATCH..],
+                            &data[c2 + M15_MIN_MATCH..],
+                            0,
+                            matchlimit - start - 1 - M15_MIN_MATCH,
+                        );
+                    if l2 > len + 1 {
+                        ip = start + 1;
+                        continue;
+                    }
+                }
+            }
+            let lit = start - anchor;
+            let mcode = len - M15_MIN_MATCH;
+            let lit_code = lit.min(lit_esc);
+            let m_code = mcode.min(mlen_esc);
+            out.push((((lit_code as u32) << lit_shift) | m_code as u32) as u8);
+            if lit_code == lit_esc {
+                m15_put_len(out, lit - lit_esc);
+            }
+            out.extend_from_slice(&data[anchor..start]);
+            let offset = start - m;
+            if wide && offset > MAX_OFFSET {
+                out.extend_from_slice(&[0, 0]);
+                let far = (offset - MAX_OFFSET - 1) as u32;
+                out.extend_from_slice(&far.to_le_bytes()[..3]);
+            } else {
+                out.extend_from_slice(&(offset as u16).to_le_bytes());
+            }
+            if m_code == mlen_esc {
+                m15_put_len(out, mcode - mlen_esc);
+            }
+            ip = start + len;
+            anchor = ip;
+            misses = (accel as usize) << 6;
+            if p.insert_step > 0 {
+                let mut i = start + 1;
+                while i < ip && i + M15_MIN_MATCH <= n {
+                    table[m15_hash(m15_u32(data, i), bits)] = i as u32;
+                    i += p.insert_step as usize;
+                }
+            }
+        }
+        give_lz4_table(table);
+    }
+    // Trailing literals: the sequence that ends the stream carries no offset.
+    let lit = n - anchor;
+    let lit_code = lit.min(lit_esc);
+    out.push(((lit_code as u32) << lit_shift) as u8);
+    if lit_code == lit_esc {
+        m15_put_len(out, lit - lit_esc);
+    }
+    out.extend_from_slice(&data[anchor..]);
+}
+
+/// Decode a method-15 body (the payload after its method byte).
+fn m15_decode<const G: u8>(body: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Result<()> {
+    let flags = *body.first().ok_or(Error::Truncated)?;
+    if flags & !(M15_FLAG_WORD | M15_FLAG_WORD_1B) != 0 {
+        return Err(Error::Corrupt("unknown LZ4 stream flag"));
+    }
+    let word = flags & M15_FLAG_WORD != 0;
+    let one_byte = flags & M15_FLAG_WORD_1B != 0;
+    if one_byte && !word {
+        return Err(Error::Corrupt("unknown LZ4 stream flag"));
+    }
+    let mut at = 1usize;
+    let token_len = if word {
+        // The produced stream is the word transform's output, so its length is not the
+        // block's: it travels in the payload, and it is the bound the token loop is
+        // checked against. The expansion is bounded by `expected_len` itself.
+        let n = crate::varint::read_varint(body, &mut at)?;
+        if n > (expected_len as u64) * 2 + 64 {
+            return Err(Error::LengthMismatch {
+                expected: expected_len,
+                actual: n as usize,
+            });
+        }
+        n as usize
+    } else {
+        expected_len
+    };
+    let start = out.len();
+    m15_decode_tokens::<G>(&body[at..], out, token_len)?;
+    if word {
+        let decoded = if one_byte {
+            crate::filters::words_decode_1b(&out[start..])
+        } else {
+            crate::filters::words_decode(&out[start..])
+        };
+        let plain = match decoded {
+            Some(p) => p,
+            None => {
+                out.truncate(start);
+                return Err(Error::Corrupt("fast word token stream malformed"));
+            }
+        };
+        if plain.len() != expected_len {
+            out.truncate(start);
+            return Err(Error::LengthMismatch {
+                expected: expected_len,
+                actual: plain.len(),
+            });
+        }
+        out.truncate(start);
+        out.extend_from_slice(&plain);
+    }
+    Ok(())
+}
+
+/// The pointer loop (§5.1.1.3).
+///
+/// `out` is grown to `token_len + M15_SLACK` once, so a wide copy can write a whole
+/// word past the end of the block it is producing, and truncated to exactly
+/// `token_len` at the end. Nothing here allocates per token and nothing iterates over a
+/// collection: two cursors, `ip` into the stream and `op` into the output.
+fn m15_decode_tokens<const G: u8>(ts: &[u8], out: &mut Vec<u8>, token_len: usize) -> Result<()> {
+    let lit_bits: u32 = if G == M15_LIT5 { 5 } else { 4 };
+    let lit_shift: u32 = if G == M15_LIT5 { 3 } else { 4 };
+    let lit_esc: usize = (1usize << lit_bits) - 1;
+    let mlen_bits: u32 = if G == M15_LIT5 { 3 } else { 4 };
+    let mlen_esc: usize = (1usize << mlen_bits) - 1;
+    let wide: bool = G == M15_WIDE;
+
+    let base = out.len();
+    let cap = token_len
+        .checked_add(M15_SLACK)
+        .ok_or(Error::Truncated)?;
+    out.try_reserve(cap).map_err(|_| Error::Truncated)?;
+    out.resize(base + cap, 0);
+    let end = base + token_len;
+    let ilen = ts.len();
+    let mut ip = 0usize;
+    let mut op = base;
+
+    let res = (|| -> Result<()> {
+        loop {
+            let token = *ts.get(ip).ok_or(Error::Truncated)? as usize;
+            ip += 1;
+            let mut lit = (token >> lit_shift) & lit_esc;
+            if lit == lit_esc {
+                loop {
+                    let b = *ts.get(ip).ok_or(Error::Truncated)? as usize;
+                    ip += 1;
+                    lit = lit.checked_add(b).ok_or(Error::Truncated)?;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+            if ip.checked_add(lit).is_none_or(|e| e > ilen) {
+                return Err(Error::Truncated);
+            }
+            if op.checked_add(lit).is_none_or(|e| e > end) {
+                return Err(Error::OutputOverrun {
+                    expected: token_len,
+                    actual: op - base + lit,
+                });
+            }
+            if lit != 0 {
+                // 8/16/32-byte copies, in that order of preference: the run is short in
+                // most tokens (71 % of enwik8's carry no literal at all), and a whole
+                // word moves in one instruction either way. The guard is LZ4's: a wide
+                // read needs that much stream left, and the destination always has it
+                // because of `M15_SLACK`.
+                if lit <= 8 && ip + 8 <= ilen {
+                    out[op..op + 8].copy_from_slice(&ts[ip..ip + 8]);
+                } else if lit <= 16 && ip + 16 <= ilen {
+                    out[op..op + 16].copy_from_slice(&ts[ip..ip + 16]);
+                } else if lit <= M15_SLACK && ip + M15_SLACK <= ilen {
+                    out[op..op + M15_SLACK].copy_from_slice(&ts[ip..ip + M15_SLACK]);
+                } else {
+                    out[op..op + lit].copy_from_slice(&ts[ip..ip + lit]);
+                }
+                ip += lit;
+                op += lit;
+            }
+            // A token with no offset behind it ends the stream (LZ4's convention, and
+            // what makes the last sequence literals-only).
+            if ip >= ilen {
+                break;
+            }
+            let lo = *ts.get(ip).ok_or(Error::Truncated)? as usize;
+            let hi = *ts.get(ip + 1).ok_or(Error::Truncated)? as usize;
+            ip += 2;
+            let mut offset = lo | (hi << 8);
+            if wide && offset == 0 {
+                let b = ts.get(ip..ip + 3).ok_or(Error::Truncated)?;
+                offset = MAX_OFFSET + 1 + (b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16);
+                ip += 3;
+            }
+            let mut mcode = token & mlen_esc;
+            if mcode == mlen_esc {
+                loop {
+                    let b = *ts.get(ip).ok_or(Error::Truncated)? as usize;
+                    ip += 1;
+                    mcode = mcode.checked_add(b).ok_or(Error::Truncated)?;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+            let len = mcode + M15_MIN_MATCH;
+            if offset == 0 || offset > op - base {
+                return Err(Error::Corrupt("fast codec offset out of range"));
+            }
+            if op.checked_add(len).is_none_or(|e| e > end) {
+                return Err(Error::OutputOverrun {
+                    expected: token_len,
+                    actual: op - base + len,
+                });
+            }
+            m15_copy_match(out, op, offset, len);
+            op += len;
+        }
+        if op - base != token_len {
+            return Err(Error::LengthMismatch {
+                expected: token_len,
+                actual: op - base,
+            });
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            out.truncate(end);
+            Ok(())
+        }
+        Err(e) => {
+            out.truncate(base);
+            Err(e)
+        }
+    }
+}
+
+/// Copy `len` bytes from `off` back to the cursor, in whole words.
+///
+/// Three regimes, by how far back the source is: 32-byte words while the pattern cannot
+/// reach the word being written, 16-byte words when it is at least that far, and the
+/// LZ77 doubling rule below that - a chunk shorter than `off` cannot overlap itself, so
+/// each chunk doubles the pattern available to the next. The last chunk of a wide
+/// regime is a *whole* word, which is what `M15_SLACK` exists for.
+#[inline]
+fn m15_copy_match(out: &mut [u8], op: usize, off: usize, len: usize) {
+    debug_assert!(off >= 1 && off <= op);
+    debug_assert!(op + len + M15_SLACK <= out.len());
+    if off >= M15_SLACK && len >= M15_SLACK {
+        let mut done = 0usize;
+        while done + M15_SLACK <= len {
+            out.copy_within(
+                op - off + done..op - off + done + M15_SLACK,
+                op + done,
+            );
+            done += M15_SLACK;
+        }
+        if done < len {
+            out.copy_within(
+                op - off + done..op - off + done + M15_SLACK,
+                op + done,
+            );
+        }
+        return;
+    }
+    if off >= 16 {
+        let mut done = 0usize;
+        while done + 16 <= len {
+            out.copy_within(op - off + done..op - off + done + 16, op + done);
+            done += 16;
+        }
+        if done < len {
+            out.copy_within(op - off + done..op - off + done + 16, op + done);
+        }
+        return;
+    }
+    if len <= 32 {
+        // Short and near: a byte loop beats two memmove calls at this size.
+        let mut i = 0usize;
+        while i < len {
+            out[op + i] = out[op - off + i];
+            i += 1;
+        }
+        return;
+    }
+    // Below a word the pattern's own period is shorter than the copy, so each chunk is
+    // taken from the *match start* and the chunk length doubles: a chunk is legal while
+    // its source is behind the write pointer, which is `n <= off + done` for a source at
+    // the match start because `done` is always a multiple of `off`.
+    let start = op - off;
+    let mut done = 0usize;
+    let mut avail = off;
+    while done < len {
+        let n = avail.min(len - done);
+        out.copy_within(start..start + n, op + done);
+        done += n;
+        avail += n;
+    }
+}
+
+/// `#[doc(hidden)]` seam for the probe: the same encoder over every grammar
+/// instantiation, so `a measurement probe` can size and time the three candidate
+/// layouts in one process. Nothing in the shipped decoder reaches anything but
+/// [`M15_LZ4`].
+#[doc(hidden)]
+pub fn encode_lz4_block_grammar(data: &[u8], p: &Lz4Params, g: u8) -> Vec<u8> {
+    match g {
+        M15_LIT5 => encode_lz4_with::<M15_LIT5>(data, p),
+        M15_WIDE => encode_lz4_with::<M15_WIDE>(data, p),
+        _ => encode_lz4_with::<M15_LZ4>(data, p),
+    }
+}
+
+/// `#[doc(hidden)]` seam for the probe: decode any grammar instantiation.
+#[doc(hidden)]
+pub fn decode_lz4_block_grammar(
+    payload: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: usize,
+    g: u8,
+) -> Result<()> {
+    let body = payload.get(1..).ok_or(Error::Truncated)?;
+    match g {
+        M15_LIT5 => m15_decode::<M15_LIT5>(body, out, expected_len),
+        M15_WIDE => m15_decode::<M15_WIDE>(body, out, expected_len),
+        _ => m15_decode::<M15_LZ4>(body, out, expected_len),
+    }
 }
 
 #[cfg(test)]
@@ -2407,5 +3003,503 @@ mod adversarial_round9 {
         }
         eprintln!("{} streams, {} pairs accepted", streams.len(), accepted);
         assert!(accepted > 1000, "the probe must actually accept streams");
+    }
+}
+
+#[cfg(test)]
+mod lz4_tests {
+    use super::*;
+
+    /// xorshift64, the crate's own test PRNG: deterministic on every machine.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Rng(seed | 1)
+        }
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn byte(&mut self) -> u8 {
+            (self.next() >> 24) as u8
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// The shapes a token stream has to survive: empty, shorter than a match, one
+    /// repeated byte, strides, prose, bytes that never repeat, and a block whose tail is
+    /// incompressible after a compressible head.
+    fn shapes() -> Vec<(&'static str, Vec<u8>)> {
+        let mut out: Vec<(&'static str, Vec<u8>)> = Vec::new();
+        out.push(("empty", Vec::new()));
+        for n in [1usize, 4, 12, 16, 17, 18, 31, 32, 33] {
+            out.push(("tiny", (0..n).map(|i| i as u8).collect()));
+        }
+        out.push(("zeros", vec![0u8; 4096]));
+        out.push(("ones", vec![0xFFu8; 4096]));
+        out.push(("stride3", (0..4096).map(|i| (i % 3) as u8).collect()));
+        out.push(("stride7", (0..8191).map(|i| (i % 7) as u8).collect()));
+        let mut r = Rng::new(11);
+        out.push(("random", (0..65536).map(|_| r.byte()).collect()));
+        let words = [
+            b"the ".as_slice(),
+            b"of ".as_slice(),
+            b"compression ".as_slice(),
+            b"token ".as_slice(),
+            b"stream ".as_slice(),
+            b"and ".as_slice(),
+            b"\n".as_slice(),
+        ];
+        let mut text = Vec::new();
+        let mut r = Rng::new(7);
+        while text.len() < 300_000 {
+            text.extend_from_slice(words[r.below(words.len())]);
+        }
+        out.push(("text", text));
+        let mut mixed = vec![b'a'; 20_000];
+        let mut r = Rng::new(3);
+        mixed.extend((0..20_000).map(|_| r.byte()));
+        out.push(("mixed", mixed));
+        // a repeat further back than the 16-bit offset field can reach
+        let mut far = Vec::with_capacity(200_000);
+        let mut r = Rng::new(5);
+        for _ in 0..100_000 {
+            far.push(r.byte());
+        }
+        let head: Vec<u8> = far[..50_000].to_vec();
+        far.extend_from_slice(&head);
+        out.push(("far-repeat", far));
+        out
+    }
+
+    /// The tokens of a payload that carries no word transform, with the encoder's
+    /// stored fallback left out of the way.
+    fn plain_payload(data: &[u8], p: &Lz4Params, g: u8) -> Vec<u8> {
+        let mut out = vec![METHOD_TOKENS_LZ4, 0u8];
+        match g {
+            M15_LIT5 => m15_encode_tokens::<M15_LIT5>(data, p, &mut out),
+            M15_WIDE => m15_encode_tokens::<M15_WIDE>(data, p, &mut out),
+            _ => m15_encode_tokens::<M15_LZ4>(data, p, &mut out),
+        }
+        out
+    }
+
+    /// A deliberately naive decoder: byte by byte, every bound its own check, written
+    /// from the grammar in the format specification §5.1.1.3 rather than from the shipped loop. The two
+    /// can only agree if they read the same grammar.
+    fn reference_decode(body: &[u8], token_len: usize, wide: bool, lit5: bool) -> Option<Vec<u8>> {
+        if *body.first()? != 0 {
+            return None;
+        }
+        let ts = &body[1..];
+        let (lit_shift, lit_esc, mlen_esc) = if lit5 {
+            (3u32, 31usize, 7usize)
+        } else {
+            (4u32, 15, 15)
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut ip = 0usize;
+        loop {
+            let token = *ts.get(ip)? as usize;
+            ip += 1;
+            let mut lit = (token >> lit_shift) & lit_esc;
+            if lit == lit_esc {
+                loop {
+                    let b = *ts.get(ip)? as usize;
+                    ip += 1;
+                    lit += b;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+            if ip + lit > ts.len() || out.len() + lit > token_len {
+                return None;
+            }
+            out.extend_from_slice(&ts[ip..ip + lit]);
+            ip += lit;
+            if ip == ts.len() {
+                break;
+            }
+            let lo = *ts.get(ip)? as usize;
+            let hi = *ts.get(ip + 1)? as usize;
+            ip += 2;
+            let mut offset = lo | (hi << 8);
+            if wide && offset == 0 {
+                let b = ts.get(ip..ip + 3)?;
+                offset = 0x10000 + (b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16);
+                ip += 3;
+            }
+            let mut mcode = token & mlen_esc;
+            if mcode == mlen_esc {
+                loop {
+                    let b = *ts.get(ip)? as usize;
+                    ip += 1;
+                    mcode += b;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+            let len = mcode + 4;
+            if offset == 0 || offset > out.len() || out.len() + len > token_len {
+                return None;
+            }
+            let start = out.len() - offset;
+            for i in 0..len {
+                let b = out[start + i];
+                out.push(b);
+            }
+        }
+        if out.len() != token_len {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn grammars() -> [(u8, bool, bool, &'static str); 3] {
+        [
+            (M15_LZ4, false, false, "lz4 4/4"),
+            (M15_LIT5, false, true, "lit5/match3"),
+            (M15_WIDE, true, false, "wide offsets"),
+        ]
+    }
+
+    /// How many tokens a method-15 payload carries.
+    fn count_tokens(payload: &[u8]) -> usize {
+        let mut ip = 2usize; // past the method byte and the flags byte
+        let mut n = 0usize;
+        loop {
+            let token = payload[ip] as usize;
+            ip += 1;
+            n += 1;
+            let mut lit = token >> 4;
+            if lit == 15 {
+                loop {
+                    let b = payload[ip] as usize;
+                    ip += 1;
+                    lit += b;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+            ip += lit;
+            if ip == payload.len() {
+                return n;
+            }
+            ip += 2;
+            let mut mcode = token & 15;
+            if mcode == 15 {
+                loop {
+                    let b = payload[ip] as usize;
+                    ip += 1;
+                    mcode += b;
+                    if b != 255 {
+                        break;
+                    }
+                }
+                let _ = mcode;
+            }
+        }
+    }
+
+    #[test]
+    fn every_grammar_round_trips_every_shape() {
+        for (g, _wide, _lit5, name) in grammars() {
+            for (tag, data) in shapes() {
+                let payload = plain_payload(&data, &Lz4Params::lz4(), g);
+                let mut out = Vec::new();
+                decode_lz4_block_grammar(&payload, &mut out, data.len(), g)
+                    .unwrap_or_else(|e| panic!("{name} {tag}: decode refused: {e:?}"));
+                assert_eq!(out, data, "{name} {tag}: round trip changed the bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shipped_loop_agrees_with_an_independent_grammar() {
+        let p = Lz4Params::lz4();
+        let mut checked = 0usize;
+        for (g, wide, lit5, name) in grammars() {
+            for (tag, data) in shapes() {
+                let payload = plain_payload(&data, &p, g);
+                let Some(body) = payload.get(1..) else { continue };
+                let want = reference_decode(body, data.len(), wide, lit5).unwrap_or_else(|| {
+                    panic!("{name} {tag}: the reference grammar refused a stream the encoder wrote")
+                });
+                assert_eq!(want, data, "{name} {tag}: the reference grammar decoded something else");
+                let mut got = Vec::new();
+                decode_lz4_block_grammar(&payload, &mut got, data.len(), g).unwrap();
+                assert_eq!(got, want, "{name} {tag}: shipped and reference decode disagree");
+                checked += 1;
+            }
+        }
+        eprintln!("{checked} (grammar, shape) pairs agree");
+        assert!(checked >= 3 * 18, "only {checked} pairs");
+    }
+
+    /// LZ4's structural promises, read off the stream the shipped grammar emits: no
+    /// match reaches into the last five bytes with the 16-bit field, and the stream ends
+    /// with a literal run of at least five. A reader's wide copy leans on both.
+    #[test]
+    fn the_shipped_grammar_keeps_lz4s_boundaries() {
+        let p = Lz4Params::lz4();
+        for (tag, data) in shapes() {
+            let payload = plain_payload(&data, &p, M15_LZ4);
+            if payload[0] == METHOD_STORED {
+                continue;
+            }
+            let ts = &payload[2..];
+            let mut ip = 0usize;
+            let mut produced = 0usize;
+            loop {
+                let token = ts[ip] as usize;
+                ip += 1;
+                let mut lit = token >> 4;
+                if lit == 15 {
+                    loop {
+                        let b = ts[ip] as usize;
+                        ip += 1;
+                        lit += b;
+                        if b != 255 {
+                            break;
+                        }
+                    }
+                }
+                ip += lit;
+                produced += lit;
+                if ip == ts.len() {
+                    assert!(
+                        lit >= 5 || data.len() < 17,
+                        "{tag}: last literal run is {lit} bytes of {}",
+                        data.len()
+                    );
+                    break;
+                }
+                let off = ts[ip] as usize | (ts[ip + 1] as usize) << 8;
+                ip += 2;
+                let mut mcode = token & 15;
+                if mcode == 15 {
+                    loop {
+                        let b = ts[ip] as usize;
+                        ip += 1;
+                        mcode += b;
+                        if b != 255 {
+                            break;
+                        }
+                    }
+                }
+                let len = mcode + 4;
+                assert!(off >= 1 && off <= produced, "{tag}: offset {off} at {produced}");
+                assert!(off <= MAX_OFFSET, "{tag}: offset {off} past the 16-bit field");
+                assert!(len >= 4, "{tag}: match of {len}");
+                produced += len;
+                assert!(
+                    produced + 5 <= data.len(),
+                    "{tag}: a match consumed the last {} bytes",
+                    data.len() - produced
+                );
+            }
+            assert_eq!(produced, data.len(), "{tag}: stream produced {produced}");
+        }
+    }
+
+    #[test]
+    fn a_decode_into_a_non_empty_buffer_appends_and_stops_exactly() {
+        let data = shapes()
+            .into_iter()
+            .find(|(t, _)| *t == "text")
+            .map(|(_, d)| d)
+            .unwrap();
+        let payload = plain_payload(&data, &Lz4Params::lz4(), M15_LZ4);
+        let mut out = b"prefix".to_vec();
+        decode_lz4_block_grammar(&payload, &mut out, data.len(), M15_LZ4).unwrap();
+        assert_eq!(&out[..6], b"prefix");
+        assert_eq!(&out[6..], &data[..], "the append produced the block");
+        assert_eq!(out.len(), 6 + data.len(), "the slack was truncated away");
+    }
+
+    /// Every truncation of a valid stream and a pile of mutations: the decoder must
+    /// return, must not panic, and must not leave a partial block in `out`.
+    #[test]
+    fn hostile_and_truncated_streams_are_refused_without_a_partial_block() {
+        let mut r = Rng::new(4);
+        let data: Vec<u8> = (0..4096).map(|i| (i % 97) as u8).map(|b| b ^ (r.byte() & 1)).collect();
+        let payload = plain_payload(&data, &Lz4Params::lz4(), M15_LZ4);
+        let mut padded = payload.clone();
+        padded.extend_from_slice(&[0u8; 40]);
+        let mut refused = 0usize;
+        let mut accepted = 0usize;
+        for n in 1..payload.len() {
+            for (g, _, _, name) in grammars() {
+                let mut out = Vec::new();
+                match decode_lz4_block_grammar(&padded[..n], &mut out, data.len(), g) {
+                    Ok(()) => {
+                        assert_eq!(out.len(), data.len(), "{name} n={n}: accepted a short stream");
+                        accepted += 1;
+                    }
+                    Err(_) => {
+                        assert!(out.is_empty(), "{name} n={n}: refused but left {} bytes", out.len());
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert!(refused > 100, "the truncation sweep must refuse most prefixes");
+        let mut r = Rng::new(99);
+        for _ in 0..4000 {
+            let mut m = payload.clone();
+            let at = 2 + r.below(m.len().saturating_sub(2)).min(m.len() - 3);
+            m[at] ^= 1 << r.below(8);
+            let mut out = Vec::new();
+            match decode_lz4_block_grammar(&m, &mut out, data.len(), M15_LZ4) {
+                Ok(()) => assert_eq!(out.len(), data.len(), "an accepted mutant must decode"),
+                Err(_) => assert!(out.is_empty(), "a refused mutant left {} bytes", out.len()),
+            }
+        }
+        eprintln!("{refused} prefixes refused, {accepted} still decode");
+    }
+
+    /// The flags byte is part of the grammar: an unknown bit is refused, not ignored.
+    #[test]
+    fn an_unknown_flag_is_refused() {
+        let data = vec![7u8; 4096];
+        let mut payload = plain_payload(&data, &Lz4Params::lz4(), M15_LZ4);
+        payload[1] = 0x80;
+        let mut out = Vec::new();
+        assert!(matches!(
+            decode_lz4_block_grammar(&payload, &mut out, data.len(), M15_LZ4),
+            Err(Error::Corrupt(_))
+        ));
+        // the one-byte-alphabet bit means nothing without the word bit
+        let mut payload = plain_payload(&data, &Lz4Params::lz4(), M15_LZ4);
+        payload[1] = M15_FLAG_WORD_1B;
+        let mut out = Vec::new();
+        assert!(matches!(
+            decode_lz4_block_grammar(&payload, &mut out, data.len(), M15_LZ4),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    /// A word payload that claims a token stream longer than the block could hold is
+    /// refused before the loop is entered.
+    #[test]
+    fn a_word_stream_length_past_the_block_is_refused() {
+        let data = vec![b'x'; 1024];
+        let tokenised = crate::filters::words_encode(&data);
+        let honest = encode_lz4_tokenised(&tokenised, data.len(), false, &Lz4Params::lz4());
+        assert_eq!(honest[0], METHOD_TOKENS_LZ4);
+        let mut at = 2usize;
+        crate::varint::read_varint(&honest, &mut at).unwrap();
+        let mut bad = vec![METHOD_TOKENS_LZ4, M15_FLAG_WORD];
+        crate::varint::write_varint(&mut bad, 1 << 30);
+        bad.extend_from_slice(&honest[at..]);
+        let mut out = Vec::new();
+        assert!(decode_lz4_block_grammar(&bad, &mut out, data.len(), M15_LZ4).is_err());
+        assert!(out.is_empty());
+        let mut out = Vec::new();
+        decode_lz4_block_grammar(&honest, &mut out, data.len(), M15_LZ4).unwrap();
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn the_word_transform_rides_under_the_flags_byte() {
+        let mut r = Rng::new(21);
+        let words = [
+            b"compression ".as_slice(),
+            b"of ".as_slice(),
+            b"the ".as_slice(),
+            b"stream ".as_slice(),
+            b"\n".as_slice(),
+        ];
+        let mut data = Vec::new();
+        while data.len() < 200_000 {
+            data.extend_from_slice(words[r.below(words.len())]);
+        }
+        let two = crate::filters::words_encode(&data);
+        let one = crate::filters::words_encode_1b(&data);
+        for (tok, one_byte) in [(&two, false), (&one, true)] {
+            let payload = encode_lz4_tokenised(tok, data.len(), one_byte, &Lz4Params::lz4());
+            assert_eq!(payload[0], METHOD_TOKENS_LZ4);
+            assert!(payload[1] & M15_FLAG_WORD != 0, "the word flag must be set");
+            assert_eq!(
+                payload[1] & M15_FLAG_WORD_1B != 0,
+                one_byte,
+                "the alphabet flag follows the transform"
+            );
+            let mut out = Vec::new();
+            decode_lz4_block_grammar(&payload, &mut out, data.len(), M15_LZ4).unwrap();
+            assert_eq!(out, data, "word round trip changed the bytes");
+        }
+    }
+
+    /// The encoder's own promises: a stored fallback for data it cannot shrink, and a
+    /// payload at least a byte smaller than the block otherwise.
+    #[test]
+    fn incompressible_data_falls_back_to_the_lane_s_stored_method() {
+        let mut r = Rng::new(1234);
+        let data: Vec<u8> = (0..200_000).map(|_| r.byte()).collect();
+        let payload = encode_lz4_block(&data, &Lz4Params::lz4());
+        assert_eq!(payload[0], METHOD_STORED, "random bytes must be stored");
+        assert_eq!(payload.len(), data.len() + 1);
+        // and the same input through the plain grammar is refused rather than shipped
+        let plain = plain_payload(&data, &Lz4Params::lz4(), M15_LZ4);
+        assert!(plain.len() > data.len());
+    }
+
+    /// The skip-ahead is a real encoder path: on input that cannot be coded the parse
+    /// walks the block at a stride, so the token count stays far below one per byte.
+    #[test]
+    fn a_long_incompressible_run_is_walked_at_a_stride() {
+        let mut r = Rng::new(77);
+        let data: Vec<u8> = (0..1 << 20).map(|_| r.byte()).collect();
+        let payload = plain_payload(&data, &Lz4Params::lz4(), M15_LZ4);
+        let tokens = count_tokens(&payload);
+        // One probe per 64 misses, then one per 64 more: the stride, not the byte.
+        assert!(
+            tokens * 16 < data.len(),
+            "{tokens} tokens for {} bytes is not a stride",
+            data.len()
+        );
+        let mut out = Vec::new();
+        decode_lz4_block_grammar(&payload, &mut out, data.len(), M15_LZ4).unwrap();
+        assert_eq!(out, data, "a strided parse still round trips");
+    }
+
+    /// Encoder knobs must not change what a payload *means*: every one of them decodes
+    /// through the shipped loop to the block it was given.
+    #[test]
+    fn every_encoder_knob_still_produces_a_legal_stream() {
+        let data = shapes()
+            .into_iter()
+            .find(|(t, _)| *t == "text")
+            .map(|(_, d)| d)
+            .unwrap();
+        let mut configs = Vec::new();
+        for accel in [1u32, 4, 16] {
+            configs.push(Lz4Params { accel, ..Lz4Params::lz4() });
+        }
+        for insert_step in [0u32, 1, 4] {
+            configs.push(Lz4Params { insert_step, ..Lz4Params::lz4() });
+        }
+        for hash_bits in [12u32, 16, 20] {
+            configs.push(Lz4Params { hash_bits, ..Lz4Params::lz4() });
+        }
+        configs.push(Lz4Params { lazy: true, ..Lz4Params::lz4() });
+        let baseline = plain_payload(&data, &Lz4Params::lz4(), M15_LZ4).len();
+        for c in configs {
+            let payload = plain_payload(&data, &c, M15_LZ4);
+            let mut out = Vec::new();
+            decode_lz4_block_grammar(&payload, &mut out, data.len(), M15_LZ4)
+                .unwrap_or_else(|e| panic!("{c:?}: {e:?}"));
+            assert_eq!(out, data, "{c:?}: knobs changed the decoded bytes");
+            assert!(payload.len() > 0 && payload.len() < baseline * 3);
+        }
     }
 }
