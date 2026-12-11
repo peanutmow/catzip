@@ -2651,11 +2651,17 @@ pub fn decode_with_dict(
         out.truncate(start);
         return Err(e);
     }
-    if out.len() - start != transposed_len {
+    // `actual` is what the codec produced, not what it was given: every codec checks its
+    // own length, so reaching this means one of them returned `Ok` with the wrong count,
+    // and a message that quoted the payload would describe the input of a bug whose
+    // symptom is the output. (The branch is unreachable by construction; it is an
+    // assertion with a message, which is why no test can drive it.)
+    let produced = out.len() - start;
+    if produced != transposed_len {
         out.truncate(start);
         return Err(Error::LengthMismatch {
             expected: transposed_len,
-            actual: payload.len(),
+            actual: produced,
         });
     }
     match filter {
