@@ -2685,6 +2685,11 @@ fn write_archive(
         false
     };
     let speed_floor = match opts.profile {
+        // The floor `fastest`'s 1 MiB cap is thread-sized down to: a corpus too small to
+        // fill the pool with 1 MiB blocks keeps the old 256 KiB geometry and its old pack
+        // rate, which `canterbury` (2.8 MB, 3 blocks at 1 MiB) needs - -7.2 % of pack for
+        // +3.0 % of extract is not a trade this profile's own rule accepts.
+        Profile::Fastest => 256 << 10,
         // 1 MiB, and an earlier sweep is why. An earlier sweep measured 512 KiB from a 2 MiB gate on a
         // contended box and read pooled pack +27 %; my own paired run on the merged tree
         // (3 reps, 9 corpora, -T 24) reproduced the bytes (+1.4403 %) but not the claim:
@@ -2734,10 +2739,14 @@ fn write_archive(
     // alignment away - measured on `versioned` at `max` with 24 threads: 16 blocks,
     // 4,244,311 B, 12.466:1 against 8 blocks, 600,xxx B, 92.803:1 for the same corpus and
     // profile at one thread. The pool still fills: eight versions are eight blocks.
+    // The 8 MiB floor below is a ratio-lane measurement ("below this there is nothing to
+    // fill"), and `fastest` is the profile where that stopped being true: its per-block
+    // cost is a memset and its corpora are the small ones. So the speed lane is sized from
+    // 64 KiB up, and the floor above is what keeps a tiny corpus on its old geometry.
     let thread_sized = if auto_block
         && !version_series
         && speed_floor != usize::MAX
-        && total_bytes >= (8 << 20)
+        && (total_bytes >= (8 << 20) || opts.profile == Profile::Fastest)
     {
         thread_sized_block(total_bytes, opts.profile, plan_threads(), speed_floor)
     } else {

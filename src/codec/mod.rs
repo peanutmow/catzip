@@ -198,15 +198,43 @@ impl Profile {
 
     pub fn block_size(self) -> usize {
         match self {
-            // 256 KiB, and the sweep behind it is in the measurement log. The token lane at
-            // depth 1 costs a fixed number of bytes per *block* (the record header, the
-            // index entry, the block header, two digests' worth of tail) and nothing per
-            // block but the memset of the hash table, while the block is also the unit of
-            // parallelism on both sides: at 256 KiB a 3 MB corpus still fills the pool and
-            // a 100 MB one does not serialize a 24-thread extract. Bigger blocks buy ratio
-            // (`fast`'s 1 MiB is worth a few percent of size) and cost latency at the tail
-            // of a pool, and this profile does not sell ratio.
-            Profile::Fastest => 256 << 10,
+            // 1 MiB, and an earlier sweep measured both directions of it (paired, interleaved,
+            // -T 24, control arm same-binary/same-lane: `an earlier benchmark`,
+            // instrument `an earlier benchmark`).
+            //
+            // Against the 256 KiB this profile shipped with, in the *same* binary:
+            //
+            // | corpus | pack | extract | archive bytes |
+            // |---|---:|---:|---:|
+            // | json | **+24.9 %** | **+10.8 %** | -0.9 % |
+            // | binaries | **+19.1 %** | +1.1 % | -0.5 % |
+            // | tree | **+7.0 %** | +4.3 % | -0.8 % |
+            // | smallfiles | +3.9 % | **+9.2 %** | -0.9 % |
+            //
+            // Both columns are positive on every corpus, which is why this is a constant
+            // and not a trade: a block is the unit of *both* directions, and the token
+            // lane's history window is a block, so the bigger block also finds more
+            // matches (`json` 10,469,350 -> 10,371,241 B). 512 KiB is the runner-up: it
+            // loses to 1 MiB on pack everywhere, and it wins the extract column on `json`
+            // (+14.7 against +11.6) and `binaries` (+2.7 against +1.1) while losing it on
+            // `smallfiles` (-1.5 against +9.2) and `tree` (-0.5 against +3.1), so it is
+            // the same profile with less of the pack lead. 2 MiB is another +2.0 % of pack
+            // on `json` alone and loses on the other three, where 10-17 blocks no longer
+            // fill a 24-wide pool.
+            //
+            // The note here used to say the opposite - 256 KiB, because a block is the unit
+            // of parallelism and a small corpus would starve the pool. That is true of the
+            // *codec's* own time and false of a many-member corpus, where 99.7 % of an
+            // extraction is per-member filesystem latency and the pool is idle either way
+            // (a `CAT_EXTRACT_PROF` build, `smallfiles` at -T 24: 2,973 ms of thread time
+            // in the per-member create/stat path against 63 ms in the token loop). What a
+            // small block costs there is *barriers*, not parallelism.
+            //
+            // A corpus too small to fill the pool keeps a smaller block:
+            // `thread_sized_block` floors this profile at 256 KiB (`writer.rs`,
+            // `speed_floor`), so `canterbury` (2.8 MB) still plans its 11 blocks and its
+            // pack does not move, while anything of 24 MiB or more gets the full 1 MiB.
+            Profile::Fastest => 1 << 20,
             // 2 MiB keeps every block decodable at once on a small machine and
             // bounds the CM tables; CAT measured 4 MiB as its default and 64 MiB
             // as dedupe-hostile, so the profiles bracket that range.
