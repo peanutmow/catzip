@@ -1075,6 +1075,31 @@ fn pool_trace() -> bool {
     }
 }
 
+/// A block's encoded form together with the two XXH64s the container needs for it.
+///
+/// Both digests were computed in the emit loop - the one part of a pack that is serial by
+/// construction - while the pool that encoded the block sat idle. They are pure functions
+/// of the block and its payload, so the worker that produced the payload computes them:
+/// the values are the same ones (`xxh64` of the same bytes), only the thread changed.
+type EncodedBlock = (codec::Encoded, u64, u64);
+
+/// The header's payload digest and the index's decoded-bytes digest for one block.
+///
+/// For a stored block the payload *is* the block, so the two digests are one value and one
+/// pass (`stored_digest`); every other codec hashes different bytes twice. `enc` must be
+/// the encoding of exactly `raw`. That the two are one number for a stored block was worth
+/// +5.9 % to +8.7 % of the pack on 330 MB of incompressible data when it was found
+/// (the earlier notes §2); this is the same saving, moved off the one
+/// thread that could not parallelise it.
+fn block_digests(raw: &[u8], enc: &codec::Encoded) -> (u64, u64) {
+    let stored = codec::stored_digest(enc.stored_bytes(raw));
+    if enc.codec == codec::CODEC_STORE {
+        (stored, stored)
+    } else {
+        (stored, crate::xxh64::xxh64(raw))
+    }
+}
+
 fn encode_window(
     blocks: &[(u32, Vec<u8>)],
     first_index: u32,
@@ -1085,7 +1110,7 @@ fn encode_window(
     words: codec::WordMode,
     knobs: codec::Knobs,
     series: bool,
-) -> Vec<codec::Encoded> {
+) -> Vec<EncodedBlock> {
     let n = blocks.len();
     if n == 0 {
         return Vec::new();
@@ -1146,7 +1171,9 @@ fn encode_window(
             .iter()
             .enumerate()
             .map(|(i, (_, b))| {
-                codec::encode_with_history(b, profile, history_for(i), words, knobs)
+                let enc = codec::encode_with_history(b, profile, history_for(i), words, knobs);
+                let (stored, raw_digest) = block_digests(b, &enc);
+                (enc, stored, raw_digest)
             })
             .collect();
     }
@@ -1169,16 +1196,18 @@ fn encode_window(
         == Some(1);
     let trace = pool_trace();
     let encode_one = |i: usize| {
-        codec::encode_with_history(&blocks[i].1, profile, history_for(i), words, knobs)
+        let enc = codec::encode_with_history(&blocks[i].1, profile, history_for(i), words, knobs);
+        let (stored, raw_digest) = block_digests(&blocks[i].1, &enc);
+        (enc, stored, raw_digest)
     };
     let t_window = Instant::now();
-    let out: Vec<codec::Encoded> = if stride {
-        let parts: Vec<Vec<(usize, codec::Encoded)>> = std::thread::scope(|s| {
+    let out: Vec<EncodedBlock> = if stride {
+        let parts: Vec<Vec<(usize, EncodedBlock)>> = std::thread::scope(|s| {
             let mut hs = Vec::with_capacity(workers);
             for w in 0..workers {
                 let encode_one = &encode_one;
                 hs.push(s.spawn(move || {
-                    let mut mine: Vec<(usize, codec::Encoded)> = Vec::new();
+                    let mut mine: Vec<(usize, EncodedBlock)> = Vec::new();
                     let mut busy = 0usize;
                     let mut i = w;
                     while i < n {
@@ -1203,14 +1232,14 @@ fn encode_window(
             }
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        let mut slots: Vec<Option<codec::Encoded>> = (0..n).map(|_| None).collect();
+        let mut slots: Vec<Option<EncodedBlock>> = (0..n).map(|_| None).collect();
         for (i, enc) in parts.into_iter().flatten() {
             slots[i] = Some(enc);
         }
         slots.into_iter().map(|o| o.unwrap()).collect()
     } else {
         let next = AtomicUsize::new(0);
-        let slots: Mutex<Vec<Option<codec::Encoded>>> =
+        let slots: Mutex<Vec<Option<EncodedBlock>>> =
             Mutex::new((0..n).map(|_| None).collect());
         // Pool instrumentation (`CAT_POOL_TRACE=1`): how many blocks of this window are
         // actually being encoded at the same time. Wall time cannot tell a pool that runs
@@ -1367,6 +1396,51 @@ impl Write for Sink<'_> {
     }
 }
 
+/// Recycled block buffers, handed from the writer back to the data pass.
+///
+/// A fresh `Vec::with_capacity(1 MiB)` per block is a new mapping, and the first touch of
+/// every page in it is a fault the kernel has to zero before the read can land in it. The
+/// blocks of one archive are all the same size, so one buffer per block in flight is
+/// enough to replace that with reuse: the buffer is `clear()`ed and then filled with
+/// exactly the bytes a fresh one would have held, so the archive is byte-identical.
+pub type BlockPool = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+/// How many recycled block buffers to keep. Blocks in flight are bounded by the window and
+/// the pipeline depth (`<= threads` either way), and a pool that holds more than that gives
+/// nothing back; the byte bound keeps a `ultra` geometry (64 MiB blocks) from pinning a
+/// gigabyte of dead buffers, because those are not recycled at all.
+const BLOCK_POOL_MAX: usize = 8;
+const BLOCK_POOL_MAX_BLOCK: usize = 16 << 20;
+
+/// Take a cleared buffer of at least `len` bytes, or a fresh one.
+fn pool_take(pool: &BlockPool, len: usize) -> Vec<u8> {
+    let v = pool.lock().ok().and_then(|mut p| p.pop());
+    match v {
+        Some(mut v) => {
+            // `clear` keeps the capacity, so the common case is a buffer that is already
+            // big enough: it is filled to `len` by the caller and not one byte more.
+            v.clear();
+            if v.capacity() < len {
+                v.reserve_exact(len);
+            }
+            v
+        }
+        None => Vec::with_capacity(len),
+    }
+}
+
+/// Hand a finished block's buffer back for the next block.
+fn pool_give(pool: &BlockPool, v: Vec<u8>) {
+    if v.capacity() == 0 || v.capacity() > BLOCK_POOL_MAX_BLOCK {
+        return;
+    }
+    if let Ok(mut p) = pool.lock() {
+        if p.len() < BLOCK_POOL_MAX {
+            p.push(v);
+        }
+    }
+}
+
 /// The data pass's block source: cuts the plan's blocks out of the inputs, in plan order.
 ///
 /// This was the body of the data pass, interleaved with the encoder: read a block, read
@@ -1395,6 +1469,8 @@ struct BlockFeed<'a> {
     /// The member being consumed, if one is open. A block may span members, so this
     /// survives between `next_block` calls.
     member: Option<Member<'a>>,
+    /// Buffers the writer finished with, ready for the next block.
+    pool: BlockPool,
 }
 
 /// One member being cut into blocks, and the hash the plan's digest check uses.
@@ -1420,6 +1496,7 @@ impl<'a> BlockFeed<'a> {
         kept: &'a [Option<Vec<u8>>],
         unique: Option<&'a [u8]>,
         plan: &'a [u32],
+        pool: BlockPool,
     ) -> Self {
         BlockFeed {
             scanned,
@@ -1430,6 +1507,7 @@ impl<'a> BlockFeed<'a> {
             next_block: 0,
             next_member: 0,
             member: None,
+            pool,
         }
     }
 
@@ -1448,7 +1526,7 @@ impl<'a> BlockFeed<'a> {
             return Ok(None);
         };
         let target = want as usize;
-        let mut out: Vec<u8> = Vec::with_capacity(target);
+        let mut out: Vec<u8> = pool_take(&self.pool, target);
         while out.len() < target {
             if self.member.is_none() {
                 self.member = self.open_member()?;
@@ -1628,6 +1706,9 @@ struct DataWriter<'a> {
     /// decodes as one serial step plus a wave instead of a chain (see
     /// [`format::BLOCK_FLAG_DICT_ANCHOR`]).
     anchor_tail: Option<Vec<u8>>,
+    /// Buffers of blocks that have been written and are not kept as history, handed back
+    /// to the data pass so the next block does not pay for a fresh mapping.
+    block_pool: BlockPool,
     /// True once any block referenced its predecessor, so the header has to
     /// declare the feature.
     used_history: bool,
@@ -1867,7 +1948,9 @@ impl<'a> DataWriter<'a> {
             self.series_plan,
         );
         self.anchor_tail = anchor_buf.take();
-        for ((raw_len, raw), enc) in items.into_iter().zip(encoded.into_iter()) {
+        for ((raw_len, raw), (enc, stored_hash, raw_hash)) in
+            items.into_iter().zip(encoded.into_iter())
+        {
             let index = self.blocks.len() as u32;
             // Keep the archive's first block as the anchor later windows prime from.
             // Unconditional: block 0 never uses history itself, so `enc.history` says
@@ -1880,7 +1963,9 @@ impl<'a> DataWriter<'a> {
             // be taken before `raw` moves into `history_tail` at the end of this body.
             let payload = enc.stored_bytes(&raw);
             let stored_len = payload.len() as u32;
-            let stored_hash = codec::stored_digest(payload);
+            // Both digests came back from the worker that encoded this block (`block_digests`),
+            // so the emit loop no longer hashes a byte: it formats the header, writes the
+            // record and moves on.
             let h = format::BlockHeader {
                 block_index: index,
                 raw_len,
@@ -1902,19 +1987,6 @@ impl<'a> DataWriter<'a> {
                 stored_digest: stored_hash,
             };
             let hb = h.encode_lean();
-            // A stored block's payload *is* its raw content, so the header's digest of the
-            // stored bytes and the index's digest of the decoded bytes are one XXH64 over
-            // one buffer, and the same number goes into both places. Every other codec's
-            // two digests cover different bytes and both are computed. Measured on 330 MB
-            // of incompressible data, where every block is stored: +5.9 % to +8.7 % of the
-            // pack against controls reading -0.1 % and -0.4 % (research note in
-            // the earlier notes). The archive is unchanged, because the
-            // digest is the same value either way.
-            let raw_hash = if enc.codec == codec::CODEC_STORE {
-                stored_hash
-            } else {
-                crate::xxh64::xxh64(&raw)
-            };
             let mut rec = Vec::with_capacity(1 + 10 + format::LEAN_BLOCK_HEADER_BYTES);
             format::record_header(kinds::BLOCK, hb.len() + payload.len(), &mut rec);
             let header_off = self.pos + rec.len() as u64;
@@ -1980,11 +2052,12 @@ impl<'a> DataWriter<'a> {
             // The fast lane keeps it when the plan cut one block per version: a series
             // longer than one window would otherwise start each window from a cold block,
             // which is one full version per window.
-            self.history_tail = if matches!(opts.profile, Profile::Max | Profile::Mid)
-                || (self.series_plan && opts.profile == Profile::Fast)
-            {
+            let keep_history = matches!(opts.profile, Profile::Max | Profile::Mid)
+                || (self.series_plan && opts.profile == Profile::Fast);
+            self.history_tail = if keep_history {
                 raw
             } else {
+                pool_give(&self.block_pool, raw);
                 Vec::new()
             };
         }
@@ -3316,12 +3389,16 @@ fn write_archive(
         }
     };
 
+    // One pool for the whole pack: the producer fills blocks from it and the emit loop
+    // returns them (see `BlockPool`).
+    let block_pool: BlockPool = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut dw = DataWriter {
         w,
         pos,
         series_plan: large_align,
         history_tail: Vec::new(),
         anchor_tail: None,
+        block_pool: block_pool.clone(),
         used_history: false,
         used_pq: false,
         used_anchor: false,
@@ -3405,6 +3482,7 @@ fn write_archive(
             &kept,
             cdc_unique.as_ref().map(|u| u.as_slice()),
             &block_raw,
+            block_pool.clone(),
         );
         let seal = |block: Vec<u8>,
                     dw: &mut DataWriter<'_>,
@@ -3551,6 +3629,74 @@ fn write_archive(
 
 fn io(e: std::io::Error) -> Error {
     Error::io(format!("write: {e}"), &e)
+}
+
+#[cfg(test)]
+mod block_pool_tests {
+    use super::{pool_give, pool_take, BlockPool, BLOCK_POOL_MAX, BLOCK_POOL_MAX_BLOCK};
+    use std::sync::{Arc, Mutex};
+
+    fn pool() -> BlockPool {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+
+    fn held(p: &BlockPool) -> usize {
+        p.lock().unwrap().len()
+    }
+
+    /// The one property the archive's bytes depend on: a recycled buffer arrives **empty**,
+    /// so the block that fills it is exactly the bytes the plan asked for. A buffer handed
+    /// back with its old contents and a stale length would put another block's bytes in this
+    /// one, and the only place that would show is a digest mismatch on extraction.
+    #[test]
+    fn a_recycled_buffer_arrives_empty() {
+        let p = pool();
+        let mut v = Vec::with_capacity(4096);
+        v.extend_from_slice(&[0xAB; 4096]);
+        pool_give(&p, v);
+        assert_eq!(held(&p), 1);
+
+        let got = pool_take(&p, 1024);
+        assert_eq!(got.len(), 0, "a recycled buffer must be empty");
+        assert!(got.capacity() >= 1024, "capacity must survive the recycle");
+        // What a caller writes into it is all it holds.
+        let mut got = got;
+        got.extend_from_slice(&[0x11; 1024]);
+        assert_eq!(got.len(), 1024);
+        assert!(got.iter().all(|&b| b == 0x11));
+        assert_eq!(held(&p), 0, "the buffer left the pool");
+    }
+
+    /// A block bigger than every pooled buffer gets its own, of at least the size asked for:
+    /// the pool may not hand back something too small and rely on a later `reserve`.
+    #[test]
+    fn a_larger_block_does_not_take_a_smaller_buffer() {
+        let p = pool();
+        pool_give(&p, Vec::with_capacity(1024));
+        let got = pool_take(&p, 64 << 10);
+        assert!(got.capacity() >= 64 << 10, "capacity {} is short", got.capacity());
+    }
+
+    /// The pool is bounded both in count and in per-buffer size, so a pack cannot pin the
+    /// memory of its geometry in dead buffers: `ultra`'s 64 MiB blocks are never recycled,
+    /// and the count is what blocks in flight can actually use.
+    #[test]
+    fn the_pool_is_bounded_in_count_and_in_size() {
+        let p = pool();
+        for _ in 0..BLOCK_POOL_MAX * 3 {
+            pool_give(&p, Vec::with_capacity(4096));
+        }
+        assert_eq!(held(&p), BLOCK_POOL_MAX, "the count is capped");
+
+        let oversized = Vec::with_capacity(BLOCK_POOL_MAX_BLOCK + 1);
+        assert!(oversized.capacity() > BLOCK_POOL_MAX_BLOCK);
+        let before = held(&p);
+        pool_give(&p, oversized);
+        assert_eq!(held(&p), before, "a block above the size cap is not kept");
+
+        pool_give(&p, Vec::new());
+        assert_eq!(held(&p), before, "an empty buffer is not kept");
+    }
 }
 
 #[cfg(test)]
@@ -3858,6 +4004,7 @@ mod header_patch_tests {
                 series_plan: false,
                 history_tail: Vec::new(),
                 anchor_tail: None,
+                block_pool: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 used_history: history,
                 used_pq: pq,
                 used_anchor: anchor,
