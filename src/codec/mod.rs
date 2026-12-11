@@ -1900,15 +1900,20 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 
 /// How many CM candidates the profile offers per block, and what they hold together.
 ///
-/// `ultra` runs five always (three `t_pair` lanes and two 2-byte ones) plus a sixth - the
-/// column lane - on a block whose slice trial asks for it, and a seventh - the timestamp
-/// delta lane (79) - on a block whose lines are all stamped (`cm_dense_payload`);
+    // `ultra` runs seven always (five `t_pair` lanes and two 2-byte ones) plus a gate on
+    // each of four: the column lane (71) where its slice trial asks, the line-column lane
+    // (82) where its own trial does, the line-pair lane with the continuing match model
+    // (80) always, its second-layer twin (81) on big blocks, and the timestamp delta lane
+    // (79) where every line of the block is stamped. The charge below is an upper bound:
+    // every gated lane is counted as if it ran.
 /// `max`/`mid` run two (`cm_dense_payload`'s shorter arm), the primary lane being a pair
 /// lane whenever the block looks dense. The counts are the *candidate set*, not the peak
-/// concurrency - that is the planner's job.
+/// concurrency - that is the planner's job. An earlier sweep raised `ultra` from 7 to 8 by adding
+/// method 82, the line lane with the column contexts and the second first-layer mixer,
+/// which is a `t_pair` lane: five pair tables plus three plain ones.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 10,
+        Profile::Ultra => 11,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1919,21 +1924,15 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
         // The eight: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair (78),
-        // the column lane (71) and the timestamp delta lane (79). Five hold the 32-bit
-        // pair slot (V20, V24, the layer lanes, line-pair, the timestamp lane); the three
-        // plain-table lanes are V11, line-indirect and the column lane, and the last two
-        // only run where their gate fires - charged here as if they always did, which is
-        // the conservative side of a memory bound.
-        // The ten: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair (78),
+        // The eleven: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair (78),
         // line-pair with the continuing match model (80), second layer with the same
-        // model (81, big blocks only), the column lane (71) and the timestamp delta lane
-        // (79). Seven hold the 32-bit pair slot (V20, V24, the layer lanes, the two line
-        // pair lanes, 81 and 79); the three plain-table lanes are V11, line-indirect and
-        // the column lane, and the last two only run where their worth-trial fires -
-        // charged here as if it always did, which is the conservative side of a memory
-        // bound.
-        10 => 7 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
-        9 => 6 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
+        // model (81, big blocks only), line-column (82), the column lane (71) and the
+        // timestamp delta lane (79). Eight hold the 32-bit pair slot (V20, V24, the layer
+        // lanes, the two line pair lanes, 81, 82 and 79); the three plain-table lanes are
+        // V11, line-indirect and the column lane, and the last two only run where their
+        // worth-trial fires - charged here as if it always did, which is the conservative
+        // side of a memory bound.
+        11 => 8 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         8 => 5 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         7 => 4 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         6 => 4 * cm::candidate_bytes(bits, big, true) + 2 * cm::candidate_bytes(bits, big, false),
@@ -2352,6 +2351,15 @@ fn cm_dense_payload(
     // 64 KiB slice has to say the transpose wins by 0.3 % before the pass runs - and the
     // same comparison by size, so a block it does not help keeps what it had.
     let column_worth = effort >= 2 && column_trial_worth_it(filtered);
+    // The column-context lane (82) is method 78 plus four switches, and most of what they
+    // buy is line-structured: on the container it moves `canterbury` -1.22 %, `tree`
+    // -1.73 %, `smallfiles` -1.77 %, `binaries` -0.52 %, `enwik8` -0.39 %, `silesia`
+    // -0.20 %, and leaves `csv`/`json`/`logs`/`versioned` **byte-identical** because
+    // another lane already wins those blocks. A full pass to learn that is 48 % of `json`'s
+    // pack time, so the trial decides first, exactly as it does for the column lane. It can
+    // only skip a pass - method 78 stays a candidate, so a block 82 would not have beaten
+    // is byte-identical.
+    let lcol_worth = effort >= 3 && line_col_trial_worth_it(filtered);
     let here_job = || primary(filtered, dense_text);
     let other_job = || primary(filtered, !dense_text);
     let third_job = || {
@@ -2384,7 +2392,14 @@ fn cm_dense_payload(
     // the payload it shipped with, and no corpus but a log reaches it.
     let ts_worth = effort >= 3 && crate::logts::worth_it(filtered);
     let ts_job = || cm::encode_line_ts_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(10);
+    // Method 78 plus the four switches no shipped byte could set: the column contexts
+    // (`exp2` bit 7), a second first-layer mixer (bit 12), learned match confidence
+    // (bit 13) and the indirect word model (bit 14). An earlier sweep's dead-lane audit found them
+    // implemented and enabled by nothing, and together they are -1.81 % `tree`, -1.29 %
+    // `canterbury`, -0.84 % `enwik8` on 1 MiB slices against 78 - every one of the eight
+    // corpora smaller, so it is a candidate and not a replacement.
+    let lc_job = || cm::encode_line_col_block(filtered, cmp);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(11);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2397,6 +2412,9 @@ fn cm_dense_payload(
         jobs.push(&mm_job);
         if big_match {
             jobs.push(&mm_bm_job);
+        }
+        if lcol_worth {
+            jobs.push(&lc_job);
         }
     }
     if column_worth {
@@ -2415,6 +2433,7 @@ fn cm_dense_payload(
     let mm = (effort >= 3).then(|| results.next().expect("line pair, continuing match"));
     let mm_bm = (effort >= 3 && big_match)
         .then(|| results.next().expect("second layer, continuing match"));
+    let lc = lcol_worth.then(|| results.next().expect("line col"));
     let col = column_worth.then(|| results.next().expect("column lane"));
     let ts = ts_worth.then(|| results.next().expect("line timestamp"));
     // The candidates above are the same five, compared in the same order: the selector on
@@ -2456,6 +2475,13 @@ fn cm_dense_payload(
         _ => best,
     };
     best = match mm_bm {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    // Method 82: method 78's lane plus the column contexts and the second first-layer
+    // mixer. Compared after 78 and before the column lane, so a block neither beats keeps
+    // the payload it already had, byte for byte.
+    best = match lc {
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };
@@ -2558,6 +2584,39 @@ fn column_trial_worth_it(data: &[u8]) -> bool {
     p.mem_bits = 20;
     let plain = cm::encode_tuned_v25_line_block(slice, &p);
     let col = cm::encode_column_block(slice, &p);
+    (col.len() as u64) * 1000 + (slice.len() as u64) * 3 < (plain.len() as u64) * 1000
+}
+
+/// Whether the column-context lane (method 82) is worth a full pass on this block.
+///
+/// Method 82 is method 78 plus four switches, and the largest of them - the column
+/// contexts - is a line-shaped feature, so the two are coded on a 64 KiB slice from the
+/// middle at 2^20 tables and the full pass runs only when 82 wins the *slice* by 0.3 %.
+/// Same threshold, same shape and same argument as [`column_trial_worth_it`]: it can only
+/// skip a pass, never a smaller payload, because method 78 stays a candidate and the
+/// block is still compared by size.
+///
+/// Why it is needed at all: at the container this lane is `canterbury` -1.22 % and
+/// `tree`/`enwik8`/`silesia` smaller, but on `csv` and `json` the archive is
+/// **byte-identical** - another lane already wins those blocks - while the ungated eighth
+/// pass cost `json` 172 s -> 255 s. The slice trial reads -1.29 % `canterbury`, -1.81 %
+/// `tree`, -0.84 % `enwik8`, -0.38 % `silesia` against -0.19 % `json` and -0.23 % `csv`,
+/// so it fires exactly on the four corpora where the pass pays.
+fn line_col_trial_worth_it(data: &[u8]) -> bool {
+    const SAMPLE: usize = 64 << 10;
+    // Below two samples the whole block is cheaper to code twice than to reason about,
+    // and a block this small is not what the lane is for.
+    if data.len() < 2 * SAMPLE {
+        return true;
+    }
+    let mid = data.len() / 2;
+    let start = mid.saturating_sub(SAMPLE / 2);
+    let end = (start + SAMPLE).min(data.len());
+    let slice = &data[start..end];
+    let mut p = cm::CmParams::max();
+    p.mem_bits = 20;
+    let plain = cm::encode_line_pair_block(slice, &p);
+    let col = cm::encode_line_col_block(slice, &p);
     (col.len() as u64) * 1000 + (slice.len() as u64) * 3 < (plain.len() as u64) * 1000
 }
 

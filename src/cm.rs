@@ -532,6 +532,41 @@ pub const METHOD_CM_LINE_PAIR_MM: u8 = 80;
 /// and V11's nine orders on the merged pair slot beat the line contexts. Same pair of
 /// tables as 74 (2^24 slots, declared in the byte exactly as 74/75 declare theirs).
 pub const METHOD_CM_SECOND_LAYER_BM_MM: u8 = 81;
+/// The line lane on merged pair counters with the four switches no shipped method byte
+/// could set (method 82): method 78's contexts, counter scheme and selector, plus `exp2`
+/// bit 7 (the byte in the same column one and two lines back), bit 12 (a second
+/// first-layer mixer over the same input vector, averaged with the first one), bit 14 (the
+/// indirect *word* model: the byte that last followed each complete word, keyed by the
+/// word hash) and bit 13 (a learned match confidence - a state map keyed on the
+/// match-length bucket, the expected bit and the bit position, in place of `match_conf`).
+///
+/// All four were built for the round-107 probe sweep and none had a method byte, so the
+/// ladder could not offer them: bit 7 had been measured once on the *V26* lane, which has
+/// no line tracker, and lost 0.04-0.21 % - and on a line model its two-lines-back context
+/// was `data[col]` until an earlier sweep maintained `prev2_line_start` there. Measured on 1 MiB
+/// middle slices at 2^27 against method 78, whole slice as one block:
+///
+/// | slice | m78 | m82 | delta |
+/// |---|---:|---:|---:|
+/// | `canterbury` | 144,753 | **142,885** | **-1.29 %** |
+/// | `tree` | 149,409 | **146,712** | **-1.81 %** |
+/// | `enwik8` | 246,960 | **244,886** | -0.84 % |
+/// | `silesia` | 244,672 | **243,754** | -0.38 % |
+/// | `json` | 91,741 | **91,506** | -0.26 % |
+/// | `csv` | 109,588 | **109,337** | -0.23 % |
+/// | `logs` | 66,278 | **66,150** | -0.19 % |
+/// | `versioned` | 84,834 | **84,719** | -0.14 % |
+///
+/// Every one of the eight is smaller, which is why it is a candidate compared by size at
+/// `ultra` and not a replacement: at the container it moves six of twelve corpora
+/// (`canterbury` -1.22 %, `tree` -1.73 %, `smallfiles` -1.77 %, `binaries` -0.52 %,
+/// `enwik8` -0.39 %, `silesia` -0.20 %) and leaves the rest byte-identical.
+pub const METHOD_CM_LINE_COL: u8 = 82;
+
+/// The switches method 82 implies: the indirect model (bit 4), the column contexts
+/// (bit 7), the second first-layer mixer (bit 12), the learned match confidence (bit 13)
+/// and the indirect word model (bit 14).
+const LINE_COL_EXP2: u16 = 0x10 | 0x80 | 0x1000 | 0x2000 | 0x4000;
 
 /// V23 line lane plus the second mixer layer (method 68).
 /// The line lane over a column-transposed table (method 71). Declines - returns a stored
@@ -707,6 +742,20 @@ pub fn encode_second_layer_mm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     p.exp3 = MM_CONTINUE | MM_CONTINUE2;
     p.big_match = true;
     encode_body(data, &p, METHOD_CM_SECOND_LAYER_BM_MM)
+}
+
+/// The line lane on pair counters with the column contexts, the second first-layer
+/// mixer, the indirect *word* model and the learned match confidence.
+///
+/// Every one of those four switches was implemented for a probe sweep, enabled by no
+/// shipped method byte, and therefore unreachable from an archive: `exp2` bits 7, 12, 14
+/// and 13. The contexts, the counter scheme and the selector are method 78's.
+pub fn encode_line_col_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = LINE_COL_EXP2;
+    encode_body(data, &p, METHOD_CM_LINE_COL)
 }
 
 pub fn encode_line_layer_block(data: &[u8], mem: &CmParams, big_match: bool) -> Vec<u8> {
@@ -1779,6 +1828,7 @@ fn method_big_match(method: u8) -> bool {
         METHOD_CM_TUNED_V20_PAIR_BM
             | METHOD_CM_TUNED_V24_PAIR_BM
             | METHOD_CM_TUNED_V25_PAIR_BM_STATE
+            | METHOD_CM_PAIR_LAYER_BM
             | METHOD_CM_SECOND_LAYER_BM
             | METHOD_CM_LINE_LAYER_BM
             | METHOD_CM_SECOND_LAYER_BM_MM
@@ -1840,6 +1890,7 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
             Some((SELECTOR_EXP, 0x10))
         }
         METHOD_CM_SECOND_LAYER_BM_MM => Some((LAYER_EXP, LAYER_EXP2)),
+        METHOD_CM_LINE_COL => Some((SELECTOR_EXP, LINE_COL_EXP2)),
         _ => None,
     }
 }
@@ -1890,6 +1941,23 @@ fn model_bytes(p: &CmParams) -> u64 {
     }
     if p.exp2 & 0x2000 != 0 {
         bytes += 16 * 2 * 8 * 2; // sm_match
+    }
+    if p.exp2 & 0x1000 != 0 {
+        // Second first-layer mixer (`exp2` bit 12): `mixer_b` is built with the first
+        // mixer's context count and input count, and its weights are `i32`, so it costs
+        // exactly what the first one does. `MIXER_BYTES_MAX` is a ceiling for the *first*
+        // mixer plus the SSE stages; without this term a payload that sets the bit
+        // under-reports its own allocation by ~3.5 MiB and the reader divides its budget
+        // by the wrong figure.
+        let ctxs: u64 = if p.exp & 32 != 0 {
+            32768
+        } else if p.exp & 2 != 0 {
+            2048
+        } else {
+            512
+        };
+        let n_in = p.model.n_inputs() as u64 + if p.exp2 & (0x1f0 | 0x4000) != 0 { 10 } else { 0 };
+        bytes += ctxs * n_in * 4;
     }
     // Both match tables are allocated unconditionally, and `match_bits_for` follows the
     // clamped table size rather than the declared figure.
@@ -2935,6 +3003,15 @@ impl CmModel {
             // A line boundary is the byte just coded, so the tracker is always one byte
             // behind and both sides derive the same lines from the same bytes.
             if pos > 0 && data[pos - 1] == b'\n' {
+                // Three starts, not two: the column model of `exp2` bit 7 reads the
+                // line *two* back, and before an earlier sweep only the fallback path below
+                // maintained that third field - so on a line model (V23/V29) the
+                // two-line column context was `data[col]`, a fixed byte near the start
+                // of the block, in every position of the block. No shipped method byte
+                // sets bit 7, so no archive moved when this became correct; the one
+                // byte that can carry it is the probe channel (41), whose parameters
+                // travel in its own payload.
+                self.prev2_line_start = self.prev_line_start;
                 self.prev_line_start = self.line_start;
                 self.line_start = pos;
             }
@@ -5132,6 +5209,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_V27_INDIRECT => Model::V28,
         METHOD_CM_LINE_IND => Model::V23,
         METHOD_CM_LINE_PAIR | METHOD_CM_LINE_TS | METHOD_CM_LINE_PAIR_MM => Model::V29,
+        METHOD_CM_LINE_COL => Model::V29,
         METHOD_CM_SECOND_LAYER_BM_MM => Model::V11,
         METHOD_CM_COLUMN => Model::V23,
         METHOD_CM_TUNED_V24_PAIR_BM => Model::V11,
@@ -5206,6 +5284,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_TS
             | METHOD_CM_LINE_PAIR_MM
             | METHOD_CM_SECOND_LAYER_BM_MM
+            | METHOD_CM_LINE_COL
             | METHOD_CM_EXPERIMENT
             | METHOD_CM_DICT_PAIR
     );
@@ -5255,6 +5334,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_TS
                 | METHOD_CM_LINE_PAIR_MM
                 | METHOD_CM_SECOND_LAYER_BM_MM
+                | METHOD_CM_LINE_COL
                 | METHOD_CM_EXPERIMENT
                 | METHOD_CM_DICT_PAIR
         );
@@ -6084,6 +6164,228 @@ mod tests {
             "the continuing pointer must be smaller on repeats: 81 {} B against 74 {} B",
             on.len(),
             off.len()
+        );
+    }
+
+    /// The line lane with the column contexts, the second first-layer mixer, the indirect
+    /// word model and learned match confidence (method 82) must round-trip at `ultra`'s
+    /// table size, must be its own payload rather than a rename of 78, and every one of
+    /// the four switches it claims has to move bytes: a bit that is set in the parameter
+    /// record but never read is exactly the failure this lane exists to close.
+    #[test]
+    fn the_line_column_method_round_trips_and_every_switch_it_carries_is_live() {
+        let data: Vec<u8> = (0..40_000u32)
+            .map(|i| {
+                let w = i.wrapping_mul(2654435761);
+                b"abcdefghijklmnopqrstuvwxyz 
+"[(w >> 13) as usize % 28]
+            })
+            .collect();
+        let p = CmParams::clamped(&CmParams {
+            mem_bits: 27,
+            ..CmParams::max()
+        });
+        let enc = encode_line_col_block(&data, &p);
+        assert_eq!(enc[0], METHOD_CM_LINE_COL);
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, data.len(), &p).expect("method 82 decodes");
+        assert_eq!(out, data, "method 82 must round-trip exactly");
+        // The byte is the whole parameter set, and it names the lane it claims to be.
+        let lane = payload_params(METHOD_CM_LINE_COL, decoder_mem_bytes(&{
+            let mut q = adaptive_params(Model::V29, &p);
+            q.exp = SELECTOR_EXP;
+            q.exp2 = LINE_COL_EXP2;
+            q
+        }))
+        .expect("method 82 names a parameter record");
+        assert_eq!(lane.model, Model::V29);
+        assert_eq!(lane.exp, SELECTOR_EXP, "the byte carries the sharpened selector");
+        assert_eq!(lane.exp2, LINE_COL_EXP2);
+        assert!(lane.adaptive && lane.sharp_apm);
+        // Not a rename of the lane it is built on, nor of the plain-counter line lane.
+        let pair = encode_line_pair_block(&data, &p);
+        assert_eq!(pair[0], METHOD_CM_LINE_PAIR);
+        assert_ne!(enc, pair, "the four switches must change the payload");
+        // Each of the four bits is live on its own: clearing one from the lane's own
+        // switch word has to change the coded stream, or the bit is a comment.
+        for (bit, name) in [
+            (0x80u16, "column contexts"),
+            (0x1000, "second first-layer mixer"),
+            (0x4000, "indirect word model"),
+            (0x2000, "learned match confidence"),
+        ] {
+            let mut q = adaptive_params(Model::V29, &p);
+            q.sharp_apm = true;
+            q.exp = SELECTOR_EXP;
+            q.exp2 = LINE_COL_EXP2 & !bit;
+            // The switch words travel in a probe payload, so the arm can be coded and
+            // decoded at the same table size without inventing a second method byte.
+            let without = encode_experiment3(&data, &q, q.exp, q.exp2, 0);
+            let mut with = adaptive_params(Model::V29, &p);
+            with.sharp_apm = true;
+            with.exp = SELECTOR_EXP;
+            with.exp2 = LINE_COL_EXP2;
+            let with = encode_experiment3(&data, &with, with.exp, with.exp2, 0);
+            assert_ne!(with, without, "{name} (`exp2` {bit:#06x}) must move bytes");
+            let mut back = Vec::new();
+            decode_block(&without, &mut back, data.len(), &p).expect("arm decodes");
+            assert_eq!(back, data, "{name}: the arm must still round-trip");
+        }
+        // The declared memory prices the second mixer: `MIXER_BYTES_MAX` is a ceiling for
+        // the first one, so a lane that allocates a second 32-bit weight vector has to
+        // charge it or the reader divides its budget by a figure it does not hold.
+        let mut no_mixer = lane;
+        no_mixer.exp2 &= !0x1000;
+        assert!(
+            model_bytes(&lane) > model_bytes(&no_mixer),
+            "the second first-layer mixer must be in the declared memory"
+        );
+        assert_eq!(
+            mem_bits_from_declared(decoder_mem_bytes(&lane), lane.model, false),
+            27,
+            "method 82 declares the pair slot, and the figure must recover 2^27"
+        );
+    }
+
+    /// The audit this round started from, as an assertion: the switch bits a *shipped*
+    /// method byte can reach.
+    ///
+    /// `exp` and `exp2` are the probe channel's words - every bit of them was built for a
+    /// sweep, and a bit that no method byte sets is a capability an archive cannot name.
+    /// The two sets below are the whole of what the format reaches today; a lane that
+    /// starts setting another bit has to move its bit into this test and its row into
+    /// `the format specification` §5.1.3, which is the point.
+    #[test]
+    fn the_switch_bits_a_shipped_method_byte_reaches_are_exactly_these() {
+        let mut exp = 0u16;
+        let mut exp2 = 0u16;
+        for m in 0..=255u8 {
+            if model_for_method(m).is_err() && params_for_method(m).is_none() {
+                continue;
+            }
+            let mut p = params_for_method(m).unwrap_or_else(CmParams::max);
+            if let Ok(model) = model_for_method(m) {
+                p.model = model;
+            }
+            if let Some((e, e2)) = method_switches(m) {
+                p.exp = e;
+                p.exp2 = e2;
+            }
+            exp |= p.exp;
+            exp2 |= p.exp2;
+        }
+        // exp: bit 4 (state counters), 5 (sharpened mixer selector), 6 (pair counters),
+        // 8 (the match-byte SSE stage). Every other bit belongs to `METHOD_CM_EXPERIMENT`
+        // alone: 0/10/11/12 (match table sizes), 1 (2048-way mixer), 2 (ten SSE buckets),
+        // 3 (mixer warm-up), 7 (the binary lane's V6 contexts), 9 (SSE weight knob).
+        assert_eq!(exp, 0x0170, "the `exp` bits a shipped byte sets");
+        // exp2: bit 0 (second mixer layer), 4 (indirect model) and method 82's four.
+        // The rest are probe-only: 1/2 (the two extra SSE stages), 3 (V26's orders),
+        // 5 (wider sparse), 6 (early count discount), 8 (two-byte indirect),
+        // 9/10 (eight-bit counters), 11 (their shift), 13/14 reachable now.
+        assert_eq!(
+            exp2,
+            0x1 | 0x10 | LINE_COL_EXP2,
+            "the `exp2` bits a shipped byte sets"
+        );
+        assert_eq!(
+            LINE_COL_EXP2 & !(0x80 | 0x1000 | 0x2000 | 0x4000),
+            0x10,
+            "method 82's own word is the indirect model plus the four switches"
+        );
+    }
+
+    /// Every lane whose payload declares the 2^24 match tables has to round-trip through
+    /// the encoder that writes it, and `method_big_match` has to agree with that encoder.
+    ///
+    /// The pin table above cannot catch this: it builds each payload from the *method
+    /// byte* (`params`/`build` derive `big_match` from `method_big_match`), so a byte
+    /// whose encoder disagrees with that table is pinned as a payload the encoder never
+    /// writes - and the disagreement surfaces only when a caller uses the encoder and the
+    /// decoder builds a different model. That is exactly what method 67 did: an earlier sweep's
+    /// dead-lane audit found `encode_pair_layer_bm_block` setting `big_match` while
+    /// `method_big_match` did not list 67, so its payload declared 2^24 match slots,
+    /// `mem_bits_from_declared` subtracted the 2^20 term, and the table size came out two
+    /// bits too large - the block decoded to rubbish and then ran the range coder out of
+    /// input (`Truncated`). Nothing wrote the byte, so no archive was ever wrong; the
+    /// public encoder was.
+    #[test]
+    fn every_lane_that_declares_the_large_match_tables_round_trips_through_its_encoder() {
+        let data: Vec<u8> = (0..20_000u32)
+            .map(|i| {
+                let w = i.wrapping_mul(2654435761);
+                b"abcdefghijklmnopqrstuvwxyz 0123456789\n"[(w >> 13) as usize % 37]
+            })
+            .collect();
+        let p = CmParams::clamped(&CmParams {
+            mem_bits: 22,
+            ..CmParams::max()
+        });
+        // (byte, payload, does its encoder declare the 2^24 tables?)
+        let lanes: [(u8, Vec<u8>, bool); 8] = [
+            (
+                METHOD_CM_TUNED_V20_PAIR_BM,
+                encode_tuned_v20_pair_bm_block(&data, &p),
+                true,
+            ),
+            (
+                METHOD_CM_TUNED_V24_PAIR_BM,
+                encode_tuned_v24_pair_bm_block(&data, &p),
+                true,
+            ),
+            (
+                METHOD_CM_TUNED_V25_PAIR_BM_STATE,
+                encode_tuned_v25_state_pair_bm_block(&data, &p),
+                true,
+            ),
+            (
+                METHOD_CM_PAIR_LAYER,
+                encode_pair_layer_block(&data, &p),
+                false,
+            ),
+            (
+                METHOD_CM_PAIR_LAYER_BM,
+                encode_pair_layer_bm_block(&data, &p),
+                true,
+            ),
+            (
+                METHOD_CM_SECOND_LAYER,
+                encode_second_layer_block(&data, &p, false),
+                false,
+            ),
+            (
+                METHOD_CM_SECOND_LAYER_BM,
+                encode_second_layer_block(&data, &p, true),
+                true,
+            ),
+            (
+                METHOD_CM_LINE_LAYER_BM,
+                encode_line_layer_block(&data, &p, true),
+                true,
+            ),
+        ];
+        for (method, payload, big) in lanes {
+            assert_eq!(payload[0], method, "the encoder names its own byte");
+            // The byte is the whole statement: the decoder derives the table size from
+            // this predicate, so it has to be the table the encoder built.
+            assert_eq!(
+                method_big_match(method),
+                big,
+                "method {method}: the byte must declare the tables its encoder used"
+            );
+            let mut out = Vec::new();
+            decode_block_with_dicts(&payload, &mut out, data.len(), &CmParams::max(), &|_| None)
+                .unwrap_or_else(|e| {
+                    panic!("method {method}: the encoder's payload does not decode: {e}")
+                });
+            assert_eq!(out, data, "method {method} must round-trip exactly");
+        }
+        // The two lanes that share a model and differ only in the tables are both
+        // readable and are not the same payload.
+        assert_ne!(
+            encode_pair_layer_block(&data, &p),
+            encode_pair_layer_bm_block(&data, &p),
+            "66 and 67 differ in the match tables, so they cannot be the same payload"
         );
     }
 
@@ -7825,7 +8127,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (64, 267, 0x8ab0e98ee5bb6225),
         (65, 265, 0x6a85736ddda3a504),
         (66, 253, 0x5db64c581d02762f),
-        (67, 253, 0x668a39f71a197896),
+        (67, 253, 0xa1cdde3ef130cd11),
         (68, 267, 0xdddfe4cff8b3b5cd),
         (69, 268, 0x33495ae5e3193fea),
         (70, 283, 0x2db47756135062d8),
@@ -7836,6 +8138,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (79, 396, 0x7b374f45080ceb25),
         (80, 254, 0xef5fda707fc16b77),
         (81, 265, 0x1da5bedd79f362bf),
+        (82, 231, 0x9f80f53773b7ba93),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
