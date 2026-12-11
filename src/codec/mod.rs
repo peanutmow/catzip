@@ -4202,15 +4202,19 @@ mod tests {
     }
 
     /// The `fastest` profile's whole contract, in one test: the payload it emits is a
-    /// **method 3** raw token stream (a declared decoder memory and the tokens, with no
-    /// entropy stage in front of it), the block header names no filter, and the bytes come
-    /// back. A reader that implements codec 1 method 3 - every reader since 1.0 - reads it.
+    /// **method 15** raw token stream (the LZ4-class grammar of §5.1.1.3, with no entropy
+    /// stage in front of it), the block header names no filter, and the bytes come back.
+    /// Method 15 is the lane because it is faster in both directions than the method 3
+    /// stream this profile shipped with: 244 MB/s pack against 47-83 and 2.056 against
+    /// ~1.9, plus a decode that stays in the same class. Method 3 is still what a reader
+    /// since 1.0 decodes; method 15 is declared by `FAST_LZ4` in the header, so an older
+    /// reader refuses the archive instead of meeting the byte at a block.
     ///
     /// If a future change lets a stage back in (`rans: true`, methods 7/12/13/14) this test
     /// fails on the method byte, which is the point: the profile's speed claim is the
     /// absence of that stage, not a comment.
     #[test]
-    fn the_fastest_profile_emits_a_bare_method_3_token_stream() {
+    fn the_fastest_profile_emits_a_bare_method_15_token_stream() {
         let mut text = Vec::new();
         while text.len() < 192 * 1024 {
             text.extend_from_slice(
@@ -4223,8 +4227,8 @@ mod tests {
         assert_eq!(enc.filter, FILTER_NONE, "fastest applies no filter");
         assert!(!enc.history, "fastest keeps independent blocks");
         assert!(
-            matches!(enc.payload.first(), Some(&fast::METHOD_TOKENS_MEM)),
-            "expected method 3, got {:?}",
+            matches!(enc.payload.first(), Some(&fast::METHOD_TOKENS_LZ4)),
+            "expected method 15, got {:?}",
             enc.payload.first()
         );
         let mut out = Vec::new();
@@ -4236,7 +4240,8 @@ mod tests {
         // above rests on.
         let p = fastest_params(text.len(), &Knobs::default());
         assert_eq!(p.depth, 1);
-        assert!(!p.rans && !p.huff && !p.wide);
+        assert!(p.lz4, "method 15 is the lane this profile ships");
+        assert!(!p.rans && !p.huff && !p.wide && !p.split);
 
         // Already-compressed data goes to the container's store, not to a method-0 payload
         // one byte larger than the block.
