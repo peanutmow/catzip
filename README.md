@@ -61,7 +61,9 @@ The app is its own package with its own lockfile and target directory
 (`studio/Cargo.toml` declares an empty `[workspace]`), because it is the only
 part of the repository with dependencies — `eframe`/`egui` for the window,
 `rfd` for the native file dialogs. The format crate at the root stays `std`
-only and `#![forbid(unsafe_code)]`; `cargo build` there still resolves nothing.
+only and `#![deny(unsafe_code)]` - one `#[allow(unsafe_code)]` sits on the CM prefetch
+hint (`_mm_prefetch`, a no-op off x86-64) and nothing else is `unsafe`; `cargo build`
+there still resolves nothing.
 
 ## What it is
 
@@ -81,14 +83,14 @@ only and `#![forbid(unsafe_code)]`; `cargo build` there still resolves nothing.
 | Extraction disk | output only: no temp copy of the archive, no second copy of the output |
 | Random access | footer → index → entry's block run; `list` reads metadata only |
 | Recovery | `--recovery N` writes one XOR parity record per N blocks, so one damaged 16 KiB shard per group can be rebuilt; `cat repair` lists the damaged blocks and `cat repair -o` rebuilds them into a copy (the one path that writes a second archive) |
-| Dependencies | none: `std` only, `#![forbid(unsafe_code)]` |
+| Dependencies | none: `std` only, `#![deny(unsafe_code)]` (one `#[allow(unsafe_code)]`: the CM prefetch hint) |
 | Platform | Windows and POSIX; symlinks need Developer Mode on Windows |
 
 ## Build and test
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 611 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 626 tests: unit + round-trip + corruption + fuzz smoke
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 cargo test --release --features stats --test fast_work   # 1 more: counted work, not time
 ```
