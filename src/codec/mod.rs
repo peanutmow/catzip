@@ -2723,7 +2723,29 @@ pub fn lz_balanced() -> lz::LzParams {
     p.optimal = true;
     p.price_refresh = 1 << 13;
     p.parse_alts = [None, None];
-    p.long_depth = Some(64);
+    // The sparse 8-byte chain at 32 nodes, not 64. An earlier sweep priced this point in work
+    // rather than in time - 99,566,272 nodes against 130,469,955 on a 4 MiB enwik8 block,
+    // i.e. **-24 %** of the walk an earlier sweep identified as the whole cost of the parse - and
+    // costed it at +0.147 % of archive bytes over six corpora, inside the 0.5 % a speed
+    // win is allowed to spend; its clock was never obtained (the series was killed
+    // twice by a contended box), so it was left open rather than claimed. An earlier sweep settled
+    // it with CPU-time pairs, which do not move with the neighbours:
+    //
+    // | arm | pack wall min/med, d% | pack CPU min/med, d% | 42 pairs, CPU median | bytes |
+    // |---:|---:|---:|---:|---:|
+    // | `long_depth` 32 | +6.5..+15.7 / +7.7..+14.2 | +2.9..+17.6 / +4.8..+21.7 | **+8.65 %** (stderr 1.46) | **+0.147 %** |
+    // | `long_depth` 48 | +1.1..+12.7 / +2.2..+16.0  | +1.2..+14.6 / +0.7..+6.9  | **+3.82 %** (stderr 1.74) | +0.084 % |
+    //
+    // Six quick-tier corpora, seven alternating pairs each against the shipped 64 (five
+    // for 48), one archive per arm per rep. 32 buys 2.3x what 48 buys for 1.75x the
+    // bytes, so the deeper point was taken; both are inside the budget, and the same
+    // window's null control (the same binary in both slots, 30 pairs) reads **+0.6 %**.
+    // The cost is not spread evenly: `json` is +0.90 % of archive on its own, `tree`
+    // +0.42 %, `smallfiles` +0.36 %, `canterbury` +0.19 %, `binaries` +0.02 % and
+    // `versioned` byte-identical, which is why the pooled figure is the one quoted and
+    // the per-corpus table is in the earlier notes. An earlier sweep had already
+    // refused the other direction (`long_depth` 128: -0.181 % of bytes for +31 % nodes).
+    p.long_depth = Some(32);
     p.use_bt = false;
     // The coder changes of an earlier sweep, measured one at a time on canterbury+json+
     // tree+enwik8+smallfiles at 24 threads (pooled ratio, then pack and extract
@@ -3612,10 +3634,15 @@ mod tests {
     ///
     /// The byte count is the point of the pin: a price change that moves the parse has
     /// to be justified across the corpora, not re-blessed here. All three settings are
-    /// distinguishable on this fixture - (100, 0) 26,319 B, (120, 64) 26,639 B,
-    /// (100, 64) 27,016 B - in the same order the corpora put them in: the pair lands
-    /// smallest, the shipped-but-one in the middle, and the honest literal with the
-    /// over-charge kept is the largest, which is why half the change is a regression.
+    /// distinguishable on this fixture - in the same order the corpora put them in: the
+    /// pair lands smallest, the shipped-but-one in the middle, and the honest literal
+    /// with the over-charge kept is the largest, which is why half the change is a
+    /// regression. At an earlier sweep's `long_depth` 64 the three read **26,319 / 26,639 /
+    /// 27,016 B**; an earlier sweep moved the finder to 32, which moved all three (a different
+    /// parse) and re-measured them as **26,428 / 26,741 / 27,120 B**. The gaps are
+    /// unchanged (-313/-692 B against -320/-697) and so is the ordering, so the pin still
+    /// answers the question it was written for; the shipped number moved because the
+    /// finder moved, not because a price did.
     #[test]
     fn the_balanced_profile_pins_its_price_pair() {
         let data = price_fixture();
@@ -3629,7 +3656,7 @@ mod tests {
         assert_eq!(enc.codec, CODEC_LZ, "balanced must pick the LZ lane here");
         assert_eq!(
             enc.payload.len(),
-            26_319,
+            26_428,
             "the balanced parse moved: {} bytes",
             enc.payload.len()
         );
