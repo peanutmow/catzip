@@ -485,6 +485,15 @@ pub const METHOD_CM_LINE_IND: u8 = 70;
 /// stream (first byte), which is why the decoder can undo it without a header field.
 pub const METHOD_CM_COLUMN: u8 = 71;
 
+/// The line lane on merged pair counters plus the indirect model (method 78).
+///
+/// Method 70's contexts and switches with [`Model::V29`]'s counter scheme: the counters
+/// live in the 32-bit `(state, p12, count)` slot V20/V24 use instead of the two-byte
+/// probability table, so the same seventeen mixer inputs are read through a
+/// per-group `StateMap` blended with a plain probability. See
+/// [`encode_line_pair_block`] for the measurement that promoted it.
+pub const METHOD_CM_LINE_PAIR: u8 = 78;
+
 /// V23 line lane plus the second mixer layer (method 68).
 /// The line lane over a column-transposed table (method 71). Declines - returns a stored
 /// payload - when the block is not a fixed-schema table.
@@ -522,6 +531,35 @@ pub fn encode_line_ind_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     p.exp = SELECTOR_EXP;
     p.exp2 = 0x10;
     encode_body(data, &p, METHOD_CM_LINE_IND)
+}
+
+/// The line lane on **merged pair counters** plus the indirect model (method 78).
+///
+/// Every context and both switches are method 70's; the one difference is the counter
+/// scheme, which is [`Model::V29`] instead of [`Model::V23`]. The pair slot is the one
+/// V20/V24 win their blocks with, and it had never been offered to the line contexts -
+/// 70, 73 and 75 all carry V23's two-byte probability table. On 1 MiB middle slices at
+/// 2^27 the swap is the largest single move the ladder had left:
+///
+/// | slice | m70 (plain) | m78 (pair) | delta |
+/// |---|---:|---:|---:|
+/// | `canterbury` | 149,736 | **145,365** | **-2.92 %** |
+/// | `tree` | 155,978 | **149,727** | **-4.01 %** |
+/// | `enwik8` | 253,127 | **247,531** | **-2.21 %** |
+/// | `silesia` | 247,357 | **245,114** | -0.91 % |
+/// | `json` | 92,054 | **91,838** | -0.23 % |
+/// | `csv` | 109,814 | 109,673 | -0.13 % |
+///
+/// Against the best *shipped* lane on the same slices it still wins four of six
+/// (`canterbury` 149,184 -> 145,365, `enwik8` 248,523 -> 247,531, `tree` 150,956 ->
+/// 149,727, `silesia` 247,121 -> 245,114), which is why it is a candidate at `ultra` and
+/// not a replacement for anything.
+pub fn encode_line_pair_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = 0x10;
+    encode_body(data, &p, METHOD_CM_LINE_PAIR)
 }
 
 pub fn encode_line_layer_block(data: &[u8], mem: &CmParams, big_match: bool) -> Vec<u8> {
@@ -1072,6 +1110,23 @@ pub enum Model {
     /// structured-data win on top. Where the two disagree the container compares
     /// payloads, which is why both exist as candidates.
     V28,
+    /// V23's contexts and line model, on **merged pair counters** (method 78).
+    ///
+    /// Byte for byte the contexts of [`Model::V23`] - six orders, two word contexts,
+    /// order-0, the two match models, the sparse/strid/line inputs - with one 32-bit
+    /// `(state, p12, count)` slot per context instead of the two-byte probability table,
+    /// exactly as V20 reads it. The pair slot is what every ladder lane that wins a
+    /// block uses (V20, V24, V25) and the line contexts had never been offered it: 70,
+    /// 73, 75, 68 and 71 all carry V23's plain counters. Measured on 1 MiB middle
+    /// slices at 2^27 against method 70: `canterbury` -2.92 %, `tree` -4.01 %,
+    /// `enwik8` -2.21 %, `silesia` -0.91 %, `json` -0.23 %, `csv` -0.13 %.
+    ///
+    /// `state_counters` is true as well as `pair_counters`, which is what makes this
+    /// the *same* configuration the probe channel measured (`exp` bits 4|6): the pair
+    /// test is what allocates `t_pair`, and `state_mode` is what `predict`'s pair arm
+    /// reads. `slot_bytes` takes the pair branch, so the declared decoder memory prices
+    /// the four-byte slot honestly instead of the two bytes the enumerant would imply.
+    V29,
 }
 
 impl Model {
@@ -1091,7 +1146,8 @@ impl Model {
             | Model::V18
             | Model::V19
             | Model::V20
-            | Model::V23 => &ORDERS_V3,
+            | Model::V23
+            | Model::V29 => &ORDERS_V3,
             Model::V7 | Model::V21 | Model::V22 => &ORDERS_V7,
             Model::V26 | Model::V28 => &ORDERS_V26,
 
@@ -1110,7 +1166,7 @@ impl Model {
         match self {
             Model::V4 => 1,
             Model::V5 | Model::V11 | Model::V17 | Model::V20 | Model::V26 | Model::V28 => 3,
-            Model::V23 => 5,
+            Model::V23 | Model::V29 => 5,
             Model::V6 | Model::V7 | Model::V18 | Model::V22 => 3 + Model::V6.sparse_pairs(),
             Model::V10 | Model::V14 | Model::V16 | Model::V19 | Model::V21 => {
                 3 + Model::V6.sparse_pairs() + 3
@@ -1140,6 +1196,7 @@ impl Model {
                 | Model::V23
                 | Model::V26
                 | Model::V28
+                | Model::V29
         )
     }
 
@@ -1163,6 +1220,7 @@ impl Model {
                 | Model::V23
                 | Model::V26
                 | Model::V28
+                | Model::V29
         )
     }
 
@@ -1213,6 +1271,7 @@ impl Model {
                 | Model::V23
                 | Model::V26
                 | Model::V28
+                | Model::V29
         )
     }
 
@@ -1239,12 +1298,13 @@ impl Model {
                 | Model::V23
                 | Model::V26
                 | Model::V28
+                | Model::V29
         )
     }
 
     /// V23 adds the two line-aligned contexts.
     fn has_line(self) -> bool {
-        matches!(self, Model::V23)
+        matches!(self, Model::V23 | Model::V29)
     }
 
     /// V14 starts the mixer learning rate high and settles down after 64 KiB.
@@ -1256,13 +1316,13 @@ impl Model {
     fn state_counters(self) -> bool {
         matches!(
             self,
-            Model::V17 | Model::V18 | Model::V19 | Model::V21 | Model::V22
+            Model::V17 | Model::V18 | Model::V19 | Model::V21 | Model::V22 | Model::V29
         )
     }
 
     /// V20 keeps both counters in one 32-bit slot.
     fn pair_counters(self) -> bool {
-        matches!(self, Model::V20 | Model::V28)
+        matches!(self, Model::V20 | Model::V28 | Model::V29)
     }
 
     /// Bytes per slot in the counter table.
@@ -1279,6 +1339,23 @@ impl Model {
     /// V16 instead falls by one shift per doubling of the block position.
     fn warm3(self) -> bool {
         matches!(self, Model::V16)
+    }
+
+    /// Index units this model adds to the counter's visit count before the adaptation
+    /// step is looked up: negative adapts faster, and only [`Model::V29`] uses it.
+    ///
+    /// This is a per-model constant rather than a `CmParams` field because it changes what
+    /// the decoder must reproduce: folding it into the enumerant means an old payload
+    /// keeps the table it was written with by construction. V29 was measured with the
+    /// probe channel's rate word before it was promoted - one unit faster is
+    /// -0.18 to -0.42 % on `tree`, `canterbury`, `enwik8`, `json` and `csv`, a second is
+    /// -0.04 to -0.11 % more, and *slower* loses on every one of them (see
+    /// `encode_line_pair_block`).
+    fn sm_rate_off(self) -> i32 {
+        match self {
+            Model::V29 => -2,
+            _ => 0,
+        }
     }
 
     /// How many match-state buckets the third SSE stage keys on: the original
@@ -1355,9 +1432,17 @@ pub struct CmParams {
     pub exp2: u16,
     /// Third switch word for the probe channel: `exp` and `exp2` are both full (14
     /// and 15 live bits, masked to `0x7fff`), so a model experiment that needs a new
-    /// switch uses this one. **No bit is assigned yet**; the word is carried and
-    /// validated so that an experiment can claim one without changing the payload
-    /// layout again. Zero on every shipped method byte.
+    /// switch uses this one. The *rate* experiments claimed it (an earlier sweep, `the measurement log`
+    /// section 112): bits 0-2 are a signed mixer learning-rate delta (`1..=3` = -1..-3
+    /// shifts, `5..=7` = +1..+3, `0` and `4` = unchanged), bits 3-4 add that many index
+    /// units to a counter's visit count before the adaptation step is looked up (`+1`
+    /// adapts one visit slower) and bits 5-6 subtract one each.
+    ///
+    /// The counter half applies to the **merged pair slot** only - what `V20`, `V24`, the
+    /// layer lanes and `V29` read - because that is the scheme this round measured. Zero on
+    /// every shipped method byte, which is why an `exp3 = 0` payload is byte-identical to
+    /// the two-word form; `Model::V29` carries its own rate offset separately, so its
+    /// payloads do not depend on this word.
     pub exp3: u16,
     /// Whether the match tables scale to 2^24 slots instead of the shipped 2^20.
     ///
@@ -1586,7 +1671,9 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         METHOD_CM_LINE_LAYER | METHOD_CM_LINE_LAYER_BM => Some((SELECTOR_EXP, LAYER_EXP2)),
         METHOD_CM_PAIR_LAYER | METHOD_CM_PAIR_LAYER_BM => Some((0, LAYER_EXP2)),
         METHOD_CM_V27_INDIRECT => Some((0, 0x10)),
-        METHOD_CM_LINE_IND | METHOD_CM_COLUMN => Some((SELECTOR_EXP, 0x10)),
+        METHOD_CM_LINE_IND | METHOD_CM_COLUMN | METHOD_CM_LINE_PAIR => {
+            Some((SELECTOR_EXP, 0x10))
+        }
         _ => None,
     }
 }
@@ -2170,6 +2257,20 @@ pub struct CmModel {
     apm1: Apm,
     apm2: Apm,
     apm3: Apm,
+    /// Third switch word (`exp3`, resolved): the *rate* experiments, which the first two
+    /// words have no room for. Bits 0-2 are a signed mixer learning-rate delta, applied
+    /// to `mixer_lr` in `new`; bits 3-4 are the offset below. Zero on every shipped
+    /// method byte, which is why an `exp3 = 0` payload is byte-identical to the two-word
+    /// form.
+    ///
+    /// [`ADAPT_RECIP`] with `model.sm_rate_off()` and the probe channel's `exp3` rate
+    /// word already folded in.
+    ///
+    /// The offset is a property of the *model*, so it is applied to the table once at
+    /// construction instead of as an add and a clamp inside the bit loop: the merged-slot
+    /// update keeps the single indexed load it had, which is what an earlier sweep's +14.6 %
+    /// per-bit-divide result says this loop cannot afford.
+    adapt_recip: [i32; 16],
     /// Second switch word (`exp2`): the stages the probe channel adds on top of the
     /// shipped model, see `CmParams::exp2`.
     exp2: u16,
@@ -2294,7 +2395,9 @@ impl CmModel {
             tb: tables(),
             model: p.model,
             rate: p.rate,
-            mixer_lr: p.mixer_lr,
+            // The probe channel's rate word: a signed delta on the mixer's shift. Zero
+            // for every shipped method byte, so the branch costs one compare per block.
+            mixer_lr: mixer_lr_with(p.mixer_lr, p.exp3),
             match_conf: p.match_conf,
             sse_weights: p.sse_weights,
             adaptive: p.adaptive,
@@ -2427,6 +2530,19 @@ impl CmModel {
                 p.apm_rate,
             ),
             exp2: p.exp2,
+            adapt_recip: {
+                let off = ((p.exp3 >> 3) & 3) as i32
+                    - ((p.exp3 >> 5) & 1) as i32
+                    - ((p.exp3 >> 6) & 1) as i32;
+                let total = p.model.sm_rate_off() + off;
+                let mut ar = ADAPT_RECIP;
+                if total != 0 {
+                    for (c, slot) in ar.iter_mut().enumerate() {
+                        *slot = ADAPT_RECIP[(c as i32 + total).clamp(0, 15) as usize];
+                    }
+                }
+                ar
+            },
             // Five inputs: the first mixer's output, the three SSE stages and (when
             // `exp` bit 4 is on) the match-byte stage. 7 match buckets x 16 high
             // nibbles x 8 bit positions, so the layer learns a different combination
@@ -3887,6 +4003,25 @@ fn div_recip(x: u32, d: u32) -> u32 {
 }
 
 /// Reciprocals for the adaptive counter rate: `1/(count+2)` in Q16.
+/// The mixer's learning-rate shift with the probe channel's signed delta applied.
+///
+/// `exp3` bits 0-2 are a delta in `-3..=+3`, coded so that 0 and 4 mean "unchanged" -
+/// the shipped value has to be reachable from an unset word *and* from the middle of the
+/// sweep. A larger shift is a slower mixer.
+#[inline]
+fn mixer_lr_with(lr: u32, exp3: u16) -> u32 {
+    let d: i32 = match exp3 & 7 {
+        1 => -1,
+        2 => -2,
+        3 => -3,
+        5 => 1,
+        6 => 2,
+        7 => 3,
+        _ => 0,
+    };
+    (lr as i32 + d).clamp(4, 22) as u32
+}
+
 const ADAPT_RECIP: [i32; 16] = [
     32768, 21845, 16384, 13107, 10922, 9362, 8192, 7281, 6553, 5957, 5461, 5041, 4681, 4369, 4096,
     3855,
@@ -4172,14 +4307,14 @@ impl CmModel {
         let v = self.sm[sm_slot];
         let c = (v & 15) as usize;
         let target = if bit == 1 { 4096 } else { 0 };
-        let np = (p_st + (((target - p_st) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
+        let np = (p_st + (((target - p_st) * self.adapt_recip[c]) >> 16)).clamp(1, 4095);
         let nc = if c < 15 { c + 1 } else { 15 } as u16;
         self.sm[sm_slot] = ((np as u16) << 4) | nc;
         // Probability counter towards the bit.
         let pc = (low >> 4) as i32;
         let cc = (low & 15) as usize;
         let target0 = if bit == 0 { 4096 } else { 0 };
-        let npc = (pc + (((target0 - pc) * ADAPT_RECIP[cc]) >> 16)).clamp(1, 4095);
+        let npc = (pc + (((target0 - pc) * self.adapt_recip[cc]) >> 16)).clamp(1, 4095);
         let ncc = if cc < 15 { cc + 1 } else { 15 } as u32;
         // Counts pair: increment the observed side, discount the opposite.
         let (n0, n1) = self.discount((st >> 4) as u32, (st & 15) as u32, bit);
@@ -4215,13 +4350,13 @@ impl CmModel {
         let v = self.sm[sm_slot];
         let c = (v & 15) as usize;
         let target = if bit == 1 { 4096 } else { 0 };
-        let np = (p_st + (((target - p_st) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
+        let np = (p_st + (((target - p_st) * self.adapt_recip[c]) >> 16)).clamp(1, 4095);
         let nc = if c < 15 { c + 1 } else { 15 } as u16;
         self.sm[sm_slot] = ((np as u16) << 4) | nc;
         let pc = (low >> 4) as i32;
         let cc = (low & 15) as usize;
         let target0 = if bit == 0 { 4096 } else { 0 };
-        let npc = (pc + (((target0 - pc) * ADAPT_RECIP[cc]) >> 16)).clamp(1, 4095);
+        let npc = (pc + (((target0 - pc) * self.adapt_recip[cc]) >> 16)).clamp(1, 4095);
         let ncc = if cc < 15 { cc + 1 } else { 15 } as u32;
         let (n0, n1) = self.discount((st >> 4) as u32, (st & 15) as u32, bit);
         self.t_pair[idx & (tn - 1)] = (((n0 << 4) | n1) << 16) | (((npc as u32) << 4) | ncc);
@@ -4312,6 +4447,7 @@ fn method_for(p: &CmParams, filter: Option<u8>) -> u8 {
         (Model::V19, false) | (Model::V19, true) => METHOD_CM_RECORD_V19_STATE,
         (Model::V21, false) | (Model::V21, true) => METHOD_CM_DEEP_RECORD_V21,
         (Model::V23, false) | (Model::V23, true) => METHOD_CM_LINE_V23,
+        (Model::V29, false) | (Model::V29, true) => METHOD_CM_LINE_PAIR,
         // V26 is probe-only: it exists to measure the depth switch, and the probe
         // channel is the only place its remaining switches can travel.
         (Model::V26, _) => METHOD_CM_EXPERIMENT,
@@ -4354,6 +4490,7 @@ pub fn encode_tuned_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
         Model::V19 => METHOD_CM_RECORD_V19_STATE,
         Model::V21 => METHOD_CM_DEEP_RECORD_V21,
         Model::V23 => METHOD_CM_LINE_V23,
+        Model::V29 => METHOD_CM_LINE_PAIR,
         Model::V26 => METHOD_CM_EXPERIMENT,
         Model::V28 => METHOD_CM_V27_INDIRECT,
     };
@@ -4781,6 +4918,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_LINE_LAYER | METHOD_CM_LINE_LAYER_BM => Model::V23,
         METHOD_CM_V27_INDIRECT => Model::V28,
         METHOD_CM_LINE_IND => Model::V23,
+        METHOD_CM_LINE_PAIR => Model::V29,
         METHOD_CM_COLUMN => Model::V23,
         METHOD_CM_TUNED_V24_PAIR_BM => Model::V11,
         METHOD_CM_WIDE_V18_STATE => Model::V18,
@@ -4850,6 +4988,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
             | METHOD_CM_V27_INDIRECT
             | METHOD_CM_LINE_IND
             | METHOD_CM_COLUMN
+            | METHOD_CM_LINE_PAIR
             | METHOD_CM_EXPERIMENT
             | METHOD_CM_DICT_PAIR
     );
@@ -4895,6 +5034,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
                 | METHOD_CM_V27_INDIRECT
                 | METHOD_CM_LINE_IND
                 | METHOD_CM_COLUMN
+                | METHOD_CM_LINE_PAIR
                 | METHOD_CM_EXPERIMENT
                 | METHOD_CM_DICT_PAIR
         );
@@ -5497,6 +5637,79 @@ mod tests {
         // And it is not the same payload as the pair model it competes with.
         let pair = encode_tuned_v20_pair_block(&data, &p);
         assert_ne!(enc, pair, "v24 must be its own model, not a rename");
+    }
+
+    /// The line lane on merged pair counters (method 78) must round-trip, must be its
+    /// own payload rather than a rename of the plain-counter line lane, and must be
+    /// exactly the configuration the probe channel measured - the switch pair the
+    /// method byte carries is `exp` 32 / `exp2` 0x10, with the model's own pair slots
+    /// and its folded adaptation rate standing in for the probe's `exp` 16|64.
+    #[test]
+    fn the_line_pair_method_round_trips_and_is_the_probe_configuration_it_came_from() {
+        let data: Vec<u8> = (0..40_000u32)
+            .map(|i| {
+                let w = i.wrapping_mul(2654435761);
+                b"abcdefghijklmnopqrstuvwxyz 
+"[(w >> 13) as usize % 28]
+            })
+            .collect();
+        let p = CmParams::clamped(&CmParams {
+            mem_bits: 27,
+            ..CmParams::max()
+        });
+        let enc = encode_line_pair_block(&data, &p);
+        assert_eq!(enc[0], METHOD_CM_LINE_PAIR);
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, data.len(), &p).expect("method 78 decodes");
+        assert_eq!(out, data, "method 78 must round-trip exactly");
+        // Not a rename: the plain-counter line lane is a different payload on the same
+        // bytes, and so is the pair lane's own non-line model.
+        let plain = encode_line_ind_block(&data, &p);
+        assert_ne!(enc, plain, "the pair slot must change the payload");
+        // The declared memory has to price the four-byte slot and still recover the
+        // table size, or the payload is not self-describing. The figure is computed from
+        // the *lane's* parameter set - `CmParams::max` is model V2's two-byte slot, and
+        // pricing that instead is the 2x under-declaration the V24 lanes carry.
+        let mut lane = adaptive_params(Model::V29, &p);
+        lane.exp = SELECTOR_EXP;
+        lane.exp2 = 0x10;
+        assert_eq!(lane.model.slot_bytes(), 4, "V29 reads the merged pair slot");
+        assert_eq!(
+            mem_bits_from_declared(decoder_mem_bytes(&lane), Model::V29, false),
+            27,
+            "method 78 declares the pair slot, and the figure must recover 2^27"
+        );
+        // The probe channel reaches the same model from `exp` 16|64 on V11's line lane,
+        // with its rate word at -2 (bits 5 and 6, one index unit faster each): that pair
+        // is what `Model::V29::sm_rate_off` folds into the lane.
+        let mut probe = adaptive_params(Model::V23, &p);
+        probe.sharp_apm = true;
+        probe.exp = SELECTOR_EXP | 16 | 64;
+        // exp2 bit 9 is the probe's *model selector* (the line lane); bit 4 is the
+        // indirect model. A method byte does not carry the selector, because the byte
+        // itself names the model.
+        probe.exp2 = 0x210;
+        let via_probe = encode_experiment3(&data, &probe, probe.exp, probe.exp2, 96);
+        let mut out2 = Vec::new();
+        decode_block(&via_probe, &mut out2, data.len(), &p).expect("probe decodes");
+        assert_eq!(out2, data);
+        // Same model, same switches, same stream. The two headers are the same six
+        // bytes by coincidence: the probe writes three switch words plus a one-byte table
+        // *bit count*, a method byte writes one five-byte *byte figure*.
+        assert_eq!(
+            enc.len(),
+            via_probe.len(),
+            "method 78 must be the probe configuration, header and all"
+        );
+        assert_eq!(
+            &enc[6..],
+            &via_probe[6..],
+            "the coded streams must be identical if the lane is the switch pair it claims"
+        );
+        // And the rate word is not cosmetic: at 0 the same lane writes a different
+        // payload, which is what the sweep measured.
+        let unrated = encode_experiment3(&data, &probe, probe.exp, probe.exp2, 0);
+        assert_ne!(unrated.len(), via_probe.len(), "the rate word must move bytes");
     }
 
     /// A block primed with the tail of its predecessor must round-trip through the
@@ -7195,6 +7408,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (71, 263, 0x5b83c60345577f92),
         (74, 265, 0xb91233ad2feafe3a),
         (75, 267, 0x120c35dad7bc3104),
+        (78, 253, 0xbdd05cfc8c72d209),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
