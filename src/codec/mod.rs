@@ -206,10 +206,10 @@ impl Profile {
             //
             // | corpus | pack | extract | archive bytes |
             // |---|---:|---:|---:|
-            // | json | **+24.9 %** | **+10.8 %** | -0.9 % |
-            // | binaries | **+19.1 %** | +1.1 % | -0.5 % |
-            // | tree | **+7.0 %** | +4.3 % | -0.8 % |
-            // | smallfiles | +3.9 % | **+9.2 %** | -0.9 % |
+            // | json | **+22.9 %** | **+11.6 %** | -0.94 % |
+            // | binaries | **+19.1 %** | +1.1 % | -0.54 % |
+            // | tree | +8.6 % | +3.1 % | -0.82 % |
+            // | smallfiles | +3.9 % | **+9.2 %** | -0.88 % |
             //
             // Both columns are positive on every corpus, which is why this is a constant
             // and not a trade: a block is the unit of *both* directions, and the token
@@ -219,8 +219,8 @@ impl Profile {
             // (+14.7 against +11.6) and `binaries` (+2.7 against +1.1) while losing it on
             // `smallfiles` (-1.5 against +9.2) and `tree` (-0.5 against +3.1), so it is
             // the same profile with less of the pack lead. 2 MiB is another +2.0 % of pack
-            // on `json` alone and loses on the other three, where 10-17 blocks no longer
-            // fill a 24-wide pool.
+            // on `json` and +1.2 % of extract on `binaries`, and loses both on `smallfiles`
+            // (-4.6 % / -7.3 %), where 10 blocks no longer fill a 24-wide pool.
             //
             // The note here used to say the opposite - 256 KiB, because a block is the unit
             // of parallelism and a small corpus would starve the pool. That is true of the
