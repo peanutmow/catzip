@@ -1420,6 +1420,17 @@ pub fn encode_with_history(
             // so nothing regresses where the model is the wrong choice.
             let pq_replaces =
                 profile == Profile::Ultra && data.len() >= (8 << 20) && prose_like(data);
+            // Measurement hook (`CAT_PQ_ALL=<bytes>`): offer the PAQ lane as a candidate on
+            // every block of at least that size, behind both of `ultra`'s cheap gates.
+            // The comparison below is by size, so forcing the candidate can only ever
+            // shrink a block - what the hook prices is how many bytes the two gates
+            // (`prose_like` and `line_dense_sample`) are leaving on the table, on corpora
+            // where the gate says no. The default (`unset`) is the shipped gate exactly.
+            let pq_forced = std::env::var("CAT_PQ_ALL")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|min| profile == Profile::Ultra && data.len() >= min)
+                .unwrap_or(false);
             // `ultra` used to offer the lane on every block of 4 MiB or more, which spent a
             // full 1 GiB pass on json, csv, binaries, silesia, logs and versioned - the
             // corpora where this lane loses by +0.7 to +11.8 % (the measurement log §2.41) - for an
@@ -1439,7 +1450,8 @@ pub fn encode_with_history(
             // gate that carries evidence, and `pq_replaces` unconditional above.
             let pq_line_dense = line_dense_sample(&filtered);
             let pq_candidate = pq_replaces
-                || (matches!(profile, Profile::Max | Profile::Ultra) && pq_line_dense);
+                || (matches!(profile, Profile::Max | Profile::Ultra) && pq_line_dense)
+                || pq_forced;
             // Measured and parked, and an earlier sweep found out why the PAQ half of that
             // measurement was meaningless: `encode_block_primed` started its loop at the
             // body, so the prefix never trained anything and a "primed" payload differed
@@ -1572,11 +1584,12 @@ pub fn encode_with_history(
             // BCJ-filtered executable - and CM+BCJ beats the LZ path on every executable
             // measured. As a candidate it can only help: the smaller payload wins, and a
             // block keeps its CM result when the PAQ lane is worse on it.
-            let pq_extra = matches!(profile, Profile::Max | Profile::Ultra)
+            let pq_extra = (matches!(profile, Profile::Max | Profile::Ultra)
                 && pq_line_dense
                 && !pq_replaces
                 && !lz_is_decisive
-                && !lz_is_hopeless;
+                && !lz_is_hopeless)
+                || (pq_forced && !pq_replaces);
             if cm_payload.is_none() && cm_possible && !lz_is_decisive && !lz_is_hopeless
                 && !pq_replaces
             {
@@ -1735,7 +1748,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// concurrency - that is the planner's job.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 6,
+        Profile::Ultra => 7,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1745,10 +1758,13 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
-        // The five: V20-pair, V11, V24-pair, second layer, line-indirect - plus the column
-        // lane (method 71), a 2-byte-counter lane like the line-indirect one, charged as a
-        // sixth single. It only runs where its slice trial fires.
-        6 => 3 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
+        // The seven: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair (78)
+        // and the column lane (71). Four hold the 32-bit pair slot (V20, V24, the layer
+        // lanes, line-pair); the three plain-table lanes are V11, line-indirect and the
+        // column lane, and the last only runs where its slice trial fires - charged here
+        // as if it always did, which is the conservative side of a memory bound.
+        7 => 4 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
+        6 => 4 * cm::candidate_bytes(bits, big, true) + 2 * cm::candidate_bytes(bits, big, false),
         5 => 3 * cm::candidate_bytes(bits, big, true) + 2 * cm::candidate_bytes(bits, big, false),
         2 => cm::candidate_bytes(bits, big, true) + cm::candidate_bytes(bits, big, false),
         _ => cm::candidate_bytes(bits, big, false),
@@ -1913,7 +1929,20 @@ fn cm_dense_payload(
     level: Option<u32>,
     cm_tables: usize,
 ) -> (Vec<u8>, bool, bool) {
-    if !cm_candidate(data) {
+    // A block that is not *clearly* text takes the wide model set - and at `ultra` it also
+    // still gets the ratio ladder, because the gate that decides this is a 16 KiB stride
+    // sample of the whole concatenation and one binary member can carry it.
+    //
+    // `canterbury` is the case that proves it: 2.81 MB of eleven files where `kennedy.xls`
+    // and `ptt5` are 1.54 MB of the bytes, so the printable fraction is **50 %** and
+    // `cm_candidate` says no - the whole block was coded by `encode_wide_best` at
+    // 397,494 B while the pair ladder's line lane writes **373,070 B** on the very same
+    // bytes, **-6.14 %**, and -2.03 % against the best *shipped* lane (method 70,
+    // 380,796 B). The wide lane is kept and compared by size, so a block it really wins
+    // (every executable measured) keeps it; only the blocks where the ladder is smaller
+    // move. `mid`/`max` keep the early return: the ladder is `ultra`'s trade.
+    let texty = cm_candidate(data);
+    if !texty && profile != Profile::Ultra {
         let mut wide = cm::CmParams::wide();
         wide.mem_bits = cmp.mem_bits;
         return (
@@ -1922,6 +1951,25 @@ fn cm_dense_payload(
             false,
         );
     }
+    let wide_only = if texty {
+        None
+    } else {
+        let mut wide = cm::CmParams::wide();
+        wide.mem_bits = cmp.mem_bits;
+        let w = cm::encode_wide_best(filtered, &wide, true);
+        // What the gate's population actually looks like is not the printable fraction -
+        // `canterbury` (50 %), `media` (37 %), `random` (38 %) and `binaries` (36 %) all
+        // sit on the same side of 60 %, so that number cannot tell a mixed text block from
+        // already-compressed data. What separates them is whether the wide lane itself
+        // found anything: its payload is 14 % of the block on `canterbury` and 29 % on
+        // `binaries`, against 95 % on `media` and 100 % on `random`. A block the wide model
+        // could not shrink to three quarters is not going to be won by six more passes, so
+        // the ladder is offered only where that number is informative.
+        if w.len() * 4 >= filtered.len() * 3 {
+            return (w, false, false);
+        }
+        Some(w)
+    };
     let dense_text = matches!(profile, Profile::Max | Profile::Ultra) && digit_pct(data) <= 5;
     // The ratio profiles ask for the 2^24 match tables once a block is big enough for the
     // repeats to be far apart: 4 MiB each table at 2^20 is 1M slots for 8M+ positions, and
@@ -2134,7 +2182,10 @@ fn cm_dense_payload(
     let sel_job = || third_sel(filtered);
     let ind_job = || cm::encode_line_ind_block(filtered, cmp);
     let col_job = || cm::encode_column_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(6);
+    // The line contexts on pair counters (method 78): the one lane the ladder was
+    // missing, and the largest single move it had left at 2^27.
+    let lp_job = || cm::encode_line_pair_block(filtered, cmp);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(7);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2143,6 +2194,7 @@ fn cm_dense_payload(
     if effort >= 3 {
         jobs.push(&sel_job);
         jobs.push(&ind_job);
+        jobs.push(&lp_job);
     }
     if column_worth {
         jobs.push(&col_job);
@@ -2153,6 +2205,7 @@ fn cm_dense_payload(
     let third = (effort >= 2).then(|| results.next().expect("v24 pair"));
     let sel = (effort >= 3).then(|| results.next().expect("second layer"));
     let ind = (effort >= 3).then(|| results.next().expect("line indirect"));
+    let lp = (effort >= 3).then(|| results.next().expect("line pair"));
     let col = column_worth.then(|| results.next().expect("column lane"));
     // The candidates above are the same five, compared in the same order: the selector on
     // the state-pair lane (0.8-1.3 % on 4 MiB slices, the measurement log §2.61) and the indirect
@@ -2163,6 +2216,12 @@ fn cm_dense_payload(
         Some(b) if b.len() < here.len() => b,
         _ => here,
     };
+    // The wide model set enters the same comparison, as one more candidate.
+    if let Some(w) = wide_only {
+        if w.len() < best.len() {
+            best = w;
+        }
+    }
     let mut primed_used = false;
     best = match third {
         Some(c) if c.len() < best.len() => c,
@@ -2173,6 +2232,12 @@ fn cm_dense_payload(
         _ => best,
     };
     best = match ind {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    // The pair-counter line lane. Compared before the column lane, so a block neither
+    // of them beats keeps the payload it already had, byte for byte.
+    best = match lp {
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };
@@ -3055,9 +3120,10 @@ mod tests {
                     for &budget in &budgets {
                         let plan = plan_pool(profile, block, threads, budget);
                         assert!(plan.window >= 1, "{profile:?} {block} {budget}");
-                        // The ceiling is the profile's own candidate count: `ultra` runs
-                        // six since the column lane joined, so a constant here would be a
-                        // second place the candidate set has to be updated.
+                        // The bound is the candidate set, which is what `wave_cost`
+                        // prices: `ultra` runs seven since method 78 and the column lane
+                        // both joined the ladder, and a plan may hold every one of them
+                        // when the block is small enough for that many tables to fit.
                         assert!(
                             (1..=cm_candidate_count(profile)).contains(&plan.cm_tables),
                             "{profile:?} {block} {budget}: {} tables",
