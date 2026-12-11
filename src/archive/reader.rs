@@ -771,20 +771,31 @@ const PAYLOAD_SCRATCH_MAX: usize = 8 << 20;
 /// 42 x 24 `CreateFile` calls and 42 x 24 fresh payload buffers. Neither the handle nor
 /// the buffer depends on the chunk, so they are opened once and lent out per chunk -
 /// only one chunk decodes at a time, which is what makes a mutex enough.
+///
+/// `head` is the same argument one level further in. The pool fixed the *workers'*
+/// handles and left the call's own `File::open` at the top of `read_blocks_parallel`
+/// standing, so a chunk still cost one `CreateFile` for the header scan it runs before
+/// it can decide anything - and a chunk can be a single 64 KiB block, which is why
+/// extract time tracks the block count and not the byte count. There is nothing
+/// chunk-specific about that handle either: it is opened here, used under the same
+/// mutex the chunks already serialise on, and never exists twice.
 struct DecodePool {
+    head: File,
     slots: Vec<(File, PayloadScratch)>,
 }
 
 impl DecodePool {
     fn open(path: &Path, n: usize) -> Result<Self> {
+        let open = || -> Result<File> {
+            File::open(path).map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))
+        };
+        let head = open()?;
         let n = n.max(1);
         let mut slots = Vec::with_capacity(n);
         for _ in 0..n {
-            let f = File::open(path)
-                .map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
-            slots.push((f, PayloadScratch::new()));
+            slots.push((open()?, PayloadScratch::new()));
         }
-        Ok(DecodePool { slots })
+        Ok(DecodePool { head, slots })
     }
 }
 
@@ -824,6 +835,73 @@ impl PayloadScratch {
         }
         f.read_exact(&mut dst[..n]).map_err(|_| Error::Truncated)?;
         Ok(&dst[..n])
+    }
+}
+
+/// One block's decoded bytes, in a buffer that outlives the block.
+///
+/// `buf.len()` is the block's *high-water* length, not its length: [`Self::len`] is the
+/// block, and `buf` is kept deliberately longer so the next block a worker decodes finds
+/// bytes that are already initialised. That is the whole point - a fresh
+/// `Vec::with_capacity(raw_len)` per block pays a zero-fill of the block
+/// (`m15_decode_tokens`) plus the first touch of a fresh mapping, and the extract
+/// pipeline then drops the buffer. A block buffer per worker, recycled across chunks,
+/// pays neither after the first block.
+///
+/// It is still exact where it has to be: [`Self::bytes`] is the block and nothing else,
+/// the digest is taken over that, and a write reads that. The slack past `len` is the
+/// fast lane's own [`crate::fast::M15_SLACK`], which its copy regimes are allowed to
+/// write into and no code ever reads.
+#[derive(Default)]
+struct Block {
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl Block {
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    /// The block, as an owned allocation, exactly `len` bytes long.
+    fn into_vec(mut self) -> Vec<u8> {
+        self.buf.truncate(self.len);
+        self.buf
+    }
+
+    /// Take a block that already is its payload: a stored block's read buffer, handed
+    /// over rather than copied.
+    fn set_owned(&mut self, v: Vec<u8>) {
+        self.len = v.len();
+        self.buf = v;
+    }
+
+    /// A block whose bytes came out of a path that builds whole `Vec`s (a decode chain,
+    /// the anchor wave): exactly its own length, no slack, nothing to recycle into.
+    fn from_vec(v: Vec<u8>) -> Self {
+        Self { len: v.len(), buf: v }
+    }
+
+    /// Give the recycled buffer back before the caller allocates a block somewhere else.
+    ///
+    /// A lane that assembles its output in its own `Vec` cannot use this buffer, and
+    /// holding it while a second one of the same size is alive doubles what that block
+    /// costs. The budget the caller set bought one block, so one is what is kept: this
+    /// drops to nothing, and the next block that *is* decoded in place grows it again.
+    fn release(&mut self) {
+        self.buf = Vec::new();
+        self.len = 0;
+    }
+
+    /// At least `n` initialised bytes, and nothing written to them.
+    ///
+    /// The memset is the *growth*, which happens once per worker per size class. A
+    /// recycled buffer is already long enough and this is a comparison.
+    fn ensure(&mut self, n: usize) -> &mut [u8] {
+        if self.buf.len() < n {
+            self.buf.resize(n, 0);
+        }
+        &mut self.buf[..n]
     }
 }
 
@@ -1664,6 +1742,25 @@ impl Archive {
         dict: Option<&[u8]>,
         scratch: &mut PayloadScratch,
     ) -> Result<Vec<u8>> {
+        let mut out = Block::default();
+        self.decode_payload_into(f, h, dict, scratch, &mut out)?;
+        Ok(out.into_vec())
+    }
+
+    /// The same decode, into a buffer the caller owns and may be recycling.
+    ///
+    /// `dst` is filled in place and left with `dst.bytes() == raw_len`. A caller that hands
+    /// the same `Block` back for the next block - the extract pipeline does, once per
+    /// worker - pays the block's allocation and its zero-fill once instead of per block;
+    /// see [`Block`] and [`codec::decode_in_place`].
+    fn decode_payload_into(
+        &self,
+        f: &mut File,
+        h: &format::BlockHeader,
+        dict: Option<&[u8]>,
+        scratch: &mut PayloadScratch,
+        dst: &mut Block,
+    ) -> Result<()> {
         let payload = scratch.fill(f, h.stored_len as usize)?;
         if codec::stored_digest(payload) != h.stored_digest {
             return Err(Error::Corrupt("block payload checksum mismatch"));
@@ -1684,12 +1781,40 @@ impl Archive {
             // answer already in hand. The index's slot is still compared, so a wrong content
             // digest is refused here exactly as before.
             self.check_block_digest_known(h, h.stored_digest)?;
-            return Ok(raw);
+            dst.set_owned(raw);
+            return Ok(());
         }
-        let mut out = Vec::with_capacity(h.raw_len as usize);
-        codec::decode_with_dict(h.codec, h.filter, payload, &mut out, h.raw_len as usize, dict)?;
-        self.check_block_digest(h, &out)?;
-        Ok(out)
+        let raw_len = h.raw_len as usize;
+        // The one lane whose decoder writes a caller's buffer from its first byte to its
+        // last: method 15 with no word transform, which is what the `fastest` profile
+        // emits. It gets the recycled buffer, so after the first block it pays neither
+        // the allocation nor the zero-fill.
+        //
+        // Everything else keeps exactly the path it had - `codec::decode_with_dict` into
+        // a `Vec` sized to the block, which is then handed to `dst` - because a lane that
+        // assembles its output through a `Vec` (an entropy stage, the CM and PQ models, a
+        // column filter's transpose, a stored block's handed-over payload) would pay a
+        // second full copy to land in a slice instead. `fast::fills_in_place` is the same
+        // question the decoder itself asks, so the two cannot disagree.
+        if h.codec == codec::CODEC_FAST
+            && h.filter == codec::FILTER_NONE
+            && crate::fast::fills_in_place(payload)
+        {
+            let need = raw_len.saturating_add(crate::fast::M15_SLACK);
+            let buf = dst.ensure(need);
+            crate::fast::decode_block_in_place(payload, buf, raw_len)?;
+            dst.len = raw_len;
+        } else {
+            // Not the in-place lane: hand the recycled buffer back *before* the codec
+            // allocates the one it will use, so a 64 MiB block under a 4 MiB budget does
+            // not cost two of them - `a regression test` measures exactly that.
+            dst.release();
+            let mut out = Vec::with_capacity(raw_len);
+            codec::decode_with_dict(h.codec, h.filter, payload, &mut out, raw_len, dict)?;
+            dst.set_owned(out);
+        }
+        self.check_block_digest(h, dst.bytes())?;
+        Ok(())
     }
 
     /// The bytes an anchored block decodes against: the anchor's last
@@ -1952,21 +2077,37 @@ impl Archive {
         Ok(decoded)
     }
 
+    /// Decode every block in `wanted`, into buffers taken from `reuse`.
+    ///
+    /// `reuse` is the caller's free list of block buffers, and this call empties it: the
+    /// buffers that were used come back inside the returned vector, and any it did not
+    /// need are dropped with it. An empty `reuse` on the first chunk is the normal case -
+    /// then every buffer is allocated here, sized by the block it holds - and from the
+    /// second chunk on a worker decodes into a buffer it (or its predecessor) already
+    /// wrote, which is what [`Block`] exists for.
     fn read_blocks_parallel(
         &self,
         wanted: &[usize],
         threads: usize,
         budget: u64,
         pool: &Mutex<DecodePool>,
-    ) -> Result<Vec<Vec<u8>>> {
+        reuse: &mut Vec<Block>,
+    ) -> Result<Vec<Block>> {
         let n = wanted.len();
         if n == 0 {
             return Ok(Vec::new());
         }
-        // Any block with a history prefix puts its neighbours in the same decode
-        // chain, so that case walks the run in order instead of in parallel.
-        let mut f = File::open(&self.path)
-            .map_err(|e| Error::io(format!("open {}: {e}", self.path.display()), &e))?;
+        // The archive handle comes from the pool: a chunk is not a file open. Taking it
+        // also serialises chunk decodes against each other, which is what the pipeline
+        // below needs anyway - only one chunk decodes at a time - and the handle is used
+        // for the header scan, for the serial decode and by the workers through their own
+        // slots, never twice at once.
+        let mut borrowed = pool.lock().unwrap();
+        let DecodePool {
+            head,
+            slots: workers,
+        } = &mut *borrowed;
+        let mut f = head;
         let header_len = self.block_header_len();
         let mut chained = false;
         // A block primed from the archive's anchor is *not* a chain link: once the anchor
@@ -1983,7 +2124,10 @@ impl Archive {
             }
         }
         if needs_anchor && !chained {
-            return self.decode_anchor_wave(&mut f, wanted, threads, budget);
+            // The anchor wave decodes into buffers it builds itself (the anchor is cloned
+            // for every dependent block), so it neither takes nor gives a recycled one.
+            let raw = self.decode_anchor_wave(f, wanted, threads, budget)?;
+            return Ok(raw.into_iter().map(Block::from_vec).collect());
         }
         // How many blocks may be decoded at once: the thread count, capped by what
         // their declared decoder memory fits into the budget. A CM payload carries
@@ -2010,64 +2154,81 @@ impl Archive {
             let mut order: Vec<usize> = wanted.to_vec();
             order.sort_unstable();
             order.dedup();
-            let decoded = self.decode_chain(&mut f, &order, None)?;
+            let decoded = self.decode_chain(f, &order, None)?;
             let mut out = Vec::with_capacity(n);
             for &b in wanted {
-                out.push(
+                out.push(Block::from_vec(
                     decoded
                         .get(&b)
                         .cloned()
                         .ok_or(Error::Corrupt("block not decoded"))?,
-                );
+                ));
             }
             return Ok(out);
         }
-        let mut out: Vec<Option<Vec<u8>>> = (0..n).map(|_| None).collect();
+        // One destination per block, taken from the caller's free list where it has one.
+        let out: Vec<Block> = (0..n).map(|_| reuse.pop().unwrap_or_default()).collect();
         let threads = threads.max(1).min(n).min(words);
         if threads == 1 {
             let mut scratch = PayloadScratch::new();
+            let mut out = out;
             for (i, (off, h)) in headers.iter().enumerate() {
                 f.seek(SeekFrom::Start(off + header_len))
                     .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
-                out[i] = Some(self.decode_payload(&mut f, h, None, &mut scratch)?);
+                self.decode_payload_into(&mut *f, h, None, &mut scratch, &mut out[i])
+                    .map_err(|e| about_block(h.block_index as usize, e))?;
             }
-        } else {
-            let next = AtomicUsize::new(0);
-            let slots: Mutex<Vec<Option<Vec<u8>>>> = Mutex::new(out);
-            let err: Mutex<Option<Error>> = Mutex::new(None);
-            let mut borrowed = pool.lock().unwrap();
-            std::thread::scope(|s| {
-                for (f, scratch) in borrowed.slots.iter_mut().take(threads) {
-                    let next = &next;
-                    let slots = &slots;
-                    let err = &err;
-                    let headers = &headers;
-                    s.spawn(move || loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        let (off, h) = &headers[i];
-                        let res = f
-                            .seek(SeekFrom::Start(*off + header_len))
-                            .map_err(|e| Error::io(format!("seek: {e}"), &e))
-                            .and_then(|_| self.decode_payload(f, h, None, scratch));
-                        match res {
-                            Ok(v) => slots.lock().unwrap()[i] = Some(v),
-                            Err(e) => {
-                                *err.lock().unwrap() = Some(e);
-                                return;
-                            }
-                        }
-                    });
-                }
-            });
-            if let Some(e) = err.into_inner().unwrap() {
-                return Err(e);
-            }
-            out = slots.into_inner().unwrap();
+            return Ok(out);
         }
-        Ok(out.into_iter().map(|o| o.unwrap()).collect())
+        let next = AtomicUsize::new(0);
+        // `Option` because a worker takes its destination *out* of the slot to decode into
+        // it and puts it back: two lock acquisitions per block on the same uncontended
+        // mutex the old code already took once, against a block buffer that no longer
+        // allocates or zero-fills.
+        let blocks: Mutex<Vec<Option<Block>>> = Mutex::new(out.into_iter().map(Some).collect());
+        let err: Mutex<Option<Error>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            for (f, scratch) in workers.iter_mut().take(threads) {
+                let next = &next;
+                let slots = &blocks;
+                let err = &err;
+                let headers = &headers;
+                s.spawn(move || loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let (off, h) = &headers[i];
+                    let mut dst = match slots.lock().unwrap()[i].take() {
+                        Some(b) => b,
+                        None => continue,
+                    };
+                    let res = f
+                        .seek(SeekFrom::Start(*off + header_len))
+                        .map_err(|e| Error::io(format!("seek: {e}"), &e))
+                        .and_then(|_| {
+                            self.decode_payload_into(f, h, None, scratch, &mut dst)
+                                .map_err(|e| about_block(h.block_index as usize, e))
+                        });
+                    match res {
+                        Ok(()) => slots.lock().unwrap()[i] = Some(dst),
+                        Err(e) => {
+                            *err.lock().unwrap() = Some(e);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = err.into_inner().unwrap() {
+            return Err(e);
+        }
+        Ok(blocks
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|o| o.unwrap())
+            .collect())
     }
 
     /// Verify every block's stored payload against its header digest, without
@@ -2808,8 +2969,16 @@ impl Archive {
             let mut idx = 0usize;
             let mut cur_chunk = chunk_at(0);
             let pool = &decode_pool;
+            // The free list of block buffers. Every chunk decodes into the buffers the
+            // chunk before it has finished with, so a worker allocates and zero-fills a
+            // block buffer once per size class for the whole extraction instead of once
+            // per block - see `Block`. Two chunks are alive at a time (the one being
+            // written and the one being decoded), which is where the size of this list
+            // comes from; the pipeline below is what moves a chunk's buffers from
+            // `cur_raw` into `spare` and then into the next-but-one decode.
+            let mut spare: Vec<Block> = Vec::with_capacity(window);
             let mut cur_raw =
-                self.read_blocks_parallel(&cur_chunk, threads, self.budget.0, pool)?;
+                self.read_blocks_parallel(&cur_chunk, threads, self.budget.0, pool, &mut spare)?;
             loop {
                 for &k in &cur_chunk {
                     let desc = &self.index.blocks[k];
@@ -2820,14 +2989,20 @@ impl Archive {
                     }
                 }
                 idx += window;
-                // Launch the next chunk's decode *before* writing this one.
+                // Launch the next chunk's decode *before* writing this one. Its buffers
+                // are the ones the chunk before last has finished with: the chunk being
+                // written right now is still in use.
                 let inflight = if idx < wanted.len() {
                     let next = chunk_at(idx);
                     let mine = next.clone();
+                    let lend = std::mem::take(&mut spare);
                     Some((
                         next,
                         scope.spawn(move || {
-                            self.read_blocks_parallel(&mine, threads, self.budget.0, pool)
+                            let mut lend = lend;
+                            let got =
+                                self.read_blocks_parallel(&mine, threads, self.budget.0, pool, &mut lend);
+                            (got, lend)
                         }),
                     ))
                 } else {
@@ -2852,12 +3027,12 @@ impl Archive {
                                     }
                                     let a = sl.block_off as usize;
                                     let z = a + sl.len as usize;
-                                    if z > block.len() {
+                                    if z > block.bytes().len() {
                                         return Err(Error::Corrupt("slice outside decoded block"));
                                     }
                                     if let Some(h) = shard.hashers.get_mut(&sl.entry) {
                                         if hash_members {
-                                            h.update(&block[a..z]);
+                                            h.update(&block.bytes()[a..z]);
                                         }
                                     }
                                     if verify_only {
@@ -2894,7 +3069,7 @@ impl Archive {
                                         f.seek(SeekFrom::Start(sl.file_off))
                                             .map_err(|err| Error::io_text(format!("seek: {err}")))?;
                                     }
-                                    f.write_all(&block[a..z])
+                                    f.write_all(&block.bytes()[a..z])
                                         .map_err(|err| Error::io_text(format!("write: {err}")))?;
                                     // The member's stored time goes on here, while the
                                     // handle is open and the file is still at its staging
@@ -2936,9 +3111,17 @@ impl Archive {
                 }
                 match inflight {
                     Some((chunk, handle)) => {
-                        cur_raw = handle
+                        let (got, lend) = handle
                             .join()
-                            .map_err(|_| Error::io_text("decode worker panicked"))??;
+                            .map_err(|_| Error::io_text("decode worker panicked"))?;
+                        let next_raw = got?;
+                        // The chunk just written is finished with, so its buffers are
+                        // what the chunk after next will decode into. `cur_raw` is still
+                        // *this* chunk here - it is only replaced on the line below - and
+                        // that is the whole order this pipeline depends on.
+                        spare = lend;
+                        spare.append(&mut cur_raw);
+                        cur_raw = next_raw;
                         cur_chunk = chunk;
                     }
                     None => break,
@@ -3742,6 +3925,61 @@ mod payload_scratch_tests {
             Err(Error::Truncated) => {}
             other => panic!("expected Truncated, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::Block;
+
+    /// The buffer a worker recycles: `ensure` grows it once and never re-zeroes it, and
+    /// `bytes` reports the block rather than the buffer.
+    ///
+    /// This is the whole mechanism the extract pipeline's recycle depends on. If
+    /// `ensure` re-zeroed on every call the reader would pay the fast lane's memset per
+    /// block anyway, and if `bytes` reported the buffer instead of the block, every
+    /// write would carry the slack and the last 32 bytes of the previous block.
+    #[test]
+    fn a_recycled_block_grows_once_and_reports_only_the_block() {
+        let mut b = Block::default();
+        assert_eq!(b.bytes().len(), 0);
+        {
+            let dst = b.ensure(64);
+            assert_eq!(dst.len(), 64);
+            dst[0] = 0xAA;
+            dst[63] = 0xBB;
+        }
+        // Nothing has been decoded yet, so the block is empty even though the buffer is
+        // not: length and allocation are separate on purpose.
+        assert_eq!(b.bytes().len(), 0);
+        b.len = 8;
+        assert_eq!(b.bytes(), &[0xAA, 0, 0, 0, 0, 0, 0, 0]);
+        // A second, smaller request returns the same bytes and does not clear them.
+        let dst = b.ensure(30);
+        assert_eq!(dst.len(), 30);
+        assert_eq!(dst[0], 0xAA, "a recycled buffer must not be re-zeroed");
+        assert_eq!(b.buf.len(), 64, "and must not shrink");
+        // A larger one grows, and the bytes it already held survive.
+        let dst = b.ensure(128);
+        assert_eq!(dst.len(), 128);
+        assert_eq!(dst[0], 0xAA);
+        assert_eq!(dst[63], 0xBB);
+    }
+
+    /// A block that arrives as a whole `Vec` - a stored block's handed-over payload, or a
+    /// chain's output - reports exactly that many bytes and carries the allocation.
+    #[test]
+    fn a_block_taken_from_a_vector_reports_its_own_bytes() {
+        let mut b = Block::default();
+        b.set_owned(vec![1, 2, 3, 4]);
+        assert_eq!(b.bytes(), &[1, 2, 3, 4]);
+        assert_eq!(b.into_vec(), vec![1, 2, 3, 4]);
+
+        let mut b = Block::from_vec(vec![9; 7]);
+        assert_eq!(b.bytes(), &[9; 7]);
+        b.len = 3;
+        assert_eq!(b.bytes(), &[9; 3]);
+        assert_eq!(b.into_vec(), vec![9; 3], "the vector is cut to the block");
     }
 }
 

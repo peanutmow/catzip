@@ -1069,6 +1069,65 @@ pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> R
     res
 }
 
+/// Decode one payload into a buffer the caller already owns and reuses.
+///
+/// Safe Rust cannot hand out uninitialised bytes, so a block decoded into a fresh
+/// `Vec` pays a zero-fill of the whole block before the token loop writes a byte
+/// (`m15_decode_tokens`: `out.resize(base + cap, 0)`), on top of the fresh
+/// allocation that then page-faults on first touch. A *reader* has no reason to
+/// pay either: the buffer it decodes block `n` into already holds block `n-1`, so
+/// it is initialised and committed, and the only bytes past the block's end that
+/// anything writes are the [`M15_SLACK`] a wide copy runs into - bytes that are
+/// never read back. `out` is that buffer, `expected_len` is the block, and
+/// [`fills_in_place`] is the question a caller asks before it lends one.
+///
+/// Only the stream this function can prove is the bare token grammar takes that
+/// route: method 15 with a flags byte of exactly zero, i.e. no word transform and
+/// no bit `m15_decode_stream` would refuse. Every other method - and every method
+/// this lane ships elsewhere (13, 14) - is decoded by [`decode_at`] into a `Vec`
+/// and copied, which is what the callers that hand this function a fresh buffer
+/// did anyway. The bytes a payload decodes to, and the errors it is refused with,
+/// are the same on both routes.
+pub fn decode_block_in_place(payload: &[u8], out: &mut [u8], expected_len: usize) -> Result<()> {
+    if fills_in_place(payload) {
+        return m15_decode_tokens_at::<M15_LZ4, true>(&payload[2..], out, expected_len);
+    }
+    let mut tmp = Vec::with_capacity(expected_len);
+    decode_at(payload, &mut tmp, expected_len, 0)?;
+    let dst = out.get_mut(..expected_len).ok_or(Error::Truncated)?;
+    dst.copy_from_slice(&tmp);
+    Ok(())
+}
+
+/// Will [`decode_block_in_place`] fill the caller's buffer in place?
+///
+/// Method 15 with a flags byte of exactly zero: no word transform, and no bit
+/// `m15_decode_stream` would refuse. A caller with a recycled buffer asks this
+/// *before* it lends one, so a payload that would have to go through a `Vec` keeps
+/// exactly the allocation it had - and the reader and the decoder cannot disagree
+/// about which streams take the in-place route, because there is one answer.
+pub fn fills_in_place(payload: &[u8]) -> bool {
+    payload.first() == Some(&METHOD_TOKENS_LZ4) && payload.get(1) == Some(&0u8)
+}
+
+/// The method-15 token loop, over a destination the caller already owns.
+///
+/// The sibling of [`m15_decode_tokens`] for a buffer that is `token_len +
+/// M15_SLACK` bytes long *before* the call: the loop's whole precondition is that
+/// every store it makes lands below that, and `m15_token_loop` is the same code
+/// either way. Nothing is zeroed and nothing is truncated, because the caller -
+/// not a `Vec`'s length - is what says where the block ends.
+#[inline]
+fn m15_decode_tokens_at<const G: u8, const TIER: bool>(
+    ts: &[u8],
+    out: &mut [u8],
+    token_len: usize,
+) -> Result<()> {
+    let cap = token_len.checked_add(M15_SLACK).ok_or(Error::Truncated)?;
+    let dst = out.get_mut(..cap).ok_or(Error::Truncated)?;
+    m15_token_loop::<G, TIER>(ts, dst, token_len)
+}
+
 /// Which shape of the token loop each instantiation ships. Constants, so the probe and the
 /// decoder cannot disagree about what is shipped and a measurement build flips one place.
 /// See [`decode_tokens`] for the shapes and the earlier notes for the
@@ -1618,7 +1677,10 @@ const M15_LASTLITERALS: usize = 5;
 /// 32-byte word, so the last literal run and the last match of a block touch this much
 /// past their own end; the buffer is truncated to the exact length before the block is
 /// handed back, so those bytes are never observed.
-const M15_SLACK: usize = 32;
+///
+/// Public because a caller that owns the buffer has to size it: [`decode_block_in_place`]
+/// requires `expected_len + M15_SLACK` bytes for exactly this reason.
+pub const M15_SLACK: usize = 32;
 
 /// Encoder knobs. Every one of them changes which matches are found, never how a
 /// payload decodes - the grammar is the method byte.
@@ -3707,5 +3769,77 @@ mod lz4_tests {
             assert_eq!(out, data, "{c:?}: knobs changed the decoded bytes");
             assert!(payload.len() > 0 && payload.len() < baseline * 3);
         }
+    }
+
+    /// [`decode_block_in_place`] is the same decoder, on both of its routes.
+    ///
+    /// The in-place route is the method-15 token loop writing into a buffer the caller
+    /// sized; the fallback is `decode_at` into a `Vec` and one copy. Both have to turn
+    /// the same payload into the same bytes and refuse a broken one with the same error,
+    /// or the reader's choice of route would decide what an archive means.
+    #[test]
+    fn the_in_place_decoder_agrees_with_the_vector_one() {
+        let mut data = Vec::new();
+        for i in 0..64u8 {
+            data.extend_from_slice(&[i; 7]);
+            data.extend_from_slice(b"the quick brown fox jumps over the lazy dog. ");
+        }
+        data.extend_from_slice(&[0u8; 4096]);
+
+        // Method 15 with flags zero: the route this exists for.
+        let m15 = encode_lz4_block(&data, &Lz4Params::lz4());
+        assert_eq!(m15[0], METHOD_TOKENS_LZ4);
+        assert_eq!(m15[1], 0, "the shipped stream carries no flag");
+        let mut want = Vec::new();
+        decode_block(&m15, &mut want, data.len()).expect("decode");
+        assert_eq!(want, data);
+        let mut buf = vec![0u8; data.len() + M15_SLACK];
+        decode_block_in_place(&m15, &mut buf, data.len()).expect("decode in place");
+        assert_eq!(&buf[..data.len()], &want[..]);
+
+        // The lanes that fall back: a stored block, and every `fast`/`balanced` method
+        // byte (13/14 carry an entropy stage and are not method 15 at all).
+        for p in [FastParams::fast(), FastParams::balanced()] {
+            let enc = encode_block(&data, &p);
+            let mut want = Vec::new();
+            decode_block(&enc, &mut want, data.len()).expect("decode");
+            assert_eq!(want, data);
+            let mut buf = vec![0u8; data.len() + M15_SLACK];
+            decode_block_in_place(&enc, &mut buf, data.len()).expect("decode in place");
+            assert_eq!(&buf[..data.len()], &want[..], "method {} fell back", enc[0]);
+        }
+
+        // A word-tokenised method-15 stream carries a flag, so it takes the fallback and
+        // still lands on the block through the expansion.
+        let tokenised = crate::filters::words_encode(&data);
+        let enc = encode_lz4_tokenised(&tokenised, data.len(), false, &Lz4Params::lz4());
+        if !enc.is_empty() {
+            let mut want = Vec::new();
+            decode_block(&enc, &mut want, data.len()).expect("decode");
+            let mut buf = vec![0u8; data.len() + M15_SLACK];
+            decode_block_in_place(&enc, &mut buf, data.len()).expect("decode in place");
+            assert_eq!(&buf[..data.len()], &want[..]);
+        }
+
+        // A truncated stream, and a flag byte the grammar does not define: the error has
+        // to be the vector route's, on both.
+        let mut cases: Vec<Vec<u8>> = vec![m15[..m15.len() / 2].to_vec()];
+        let mut unknown_flag = m15.clone();
+        unknown_flag[1] = 4;
+        cases.push(unknown_flag);
+        let mut wrong_len = m15.clone();
+        wrong_len.truncate(m15.len() - 1);
+        cases.push(wrong_len);
+        for case in &cases {
+            let mut v = Vec::new();
+            let a = decode_block(case, &mut v, data.len()).unwrap_err();
+            let mut b = vec![0u8; data.len() + M15_SLACK];
+            let c = decode_block_in_place(case, &mut b, data.len()).unwrap_err();
+            assert_eq!(format!("{a:?}"), format!("{c:?}"), "a refusal differs");
+        }
+
+        // A destination shorter than the block is refused rather than overrun.
+        let mut tiny = vec![0u8; 8];
+        assert!(decode_block_in_place(&m15, &mut tiny, data.len()).is_err());
     }
 }
