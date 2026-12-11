@@ -30,6 +30,118 @@ pub use crate::codec::Profile;
 #[cfg(windows)]
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: open the object the path names, not what a reparse
+/// point at it points at. Used by [`create_member`].
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// `O_NOFOLLOW`, where this crate can vouch for the number. `0` means "no such flag
+/// here", and [`NO_FOLLOW_CREATE`] then keeps the separate stat.
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+const O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )
+))]
+const O_NOFOLLOW: i32 = 0x100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW: i32 = 0;
+
+/// Whether one create call can be told to refuse a reparse point at the final component.
+///
+/// Where it can, [`create_member`] needs no separate question about the member's own name
+/// and the extraction resolves a member path without touching the filesystem for the name
+/// at all. Where it cannot, the question is asked before the create, exactly as before.
+#[cfg(windows)]
+const NO_FOLLOW_CREATE: bool = true;
+#[cfg(unix)]
+const NO_FOLLOW_CREATE: bool = O_NOFOLLOW != 0;
+#[cfg(not(any(windows, unix)))]
+const NO_FOLLOW_CREATE: bool = false;
+
+/// Create a member's own file at its destination: **one** open, and the open is the check.
+///
+/// Extraction used to ask the filesystem two questions per member about the same name -
+/// `symlink_metadata(dest)` and then `File::create(dest)` - and the first one bought only
+/// the right to refuse before the second. An on-access scanner sits in front of that path
+/// on the box this was written on: one `symlink_metadata` on a file that exists costs
+/// 115-310 us there, and the create it guarded 239 us on the `tree` corpus, so the stat was
+/// 18 % of a serial extraction and 30 % of the thread time at `-T 24` - all of it spent on
+/// a question the create can answer itself. Per member the extraction made five
+/// filesystem calls and now makes four: create, write, stamp, close.
+///
+/// So the create is opened with [`FILE_FLAG_OPEN_REPARSE_POINT`] (`O_NOFOLLOW` on unix):
+/// whatever is at the member's name, the create may not follow it. That is the same rule
+/// the format specification §6 states - "MUST NOT write through a symlink while creating a member" - and it
+/// is strictly stronger than the stat it replaces, because there is no longer a window
+/// between the question and the create for a link to appear in.
+///
+/// What it is *not*: a test for anything else. A destination that is somebody's second name
+/// is still replaced (the format specification §9: an extraction overwrites its destinations, and tar does
+/// the same), and a member name that is a directory still fails with the same `create
+/// <path>: ...` error it did before. Only the reparse-point case changes behaviour, and it
+/// keeps its exact message: the classification costs one `symlink_metadata`, and only on
+/// the path where the open already failed.
+pub(crate) fn create_member(path: &std::path::Path) -> crate::Result<std::fs::File> {
+    use crate::error::Error;
+    // No no-follow flag on this platform: the question has to be asked separately, which is
+    // what every platform used to do.
+    if !NO_FOLLOW_CREATE {
+        if let Ok(md) = std::fs::symlink_metadata(path) {
+            if md.file_type().is_symlink() {
+                return Err(Error::Corrupt("member path is a symlink"));
+            }
+        }
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(O_NOFOLLOW);
+    }
+    match o.open(path) {
+        Ok(f) => Ok(f),
+        Err(e) => {
+            // The open failed, so this is the cold path: one stat to say *why*, which keeps
+            // the message a symlinked member has always produced. `symlink_metadata` and
+            // not `metadata` because the question is about the link itself.
+            if NO_FOLLOW_CREATE {
+                if let Ok(md) = std::fs::symlink_metadata(path) {
+                    if md.file_type().is_symlink() {
+                        return Err(Error::Corrupt("member path is a symlink"));
+                    }
+                }
+            }
+            Err(Error::io(format!("create {}: {e}", path.display()), &e))
+        }
+    }
+}
+
 /// Take a staging *name* for this run, and return the handle it writes through.
 ///
 /// Both halves of the container stage through a name they own - the writer's

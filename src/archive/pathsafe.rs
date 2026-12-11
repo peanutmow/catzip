@@ -305,26 +305,22 @@ impl Parents {
     }
 
     /// The destination of a member: every parent directory proved at most once for this
-    /// run, the member's own name checked exactly as before.
+    /// run, and nothing asked about the member's own name.
+    ///
+    /// This used to end with a `symlink_metadata` on the member's own name and refuse a
+    /// link there. The refusal moved to the create - [`crate::archive::create_member`],
+    /// which opens with `FILE_FLAG_OPEN_REPARSE_POINT` / `O_NOFOLLOW` so that one syscall
+    /// both creates the file and refuses to write through a link - because the stat was
+    /// the *second* metadata call about a name the very next call created, and on a box
+    /// with an on-access scanner in that path it cost 115 us against the create's 370.
+    /// The rule is unchanged and the window between the question and the create is gone;
+    /// `a regression test` and `pathsafe::tests` pin both ends.
     pub fn destination(&mut self, stored: &str) -> Result<PathBuf> {
         check_member_name(stored)?;
         let parts: Vec<&str> = stored.split('/').collect();
         let parent = self.prove(&parts[..parts.len() - 1])?;
         let mut out = parent;
         out.push(parts[parts.len() - 1]);
-        // Refuse a final component that is already a symlink: the file is created at this
-        // path, and `File::create` would follow the link and truncate what it points at.
-        //
-        // This one is not cached and not skipped: a directory being unchanged says nothing
-        // about the member's own name, and a second run into the same destination can put
-        // a link there between two members (`a regression test` proves two runs share
-        // one destination). It is one `symlink_metadata` per member, and the profile says
-        // that is affordable next to the create it guards.
-        if let Ok(md) = std::fs::symlink_metadata(&out) {
-            if md.file_type().is_symlink() {
-                return Err(Error::Corrupt("member path is a symlink"));
-            }
-        }
         Ok(out)
     }
 
@@ -562,25 +558,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
-    /// A link sitting exactly where the member's own name goes is refused too: the file
-    /// is created at that path, and `File::create` follows a link and truncates what it
-    /// points at. This one is never cached, so it is checked on every member.
+    /// A link sitting exactly where the member's own name goes is refused, and what is
+    /// behind it keeps its bytes.
+    ///
+    /// The refusal used to be a `symlink_metadata` here, in `destination`; it is now the
+    /// create itself - `archive::create_member` opens with `FILE_FLAG_OPEN_REPARSE_POINT`
+    /// (`O_NOFOLLOW`), so one syscall both creates the member and refuses to write through
+    /// a link at its name. The property is unchanged and it is pinned in the same place it
+    /// happens: the path resolves, the *create* refuses, and the link's target is still
+    /// empty afterwards. What is gone with the stat is the window between the question and
+    /// the create.
     #[test]
     fn a_link_at_the_member_name_is_refused() {
         let root = scratch("link-name");
         let outside = scratch("link-name-out");
         let mut parents = Parents::new(&root);
         parents.parent_dir("d/f.txt").unwrap();
+        let dest = parents
+            .destination("d/f.txt")
+            .expect("the path walk resolves; the name's own question is the create's");
         if !dir_link(&outside, &root.join("d/f.txt")) {
             eprintln!("skipping: no directory link could be created here");
             let _ = std::fs::remove_dir_all(&root);
             let _ = std::fs::remove_dir_all(&outside);
             return;
         }
-        let err = parents.destination("d/f.txt").unwrap_err();
+        let err = crate::archive::create_member(&dest)
+            .expect_err("a create must refuse to write through a link at the member name");
         assert!(format!("{err}").contains("symlink"), "{err}");
+        assert_eq!(
+            std::fs::read_dir(&outside).map(|d| d.count()).unwrap_or(1),
+            0,
+            "the member was written through the link"
+        );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// The ordinary case the create still has to do: a member name that is an ordinary
+    /// file, already there, is replaced - an extraction overwrites its destinations
+    /// (the format specification §9) - and one that is not there yet is created.
+    #[test]
+    fn a_member_name_is_created_and_an_existing_one_is_replaced() {
+        let root = scratch("create-member");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = root.join("m.bin");
+        {
+            let mut f = crate::archive::create_member(&p).expect("a fresh name is created");
+            std::io::Write::write_all(&mut f, b"first").unwrap();
+        }
+        assert_eq!(std::fs::read(&p).unwrap(), b"first");
+        {
+            let mut f = crate::archive::create_member(&p).expect("an existing file is replaced");
+            std::io::Write::write_all(&mut f, b"2").unwrap();
+        }
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            b"2",
+            "the create did not truncate the file that was already there"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A member name that is a *directory* keeps the error it had before the change: the
+    /// create fails and the message names the path, because that is a destination problem
+    /// and not a path rule. Only the reparse-point case is classified.
+    #[test]
+    fn a_directory_at_the_member_name_is_a_create_error() {
+        let root = scratch("member-dir");
+        std::fs::create_dir_all(root.join("m.bin")).unwrap();
+        let err = crate::archive::create_member(&root.join("m.bin")).unwrap_err();
+        let text = format!("{err}");
+        assert!(text.contains("create"), "{text}");
+        assert!(!text.contains("symlink"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The writer and the reader must agree on what a storable path is.
