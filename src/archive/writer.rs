@@ -1637,6 +1637,8 @@ struct DataWriter<'a> {
     used_anchor: bool,
     /// At least one block went out with filter 9, so the header must name `BCJ2` (1.10).
     used_bcj2: bool,
+    /// At least one payload is codec 1's method 15, so the header must name `FAST_LZ4`.
+    used_fast_lz4: bool,
     /// At least one payload - a block's or the packed metadata region's - took codec 1's
     /// methods 13/14, so the header has to declare [`features::FAST_SPLIT_CODED`].
     used_coded_model: bool,
@@ -1669,6 +1671,7 @@ impl<'a> DataWriter<'a> {
             && !self.used_anchor
             && !self.used_coded_model
             && !self.used_bcj2
+            && !self.used_fast_lz4
         {
             return Ok(());
         }
@@ -1685,6 +1688,12 @@ impl<'a> DataWriter<'a> {
         if self.used_pq {
             required |= features::PQ;
             minor = minor.max(format::VERSION_MINOR_PQ);
+        }
+        if self.used_fast_lz4 {
+            // A capability, not a version: the minor stays at 10, because a 1.9 reader that
+            // meets the bit refuses at the header either way, and an archive that never
+            // chooses method 15 does not carry it (the format specification §11.1).
+            required |= features::FAST_LZ4;
         }
         if self.used_bcj2 {
             required |= features::BCJ2;
@@ -1927,6 +1936,9 @@ impl<'a> DataWriter<'a> {
             }
             if enc.filter == crate::codec::FILTER_BCJ2 {
                 self.used_bcj2 = true;
+            }
+            if enc.codec == crate::codec::CODEC_FAST && crate::fast::carries_lz4(payload) {
+                self.used_fast_lz4 = true;
             }
             if enc.codec == crate::codec::CODEC_FAST && crate::fast::carries_coded_model(payload) {
                 self.used_coded_model = true;
@@ -3083,6 +3095,9 @@ fn write_archive(
             // block instead of being discovered by one.
             feats |= features::BCJ2;
             minor = minor.max(format::VERSION_MINOR_BCJ2);
+            // `fastest` is the config that emits method 15, and a stream cannot patch its
+            // header, so the capability is declared before the first block.
+            feats |= features::FAST_LZ4;
             // A stream cannot patch its header, so it declares the anchor flag up front.
             minor = minor.max(format::VERSION_MINOR_ANCHOR);
         }
@@ -3274,6 +3289,7 @@ fn write_archive(
         used_anchor: false,
         used_coded_model: false,
         used_bcj2: false,
+        used_fast_lz4: false,
         declared_features: head_features,
         declared_minor: head_minor,
         rec_group: opts.recovery,
@@ -3809,6 +3825,7 @@ mod header_patch_tests {
                 used_anchor: anchor,
                 used_coded_model: false,
                 used_bcj2: bcj2,
+                used_fast_lz4: false,
                 declared_features: declared,
                 declared_minor,
                 rec_group: None,

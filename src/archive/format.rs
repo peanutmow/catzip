@@ -151,13 +151,19 @@ pub mod features {
     /// block id and take the next field as the offset, which is corruption it would report
     /// far from the cause, so this is a required bit.
     pub const SPAN_CONTINUATION: u32 = 1 << 9;
+    /// At least one payload is codec 1's method 15, the LZ4-class token stream (§5.1.1.3).
+    /// Method 15 is payload-internal, so without this bit a 1.9 reader would meet the byte
+    /// at block decode and report an unknown method; with it, it refuses at the header and
+    /// names the capability. Set only when a block or the packed metadata region actually
+    /// chose method 15, so an archive that uses none keeps the word (and the bytes) it has.
+    pub const FAST_LZ4: u32 = 1 << 10;
     /// At least one block carries filter 9, the x86-64 displacement converter (minor 10).
     /// A reader that does not implement the filter has no way to tell "a filter I cannot
     /// invert" from "a corrupt index", so without the bit it would report corruption on a
     /// sound archive; with it, it refuses at the header and says which capability is
     /// missing. Set only when a block actually chose the filter, so an archive that does
     /// not use it keeps the feature word (and the bytes) it has today.
-    pub const BCJ2: u32 = 1 << 10;
+    pub const BCJ2: u32 = 1 << 11;
     pub const KNOWN: u32 = CDC
         | HISTORY
         | PQ
@@ -168,6 +174,7 @@ pub mod features {
         | DEDUP_BY_INDEX
         | LEAN_BLOCKS
         | SPAN_CONTINUATION
+        | FAST_LZ4
         | BCJ2;
 }
 

@@ -165,6 +165,13 @@ pub struct FastParams {
     /// Separate the token stream's two alphabets and pack the pair with one model
     /// (`METHOD_TOKENS_SPLIT_RANS4`). Encoder-side choice: a reader follows the id.
     pub split: bool,
+    /// Emit the LZ4-class token stream, method 15 (§5.1.1.3), instead of this lane's
+    /// token form. One hash probe, a nibble token byte, 2-byte offsets and wide copies:
+    /// 7.0x the pack speed and 2.9x the decode of the payload `fast` carries, at 2.056
+    /// against 2.890. The `fastest` profile is the only caller; a payload says in its
+    /// method byte what a reader must do, and the archive declares `FAST_LZ4` because of
+    /// it, so nothing here can change how an existing archive decodes.
+    pub lz4: bool,
 }
 
 impl FastParams {
@@ -195,6 +202,7 @@ impl FastParams {
             // and nothing measurable on decode (the measurement log §2.124).
             split: true,
             hash_bits: DEFAULT_HASH_BITS,
+            lz4: false,
         }
     }
     /// Longest distance this configuration may name, which is also the history the
@@ -220,6 +228,7 @@ impl FastParams {
             // and nothing measurable on decode (the measurement log §2.124).
             split: true,
             hash_bits: DEFAULT_HASH_BITS,
+            lz4: false,
         }
     }
 }
@@ -714,6 +723,13 @@ fn wrap_stage(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
 /// Only the outermost method byte can be one of the two: `wrap_rans_split`'s payload is
 /// final - `wrap_stage_best` compares it against Huffman and the interleaved coder and
 /// never wraps it again - so the answer is one byte, not a walk of the stage stack.
+/// Does this payload carry method 15, the LZ4-class token stream? The writer turns a yes
+/// into [`crate::archive::format::features::FAST_LZ4`], because a reader that predates the
+/// method would otherwise meet the byte at block decode.
+pub fn carries_lz4(payload: &[u8]) -> bool {
+    payload.first() == Some(&METHOD_TOKENS_LZ4)
+}
+
 pub fn carries_coded_model(payload: &[u8]) -> bool {
     matches!(
         payload.first(),
@@ -729,7 +745,7 @@ pub fn encode_block(data: &[u8], p: &FastParams) -> Vec<u8> {
     // place of the entropy stage. Encoder-side only, and off unless CAT_FAST_LZ4 asks
     // for it, because the feature bit that would make the payload legal in an archive
     // is not part of this revision.
-    if lz4_experiment_on() {
+    if p.lz4 || lz4_experiment_on() {
         return encode_lz4_block(data, &Lz4Params::lz4());
     }
     let inner = encode_block_raw(data, p);

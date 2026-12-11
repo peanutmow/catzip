@@ -876,11 +876,15 @@ pub fn fastest_params(len: usize, knobs: &Knobs) -> fast::FastParams {
         // One probe: the chain walk visits the head slot and stops.
         depth: knobs.depth.unwrap_or(1).clamp(1, 4096),
         hash_bits: bits,
-        // No entropy stage, no distance escape, no split coder: the payload is method 3.
+        // No entropy stage, no distance escape, no split coder: the payload is method 15,
+        // the LZ4-class token stream, which is 7.0x the pack speed and 2.9x the decode of
+        // the payload `fast` carries at 2.056 against 2.890 (the measurement log 2.126). Method 3
+        // was this profile's first lane and is 3-4x slower to pack on the same corpora.
         rans: false,
         huff: false,
         wide: false,
         split: false,
+        lz4: true,
         ..fast::FastParams::fast()
     }
 }
