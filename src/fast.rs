@@ -1793,7 +1793,10 @@ fn m15_encode_tokens<const G: u8>(data: &[u8], p: &Lz4Params, out: &mut Vec<u8>)
                 );
             // One-step lazy matching: ask whether the *next* position starts a longer
             // match, and if it does, spend a literal byte to take it.
-            if p.lazy && len < 64 && start + 1 + M15_MFLIMIT <= n {
+            // Only from a match that starts where the search is: the cursor then
+            // advances by exactly one, so the lazy path can never walk back into a
+            // position it has already probed, and the search always terminates.
+            if p.lazy && start == ip && len < 64 && start + 1 + M15_MFLIMIT <= n {
                 let v2 = m15_u32(data, start + 1);
                 let c2 = table[m15_hash(v2, bits)] as usize;
                 if c2 != u32::MAX as usize && c2 < start + 1 && start + 1 - c2 <= window
@@ -1807,7 +1810,7 @@ fn m15_encode_tokens<const G: u8>(data: &[u8], p: &Lz4Params, out: &mut Vec<u8>)
                             matchlimit - start - 1 - M15_MIN_MATCH,
                         );
                     if l2 > len + 1 {
-                        ip = start + 1;
+                        ip += 1;
                         continue;
                     }
                 }
@@ -2119,6 +2122,9 @@ pub fn decode_lz4_block_grammar(
     expected_len: usize,
     g: u8,
 ) -> Result<()> {
+    if payload.first() != Some(&METHOD_TOKENS_LZ4) {
+        return Err(Error::Corrupt("not a method-15 payload"));
+    }
     let body = payload.get(1..).ok_or(Error::Truncated)?;
     match g {
         M15_LIT5 => m15_decode::<M15_LIT5>(body, out, expected_len),
