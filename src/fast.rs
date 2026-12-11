@@ -1876,6 +1876,20 @@ fn m15_encode_tokens<const G: u8>(data: &[u8], p: &Lz4Params, out: &mut Vec<u8>)
 
 /// Decode a method-15 body (the payload after its method byte).
 fn m15_decode<const G: u8>(body: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Result<()> {
+    // `TIER` is the three-byte-token fast path. It is a parameter rather than a constant
+    // so the test below can decode the same stream with it switched off: an optimization
+    // that can change what a stream decodes to, or whether it is accepted at all, is not
+    // an optimization, and this is the seam that says so. The shipped build instantiates
+    // `true` and nothing else, so the `false` body is not in an archive reader.
+    m15_decode_stream::<G, true>(body, out, expected_len)
+}
+
+#[inline]
+fn m15_decode_stream<const G: u8, const TIER: bool>(
+    body: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: usize,
+) -> Result<()> {
     let flags = *body.first().ok_or(Error::Truncated)?;
     if flags & !(M15_FLAG_WORD | M15_FLAG_WORD_1B) != 0 {
         return Err(Error::Corrupt("unknown LZ4 stream flag"));
@@ -1902,7 +1916,7 @@ fn m15_decode<const G: u8>(body: &[u8], out: &mut Vec<u8>, expected_len: usize) 
         expected_len
     };
     let start = out.len();
-    m15_decode_tokens::<G>(&body[at..], out, token_len)?;
+    m15_decode_tokens::<G, TIER>(&body[at..], out, token_len)?;
     if word {
         let decoded = if one_byte {
             crate::filters::words_decode_1b(&out[start..])
@@ -1931,120 +1945,32 @@ fn m15_decode<const G: u8>(body: &[u8], out: &mut Vec<u8>, expected_len: usize) 
 
 /// The pointer loop (§5.1.1.3).
 ///
-/// `out` is grown to `token_len + M15_SLACK` once, so a wide copy can write a whole
-/// word past the end of the block it is producing, and truncated to exactly
-/// `token_len` at the end. Nothing here allocates per token and nothing iterates over a
-/// collection: two cursors, `ip` into the stream and `op` into the output.
-fn m15_decode_tokens<const G: u8>(ts: &[u8], out: &mut Vec<u8>, token_len: usize) -> Result<()> {
-    let lit_bits: u32 = if G == M15_LIT5 { 5 } else { 4 };
-    let lit_shift: u32 = if G == M15_LIT5 { 3 } else { 4 };
-    let lit_esc: usize = (1usize << lit_bits) - 1;
-    let mlen_bits: u32 = if G == M15_LIT5 { 3 } else { 4 };
-    let mlen_esc: usize = (1usize << mlen_bits) - 1;
-    let wide: bool = G == M15_WIDE;
-
+/// `out` is grown to `token_len + M15_SLACK` once, so a copy can write a whole chunk past
+/// the end of the block it is producing, and is truncated to exactly `token_len` at the
+/// end. Nothing here allocates per token and nothing iterates over a collection: two
+/// cursors, `ip` into the stream and `op` into the output, and every write lands in a
+/// slice that was sized before the loop started.
+fn m15_decode_tokens<const G: u8, const TIER: bool>(
+    ts: &[u8],
+    out: &mut Vec<u8>,
+    token_len: usize,
+) -> Result<()> {
     let base = out.len();
     let cap = token_len
         .checked_add(M15_SLACK)
         .ok_or(Error::Truncated)?;
     out.try_reserve(cap).map_err(|_| Error::Truncated)?;
     out.resize(base + cap, 0);
-    let end = base + token_len;
-    let ilen = ts.len();
-    let mut ip = 0usize;
-    let mut op = base;
-
-    let res = (|| -> Result<()> {
-        loop {
-            let token = *ts.get(ip).ok_or(Error::Truncated)? as usize;
-            ip += 1;
-            let mut lit = (token >> lit_shift) & lit_esc;
-            if lit == lit_esc {
-                loop {
-                    let b = *ts.get(ip).ok_or(Error::Truncated)? as usize;
-                    ip += 1;
-                    lit = lit.checked_add(b).ok_or(Error::Truncated)?;
-                    if b != 255 {
-                        break;
-                    }
-                }
-            }
-            if ip.checked_add(lit).is_none_or(|e| e > ilen) {
-                return Err(Error::Truncated);
-            }
-            if op.checked_add(lit).is_none_or(|e| e > end) {
-                return Err(Error::OutputOverrun {
-                    expected: token_len,
-                    actual: op - base + lit,
-                });
-            }
-            if lit != 0 {
-                // 8/16/32-byte copies, in that order of preference: the run is short in
-                // most tokens (71 % of enwik8's carry no literal at all), and a whole
-                // word moves in one instruction either way. The guard is LZ4's: a wide
-                // read needs that much stream left, and the destination always has it
-                // because of `M15_SLACK`.
-                if lit <= 8 && ip + 8 <= ilen {
-                    out[op..op + 8].copy_from_slice(&ts[ip..ip + 8]);
-                } else if lit <= 16 && ip + 16 <= ilen {
-                    out[op..op + 16].copy_from_slice(&ts[ip..ip + 16]);
-                } else if lit <= M15_SLACK && ip + M15_SLACK <= ilen {
-                    out[op..op + M15_SLACK].copy_from_slice(&ts[ip..ip + M15_SLACK]);
-                } else {
-                    out[op..op + lit].copy_from_slice(&ts[ip..ip + lit]);
-                }
-                ip += lit;
-                op += lit;
-            }
-            // A token with no offset behind it ends the stream (LZ4's convention, and
-            // what makes the last sequence literals-only).
-            if ip >= ilen {
-                break;
-            }
-            let lo = *ts.get(ip).ok_or(Error::Truncated)? as usize;
-            let hi = *ts.get(ip + 1).ok_or(Error::Truncated)? as usize;
-            ip += 2;
-            let mut offset = lo | (hi << 8);
-            if wide && offset == 0 {
-                let b = ts.get(ip..ip + 3).ok_or(Error::Truncated)?;
-                offset = MAX_OFFSET + 1 + (b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16);
-                ip += 3;
-            }
-            let mut mcode = token & mlen_esc;
-            if mcode == mlen_esc {
-                loop {
-                    let b = *ts.get(ip).ok_or(Error::Truncated)? as usize;
-                    ip += 1;
-                    mcode = mcode.checked_add(b).ok_or(Error::Truncated)?;
-                    if b != 255 {
-                        break;
-                    }
-                }
-            }
-            let len = mcode + M15_MIN_MATCH;
-            if offset == 0 || offset > op - base {
-                return Err(Error::Corrupt("fast codec offset out of range"));
-            }
-            if op.checked_add(len).is_none_or(|e| e > end) {
-                return Err(Error::OutputOverrun {
-                    expected: token_len,
-                    actual: op - base + len,
-                });
-            }
-            m15_copy_match(out, op, offset, len);
-            op += len;
-        }
-        if op - base != token_len {
-            return Err(Error::LengthMismatch {
-                expected: token_len,
-                actual: op - base,
-            });
-        }
-        Ok(())
-    })();
+    // One slicing test for the whole block instead of one per write: `dst` is the block
+    // plus its slack, so `dst[i]` for `i < dst.len()` is the only bound any store in the
+    // loop has to satisfy, and the loop proves that per token against `token_len`.
+    let res = match out.get_mut(base..base + cap) {
+        Some(dst) => m15_token_loop::<G, TIER>(ts, dst, token_len),
+        None => Err(Error::Truncated),
+    };
     match res {
         Ok(()) => {
-            out.truncate(end);
+            out.truncate(base + token_len);
             Ok(())
         }
         Err(e) => {
@@ -2054,67 +1980,229 @@ fn m15_decode_tokens<const G: u8>(ts: &[u8], out: &mut Vec<u8>, token_len: usize
     }
 }
 
-/// Copy `len` bytes from `off` back to the cursor, in whole words.
+/// Move a whole `CH`-byte chunk of `dst` from `op - off` to `op`.
 ///
-/// Three regimes, by how far back the source is: 32-byte words while the pattern cannot
-/// reach the word being written, 16-byte words when it is at least that far, and the
-/// LZ77 doubling rule below that - a chunk shorter than `off` cannot overlap itself, so
-/// each chunk doubles the pattern available to the next. The last chunk of a wide
-/// regime is a *whole* word, which is what `M15_SLACK` exists for.
+/// `off >= CH` is the entire precondition, and it is what lets the borrow be split: the
+/// source ends at `op - off + CH <= op`, so the two halves are disjoint. Both halves are
+/// fixed-size arrays, so this is one load and one store each - no call, no overlap test,
+/// and no length argument the compiler has to believe.
+#[inline(always)]
+fn m15_chunk<const CH: usize>(dst: &mut [u8], op: usize, off: usize) {
+    debug_assert!(off >= CH && off <= op && op + CH <= dst.len());
+    let (head, tail) = dst.split_at_mut(op);
+    // The bounds below are the loop's own guarantee, spelled out for the optimizer:
+    // `off <= op` puts the source inside `head`, and `op + CH <= dst.len()` puts the
+    // destination inside `tail`.
+    let src: &[u8; CH] = match head[op - off..op - off + CH].try_into() {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let d: &mut [u8; CH] = match <&mut [u8; CH]>::try_from(&mut tail[..CH]) {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    *d = *src;
+}
+
+/// Copy `len` bytes of history from `op - off` to `op`.
+///
+/// Four chunk regimes by how far back the pattern is - a chunk is never longer than the
+/// distance it travels from, so no chunk can overlap itself - and the doubling rule below
+/// four. `dst` carries `M15_SLACK` bytes past `op + len`, so the last chunk of a regime is
+/// a whole chunk and there is no tail case; the bytes a chunk writes past `len` are inside
+/// the slack or are rewritten by the next token.
 #[inline]
-fn m15_copy_match(out: &mut [u8], op: usize, off: usize, len: usize) {
+fn m15_copy_match(dst: &mut [u8], op: usize, off: usize, len: usize) {
     debug_assert!(off >= 1 && off <= op);
-    debug_assert!(op + len + M15_SLACK <= out.len());
-    if off >= M15_SLACK && len >= M15_SLACK {
+    debug_assert!(op + len <= dst.len());
+    if off >= 32 {
         let mut done = 0usize;
-        while done + M15_SLACK <= len {
-            out.copy_within(
-                op - off + done..op - off + done + M15_SLACK,
-                op + done,
-            );
-            done += M15_SLACK;
+        while done < len {
+            m15_chunk::<32>(dst, op + done, off);
+            done += 32;
         }
-        if done < len {
-            out.copy_within(
-                op - off + done..op - off + done + M15_SLACK,
-                op + done,
-            );
-        }
-        return;
-    }
-    if off >= 16 {
+    } else if off >= 16 {
         let mut done = 0usize;
-        while done + 16 <= len {
-            out.copy_within(op - off + done..op - off + done + 16, op + done);
+        while done < len {
+            m15_chunk::<16>(dst, op + done, off);
             done += 16;
         }
-        if done < len {
-            out.copy_within(op - off + done..op - off + done + 16, op + done);
+    } else if off >= 8 {
+        let mut done = 0usize;
+        while done < len {
+            m15_chunk::<8>(dst, op + done, off);
+            done += 8;
         }
-        return;
-    }
-    if len <= 32 {
-        // Short and near: a byte loop beats two memmove calls at this size.
-        let mut i = 0usize;
-        while i < len {
-            out[op + i] = out[op - off + i];
-            i += 1;
+    } else if off >= 4 {
+        let mut done = 0usize;
+        while done < len {
+            m15_chunk::<4>(dst, op + done, off);
+            done += 4;
         }
-        return;
+    } else {
+        // Below four the pattern's own period is shorter than a chunk, so each chunk is
+        // taken from the match start and the chunk length doubles: a chunk is legal while
+        // its source is behind the write pointer, which is `n <= off + done` for a source
+        // at the match start because `done` is always a multiple of the chunk so far.
+        let start = op - off;
+        let mut done = 0usize;
+        let mut avail = off;
+        while done < len {
+            let n = avail.min(len - done);
+            dst.copy_within(start..start + n, op + done);
+            done += n;
+            avail += n;
+        }
     }
-    // Below a word the pattern's own period is shorter than the copy, so each chunk is
-    // taken from the *match start* and the chunk length doubles: a chunk is legal while
-    // its source is behind the write pointer, which is `n <= off + done` for a source at
-    // the match start because `done` is always a multiple of `off`.
-    let start = op - off;
-    let mut done = 0usize;
-    let mut avail = off;
-    while done < len {
-        let n = avail.min(len - done);
-        out.copy_within(start..start + n, op + done);
-        done += n;
-        avail += n;
+}
+
+/// The token loop itself, over a destination slice of `token_len + M15_SLACK` bytes.
+///
+/// The stream is walked once and every token has two paths:
+///
+/// * **the three-byte token** - no literal run and no extension byte on either nibble, so
+///   the token is a token byte and its two offset bytes and nothing else. For the LZ4
+///   grammar that is `token < 15`, and it is 41-70 % of the tokens on the corpora this
+///   lane is measured on (binaries 41 %, json 68 %, enwik8 70 %). The whole token sits
+///   behind one `get` of four bytes, the offset comes out of the same 32-bit load, and the
+///   match is one 32-byte move;
+/// * **the general path** - every other token, exactly the walk the format describes.
+///
+/// The tier never decides anything the general path would not: it checks the distance, the
+/// produced length and the remaining stream, and falls through on any of them, so a stream
+/// the tier refuses is decoded - or refused with the same error - by the general path.
+#[inline]
+fn m15_token_loop<const G: u8, const TIER: bool>(
+    ts: &[u8],
+    dst: &mut [u8],
+    token_len: usize,
+) -> Result<()> {
+    let lit_bits: u32 = if G == M15_LIT5 { 5 } else { 4 };
+    let lit_shift: u32 = if G == M15_LIT5 { 3 } else { 4 };
+    let lit_esc: usize = (1usize << lit_bits) - 1;
+    let mlen_bits: u32 = if G == M15_LIT5 { 3 } else { 4 };
+    let mlen_esc: usize = (1usize << mlen_bits) - 1;
+    let wide: bool = G == M15_WIDE;
+    // The whole tier condition - literal nibble zero *and* match nibble below its escape,
+    // i.e. no extension byte on either - is one comparison: a token that clears both has
+    // nothing above the match nibble, so it is below the match escape.
+    let tier_max: usize = mlen_esc;
+
+    let ilen = ts.len();
+    let mut ip = 0usize;
+    let mut op = 0usize;
+    loop {
+        // ---- the three-byte token -------------------------------------------------
+        if let Some(w) = if TIER {
+            ts.get(ip..ip.wrapping_add(4))
+        } else {
+            None
+        } {
+            let hdr = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+            let token = (hdr & 0xFF) as usize;
+            if token < tier_max {
+                let offset = ((hdr >> 8) & 0xFFFF) as usize;
+                let len = token + M15_MIN_MATCH;
+                // The copy regime is part of the same condition instead of a second test
+                // inside: a match of 4 to 18 bytes at a distance of a whole word is one
+                // move, and anything closer simply is not a tier token - the general path
+                // copies it, with the doubling a short pattern needs anyway. Written this
+                // way the tier is one compare chain and one 32-byte move: no call, and no
+                // second dispatch on the same distance. `offset != 0` is also required
+                // here: in the wide grammar a zero offset is the distance escape, which is
+                // the general path's business.
+                if offset >= M15_SLACK && offset <= op && op + len <= token_len {
+                    m15_chunk::<M15_SLACK>(dst, op, offset);
+                    ip += 3;
+                    op += len;
+                    continue;
+                }
+            }
+        }
+        // ---- the general path -----------------------------------------------------
+        let token = *ts.get(ip).ok_or(Error::Truncated)? as usize;
+        ip += 1;
+        let mut lit = (token >> lit_shift) & lit_esc;
+        if lit == lit_esc {
+            loop {
+                let b = *ts.get(ip).ok_or(Error::Truncated)? as usize;
+                ip += 1;
+                lit = lit.checked_add(b).ok_or(Error::Truncated)?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if ip.checked_add(lit).is_none_or(|e| e > ilen) {
+            return Err(Error::Truncated);
+        }
+        if op.checked_add(lit).is_none_or(|e| e > token_len) {
+            return Err(Error::OutputOverrun {
+                expected: token_len,
+                actual: op + lit,
+            });
+        }
+        if lit != 0 {
+            // 8, 16 and 32-byte moves in that order of preference: the run is short in
+            // most tokens (66-70 % carry no literal at all), and the destination always
+            // has a whole chunk of room because of `M15_SLACK`.
+            if lit <= 8 && ip + 8 <= ilen {
+                dst[op..op + 8].copy_from_slice(&ts[ip..ip + 8]);
+            } else if lit <= 16 && ip + 16 <= ilen {
+                dst[op..op + 16].copy_from_slice(&ts[ip..ip + 16]);
+            } else if lit <= M15_SLACK && ip + M15_SLACK <= ilen {
+                dst[op..op + M15_SLACK].copy_from_slice(&ts[ip..ip + M15_SLACK]);
+            } else {
+                dst[op..op + lit].copy_from_slice(&ts[ip..ip + lit]);
+            }
+            ip += lit;
+            op += lit;
+        }
+        // A token with no offset behind it ends the stream (LZ4's convention, and what
+        // makes the last sequence literals-only).
+        if ip >= ilen {
+            break;
+        }
+        let lo = *ts.get(ip).ok_or(Error::Truncated)? as usize;
+        let hi = *ts.get(ip + 1).ok_or(Error::Truncated)? as usize;
+        ip += 2;
+        let mut offset = lo | (hi << 8);
+        if wide && offset == 0 {
+            let b = ts.get(ip..ip + 3).ok_or(Error::Truncated)?;
+            offset = MAX_OFFSET + 1 + (b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16);
+            ip += 3;
+        }
+        let mut mcode = token & mlen_esc;
+        if mcode == mlen_esc {
+            loop {
+                let b = *ts.get(ip).ok_or(Error::Truncated)? as usize;
+                ip += 1;
+                mcode = mcode.checked_add(b).ok_or(Error::Truncated)?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let len = mcode + M15_MIN_MATCH;
+        if offset == 0 || offset > op {
+            return Err(Error::Corrupt("fast codec offset out of range"));
+        }
+        if op.checked_add(len).is_none_or(|e| e > token_len) {
+            return Err(Error::OutputOverrun {
+                expected: token_len,
+                actual: op + len,
+            });
+        }
+        m15_copy_match(dst, op, offset, len);
+        op += len;
     }
+    if op != token_len {
+        return Err(Error::LengthMismatch {
+            expected: token_len,
+            actual: op,
+        });
+    }
+    Ok(())
 }
 
 /// `#[doc(hidden)]` seam for the probe: the same encoder over every grammar
@@ -3386,6 +3474,102 @@ mod lz4_tests {
             }
         }
         eprintln!("{refused} prefixes refused, {accepted} still decode");
+    }
+
+    /// Decode one body with the three-byte-token tier on or off. `g` is a runtime value
+    /// and `TIER` is a const generic, so this is the dispatch between them.
+    fn decode_with_tier(
+        g: u8,
+        tier: bool,
+        body: &[u8],
+        out: &mut Vec<u8>,
+        expected_len: usize,
+    ) -> Result<()> {
+        match (g, tier) {
+            (M15_LIT5, true) => m15_decode_stream::<M15_LIT5, true>(body, out, expected_len),
+            (M15_LIT5, false) => m15_decode_stream::<M15_LIT5, false>(body, out, expected_len),
+            (M15_WIDE, true) => m15_decode_stream::<M15_WIDE, true>(body, out, expected_len),
+            (M15_WIDE, false) => m15_decode_stream::<M15_WIDE, false>(body, out, expected_len),
+            (_, true) => m15_decode_stream::<M15_LZ4, true>(body, out, expected_len),
+            (_, false) => m15_decode_stream::<M15_LZ4, false>(body, out, expected_len),
+        }
+    }
+
+    /// The three-byte-token tier is a speed path and nothing else.
+    ///
+    /// Per token it decides whether the four bytes it wants are present, whether the
+    /// distance and the produced length are legal, and whether the match is a whole word
+    /// away - and then it copies. Every one of those is a condition the general path
+    /// tests anyway, so switching the tier off must change neither the bytes a stream
+    /// decodes to nor whether a broken stream is refused. This walks every prefix of the
+    /// short shapes and a sample of the long ones, plus single-bit mutants, through both
+    /// paths in all three grammars, and demands the same verdict and the same bytes.
+    #[test]
+    fn the_tier_is_speed_only_never_a_verdict() {
+        let p = Lz4Params::lz4();
+        let mut compared = 0usize;
+        let mut refused = 0usize;
+        for (g, _wide, _lit5, name) in grammars() {
+            for (tag, data) in shapes() {
+                let payload = plain_payload(&data, &p, g);
+                if payload[0] == METHOD_STORED {
+                    continue;
+                }
+                let body = &payload[1..];
+                let step = if body.len() > 4096 { body.len() / 200 } else { 1 };
+                let mut n = 0usize;
+                while n <= body.len() {
+                    let mut a = Vec::new();
+                    let mut b = Vec::new();
+                    let ra = decode_with_tier(g, true, &body[..n], &mut a, data.len());
+                    let rb = decode_with_tier(g, false, &body[..n], &mut b, data.len());
+                    assert_eq!(
+                        ra.is_ok(),
+                        rb.is_ok(),
+                        "{name} {tag}: tier and no-tier disagree on a {n}-byte prefix"
+                    );
+                    assert!(
+                        a == b,
+                        "{name} {tag}: tier and no-tier decode a {n}-byte prefix differently"
+                    );
+                    if ra.is_err() {
+                        assert!(a.is_empty(), "{name} {tag}: a refusal left bytes behind");
+                        refused += 1;
+                    }
+                    compared += 1;
+                    n += step;
+                }
+                let mut r = Rng::new(21);
+                for _ in 0..32 {
+                    let mut m = body.to_vec();
+                    let at = r.below(m.len());
+                    m[at] ^= 1 << r.below(8);
+                    let mut a = Vec::new();
+                    let mut b = Vec::new();
+                    let ra = decode_with_tier(g, true, &m, &mut a, data.len());
+                    let rb = decode_with_tier(g, false, &m, &mut b, data.len());
+                    assert_eq!(
+                        ra.is_ok(),
+                        rb.is_ok(),
+                        "{name} {tag}: tier and no-tier disagree on the mutant at {at}"
+                    );
+                    assert!(
+                        a == b,
+                        "{name} {tag}: the mutant at {at} decodes differently"
+                    );
+                    if ra.is_ok() {
+                        assert_eq!(
+                            a.len(),
+                            data.len(),
+                            "{name} {tag}: an accepted mutant was short"
+                        );
+                    }
+                    compared += 1;
+                }
+            }
+        }
+        eprintln!("{compared} tier/no-tier stream pairs agree, {refused} refused");
+        assert!(refused > 100, "the sweep must refuse something: {refused}");
     }
 
     /// The flags byte is part of the grammar: an unknown bit is refused, not ignored.
