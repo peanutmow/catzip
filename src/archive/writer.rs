@@ -1571,9 +1571,33 @@ impl<'a> DataWriter<'a> {
 /// byte.
 pub const REC_SHARD: usize = 16 * 1024;
 
-/// Block sizes `ultra` packs the payload at before choosing: the profile's own
-/// geometry and the smaller one that wins on data with per-block structure.
-const ULTRA_GEOMETRIES: [usize; 2] = [64 << 20, 8 << 20];
+/// Block sizes `ultra` packs the payload at before choosing: the profile's own geometry,
+/// the smaller one that wins on data with per-block structure, and a 2 MiB point that was
+/// added because the first two bracket the whole answer on two of the eleven corpora.
+///
+/// The trial is a *measurement*, not a prediction - every candidate is packed whole and the
+/// smallest archive is kept - so adding a point can never grow an archive, and the only
+/// question a new point has to answer is whether any corpus's minimum is at it. Two were at
+/// sizes this list did not contain. Measured at `-p ultra` on the benchmark corpora, archive
+/// bytes against the 64/8 MiB pair (`the measurement log`'s tables are whole-corpus; these are the
+/// `an earlier benchmark` copies):
+///
+/// | corpus | 64 MiB (auto before) | 4 MiB | 2 MiB | 1 MiB |
+/// |---|---:|---:|---:|---:|
+/// | canterbury | 397,860 | 397,860 | 370,365 | **369,740** |
+/// | media | 10,163,355 (the 8 MiB arm won) | 10,154,745 | **10,150,592** | 10,234,392 |
+/// | json | **367,818** | 368,893 | 372,735 | 379,332 |
+/// | csv | **517,379** | 519,591 | 521,977 | 525,995 |
+/// | binaries | **4,377,008** | 4,401,459 | 4,423,254 | - |
+/// | tree, smallfiles, logs, versioned, enwik8, silesia | **best** | - | worse | - |
+///
+/// So `canterbury` - eleven unrelated files, which is the shape a small block is for - is
+/// **7.07 %** smaller at 1 MiB and 6.91 % at 2 MiB, and `media` is 0.126 % smaller at 2 MiB.
+/// 4 MiB is in the table because it was measured and is *not* in the list: it wins nowhere.
+/// 1 MiB is not in the list either, and that one is a judgement rather than a measurement -
+/// it is 625 B better than 2 MiB on canterbury and worse everywhere else, for a fourth full
+/// pack of every archive under 128 MiB. One more line here if that trade is ever wanted.
+const ULTRA_GEOMETRIES: [usize; 3] = [64 << 20, 8 << 20, 2 << 20];
 
 /// The geometry `ultra` uses for a version series: one version per 16 MiB block, which is
 /// neither of [`ULTRA_GEOMETRIES`] and therefore has its own temporary file name.
@@ -1585,14 +1609,14 @@ const SERIES_GEOMETRY: usize = 16 << 20;
 /// [`own_outputs`] when it keeps them out of the member walk. The two used to be separate
 /// - `ULTRA_GEOMETRIES` for the exclusion and a bare `16 << 20` for the series pass - so
 /// the series candidate was archived into the archive it was producing.
-const OWN_OUTPUT_GEOMETRIES: [usize; 3] = [64 << 20, 8 << 20, SERIES_GEOMETRY];
+const OWN_OUTPUT_GEOMETRIES: [usize; 4] = [64 << 20, 8 << 20, 2 << 20, SERIES_GEOMETRY];
 
-/// Above this many input bytes `ultra` keeps its own geometry and does not run the second
-/// pass. The two geometries differ by how much context a model gets and how often it can
+/// Above this many input bytes `ultra` keeps its own geometry and does not run the geometry
+/// trial. The candidates differ by how much context a model gets and how often it can
 /// re-choose, which stops mattering once an archive has dozens of blocks either way, while
-/// the second pass would double an already hours-long pack. 128 MiB is four blocks at the
-/// small geometry and two at the large one: below it every benchmark corpus that moves sits.
-/// `-b 64M` restores the single pass at any size.
+/// the trial packs the whole archive once per candidate. 128 MiB is the size below which
+/// every benchmark corpus that moves sits; beyond it the largest geometry is the one that
+/// wins anyway. `-b 64M` restores the single pass at any size.
 const ULTRA_TRIAL_MAX: u64 = 128 << 20;
 
 /// Per mille of sampled 8-byte words that recur in another 64 KiB window at least two
@@ -1726,17 +1750,19 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     Ok(summary)
 }
 
-/// Pack at [`ULTRA_GEOMETRIES`], keep the smaller archive, and move it into place.
+/// Pack at every [`ULTRA_GEOMETRIES`] point, keep the smallest archive, and move it into
+/// place.
 ///
 /// Each candidate is written to a temporary file beside the destination (the same filesystem,
-/// so the final step is a rename) and the loser is removed. Peak disk is two archives for the
-/// duration of the run, which is what the profile already spends in memory: at `ultra` a block
-/// in flight holds three 2^27 counter tables.
+/// so the final step is a rename) and the losers are removed. Peak disk is one archive per
+/// candidate for the duration of the run, which is what the profile already spends in memory:
+/// at `ultra` a block in flight holds three 2^27 counter tables.
 ///
 /// The candidates are independent pure functions of the same input and write different files,
 /// so they run *concurrently*: same payloads, same comparison, same archive, one pack of wall
-/// clock instead of two (the measurement log §2.75). Each one gets half the caller's `--memory` budget
-/// while both are live, because the writer's block pool charges that budget per writer.
+/// clock instead of one per candidate (the measurement log §2.75). Each one gets `--memory` divided by
+/// the candidate count while they are all live, because the writer's block pool charges that
+/// budget per writer.
 fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summary> {
     let t0 = Instant::now();
     // Appended, not `with_extension`: an archive already named `x.geom8192` must not have its
@@ -1746,12 +1772,12 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
         tmp.push(format!(".geom{}", size >> 10));
         PathBuf::from(tmp)
     };
-    // Whether the second geometry can differ at all, decided before either pass runs instead
-    // of after the first one: nothing can differ below one block of the smaller geometry,
-    // where both runs produce exactly the same single block, and above `ULTRA_TRIAL_MAX` the
-    // second pass would double an already hours-long pack. The walk is metadata only and the
-    // skip path is the one the first candidate will pass to `write_archive`, so the total is
-    // the same number that pass would have reported.
+    // Whether a second geometry can differ at all, decided before any pass runs instead of
+    // after the first one: nothing can differ at or below one block of the *smallest*
+    // geometry, where every run produces exactly the same single block, and above
+    // `ULTRA_TRIAL_MAX` the extra passes would each repeat a pack that is already hours long.
+    // The walk is metadata only and the skip path is the one the first candidate will pass to
+    // `write_archive`, so the total is the same number that pass would have reported.
     let outputs = own_outputs(archive);
     let small_block = ULTRA_GEOMETRIES[ULTRA_GEOMETRIES.len() - 1] as u64;
     let scanned = walk_parallel(inputs, &outputs, opts.threads)?;
