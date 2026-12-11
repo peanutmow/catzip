@@ -1504,6 +1504,46 @@ fn encode_pair<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8], coding: ModelCoding
     Some(out)
 }
 
+/// One byte at `pos`, or 0 past the end.
+///
+/// Renormalisation reads ahead of what it consumes (see [`renorm`]), so the read cannot
+/// be conditional on the length. What it must not do is read out of bounds: `get` gives
+/// the byte or 0, and the half's own length check afterwards is what refuses a body that
+/// ran dry - the same error the loop used to raise per byte.
+#[inline]
+fn peek(body: &[u8], pos: usize) -> u32 {
+    body.get(pos).copied().unwrap_or(0) as u32
+}
+
+/// Renormalise `state` from `body` at `pos`, taking the same bytes the loop takes, in
+/// the same order, without a branch.
+///
+/// The loop this replaces was `while state < RANS_L { state = state << 8 | next }`. It
+/// runs zero, one or two times, it is data-dependent on the decode itself, and on this
+/// box it is the single most expensive thing in the stage: deleting it outright (an
+/// ablation, `a measurement probe --features rans-ablate` variant 4) makes the pair decoder
+/// **108 % faster on enwik8**, and the branchless form below recovers 17.2 % of that
+/// (the earlier notes §2).
+///
+/// The iteration count is bounded by arithmetic rather than by a test. After a symbol,
+/// `state = f * (s >> 11) + (slot - start)` with `s >= RANS_L = 2^23`, so `s >> 11 >=
+/// 2^12`, every `f` is at least 1 and `slot >= start`; hence `state >= 2^12`, one shift
+/// takes it to `>= 2^20` and two to `>= 2^28 > RANS_L`. Two conditional shifts therefore
+/// reach exactly the state the loop reaches, and the caller's length check is what
+/// refuses a corrupt state that would have needed a third byte - which is a state the
+/// encoder cannot write, so no archive that decodes today decodes differently.
+#[inline]
+fn renorm(state: u32, body: &[u8], pos: &mut usize) -> u32 {
+    let n0 = (state < RANS_L) as u32;
+    let m0 = 0u32.wrapping_sub(n0);
+    let s1 = (state << (n0 * 8)) | (peek(body, *pos) & m0);
+    let n1 = (s1 < RANS_L) as u32;
+    let m1 = 0u32.wrapping_sub(n1);
+    let s2 = (s1 << (n1 * 8)) | (peek(body, *pos + n0 as usize) & m1);
+    *pos += (n0 + n1) as usize;
+    s2
+}
+
 /// Decoder counterpart of [`encode_pair`], under the same context rule.
 fn decode_pair<C: PairCtx>(
     payload: &[u8],
@@ -1552,29 +1592,19 @@ fn decode_pair<C: PairCtx>(
     // One symbol off one of the four interleaved chains.
     //
     // The four states, the four body cursors and the context history are locals, so the
-    // chain lives in registers: `$s` and `$body` are the caller's per-state local and
-    // `$c` is the context, computed from scalars the caller already holds. The body
-    // cursor is a *shrinking slice* rather than an index into `bodies[k]`, which takes
-    // the bounds check off the renormalisation path: `split_first` cannot read out of
-    // bounds by construction, and it cannot disagree with the declared length either.
+    // chain lives in registers: `$s`, `$pos` and `$body` are the caller's per-state
+    // locals and `$c` is the context, computed from scalars the caller already holds.
+    // Renormalisation goes through [`renorm`], which takes the same bytes the loop took
+    // and takes them without a branch (an earlier sweep).
     macro_rules! step {
-        ($s:expr, $body:expr, $c:expr, $out:expr) => {{
+        ($s:expr, $pos:expr, $body:expr, $c:expr, $out:expr) => {{
             let slot = ($s & (TOT - 1)) as usize;
             let packed = dec[$c * TOT as usize + slot];
             let sym = (packed >> SLOT_SYM_SHIFT) as u8;
             let start = (packed >> SLOT_START_SHIFT) & SLOT_MASK;
             let f = packed & SLOT_MASK;
-            let mut state = f * ($s >> PROB_BITS) + (slot as u32 - start);
-            while state < RANS_L {
-                match $body.split_first() {
-                    Some((&byte, rest)) => {
-                        $body = rest;
-                        state = (state << 8) | byte as u32;
-                    }
-                    None => return Err(Error::Corrupt("rans pair: body underrun")),
-                }
-            }
-            $s = state;
+            let state = f * ($s >> PROB_BITS) + (slot as u32 - start);
+            $s = renorm(state, $body, &mut $pos);
             $out.push(sym);
             sym
         }};
@@ -1586,23 +1616,29 @@ fn decode_pair<C: PairCtx>(
     // `split` - so no rule is consulted here at all.
     let mut s = states;
     let mut body = bodies;
+    let mut pos = [0usize; ILV];
     let mut prev = 0u8;
     let mut i = 0usize;
     while split - i >= ILV {
-        prev = step!(s[0], body[0], (prev >> 5) as usize, a);
-        prev = step!(s[1], body[1], (prev >> 5) as usize, a);
-        prev = step!(s[2], body[2], (prev >> 5) as usize, a);
-        prev = step!(s[3], body[3], (prev >> 5) as usize, a);
+        prev = step!(s[0], pos[0], body[0], (prev >> 5) as usize, a);
+        prev = step!(s[1], pos[1], body[1], (prev >> 5) as usize, a);
+        prev = step!(s[2], pos[2], body[2], (prev >> 5) as usize, a);
+        prev = step!(s[3], pos[3], body[3], (prev >> 5) as usize, a);
         i += ILV;
     }
     while i < split {
         prev = match i % ILV {
-            0 => step!(s[0], body[0], (prev >> 5) as usize, a),
-            1 => step!(s[1], body[1], (prev >> 5) as usize, a),
-            2 => step!(s[2], body[2], (prev >> 5) as usize, a),
-            _ => step!(s[3], body[3], (prev >> 5) as usize, a),
+            0 => step!(s[0], pos[0], body[0], (prev >> 5) as usize, a),
+            1 => step!(s[1], pos[1], body[1], (prev >> 5) as usize, a),
+            2 => step!(s[2], pos[2], body[2], (prev >> 5) as usize, a),
+            _ => step!(s[3], pos[3], body[3], (prev >> 5) as usize, a),
         };
         i += 1;
+    }
+    // The branchless renormalisation reads ahead of what it consumes, so a body that ran
+    // dry is caught here instead of per byte. The error is the loop's own.
+    if pos.iter().enumerate().any(|(k, &p)| p > body[k].len()) {
+        return Err(Error::Corrupt("rans pair: body underrun"));
     }
 
     // ---- the literal half ---------------------------------------------------------
@@ -1624,11 +1660,12 @@ fn decode_pair<C: PairCtx>(
     };
     let mut first: &[u8] = &map;
     // The literal half continues the chain where the structure half stopped, so its first
-    // symbol belongs to chain `split % ILV`, not 0: rotate the chains - state and body
-    // cursor together - instead of paying a modulo per symbol.
+    // symbol belongs to chain `split % ILV`, not 0: rotate the chains - state, body
+    // cursor and read position together - instead of paying a modulo per symbol.
     let rot = split % ILV;
     s.rotate_left(rot);
     body.rotate_left(rot);
+    pos.rotate_left(rot);
     // `ClassCtx` reads the last structure byte across the boundary; method 14's literal
     // rules start the half cold, because `b[j-1]` is 0 at j == 0.
     let mut p1 = if C::LIT_FROM_ST {
@@ -1642,7 +1679,7 @@ fn decode_pair<C: PairCtx>(
         ($k:expr) => {{
             let st = first.first().copied().unwrap_or(0);
             first = first.get(1..).unwrap_or(&[]);
-            let sym = step!(s[$k], body[$k], C::lit_ctx(p1, p2, st), b);
+            let sym = step!(s[$k], pos[$k], body[$k], C::lit_ctx(p1, p2, st), b);
             p2 = p1;
             p1 = sym;
         }};
@@ -1662,6 +1699,9 @@ fn decode_pair<C: PairCtx>(
             _ => lit_step!(3),
         }
         m += 1;
+    }
+    if pos.iter().enumerate().any(|(k, &p)| p > body[k].len()) {
+        return Err(Error::Corrupt("rans pair: body underrun"));
     }
     Ok(())
 }
@@ -2316,3 +2356,10 @@ mod round8_tests {
         );
     }
 }
+
+#[cfg(feature = "rans-ablate")]
+#[path = "rans_ablate.rs"]
+mod rans_ablate;
+#[cfg(feature = "rans-ablate")]
+#[doc(hidden)]
+pub use rans_ablate::{pair_variant, variant_is_faithful};

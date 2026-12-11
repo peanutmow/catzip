@@ -45,6 +45,12 @@ cm-ablate = []
 # the same input. It changes no stream and no archive byte; it only makes the alternative
 # shapes reachable. See the earlier notes.
 token-ablate = []
+# Measurement only, NEVER a shipped build: the pair decoder's inner loop split into
+# variants and ablations, so a probe can price the per-symbol append and the
+# renormalisation branch against the loop they live in. Variant 0 is the shipped
+# loop; variants 2 and 4 decode different bytes by design. See
+# the earlier notes.
+rans-ablate = []
 
 [profile.release]
 opt-level = 3
