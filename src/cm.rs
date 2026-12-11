@@ -612,6 +612,38 @@ const LINE_COL_EXP2: u16 = 0x10 | 0x80 | 0x1000 | 0x2000 | 0x4000;
 /// and `csv` are the two where 82 is still the winner on a slice: 83 is 64 and 64 bytes
 /// larger there, which is why this is a candidate and not a replacement.
 pub const METHOD_CM_LINE_COL_MM: u8 = 83;
+
+/// The switches method 84 adds to [`LINE_COL_EXP2`]: two more sparse contexts (bit 5,
+/// the `(1,2,4)` triple and the `(2,5)` pair) and the two-byte history of the indirect
+/// model (bit 8, `ind16`). Neither has a table of its own beyond `ind16`'s 2 x 2^16
+/// slots, and both were measured-only bits before this id.
+const LINE_COL_MM_WIDE_EXP2: u16 = LINE_COL_EXP2 | 0x20 | 0x100;
+
+/// Method 83's lane with the two probe switches 82 and 83 leave unset (method 84):
+/// `[uvar mem][stream]`, model `V29`, 83's `exp`, `exp2` plus bits 5 and 8, and 83's two
+/// continuing-match bits in `exp3`.
+///
+/// The round-139 sweep (§117.4 of `the measurement log`) priced every switch the probe
+/// channel carries on method 83's lane and this pair was the largest single number it
+/// produced anywhere: `-0.451 %` pooled over the same seven 1 MiB middle slices at 2^27,
+/// whole slice as one block, and **-1.357 %** on `binaries`.
+///
+/// | slice | 83 | **84** | delta |
+/// |---|---:|---:|---:|
+/// | `binaries` | 304,030 | **299,905** | **-1.357 %** |
+/// | `logs` | 66,054 | **65,788** | -0.403 % |
+/// | `json` | 91,572 | **91,397** | -0.191 % |
+/// | `csv` | 109,403 | **109,200** | -0.186 % |
+/// | `enwik8` | 243,838 | **243,602** | -0.097 % |
+/// | `canterbury` | 142,094 | **142,025** | -0.049 % |
+/// | `tree` | 163,384 | 163,402 | **+0.011 %** |
+/// | pooled | 1,120,375 | **1,115,319** | **-0.451 %** |
+///
+/// Six of seven slices win and one loses by 18 bytes, which is why this is a candidate
+/// beside 83 and not a replacement: the ladder compares by size, so the one corpus it
+/// costs keeps the payload it already had.
+pub const METHOD_CM_LINE_COL_MM_WIDE: u8 = 84;
+
 /// Method 85: method 80's lane with a [`MATCH_BUCKET`]-way bucket at 2^24 match slots
 /// ([`encode_line_pair_mm_bucket_block`]).
 ///
@@ -885,6 +917,19 @@ pub fn encode_line_col_mm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     p.exp2 = LINE_COL_EXP2;
     p.exp3 = MM_CONTINUE | MM_CONTINUE2;
     encode_body(data, &p, METHOD_CM_LINE_COL_MM)
+}
+
+/// Method 83's lane plus the two switch bits 82 and 83 leave unset (method 84), see
+/// [`METHOD_CM_LINE_COL_MM_WIDE`]. The only difference from
+/// [`encode_line_col_mm_block`] is `exp2`; the decoder derives the same word from the
+/// id, so a payload and its reader cannot disagree about which bits are on.
+pub fn encode_line_col_mm_wide_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = LINE_COL_MM_WIDE_EXP2;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+    encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE)
 }
 
 pub fn encode_line_layer_block(data: &[u8], mem: &CmParams, big_match: bool) -> Vec<u8> {
@@ -2028,6 +2073,7 @@ fn method_exp3(method: u8) -> u16 {
         METHOD_CM_LINE_PAIR_MM | METHOD_CM_SECOND_LAYER_BM_MM | METHOD_CM_LINE_COL_MM => {
             MM_CONTINUE | MM_CONTINUE2
         }
+        METHOD_CM_LINE_COL_MM_WIDE => MM_CONTINUE | MM_CONTINUE2,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => {
             MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET
         }
@@ -2083,6 +2129,9 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         | METHOD_CM_LINE_PAIR_BUCKET => Some((SELECTOR_EXP, 0x10)),
         METHOD_CM_SECOND_LAYER_BM_MM => Some((LAYER_EXP, LAYER_EXP2)),
         METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM => Some((SELECTOR_EXP, LINE_COL_EXP2)),
+        // 84 is 83 plus the two probe bits for the wider sparse pair and the two-byte
+        // indirect history, so its `exp2` word is the one difference between the ids.
+        METHOD_CM_LINE_COL_MM_WIDE => Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2)),
         _ => None,
     }
 }
@@ -5456,7 +5505,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_V27_INDIRECT => Model::V28,
         METHOD_CM_LINE_IND => Model::V23,
         METHOD_CM_LINE_PAIR | METHOD_CM_LINE_TS | METHOD_CM_LINE_PAIR_MM => Model::V29,
-        METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM => Model::V29,
+        METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM | METHOD_CM_LINE_COL_MM_WIDE => Model::V29,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => Model::V29,
         METHOD_CM_SECOND_LAYER_BM_MM => Model::V11,
         METHOD_CM_COLUMN => Model::V23,
@@ -5534,6 +5583,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
             | METHOD_CM_SECOND_LAYER_BM_MM
             | METHOD_CM_LINE_COL
             | METHOD_CM_LINE_COL_MM
+            | METHOD_CM_LINE_COL_MM_WIDE
             | METHOD_CM_LINE_PAIR_BM_BUCKET
             | METHOD_CM_LINE_PAIR_BUCKET
             | METHOD_CM_EXPERIMENT
@@ -5587,6 +5637,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
                 | METHOD_CM_SECOND_LAYER_BM_MM
                 | METHOD_CM_LINE_COL
                 | METHOD_CM_LINE_COL_MM
+                | METHOD_CM_LINE_COL_MM_WIDE
                 | METHOD_CM_LINE_PAIR_BM_BUCKET
                 | METHOD_CM_LINE_PAIR_BUCKET
                 | METHOD_CM_EXPERIMENT
@@ -6629,6 +6680,81 @@ mod tests {
         );
     }
 
+    /// Method 84 must be the *probe configuration* the round-139 sweep measured, not
+    /// merely a lane that looks like it.
+    ///
+    /// The sweep reached bits 5 and 8 by setting them in the probe channel's `exp2` word
+    /// on method 83's lane - `[32][0x71B0][0xCC0]`, the row the table calls `s83_both` -
+    /// and the number that justifies the id (-0.451 % pooled, -1.357 % on `binaries`) is
+    /// the number for *those* bytes. The two payloads have different headers (the probe
+    /// carries its three switch words and the table size, the shipped byte carries the
+    /// byte figure the reader prices its budget from), so the coded body is what has to
+    /// match, byte for byte.
+    #[test]
+    fn method_84_codes_the_probe_configuration_the_sweep_measured() {
+        let data = repeated_block();
+        let p = CmParams::clamped(&CmParams {
+            mem_bits: 20,
+            ..CmParams::max()
+        });
+        let mut probe_p = adaptive_params(Model::V29, &p);
+        probe_p.sharp_apm = true;
+        probe_p.exp = SELECTOR_EXP;
+        probe_p.exp2 = LINE_COL_MM_WIDE_EXP2;
+        // `MM_PROBE_V29` is the probe's model selector and is read by the encoder only:
+        // it is what makes the sweep's lane method 83's model rather than V11's.
+        probe_p.exp3 = MM_PROBE_V29 | MM_CONTINUE | MM_CONTINUE2;
+        let probe = encode_experiment3(
+            &data,
+            &probe_p,
+            probe_p.exp,
+            probe_p.exp2,
+            probe_p.exp3,
+        );
+        let enc = encode_line_col_mm_wide_block(&data, &p);
+        assert_eq!(enc[0], METHOD_CM_LINE_COL_MM_WIDE);
+        assert_eq!(
+            coded_body(&enc, 1),
+            coded_body(&probe, 4),
+            "method 84 must code the body the sweep priced (`s83_both`)"
+        );
+        // It is not 83: the two switch bits have to move bytes on a block with repeats.
+        let m83 = encode_line_col_mm_block(&data, &p);
+        assert_ne!(m83, enc, "method 84 must differ from 83");
+        // And the byte is the whole switch set: decoding derives what the encoder set.
+        let lane = payload_params(
+            METHOD_CM_LINE_COL_MM_WIDE,
+            decoder_mem_bytes(&{
+                let mut q = adaptive_params(Model::V29, &p);
+                q.exp = SELECTOR_EXP;
+                q.exp2 = LINE_COL_MM_WIDE_EXP2;
+                q.exp3 = MM_CONTINUE | MM_CONTINUE2;
+                q
+            }),
+        )
+        .expect("method 84 names a parameter record");
+        assert_eq!(lane.model, Model::V29);
+        assert_eq!(lane.exp, SELECTOR_EXP);
+        assert_eq!(lane.exp2, LINE_COL_MM_WIDE_EXP2);
+        assert_eq!(lane.exp3, MM_CONTINUE | MM_CONTINUE2);
+        assert!(lane.adaptive && lane.sharp_apm);
+        // The 2 x 2^16 `ind16` table bit 8 allocates is in the declared memory, and the
+        // figure still recovers the table size the encoder used (2^20 here).
+        let mut no_ind16 = lane;
+        no_ind16.exp2 &= !0x100;
+        assert!(
+            model_bytes(&lane) > model_bytes(&no_ind16),
+            "the two-byte indirect history must be in the declared memory"
+        );
+        assert_eq!(
+            mem_bits_from_declared(decoder_mem_bytes(&lane), lane.model, false),
+            20
+        );
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, data.len(), &p).expect("method 84 decodes");
+        assert_eq!(out, data, "method 84 must round-trip exactly");
+    }
+
     /// The audit this round started from, as an assertion: the switch bits a *shipped*
     /// method byte can reach.
     ///
@@ -6661,19 +6787,25 @@ mod tests {
         // alone: 0/10/11/12 (match table sizes), 1 (2048-way mixer), 2 (ten SSE buckets),
         // 3 (mixer warm-up), 7 (the binary lane's V6 contexts), 9 (SSE weight knob).
         assert_eq!(exp, 0x0170, "the `exp` bits a shipped byte sets");
-        // exp2: bit 0 (second mixer layer), 4 (indirect model) and method 82's four.
+        // exp2: bit 0 (second mixer layer), 4 (indirect model), method 82's four, and
+        // the two method 84 adds - 5 (the wider sparse pair) and 8 (the two-byte indirect
+        // history), which were probe-only until that id existed.
         // The rest are probe-only: 1/2 (the two extra SSE stages), 3 (V26's orders),
-        // 5 (wider sparse), 6 (early count discount), 8 (two-byte indirect),
-        // 9/10 (eight-bit counters), 11 (their shift), 13/14 reachable now.
+        // 6 (early count discount), 9/10 (eight-bit counters), 11 (their shift).
         assert_eq!(
             exp2,
-            0x1 | 0x10 | LINE_COL_EXP2,
+            0x1 | 0x10 | LINE_COL_EXP2 | 0x20 | 0x100,
             "the `exp2` bits a shipped byte sets"
         );
         assert_eq!(
             LINE_COL_EXP2 & !(0x80 | 0x1000 | 0x2000 | 0x4000),
             0x10,
             "method 82's own word is the indirect model plus the four switches"
+        );
+        assert_eq!(
+            LINE_COL_MM_WIDE_EXP2 & !(0x20 | 0x100),
+            LINE_COL_EXP2,
+            "method 84 adds exactly the two bits above to 83's word"
         );
     }
 
@@ -8522,6 +8654,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (81, 265, 0x1da5bedd79f362bf),
         (82, 231, 0x9f80f53773b7ba93),
         (83, 231, 0x94b9ae54b633ece0),
+        (84, 226, 0xe0bffaa3858c8fd6),
         (85, 254, 0xe3e8d1dec3ec9a15),
         (86, 254, 0x0c1bd50b4001ccf9),
     ];
