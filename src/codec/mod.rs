@@ -1900,22 +1900,22 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 
 /// How many CM candidates the profile offers per block, and what they hold together.
 ///
-    // `ultra` runs seven always (five `t_pair` lanes and two 2-byte ones) plus a gate on
-    // each of five: the column lane (71) where its slice trial asks, the line-column lane
-    // (82) where its own trial does, the line-pair lane with the continuing match model
-    // (80) always, its second-layer twin (81) on big blocks, the timestamp delta lane (79)
-    // where every line of the block is stamped, and the bucketed pair (83 on blocks of
-    // 8 MiB and up, 84 below - one of the two, never both). The charge below is an upper
-    // bound: every gated lane is counted as if it ran.
+    // `ultra` runs the line-column pair (82, 83 and 84) wherever the line-column trial
+    // asks, the line-pair lane (78) and its continuing-match twin (80) always, its
+    // second-layer twin (81) on big blocks, the bucketed pair (85 on blocks of 8 MiB and
+    // up, 86 below - one of the two, never both), the column lane (71) where its slice
+    // trial asks, and the timestamp delta lane (79) where every line of the block is
+    // stamped. The charge below is an upper bound: every gated lane is counted as if it
+    // ran.
 /// `max`/`mid` run two (`cm_dense_payload`'s shorter arm), the primary lane being a pair
 /// lane whenever the block looks dense. The counts are the *candidate set*, not the peak
 /// concurrency - that is the planner's job. An earlier sweep raised `ultra` from 7 to 8 by adding
 /// method 82, the line lane with the column contexts and the second first-layer mixer,
-/// which is a `t_pair` lane; an earlier sweep took it to 11 and an earlier sweep to 12 with the bucketed
-/// match model (83/84), which is one more pair lane.
+/// which is a `t_pair` lane; an earlier sweep took it to 11, an earlier sweep to 12 with the bucketed
+/// match model, and to 13 with method 83; method 84 is one more pair lane again.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 13,
+        Profile::Ultra => 14,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1925,16 +1925,17 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
-        // The thirteen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
+        // The fourteen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
         // (78), line-pair with the continuing match model (80), second layer with the same
         // model (81, big blocks only), the bucketed line-pair lane (85 or 86, exactly one
         // of the two per block), line-column (82), line-column with the continuing match
-        // model (83), the column lane (71) and the timestamp delta lane (79). Ten hold the
-        // 32-bit pair slot (V20, V24, the layer lanes, the three line pair lanes, 81, 82,
-        // 83, 85/86 and 79); the three plain-table lanes are V11, line-indirect and the
-        // column lane, and the last three only run where their worth-trial fires - charged
-        // here as if they always did, which is the conservative side of a memory bound.
-        13 => 10 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
+        // model (83), that lane with the two wider switches (84), the column lane (71) and
+        // the timestamp delta lane (79). Eleven hold the 32-bit pair slot (V20, V24, the
+        // layer lanes, the line pair lanes, 81, 82, 83, 84, 85/86 and 79); the three
+        // plain-table lanes are V11, line-indirect and the column lane, and three of them
+        // (82/83/84) run only where the line-column trial fires - charged here as if they
+        // always did, which is the conservative side of a memory bound.
+        14 => 11 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         11 => 8 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         8 => 5 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         7 => 4 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
@@ -2386,9 +2387,9 @@ fn cm_dense_payload(
     // for a 2^24 pair of them to be free).
     let mm_job = || cm::encode_line_pair_mm_block(filtered, cmp);
     let mm_bm_job = || cm::encode_second_layer_mm_block(filtered, cmp);
-    // Methods 83/84: 80's lane with the 4-way bucket, at the table size the block can
-    // afford. 83 keeps the 2^24 pair the pool plan already charges to blocks of 8 MiB and
-    // up (as 74/81 do); 84 keeps 80's 2^20 pair below that, so the plan's charge is exact
+    // Methods 85/86: 80's lane with the 4-way bucket, at the table size the block can
+    // afford. 85 keeps the 2^24 pair the pool plan already charges to blocks of 8 MiB and
+    // up (as 74/81 do); 86 keeps 80's 2^20 pair below that, so the plan's charge is exact
     // either way and exactly one extra pair lane is offered per block. A block neither
     // beats keeps the payload it had.
     let mm_bucket_job = || cm::encode_line_pair_mm_bucket_block(filtered, cmp);
@@ -2417,7 +2418,17 @@ fn cm_dense_payload(
     // and compared by size, so a block where it does not win - `json` and `csv` prefer 82 by
     // 64 bytes on a slice - keeps the payload it had.
     let lc_mm_job = || cm::encode_line_col_mm_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(13);
+    // Method 84: 83's lane plus the two switch bits no id had set - two more sparse
+    // contexts (`exp2` bit 5) and the two-byte indirect history (bit 8). An earlier sweep priced
+    // this pair of bits on 83's lane at -0.451 % pooled over seven 1 MiB middle slices at
+    // 2^27 and -1.357 % on `binaries`, the largest single number that sweep produced, and
+    // it was left unshipped for want of a container series. Behind the same gate as 82
+    // and 83: the trial prices the *column* switch group, which all three carry, and this
+    // bit pair moves the same corpora in the same direction (six of seven slices smaller,
+    // `tree` +18 B). Offered after its parents and compared by size, so a block where it
+    // does not win keeps the payload an earlier candidate wrote.
+    let lc_mm_wide_job = || cm::encode_line_col_mm_wide_block(filtered, cmp);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(14);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2437,6 +2448,7 @@ fn cm_dense_payload(
         if lcol_worth {
             jobs.push(&lc_job);
             jobs.push(&lc_mm_job);
+            jobs.push(&lc_mm_wide_job);
         }
     }
     if column_worth {
@@ -2461,6 +2473,8 @@ fn cm_dense_payload(
         .then(|| results.next().expect("line pair, continuing match, bucketed, 2^20"));
     let lc = lcol_worth.then(|| results.next().expect("line col"));
     let lc_mm = lcol_worth.then(|| results.next().expect("line col, continuing match"));
+    let lc_mm_wide =
+        lcol_worth.then(|| results.next().expect("line col, continuing match, wider"));
     let col = column_worth.then(|| results.next().expect("column lane"));
     let ts = ts_worth.then(|| results.next().expect("line timestamp"));
     // The candidates above are the same five, compared in the same order: the selector on
@@ -2505,7 +2519,7 @@ fn cm_dense_payload(
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };
-    // Method 83 (blocks of 8 MiB and up) or 84 (below): 80's lane with the 4-way bucket.
+    // Method 85 (blocks of 8 MiB and up) or 86 (below): 80's lane with the 4-way bucket.
     // Last among the match-model lanes so a tie keeps the payload the earlier ones wrote.
     best = match mm_bucket.or(mm_bucket_small) {
         Some(d) if d.len() < best.len() => d,
@@ -2521,6 +2535,13 @@ fn cm_dense_payload(
     // Method 83, the same lane with the continuing match model. Compared immediately after
     // its parent and by the same rule, so a block 82 wins keeps 82's payload.
     best = match lc_mm {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    // Method 84, the same lane with the two bits 83 leaves unset. Last of the family and
+    // compared by the same rule, so the one corpus where it is 18 bytes worse than 83 on a
+    // slice keeps 83's payload.
+    best = match lc_mm_wide {
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };
