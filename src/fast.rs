@@ -1066,8 +1066,10 @@ const LOOP_SHAPE_WIDE: u8 = 0;
 /// token on every corpus whatever it moves - so the shape of the dispatch, not the bytes,
 /// is what is left. It is a bitmask of compile-time constants, so each bit is dead code
 /// where it is clear, and no shape costs a branch it did not already have. The whole
-/// mechanism is measurement scaffolding: [`LOOP_SHAPE`] picks one and the rest are never
-/// instantiated, which is why the shipped build carries exactly one loop.
+/// mechanism is measurement scaffolding: the two `LOOP_SHAPE_*` constants pick one shape per
+/// instantiation and the rest are never instantiated, which is why the shipped build carries
+/// exactly two loops - shape 3 for the narrow lane a `fast` archive carries, and the round-8
+/// shape 0 for the wide one.
 ///
 /// * bit 0 - a tier for the empty-literal-run token (`token < 15` is exactly "literal
 ///   nibble 0, match nibble below 15"): three contiguous bytes of `body` behind one bounds
@@ -1080,8 +1082,10 @@ const LOOP_SHAPE_WIDE: u8 = 0;
 ///   the exact sum of the two appends. (Bit 2 is *not* implied by bit 3: bit 2 without the
 ///   register is `4`, and with it `12`.)
 ///
-/// Shapes measured: 0, 1, 3, 4, 7, 8, 11. the earlier notes has the
-/// table, the controls and the two shapes that lost.
+/// Shapes measured: 0, 1, 3, 4, 7, 8, 11, 12. the earlier notes has the
+/// table, the controls and the two shapes that lost. `decode_token_stream_shape_into` (behind
+/// `token-ablate`) instantiates every one of them, which is how the probe times the shipped
+/// loop rather than a copy of it.
 #[inline]
 fn decode_tokens<const WIDE: bool, const SHAPE: u8>(
     body: &[u8],
