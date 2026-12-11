@@ -810,7 +810,7 @@ pub const FASTEST_HASH_BITS: u32 = 15;
 ///
 /// `depth: 1` is the whole of the parse. `fast` walks 32 candidates down the chain and
 /// pays for it in cache misses, which is where the second half of its pack time goes
-/// after the rANS stage; here the walk visits the head slot once and stop. The one-step
+/// after the rANS stage; here the walk visits the head slot once and stops. The one-step
 /// lazy rule inside the shared token loop ([`fast::encode_tokens`]) still runs - it is
 /// part of the token lane's grammar, not a parameter - but it is bounded to four steps
 /// and only fires on a position that already matched, and the match it declines is the
