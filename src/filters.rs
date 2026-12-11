@@ -107,6 +107,13 @@ pub const COLUMN_HEADER: usize = 9;
 /// actually differ (`codec::column_choice`).
 pub const FILTER_COLUMN_DELTA: u8 = 8;
 
+/// The x86-64 long-window branch converter: [`x86_bcj2`].
+///
+/// A container-level id, so it must stay *in place* and length-preserving - it is (only
+/// operand bytes change). Unlike ids 7 and 8 it needs no payload, so a reader derives the
+/// codec's output length from the block header exactly as it does for [`FILTER_X86`].
+pub const FILTER_BCJ2: u8 = 9;
+
 /// `COLUMN_HEADER` plus the eight-byte `u64` column mask of [`FILTER_COLUMN_DELTA`].
 pub const COLUMN_DELTA_HEADER: usize = COLUMN_HEADER + 8;
 
@@ -130,6 +137,7 @@ pub fn is_known(id: u8) -> bool {
             | FILTER_PREV
             | FILTER_COLUMN
             | FILTER_COLUMN_DELTA
+            | FILTER_BCJ2
     )
 }
 
@@ -143,7 +151,10 @@ pub fn is_known(id: u8) -> bool {
 /// bytes as if they were plain, which is a silent misdecode of a hostile block and
 /// the one thing the format specification §5.2 forbids.
 pub fn is_in_place(id: u8) -> bool {
-    matches!(id, FILTER_NONE | FILTER_X86 | FILTER_DELTA2 | FILTER_DELTA4)
+    matches!(
+        id,
+        FILTER_NONE | FILTER_X86 | FILTER_DELTA2 | FILTER_DELTA4 | FILTER_BCJ2
+    )
 }
 
 #[cfg(test)]
@@ -160,7 +171,7 @@ mod hostile_filter_tests {
             assert!(is_known(id), "id {id} is a known filter");
             assert!(!is_in_place(id), "id {id} cannot be inverted in place");
         }
-        for id in [FILTER_NONE, FILTER_X86, FILTER_DELTA2, FILTER_DELTA4] {
+        for id in [FILTER_NONE, FILTER_X86, FILTER_DELTA2, FILTER_DELTA4, FILTER_BCJ2] {
             assert!(is_in_place(id), "id {id} must stay accepted");
         }
     }
@@ -1213,6 +1224,141 @@ pub fn x86_bcj(data: &mut [u8], decode: bool) {
     }
 }
 
+/// Opcodes whose `mod = 00, rm = 101` ModRM byte means **RIP-relative addressing** on
+/// x86-64: the displacement is an address, not a value, so the same table or global is
+/// reached from every site that uses it.
+const RIP_OPCODES: [u8; 16] = [
+    0x01, 0x03, 0x21, 0x23, 0x29, 0x2B, 0x31, 0x33, 0x39, 0x3B, 0x85, 0x87, 0x89, 0x8B, 0x8D,
+    0xFF,
+];
+
+/// Position of the ModRM byte of a RIP-relative instruction starting at `p`, or `None`.
+///
+/// Accepts an optional REX prefix (`0x40..=0x4F`), one opcode from [`RIP_OPCODES`] and a
+/// ModRM whose `mod` is `00` and `rm` is `101`. Every byte this reads is left untouched by
+/// the transform, which is what makes the walk symmetric: encode and decode visit the same
+/// sites because they look at the same *unmodified* bytes.
+fn rip_site(d: &[u8], p: usize) -> Option<usize> {
+    let mut q = p;
+    if d[q] >= 0x40 && d[q] <= 0x4F {
+        q += 1;
+    }
+    if q + 6 > d.len() {
+        return None;
+    }
+    if !RIP_OPCODES.contains(&d[q]) || (d[q + 1] & 0xC7) != 0x05 {
+        return None;
+    }
+    Some(q + 1)
+}
+
+/// The second pass of [`x86_bcj2`]: `Jcc rel32` (`0F 80..8F`) and RIP-relative displacements.
+///
+/// Both classes are recognised by bytes this pass never writes - the `0F 8x` pair, the
+/// opcode and the ModRM - and each converted site skips its own operand, so encode and
+/// decode visit exactly the same sites: the walk is a pure function of bytes the pass does
+/// not touch. There is deliberately **no** test on the displacement's value here; that is
+/// what keeps it symmetric, because a value test would have to read a byte the pass (or
+/// [`x86_bcj`]) rewrites.
+pub fn x86_rip_jcc(data: &mut [u8], decode: bool, classes: u8) {
+    let size = data.len();
+    let mut p = 0usize;
+    while p < size {
+        let b0 = data[p];
+        // Class 2: Jcc rel32.
+        if classes & 1 != 0 && b0 == 0x0F && p + 6 <= size && (data[p + 1] & 0xF0) == 0x80 {
+            let mut v = u32::from_le_bytes([data[p + 2], data[p + 3], data[p + 4], data[p + 5]]);
+            let end = (p as u32).wrapping_add(6);
+            v = if decode {
+                v.wrapping_sub(end)
+            } else {
+                v.wrapping_add(end)
+            };
+            data[p + 2..p + 6].copy_from_slice(&v.to_le_bytes());
+            p += 6;
+            continue;
+        }
+        // Class 3: RIP-relative displacement.
+        if classes & 2 != 0 && ((0x40..=0x4F).contains(&b0) || RIP_OPCODES.contains(&b0)) {
+            if let Some(modrm) = rip_site(data, p) {
+                let at = modrm + 1;
+                let mut v =
+                    u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+                let end = (at as u32).wrapping_add(4);
+                v = if decode {
+                    v.wrapping_sub(end)
+                } else {
+                    v.wrapping_add(end)
+                };
+                data[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                p = at + 4;
+                continue;
+            }
+        }
+        p += 1;
+    }
+}
+
+/// **BCJ2**: the long-window x86-64 branch converter - [`x86_bcj`] followed by the
+/// RIP-relative half of [`x86_rip_jcc`].
+///
+/// [`x86_bcj`] converts one instruction shape, `E8`/`E9` + `rel32`, and accepts a site only
+/// when the displacement's most significant byte is `0x00` or `0xFF`, i.e. when its target
+/// lies within +-16 MiB. That test is why a 64-bit image gets so little out of it: nothing
+/// that addresses a table through `rip` is touched at all, and on x86-64 that is most of
+/// the data movement in a function.
+///
+/// | class | shape | bytes | what becomes a small number |
+/// |---|---:|---:|---|
+/// | 1 | `E8`/`E9` + `rel32` | 5 | the absolute call target ([`x86_bcj`], unchanged) |
+/// | 2 | `0F 80..8F` + `rel32` | 6 | the absolute branch target |
+/// | 3 | `[REX] op ModRM(00.101)` + `disp32` | 6-7 | the absolute address of the global |
+///
+/// **Two passes, composed in reverse order.** Class 1 is applied first on encode and undone
+/// last on decode, so it is byte-for-byte the shipped [`x86_bcj`] and none of its mask-chain
+/// arithmetic is re-derived here. The new classes run as a second pass over the *result*.
+/// They cannot be merged into class 1's walk, and the reason is worth stating because the
+/// merged version looked right and was not: class 1's acceptance test reads the byte at
+/// `p + 4`, and a class-2 site two bytes earlier writes that byte. Encode, walking forward,
+/// rejects the class-1 site and then rewrites `p + 4`; decode, walking the same bytes,
+/// accepts it - the two halves disagree and the block does not come back. Composition has
+/// no such hole: each pass is its own bijection on bytes the other cannot see.
+pub fn x86_bcj2(data: &mut [u8], decode: bool) {
+    // Class 2 (`0F 8x`) is **not** part of the shipped transform: measured on a 2 MiB
+    // slice of `cargo.exe` through the V20-pair lane it cost 567,213 B against the
+    // RIP-relative form's 508,627 and plain BCJ's 562,646, i.e. it made the block *worse*
+    // than BCJ alone. A jump-table dispatch already reads as one byte per branch, and
+    // rewriting its targets only moves four more bytes the model has to learn. The subset
+    // stays available through `x86_bcj2_classes` for whoever finds data where it pays.
+    x86_bcj2_classes(data, decode, 5);
+}
+
+/// [`x86_bcj2`] restricted to a subset of its passes: bit 0 is [`x86_bcj`] (class 1), bit 1
+/// `0F 8x` (class 2), bit 2 RIP-relative (class 3). `0` is the identity, and every subset
+/// is an exact bijection. `5` is what [`x86_bcj2`] ships.
+///
+/// Measurement hook, not a format: a filter id may only name all three. It exists so one
+/// build can price every subset on the same block (`a measurement probe`).
+#[doc(hidden)]
+pub fn x86_bcj2_classes(data: &mut [u8], decode: bool, classes: u8) {
+    let second = ((classes & 2) >> 1) | ((classes & 4) >> 1);
+    if decode {
+        if second != 0 {
+            x86_rip_jcc(data, true, second);
+        }
+        if classes & 1 != 0 {
+            x86_bcj(data, true);
+        }
+    } else {
+        if classes & 1 != 0 {
+            x86_bcj(data, false);
+        }
+        if second != 0 {
+            x86_rip_jcc(data, false, second);
+        }
+    }
+}
+
 /// A table split into rows, or `None` when the block is not a table.
 ///
 /// Shared by [`column_encode`] and [`column_delta_encode`], so the two ids cannot drift
@@ -1640,6 +1786,7 @@ fn apply_in_place(id: u8, data: &mut [u8], decode: bool) {
         // Same: expanding, declining, and length-changing (`column_delta_encode`).
         FILTER_COLUMN_DELTA => {}
         FILTER_X86 => x86_bcj(data, decode),
+        FILTER_BCJ2 => x86_bcj2(data, decode),
         other => {
             if let Some(stride) = delta_stride(other) {
                 if decode {
@@ -2063,6 +2210,177 @@ mod tests {
             let mut back = filtered.clone();
             x86_bcj(&mut back, true);
             assert_eq!(back, orig, "x86 BCJ must be exactly invertible (n={n})");
+        }
+    }
+
+    /// BCJ2 must be an exact bijection on every shape it recognises, at every alignment,
+    /// including inputs dense enough that a converted operand lands where the next site
+    /// would have started. The `E8`/`E9`, `0F 8x` and RIP-relative classes are exercised
+    /// separately and together, because a class that only round-trips alone can still
+    /// desynchronise the scan when it sits in front of another one.
+    #[test]
+    fn bcj2_round_trips_at_every_alignment() {
+        let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+        for n in 0..=64usize {
+            for fill in [0x00u8, 0xE8, 0xE9, 0x40, 0x0F, 0x8B, 0x90] {
+                cases.push(("fill", vec![fill; n]));
+            }
+        }
+        // Class 2 and 3 shapes at every lead-in offset, back to back.
+        for lead in 0..8usize {
+            let mut v = vec![0x90u8; lead];
+            for i in 0..64u32 {
+                v.extend_from_slice(&[0x0F, 0x84]);
+                v.extend_from_slice(&(0x1000u32 + i * 7).to_le_bytes());
+            }
+            cases.push(("jcc", v));
+            let mut v = vec![0x90u8; lead];
+            for i in 0..64u32 {
+                for rex in [0x48u8, 0x4C] {
+                    v.extend_from_slice(&[rex, 0x8B, 0x05]);
+                    v.extend_from_slice(&(0x4000u32 + i * 13).to_le_bytes());
+                }
+            }
+            cases.push(("rip", v));
+        }
+        // Every opcode x ModRM combination the RIP class accepts, and every neighbour it
+        // rejects, at four alignments.
+        for op in RIP_OPCODES {
+            for modrm in 0u8..=255 {
+                if modrm & 0xC7 != 0x05 {
+                    continue;
+                }
+                let mut v = vec![0x90u8, 0x48, op, modrm, 1, 2, 3, 4, 0x90];
+                v.rotate_left((op as usize) % 3);
+                cases.push(("modrm", v));
+            }
+        }
+        // Real code, and random bytes with the three classes injected at random offsets.
+        cases.push(("pe", pseudo_executable(100_000)));
+        let mut s = 0xDEAD_BEEF_CAFE_F00Du64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 24) as u8
+        };
+        for density in [0u32, 1, 4, 20, 80, 200] {
+            let mut v = Vec::with_capacity(40_000);
+            while v.len() < 40_000 {
+                let r = next();
+                if (r as u32 % 1000) < density {
+                    match r % 3 {
+                        0 => {
+                            v.push(0xE8);
+                            v.extend_from_slice(&r.to_le_bytes());
+                        }
+                        1 => {
+                            v.extend_from_slice(&[0x0F, 0x80 | (r & 0x0F)]);
+                            v.extend_from_slice(&r.to_le_bytes());
+                        }
+                        _ => {
+                            v.extend_from_slice(&[0x48, 0x8B, (r & 0xC0) | 0x05]);
+                            v.extend_from_slice(&r.to_le_bytes());
+                        }
+                    }
+                } else {
+                    v.push(r);
+                }
+            }
+            cases.push(("dense", v));
+        }
+        for (what, orig) in cases {
+            for classes in 1u8..=7 {
+                let mut enc = orig.clone();
+                x86_bcj2_classes(&mut enc, false, classes);
+                let mut back = enc.clone();
+                x86_bcj2_classes(&mut back, true, classes);
+                assert_eq!(
+                    back, orig,
+                    "{what}: BCJ2 classes {classes:#b} must be exactly invertible"
+                );
+                // Decoding the *raw* bytes must not panic either: a filter is asked to
+                // invert whatever the codec produced, and a corrupt payload is refused by
+                // the length and digest, not by an index panic here.
+                let mut junk = orig.clone();
+                x86_bcj2_classes(&mut junk, true, classes);
+            }
+        }
+    }
+
+    /// The first pass *is* `x86_bcj`, and a filter id that says "BCJ2" has to mean the
+    /// shipped BCJ plus the new classes rather than a second, drifting copy of it: a future
+    /// change to the mask chain must move both, or the new id would silently write a
+    /// different class-1 stream.
+    #[test]
+    fn bcj2_class_one_is_the_shipped_filter() {
+        let mut cases: Vec<Vec<u8>> = vec![pseudo_executable(60_000)];
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 24) as u8
+        };
+        for density in [0u32, 2, 10, 40, 120] {
+            let mut v = Vec::with_capacity(20_000);
+            while v.len() < 20_000 {
+                let r = next();
+                if (r as u32 % 1000) < density {
+                    v.push(if r & 1 == 0 { 0xE8 } else { 0xE9 });
+                    v.extend_from_slice(&r.to_le_bytes());
+                } else {
+                    v.push(r);
+                }
+            }
+            cases.push(v);
+        }
+        for data in cases {
+            let mut a = data.clone();
+            x86_bcj(&mut a, false);
+            let mut b = data.clone();
+            x86_bcj2_classes(&mut b, false, 1);
+            assert_eq!(a, b, "class 1 alone must be byte-identical to x86_bcj");
+            let mut c = data.clone();
+            x86_bcj2(&mut c, false);
+            let mut back = c.clone();
+            // Undo in the reverse order: the second pass first, then BCJ.
+            x86_rip_jcc(&mut back, true, 2);
+            x86_bcj(&mut back, true);
+            assert_eq!(back, data, "BCJ2 is BCJ then the new classes undone first");
+        }
+    }
+
+    /// Every site class must actually fire, or the round-trip above proves nothing beyond
+    /// "both halves are the identity".
+    #[test]
+    fn bcj2_rewrites_each_class() {
+        let mut v = vec![0u8; 8];
+        v[0] = 0xE8;
+        v[1..5].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        v[5] = 0x90;
+        let raw = v.clone();
+        x86_bcj2(&mut v, false);
+        assert_ne!(v, raw, "class 1 must convert");
+        // A displacement whose ms byte is not 0x00/0xFF is rejected by class 1, exactly as
+        // `x86_bcj` rejects it.
+        let mut far = vec![0u8; 8];
+        far[0] = 0xE8;
+        far[1..5].copy_from_slice(&0x7F00_0000u32.to_le_bytes());
+        let far_raw = far.clone();
+        x86_bcj2(&mut far, false);
+        assert_eq!(far, far_raw, "class 1 keeps the +-16 MiB window test");
+        // The two second-pass classes are priced separately, so each has to fire on its
+        // own even though only the RIP half ships inside `x86_bcj2`.
+        for (name, bytes, classes) in [
+            ("jcc", vec![0x0F, 0x84, 0x00, 0x00, 0x10, 0x00], 3u8),
+            ("rip", vec![0x48, 0x8B, 0x05, 0x00, 0x00, 0x10, 0x00], 5),
+        ] {
+            let mut b = bytes.clone();
+            x86_bcj2_classes(&mut b, false, classes);
+            assert_ne!(b, bytes, "{name} must convert");
+            x86_bcj2_classes(&mut b, true, classes);
+            assert_eq!(b, bytes, "{name} must invert");
         }
     }
 

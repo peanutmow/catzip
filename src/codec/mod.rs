@@ -86,6 +86,13 @@ pub const CODEC_MAX: u8 = CODEC_PQ;
 /// the same transform as a method (71), not as a block filter.
 pub const FILTER_COLUMN: u8 = filters::FILTER_COLUMN;
 
+/// The x86-64 long-window branch converter (`filters::x86_bcj2`): filter 1 plus every
+/// RIP-relative displacement, so a 64-bit image's table and global addresses become small
+/// numbers near zero instead of four bytes of address SSP. New in this revision, so a
+/// reader that predates it refuses the block at this id (the format specification §5.2) rather than
+/// mis-decoding it.
+pub const FILTER_BCJ2: u8 = filters::FILTER_BCJ2;
+
 /// The same transform plus a per-column decimal delta (`filters::FILTER_COLUMN_DELTA`).
 /// Its payload is `raw_len + COLUMN_DELTA_HEADER`, fixed for the same reason id 7's is:
 /// the block header only carries `raw_len`, so the filter layer must be able to derive
@@ -97,7 +104,7 @@ pub const FILTER_COLUMN_DELTA: u8 = filters::FILTER_COLUMN_DELTA;
 /// is the bound a header is *checked* against, not the set this build inverts: ids 3, 4
 /// and 5 are inside it, are never emitted, and `decode_with_dict` refuses them as
 /// unsupported, which is what §5.2 asks of a filter this build cannot reproduce.
-pub const FILTER_MAX: u8 = filters::FILTER_COLUMN_DELTA;
+pub const FILTER_MAX: u8 = FILTER_BCJ2;
 
 /// Per mille of sampled 24-byte runs a block must share with the previous block
 /// before the (expensive) sample encode is even tried. Measured long-match
@@ -710,6 +717,19 @@ pub fn apply_filter(filter: u8, data: &[u8]) -> Option<Vec<u8>> {
             }
             Some(v)
         }
+        FILTER_BCJ2 => {
+            let v = bcj2_transform(data)?;
+            // Same gain gate as BCJ: the transform has to pay on a 256 KiB sample of the
+            // *fast* lane before a block pays a model pass for it. Both ids are offered
+            // side by side at `ultra`, where the larger vote is the CM payload itself.
+            let n = data.len().min(256 * 1024);
+            let a = fast::encode_block(&data[..n], &fast::FastParams::fast());
+            let b = fast::encode_block(&v[..n], &fast::FastParams::fast());
+            if b.len() >= a.len() {
+                return None;
+            }
+            Some(v)
+        }
         FILTER_RECORDS => {
             let shape = records::detect(data)?;
             let t = records::encode(data, &shape)?;
@@ -738,6 +758,22 @@ pub fn apply_filter(filter: u8, data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Apply filter 9 to a block: the BCJ2 transform, self-verified.
+///
+/// The inverse is run once here and compared, exactly as `apply_filter` does for BCJ: a
+/// transform that cannot reproduce the block must be refused at *encode* time, never
+/// discovered at extraction (the format specification §5.2, "never partially applied").
+pub fn bcj2_transform(data: &[u8]) -> Option<Vec<u8>> {
+    let mut v = data.to_vec();
+    filters::x86_bcj2(&mut v, false);
+    let mut back = v.clone();
+    filters::x86_bcj2(&mut back, true);
+    if back != data {
+        return None;
+    }
+    Some(v)
+}
+
 /// Invert the one filter whose inverse is a whole-buffer transform, in place.
 ///
 /// BCJ only, by contract: every other id is inverted by a different mechanism inside
@@ -745,9 +781,14 @@ pub fn apply_filter(filter: u8, data: &[u8]) -> Option<Vec<u8>> {
 /// history), so an id that reached here would be silently *not* inverted. Nothing may
 /// call this with an id other than [`FILTER_BCJ`].
 pub fn undo_filter(filter: u8, data: &mut [u8]) {
-    debug_assert_eq!(filter, FILTER_BCJ, "undo_filter only knows BCJ");
-    if filter == FILTER_BCJ {
-        filters::x86_bcj(data, true);
+    debug_assert!(
+        filter == FILTER_BCJ || filter == FILTER_BCJ2,
+        "undo_filter only knows the two branch converters"
+    );
+    match filter {
+        FILTER_BCJ => filters::x86_bcj(data, true),
+        FILTER_BCJ2 => filters::x86_bcj2(data, true),
+        _ => {}
     }
 }
 
@@ -947,7 +988,7 @@ pub fn encode_with_history(
     // `FILTER_NONE` borrows the block: the old path copied every block - 32 MiB per block
     // at the ratio profiles, 1 MiB at `fast` - only to hand the copy to a codec that reads
     // it. A filter that is actually applied still owns its transformed copy.
-    let (filter, filtered, mut column_payload) = match column {
+    let (mut filter, mut filtered, mut column_payload) = match column {
         Some((id, v, coded)) => (id, std::borrow::Cow::Owned(v), coded),
         None if base == FILTER_NONE => (FILTER_NONE, std::borrow::Cow::Borrowed(data), None),
         None => match apply_filter(base, data) {
@@ -955,6 +996,26 @@ pub fn encode_with_history(
             None => (FILTER_NONE, std::borrow::Cow::Borrowed(data), None),
         },
     };
+    // `ultra` prices filter 9 against the filter the sniff picked, because the two branch
+    // converters are *candidates* and the existing choice between them is a detector, not a
+    // measurement. Only a block that already ships BCJ reaches this, so nothing that is
+    // stored or plain today starts paying a model pass for a filter it does not use.
+    //
+    // The vote is one CM pass over each form with the lane the block would ship as
+    // (`cm_primary_price`, the same choice `cm_dense_payload` makes for its first
+    // candidate). One pass rather than the whole ladder: on a 2 MiB slice of `cargo.exe`
+    // the V20-pair lane reads 562,646 B with BCJ and 508,627 B with BCJ2, so the two forms
+    // are 9.6 % apart and no lane ordering can leave them within a pass of each other. The
+    // step can only move an executable block *towards* the smaller payload: BCJ stays
+    // whenever its price is not strictly larger.
+    if profile == Profile::Ultra && filter == FILTER_BCJ && data.len() >= (1 << 20) {
+        if let Some(v) = bcj2_transform(data) {
+            if cm_primary_price(profile, data, &v) < cm_primary_price(profile, data, &filtered) {
+                filter = FILTER_BCJ2;
+                filtered = std::borrow::Cow::Owned(v);
+            }
+        }
+    }
 
     // The word transform, when the caller asked for it (`--words`): replacing each
     // repeated word with a short code before the token/LZ lanes measured -3.1 % on
@@ -1578,6 +1639,35 @@ pub fn encode_with_history(
     }
 }
 
+/// Bytes the block's *primary* CM candidate would take on `bytes` - one model pass, used
+/// only to price two filters against each other (`ultra`'s BCJ2 vote).
+///
+/// It mirrors the first candidate `cm_dense_payload` spawns for the ratio profiles, and it
+/// is deliberately not a second candidate set: the caller compares two prices with the same
+/// lane, so a lane that is merely close to the eventual winner is enough. A lane change in
+/// `cm_dense_payload` that is not mirrored here cannot change a payload - only which of two
+/// filters gets priced for the full ladder.
+fn cm_primary_price(profile: Profile, data: &[u8], bytes: &[u8]) -> usize {
+    let mut cmp = cm::CmParams::max();
+    cmp.mem_bits = cm_mem_bits(profile, data.len());
+    if !cm_candidate(data) {
+        let mut wide = cm::CmParams::wide();
+        wide.mem_bits = cmp.mem_bits;
+        return cm::encode_wide_best(bytes, &wide, profile == Profile::Ultra).len();
+    }
+    let dense_text = matches!(profile, Profile::Max | Profile::Ultra) && digit_pct(data) <= 5;
+    let big_match = data.len() >= (8 << 20);
+    if dense_text {
+        if big_match {
+            cm::encode_tuned_v20_pair_bm_block(bytes, &cmp).len()
+        } else {
+            cm::encode_tuned_v20_pair_block(bytes, &cmp).len()
+        }
+    } else {
+        cm::encode_tuned_v11_apm_block(bytes, &cmp).len()
+    }
+}
+
 /// The dense (CM) candidate for one block: the text lane on text-like blocks, the wider
 /// binary tournament otherwise.
 ///
@@ -1638,13 +1728,14 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 
 /// How many CM candidates the profile offers per block, and what they hold together.
 ///
-/// `ultra` runs five (three `t_pair` lanes and two 2-byte ones, `cm_dense_payload`);
+/// `ultra` runs five always (three `t_pair` lanes and two 2-byte ones) plus a sixth - the
+/// column lane - on a block whose slice trial asks for it (`cm_dense_payload`);
 /// `max`/`mid` run two (`cm_dense_payload`'s shorter arm), the primary lane being a pair
 /// lane whenever the block looks dense. The counts are the *candidate set*, not the peak
 /// concurrency - that is the planner's job.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 5,
+        Profile::Ultra => 6,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1654,7 +1745,10 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
-        // The five: V20-pair, V11, V24-pair, second layer, line-indirect.
+        // The five: V20-pair, V11, V24-pair, second layer, line-indirect - plus the column
+        // lane (method 71), a 2-byte-counter lane like the line-indirect one, charged as a
+        // sixth single. It only runs where its slice trial fires.
+        6 => 3 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         5 => 3 * cm::candidate_bytes(bits, big, true) + 2 * cm::candidate_bytes(bits, big, false),
         2 => cm::candidate_bytes(bits, big, true) + cm::candidate_bytes(bits, big, false),
         _ => cm::candidate_bytes(bits, big, false),
@@ -2021,6 +2115,13 @@ fn cm_dense_payload(
     // cannot change a payload and is not paid for. Same boolean wherever it is read;
     // `ultra` at its default (no level, effort 3) is unchanged.
     let line_worth = effort >= 3 && line_trial_worth_it(filtered);
+    // The column lane (method 71) is in `max`'s arm and was missing from `ultra`'s, so the
+    // densest profile offered every candidate `max` had except the one that wins a table:
+    // on the csv corpus `max` ships 9.865 against `ultra`'s 9.790 (-0.76 %), and this lane
+    // is the only payload `max` can name that `ultra` never coded. Same gate as there - a
+    // 64 KiB slice has to say the transpose wins by 0.3 % before the pass runs - and the
+    // same comparison by size, so a block it does not help keeps what it had.
+    let column_worth = effort >= 2 && column_trial_worth_it(filtered);
     let here_job = || primary(filtered, dense_text);
     let other_job = || primary(filtered, !dense_text);
     let third_job = || {
@@ -2032,7 +2133,8 @@ fn cm_dense_payload(
     };
     let sel_job = || third_sel(filtered);
     let ind_job = || cm::encode_line_ind_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(5);
+    let col_job = || cm::encode_column_block(filtered, cmp);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(6);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2042,12 +2144,16 @@ fn cm_dense_payload(
         jobs.push(&sel_job);
         jobs.push(&ind_job);
     }
+    if column_worth {
+        jobs.push(&col_job);
+    }
     let mut results = run_wave(&jobs, cm_tables).into_iter();
     let here = results.next().expect("primary lane");
     let other = (effort >= 2).then(|| results.next().expect("alt primary"));
     let third = (effort >= 2).then(|| results.next().expect("v24 pair"));
     let sel = (effort >= 3).then(|| results.next().expect("second layer"));
     let ind = (effort >= 3).then(|| results.next().expect("line indirect"));
+    let col = column_worth.then(|| results.next().expect("column lane"));
     // The candidates above are the same five, compared in the same order: the selector on
     // the state-pair lane (0.8-1.3 % on 4 MiB slices, the measurement log §2.61) and the indirect
     // line lane (method 70: -0.81 % json, -0.83 % a source tree). `run_wave` runs them in
@@ -2068,6 +2174,11 @@ fn cm_dense_payload(
     };
     best = match ind {
         Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    // Method 71 over the transposed block: the lane `max` uses to win a table.
+    best = match col {
+        Some(c) if c.len() < best.len() => c,
         _ => best,
     };
     // The tail - priming on the predecessor's tail, V23's line contexts, and the sharpened
@@ -2531,9 +2642,12 @@ pub fn cm_candidate(data: &[u8]) -> bool {
 /// which is why the call sits above `let start` where no arm can swallow it.
 fn check_filter(filter: u8) -> Result<()> {
     match filter {
-        FILTER_NONE | FILTER_BCJ | filters::FILTER_PREV | FILTER_COLUMN | FILTER_COLUMN_DELTA => {
-            Ok(())
-        }
+        FILTER_NONE
+        | FILTER_BCJ
+        | FILTER_BCJ2
+        | filters::FILTER_PREV
+        | FILTER_COLUMN
+        | FILTER_COLUMN_DELTA => Ok(()),
         // Filter 2 (`records`) is reserved, not implemented. Its payload carries a
         // variable-length `CATR` header, so a reader cannot derive how many bytes to ask
         // the codec for from the block header - which is how this id was accepted here and
@@ -2666,7 +2780,7 @@ pub fn decode_with_dict(
     }
     match filter {
         FILTER_NONE => {}
-        FILTER_BCJ => undo_filter(FILTER_BCJ, &mut out[start..]),
+        FILTER_BCJ | FILTER_BCJ2 => undo_filter(filter, &mut out[start..]),
         filters::FILTER_PREV => {
             let reference = dict.ok_or(Error::Corrupt("prev filter without history"))?;
             if reference.len() < expected_len {
@@ -2941,8 +3055,11 @@ mod tests {
                     for &budget in &budgets {
                         let plan = plan_pool(profile, block, threads, budget);
                         assert!(plan.window >= 1, "{profile:?} {block} {budget}");
+                        // The ceiling is the profile's own candidate count: `ultra` runs
+                        // six since the column lane joined, so a constant here would be a
+                        // second place the candidate set has to be updated.
                         assert!(
-                            (1..=5).contains(&plan.cm_tables),
+                            (1..=cm_candidate_count(profile)).contains(&plan.cm_tables),
                             "{profile:?} {block} {budget}: {} tables",
                             plan.cm_tables
                         );
@@ -3138,6 +3255,42 @@ mod tests {
         let mut out = Vec::new();
         decode(CODEC_FAST, FILTER_BCJ, &payload, &mut out, data.len()).unwrap();
         assert_eq!(out, data, "BCJ inverse must reproduce the block");
+    }
+
+    /// Filter 9 (`BCJ2`) through the container: `check_filter` accepts it, the codec's
+    /// output length is `raw_len` like filter 1, and `decode` inverts both passes in the
+    /// reverse order. The block is x86-64 shaped - calls *and* RIP-relative loads - so the
+    /// second pass has something to convert and the test is not passing on an identity.
+    #[test]
+    fn filter_nine_round_trips() {
+        let mut data: Vec<u8> = Vec::with_capacity(1 << 15);
+        let mut x: u32 = 0x9E37_79B9;
+        while data.len() < (1 << 15) {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // lea rax, [rip + d] / mov rax, [rip + d]: the shape class 3 exists for.
+            data.extend_from_slice(&[0x48, 0x8D, 0x05]);
+            data.extend_from_slice(&(x & 0x0003_FFFF).to_le_bytes());
+            data.push(0xE8);
+            data.extend_from_slice(&(x >> 8).to_le_bytes());
+            data.push(0x90);
+        }
+        let filtered = bcj2_transform(&data).expect("BCJ2 must apply to code-shaped bytes");
+        assert_ne!(filtered, data, "the transform must change the block");
+        let payload = fast::encode_block(&filtered, &fast::FastParams::fast());
+        let mut out = Vec::new();
+        decode(CODEC_FAST, FILTER_BCJ2, &payload, &mut out, data.len()).unwrap();
+        assert_eq!(out, data, "filter 9's inverse must reproduce the block");
+
+        // An id above FILTER_MAX is corruption and leaves nothing behind - the rule
+        // `a regression test` pins end to end at the index.
+        let mut out = Vec::new();
+        let err = decode(CODEC_FAST, FILTER_BCJ2 + 1, &payload, &mut out, data.len());
+        assert!(err.is_err(), "filter 10 must not decode");
+        assert!(out.is_empty(), "filter 10 left bytes behind");
+
+        // And `apply_filter` refuses a block whose inverse does not reproduce it: that is
+        // what keeps a bad transform from ever reaching an archive.
+        assert!(apply_filter(FILTER_BCJ2, b"short").is_none());
     }
 
     /// `the format specification` §5.2: a filter the reader cannot invert is corruption, never "no
