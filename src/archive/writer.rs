@@ -1468,6 +1468,7 @@ impl<'a> DataWriter<'a> {
             // be taken before `raw` moves into `history_tail` at the end of this body.
             let payload = enc.stored_bytes(&raw);
             let stored_len = payload.len() as u32;
+            let stored_hash = codec::stored_digest(payload);
             let h = format::BlockHeader {
                 block_index: index,
                 raw_len,
@@ -1486,9 +1487,22 @@ impl<'a> DataWriter<'a> {
                 } else {
                     0
                 },
-                stored_digest: codec::stored_digest(payload),
+                stored_digest: stored_hash,
             };
             let hb = h.encode_lean();
+            // A stored block's payload *is* its raw content, so the header's digest of the
+            // stored bytes and the index's digest of the decoded bytes are one XXH64 over
+            // one buffer, and the same number goes into both places. Every other codec's
+            // two digests cover different bytes and both are computed. Measured on 330 MB
+            // of incompressible data, where every block is stored: +5.9 % to +8.7 % of the
+            // pack against controls reading -0.1 % and -0.4 % (research note in
+            // the earlier notes). The archive is unchanged, because the
+            // digest is the same value either way.
+            let raw_hash = if enc.codec == codec::CODEC_STORE {
+                stored_hash
+            } else {
+                crate::xxh64::xxh64(&raw)
+            };
             let mut rec = Vec::with_capacity(1 + 10 + format::LEAN_BLOCK_HEADER_BYTES);
             format::record_header(kinds::BLOCK, hb.len() + payload.len(), &mut rec);
             let header_off = self.pos + rec.len() as u64;
@@ -1501,7 +1515,22 @@ impl<'a> DataWriter<'a> {
             // the common case.
             let record_len = rec.len() as u64 + payload.len() as u64;
             self.w.write_all(&rec).map_err(io)?;
-            self.w.write_all(payload).map_err(io)?;
+            // A payload this large is written where it lies. `BufWriter::write_all` only
+            // bypasses its own buffer at or above the buffer's capacity (1 MiB), so a
+            // 512 KiB stored block - `fast`'s geometry - was memcpy'd into it first, and
+            // that copy costs more than the `flush` + direct write it replaces. Below the
+            // threshold the buffered path stays, so a tree of small blocks still coalesces
+            // into one syscall, and at 1 MiB the two paths are the same one, so this is a
+            // no-op exactly there (measured: +2.3 % and +3.4 % at 512 KiB blocks, against
+            // controls reading -0.4 % and -0.5 %, and +1.65 % at 1 MiB where nothing
+            // changes - which is this box's bias floor for a change of this size).
+            const DIRECT_MIN: usize = 256 << 10;
+            if payload.len() >= DIRECT_MIN {
+                self.w.flush().map_err(io)?;
+                self.w.get_mut().write_all(payload).map_err(io)?;
+            } else {
+                self.w.write_all(payload).map_err(io)?;
+            }
             self.parity_add(payload)?;
             self.blocks.push(BlockDesc {
                 record_offset: header_off,
@@ -1510,7 +1539,7 @@ impl<'a> DataWriter<'a> {
                 codec: enc.codec,
                 filter: enc.filter,
             });
-            self.raw_digests.push(crate::xxh64::xxh64(&raw));
+            self.raw_digests.push(raw_hash);
             self.pos += record_len;
             self.per_codec[enc.codec as usize] += 1;
             if enc.history {
