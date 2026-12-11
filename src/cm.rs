@@ -523,15 +523,15 @@ pub const METHOD_CM_LINE_PAIR: u8 = 78;
 /// Method 78's lane with the **continuing** match model: `[uvar mem][stream]`, model
 /// `V29`, the same two switch words, and a match model that keeps its pointer (see
 /// [`encode_line_pair_mm_block`]).
-pub const METHOD_CM_LINE_PAIR_MM: u8 = 79;
+pub const METHOD_CM_LINE_PAIR_MM: u8 = 80;
 /// Method 74's lane with the **continuing** match model.
 ///
-/// 79 is the line lane's twin and this is the second-layer lane's, because they are the
-/// two lanes the ultra ladder actually wins blocks with: 79 on the text and source-tree
-/// corpora, 80 on `binaries`, where a 15 MiB block of executables is not line-structured
+/// 80 is the line lane's twin and this is the second-layer lane's, because they are the
+/// two lanes the ultra ladder actually wins blocks with: 80 on the text and source-tree
+/// corpora, 81 on `binaries`, where a 15 MiB block of executables is not line-structured
 /// and V11's nine orders on the merged pair slot beat the line contexts. Same pair of
 /// tables as 74 (2^24 slots, declared in the byte exactly as 74/75 declare theirs).
-pub const METHOD_CM_SECOND_LAYER_BM_MM: u8 = 80;
+pub const METHOD_CM_SECOND_LAYER_BM_MM: u8 = 81;
 
 /// V23 line lane plus the second mixer layer (method 68).
 /// The line lane over a column-transposed table (method 71). Declines - returns a stored
@@ -602,7 +602,7 @@ pub fn encode_line_pair_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 }
 
 /// The line lane on merged pair counters with the **continuing** match model
-/// ([`METHOD_CM_LINE_PAIR_MM`], method 79).
+/// ([`METHOD_CM_LINE_PAIR_MM`], method 80).
 ///
 /// Every context, both switch words and the counter scheme are [`METHOD_CM_LINE_PAIR`]'s.
 /// The one difference is the match model: a live pointer is carried forward instead of
@@ -611,7 +611,7 @@ pub fn encode_line_pair_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 /// mixer is told how long it has been right. On full-corpus fixtures at 2^27 counters,
 /// against method 78 on the same bytes:
 ///
-/// | corpus | m78 | m79 | delta |
+/// | corpus | m78 | m80 | delta |
 /// |---|---:|---:|---:|
 /// | `tree` | 474,755 | **457,003** | **-3.74 %** |
 /// | `smallfiles` | 492,482 | **474,000** | **-3.75 %** |
@@ -5932,23 +5932,23 @@ mod tests {
         probe.exp = SELECTOR_EXP;
         probe.exp2 = 0x10;
 
-        // 78's lane, and the same lane with the continuing model.
+        // 78's lane, and the same lane with the continuing model (method 80).
         let off = encode_line_pair_block(&data, &p);
         let on = encode_line_pair_mm_block(&data, &p);
         assert_eq!(on[0], METHOD_CM_LINE_PAIR_MM);
         let mut back = Vec::new();
-        decode_block(&on, &mut back, data.len(), &p).expect("method 79 decodes");
-        assert_eq!(back, data, "method 79 must round-trip exactly");
+        decode_block(&on, &mut back, data.len(), &p).expect("method 80 decodes");
+        assert_eq!(back, data, "method 80 must round-trip exactly");
         assert!(
             on.len() < off.len(),
-            "the continuing pointer must be smaller on repeats: 79 {} B against 78 {} B",
+            "the continuing pointer must be smaller on repeats: 80 {} B against 78 {} B",
             on.len(),
             off.len()
         );
 
         // The switch is exactly the difference: `exp3` with the V29 selector and no
         // match-model bit reproduces method 78's stream, and with both bits set it
-        // reproduces method 79's. The probe headers are a different width from the
+        // reproduces method 80's. The probe headers are a different width from the
         // method byte's, so the comparison is on the coded body.
         let as_78 = encode_experiment3(&data, &probe, SELECTOR_EXP, 0x10, MM_PROBE_V29);
         assert_eq!(
@@ -5966,13 +5966,13 @@ mod tests {
         assert_eq!(
             coded_body(&on, 1),
             coded_body(&as_79, 4),
-            "method 79 must be the probe configuration with both continue bits"
+            "method 80 must be the probe configuration with both continue bits"
         );
         // And the switch is not cosmetic on this fixture: it moves the payload.
         assert_ne!(off.len(), on.len(), "the switch must move bytes");
     }
 
-    /// Method 80 is method 74's lane with the same one switch, and it still declares the
+    /// Method 81 is method 74's lane with the same one switch, and it still declares the
     /// 2^24 match tables the byte promises.
     #[test]
     fn the_second_layer_twin_is_method_74_with_the_continuing_model() {
@@ -5986,8 +5986,8 @@ mod tests {
         assert_eq!(off[0], METHOD_CM_SECOND_LAYER_BM);
         assert_eq!(on[0], METHOD_CM_SECOND_LAYER_BM_MM);
         let mut back = Vec::new();
-        decode_block(&on, &mut back, data.len(), &p).expect("method 80 decodes");
-        assert_eq!(back, data, "method 80 must round-trip exactly");
+        decode_block(&on, &mut back, data.len(), &p).expect("method 81 decodes");
+        assert_eq!(back, data, "method 81 must round-trip exactly");
         // The header is the same shape as 74's, and the declared figure still recovers
         // the counter table size - the match tables are the 2^24 pair for both.
         let mut at = 1usize;
@@ -5995,11 +5995,11 @@ mod tests {
         assert_eq!(
             mem_bits_from_declared(declared, Model::V11, true),
             18,
-            "method 80's declared memory must recover the table size it was built at"
+            "method 81's declared memory must recover the table size it was built at"
         );
         assert!(
             on.len() < off.len(),
-            "the continuing pointer must be smaller on repeats: 80 {} B against 74 {} B",
+            "the continuing pointer must be smaller on repeats: 81 {} B against 74 {} B",
             on.len(),
             off.len()
         );
@@ -7703,8 +7703,8 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (74, 265, 0xb91233ad2feafe3a),
         (75, 267, 0x120c35dad7bc3104),
         (78, 253, 0xbdd05cfc8c72d209),
-        (79, 254, 0xf19814511bd35a35),
-        (80, 265, 0xd5f699c10d54c824),
+        (80, 254, 0xef5fda707fc16b77),
+        (81, 265, 0x1da5bedd79f362bf),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.

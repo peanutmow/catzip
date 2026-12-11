@@ -1886,9 +1886,9 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
         // The nine: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair (78),
-        // line-pair with the continuing match model (79), second layer with the same
-        // model (80, big blocks only) and the column lane (71). Six hold the 32-bit pair
-        // slot (V20, V24, the layer lanes, the two line pair lanes, 80); the three
+        // line-pair with the continuing match model (80), second layer with the same
+        // model (81, big blocks only) and the column lane (71). Six hold the 32-bit pair
+        // slot (V20, V24, the layer lanes, the two line pair lanes, 81); the three
         // plain-table lanes are V11, line-indirect and the column lane, and the last only
         // runs where its slice trial fires - charged here as if it always did, which is
         // the conservative side of a memory bound.
@@ -2316,8 +2316,8 @@ fn cm_dense_payload(
     // The line contexts on pair counters (method 78): the one lane the ladder was
     // missing, and the largest single move it had left at 2^27.
     let lp_job = || cm::encode_line_pair_block(filtered, cmp);
-    // The two lanes that win blocks, with the *continuing* match model: method 79 is
-    // 78's twin and method 80 is 74's, each at the table size its twin already uses.
+    // The two lanes that win blocks, with the *continuing* match model: method 80 is
+    // 78's twin and method 81 is 74's, each at the table size its twin already uses.
     // Offered beside them and compared by size - the change is a win on the repeat-heavy
     // corpora and a small loss on `json` - and a candidate that loses is discarded, so no
     // block can grow. 80 keeps 74's gate (2^24 tables only once a block is big enough
@@ -3275,7 +3275,7 @@ mod tests {
                         let plan = plan_pool(profile, block, threads, budget);
                         assert!(plan.window >= 1, "{profile:?} {block} {budget}");
                         // The bound is the candidate set, which is what `wave_cost`
-                        // prices: `ultra` runs nine since methods 79/80 joined 78 and
+                        // prices: `ultra` runs nine since methods 80/81 joined 78 and
                         // the column lane, and a plan may hold every one of them
                         // when the block is small enough for that many tables to fit.
                         assert!(
