@@ -1896,6 +1896,20 @@ impl Mixer {
 
     #[inline]
     fn mix(&mut self, tb: &Tables, ctx: usize) -> u32 {
+        // Measurement only (`variant::V_MIX_DOT`): `n` is fixed by the model for the whole
+        // block, but the loop below runs against a runtime length, so nothing can be
+        // unrolled. One branch on the value, taken once per coded bit, buys a loop whose
+        // trip count the compiler knows.
+        if variant::on(variant::V_MIX_DOT) {
+            match self.n {
+                15 => return self.mix_n::<15>(tb, ctx),
+                17 => return self.mix_n::<17>(tb, ctx),
+                20 => return self.mix_n::<20>(tb, ctx),
+                22 => return self.mix_n::<22>(tb, ctx),
+                25 => return self.mix_n::<25>(tb, ctx),
+                _ => {}
+            }
+        }
         self.base = ctx.min(self.ctxs - 1) * self.n;
         if ablate::on(ablate::MIX) {
             self.pr = P_MAX / 2;
@@ -1930,8 +1944,65 @@ impl Mixer {
         p
     }
 
+    /// `mix` with the input count a constant, so the dot product is a straight-line
+    /// multiply-add chain instead of a loop with a bound the compiler cannot see.
+    #[inline]
+    fn mix_n<const N: usize>(&mut self, tb: &Tables, ctx: usize) -> u32 {
+        self.base = ctx.min(self.ctxs - 1) * N;
+        if ablate::on(ablate::MIX) {
+            self.pr = P_MAX / 2;
+            return P_MAX / 2;
+        }
+        let w = &self.w[self.base..self.base + N];
+        let inp = &self.inputs[..N];
+        let mut d0: i64 = 0;
+        let mut d1: i64 = 0;
+        let mut d2: i64 = 0;
+        let mut d3: i64 = 0;
+        let mut i = 0usize;
+        while i + 3 < N {
+            d0 += (w[i] as i64) * (inp[i] as i64);
+            d1 += (w[i + 1] as i64) * (inp[i + 1] as i64);
+            d2 += (w[i + 2] as i64) * (inp[i + 2] as i64);
+            d3 += (w[i + 3] as i64) * (inp[i + 3] as i64);
+            i += 4;
+        }
+        while i < N {
+            d0 += (w[i] as i64) * (inp[i] as i64);
+            i += 1;
+        }
+        let dot = (d0 + d1) + (d2 + d3);
+        let p = tb.squash((dot >> 16) as i32);
+        self.pr = p;
+        p
+    }
+
+    /// `update` with the input count a constant.
+    #[inline]
+    fn update_n<const N: usize>(&mut self, bit: u32, lr_shift: u32) {
+        if ablate::on(ablate::MIX) {
+            return;
+        }
+        let err = ((bit as i32) << PROB_BITS) - self.pr as i32;
+        for i in 0..N {
+            let delta = (self.inputs[i] * err) >> lr_shift;
+            let w = &mut self.w[self.base + i];
+            *w = (*w + delta).clamp(-(1 << 21), 1 << 21);
+        }
+    }
+
     #[inline]
     fn update(&mut self, bit: u32, lr_shift: u32) {
+        if variant::on(variant::V_MIX_UPD) {
+            match self.n {
+                15 => return self.update_n::<15>(bit, lr_shift),
+                17 => return self.update_n::<17>(bit, lr_shift),
+                20 => return self.update_n::<20>(bit, lr_shift),
+                22 => return self.update_n::<22>(bit, lr_shift),
+                25 => return self.update_n::<25>(bit, lr_shift),
+                _ => {}
+            }
+        }
         if ablate::on(ablate::MIX) {
             return;
         }
@@ -1984,6 +2055,11 @@ pub struct CmModel {
     /// just been handed. `Cell` keeps `SlotRead` a shared borrow, so recording it
     /// inside the read does not turn the input loop into `&mut self`.
     pred: [std::cell::Cell<u32>; SM_GROUPS],
+    /// The StateMap cell each group read during `predict`, for the same reason `pred` is
+    /// here: `bump_pair` reads the very cell `pair_mix` just read, and a group's 256-cell
+    /// window is disjoint from every other group's, so nothing can have moved it in
+    /// between. Measurement-only until `variant::V_TRAIN_STASH` is settled.
+    sm_v: [std::cell::Cell<u16>; SM_GROUPS],
     w_isse: Vec<i32>,
     /// `exp` bits 5+6: one 32-bit slot per context holding both counters, so an
     /// input touches one random cache line instead of two. Layout
@@ -2253,6 +2329,7 @@ impl CmModel {
             isse,
             pair_mode,
             pred: std::array::from_fn(|_| std::cell::Cell::new(1 << 11)),
+            sm_v: std::array::from_fn(|_| std::cell::Cell::new(32768)),
             w_isse: vec![1 << 15; SM_GROUPS * 2],
             // p12 = 2048 (even odds), count 0, empty state: the low half holds the
             // probability counter, the high half the counts pair.
@@ -3278,6 +3355,21 @@ impl CmModel {
 
     #[inline]
     fn train<W: SlotWrite>(&mut self, bit: u32, nord: usize) {
+        // Measurement only (`variant`, feature `cm-ablate`): the merged-slot lane is the
+        // hot one and its per-slot read-modify-write is the stage the round-8 profile
+        // blames for 15 % of the bit loop, so two rewrites of it live beside this body.
+        // Both are byte-identical to it by construction; with the feature off
+        // `variant::on` is a constant `false` and both calls are deleted.
+        if W::PAIR {
+            if variant::on(variant::V_TRAIN_BATCH) {
+                if self.train_pair_batch(bit, nord) {
+                    return;
+                }
+            } else if variant::on(variant::V_TRAIN_SPLIT) {
+                self.train_pair_split(bit, nord);
+                return;
+            }
+        }
         // The same twelve slots `feed` just read, at the same indices: `c0` has not moved
         // since (it shifts at the end of `update`), so re-hashing here is pure work and
         // `probe_idx` carries the answer across. The slots themselves are still read and
@@ -3346,6 +3438,218 @@ impl CmModel {
             W::write(self, i, bit, base + 8);
         }
     }
+
+    /// Every slot and context group `train` is about to write, in the order the shipped
+    /// body writes them, computed once.
+    ///
+    /// The shipped body walks the families by hand because each one has its own hash and
+    /// its own switch, and it is what it is because that is the shape the optimiser wants
+    /// for a body that writes each slot as it finds it. A body that wants *all* the
+    /// addresses first - to issue the loads before the first store - needs them in one
+    /// array, and deriving the list a second way is how the two bodies would drift apart.
+    /// So there is one list, here, and every candidate body in this file walks it.
+    ///
+    /// Not `&mut self`: nothing here writes, so a candidate body can hold the list while
+    /// it mutates the tables.
+    #[inline]
+    fn train_slots(
+        &self,
+        nord: usize,
+        idx: &mut [usize; MAXINPUTS],
+        grp: &mut [u8; MAXINPUTS],
+    ) -> usize {
+        // The counter is passed in, not captured: a `macro_rules!` local is hygienic, so a
+        // `n` inside the expansion would be a different `n`.
+        macro_rules! push {
+            ($c:ident, $i:expr, $g:expr) => {{
+                idx[$c] = $i;
+                grp[$c] = $g as u8;
+                $c += 1;
+            }};
+        }
+        let mut n = 0usize;
+        let c0 = self.c0;
+        for i in 0..self.model.orders().len() {
+            push!(n, self.probe_idx[i], i);
+        }
+        for k in 0..NWORD {
+            push!(n, self.probe_idx[nord + k], nord + k);
+        }
+        push!(n, self.probe_idx[nord + 2], nord + 2);
+        if self.model.has_sparse() {
+            push!(n, self.probe_idx[nord + 3], nord + 3);
+        }
+        if self.model.has_stride() {
+            push!(n, self.probe_idx[nord + 4], nord + 4);
+            push!(n, self.probe_idx[nord + 5], nord + 5);
+            for k in 0..self.n_extra {
+                let h = self.h_extra[k];
+                push!(n, 
+                    (h ^ c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask,
+                    nord + 6 + k
+                );
+            }
+            if self.model.has_line() {
+                for k in 0..2 {
+                    let h = self.h_line[k];
+                    push!(n, 
+                        (h ^ c0.wrapping_mul(0x27D4_EB2F)) as usize & self.mask,
+                        nord + 7 + k
+                    );
+                }
+            }
+            if self.model.has_record() && self.record > 0 {
+                for (k, h) in [self.h_rec1, self.h_rec2, self.h_rec3].into_iter().enumerate() {
+                    push!(n, 
+                        (h ^ c0.wrapping_mul(0x2545_F491)) as usize & self.mask,
+                        nord + 10 + k
+                    );
+                }
+            }
+        }
+        let base = self.base_exp;
+        // The probe channel's four families, as (switch bit, hash, mixer salt, offset): the
+        // same eight groups the shipped body writes, in the same order.
+        let probe_slots: [(u16, u32, u32, usize); 8] = [
+            (0x10, self.h_ind[0], 0x1655_1E1D, 0),
+            (0x10, self.h_ind[1], 0x1655_1E1D, 1),
+            (0x20, self.h_sparse2[0], 0x6B43_9E2D, 2),
+            (0x20, self.h_sparse2[1], 0x6B43_9E2D, 3),
+            (0x80, self.h_col[0], 0x3C6E_F372, 4),
+            (0x80, self.h_col[1], 0x3C6E_F372, 5),
+            (0x100, self.h_ind[2], 0x5BD1_E995, 6),
+            (0x4000, self.h_word_ind, 0x4C9F_1D33, 8),
+        ];
+        for (bit, h, mul, off) in probe_slots {
+            if self.exp2 & bit != 0 {
+                push!(n, (h ^ c0.wrapping_mul(mul)) as usize & self.mask, base + off);
+            }
+        }
+        n
+    }
+
+    /// The StateMap cell a group reads in this bit. Under `V_TRAIN_STASH` this is the copy
+    /// `pair_mix` left behind while mixing the same group, which is the same value: a
+    /// group's 256-cell window is disjoint from every other group's, so no other group's
+    /// update in this bit can have moved it.
+    #[inline(always)]
+    fn sm_read(&self, g: usize, st: usize) -> u32 {
+        if variant::on(variant::V_TRAIN_STASH) {
+            self.sm_v[g & (SM_GROUPS - 1)].get() as u32
+        } else {
+            self.sm[g * 256 + st] as u32
+        }
+    }
+
+    /// `bump_pair`'s slot half for one 32-bit merged slot, as a pure function.
+    #[inline(always)]
+    fn pair_slot_next(&self, slot: u32, bit: u32) -> u32 {
+        let lo = slot & 0xFFFF;
+        let hi = slot >> 16;
+        let cc = (lo & 15) as usize;
+        let pc = (lo >> 4) as i32;
+        let target0 = if bit == 0 { 4096 } else { 0 };
+        let npc = (pc + (((target0 - pc) * ADAPT_RECIP[cc]) >> 16)).clamp(1, 4095) as u32;
+        let ncc = if cc < 15 { cc + 1 } else { 15 } as u32;
+        let (n0, n1) = self.discount((hi >> 4) as u32, (hi & 15) as u32, bit);
+        (((n0 << 4) | n1) << 16) | ((npc << 4) | ncc)
+    }
+
+    /// `bump_pair`'s per-group half: one group's StateMap cell and its weight.
+    #[inline(always)]
+    fn pair_group_next(&mut self, bit: u32, g: usize, sm_slot: usize, p_st: i32, p_tab: i32) {
+        let v = self.sm[sm_slot];
+        let w = self.w_isse[g * 2];
+        let pr = self.pred[g & (SM_GROUPS - 1)].get() as i32;
+        let err = ((bit as i32) << PROB_BITS) - pr;
+        self.w_isse[g * 2] = (w + (((p_tab - p_st) * err) >> 8)).clamp(-(1 << 16), 1 << 16);
+        let c = (v & 15) as usize;
+        let target = if bit == 1 { 4096 } else { 0 };
+        let np = (p_st + (((target - p_st) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
+        let nc = if c < 15 { c + 1 } else { 15 } as u16;
+        self.sm[sm_slot] = ((np as u16) << 4) | nc;
+    }
+
+    /// Merged-slot `train` in two sweeps: the 32-bit slot's own read-modify-write, which
+    /// two colliding contexts force to stay in order, and then the per-group StateMap and
+    /// weight halves, whose cells are disjoint across groups and therefore commute.
+    ///
+    /// The values the second sweep needs are read by the first: the StateMap index is the
+    /// counts pair the slot holds *at the moment the sequential body would have read it*,
+    /// which is exactly what the sequential first sweep leaves behind.
+    #[inline]
+    fn train_pair_split(&mut self, bit: u32, nord: usize) {
+        let mut idx = [0usize; MAXINPUTS];
+        let mut grp = [0u8; MAXINPUTS];
+        let n = self.train_slots(nord, &mut idx, &mut grp);
+        let mut st = [0u32; MAXINPUTS];
+        let mut low = [0u32; MAXINPUTS];
+        for i in 0..n {
+            let slot = self.t_pair[idx[i]];
+            self.t_pair[idx[i]] = self.pair_slot_next(slot, bit);
+            st[i] = slot >> 16;
+            low[i] = slot & 0xFFFF;
+        }
+        for i in 0..n {
+            let g = grp[i] as usize;
+            let p_tab = 4096 - ((low[i] >> 4) as i32);
+            let sm_slot = g * 256 + st[i] as usize;
+            // Live, not stashed: two contexts can share a slot, and then the second
+            // one's StateMap index is the *post*-first-update counts pair - the value
+            // `pair_mix` saw belongs to the first. The batch body is the one that can
+            // prove the slots distinct, so it is the one that may reuse the cell.
+            let p_st = (self.sm[sm_slot] >> 4) as i32;
+            self.pair_group_next(bit, g, sm_slot, p_st, p_tab);
+        }
+    }
+
+    /// Merged-slot `train` as one batch.
+    ///
+    /// The shipped body interleaves one load, twenty-odd instructions of arithmetic and two
+    /// stores per slot, so the next slot's load has to be ordered against the last slot's
+    /// store and the read-modify-writes become one dependency chain through the store
+    /// buffer. Here the addresses are computed once, the 32-bit slots are all loaded, the
+    /// StateMap cells are all loaded, the arithmetic runs, and only then do the stores go
+    /// out. Returns `false` - before writing anything - for a bit whose slots are not all
+    /// distinct, because then the order is part of the model's arithmetic and the caller's
+    /// sequential body is the only correct one.
+    #[inline]
+    fn train_pair_batch(&mut self, bit: u32, nord: usize) -> bool {
+        let mut idx = [0usize; MAXINPUTS];
+        let mut grp = [0u8; MAXINPUTS];
+        let n = self.train_slots(nord, &mut idx, &mut grp);
+        let mut dup = false;
+        for i in 1..n {
+            for j in 0..i {
+                dup |= idx[i] == idx[j];
+            }
+        }
+        if dup {
+            return false;
+        }
+        // Every load this bit will need, issued before the first store: the fifteen
+        // 32-bit merged slots first, then the fifteen StateMap cells their counts pairs
+        // index. That is the whole point of the body - the shipped one cannot start the
+        // next slot's load until the store buffer has answered for the last one's store.
+        let mut slot = [0u32; MAXINPUTS];
+        let mut smv = [0u32; MAXINPUTS];
+        for i in 0..n {
+            slot[i] = self.t_pair[idx[i]];
+        }
+        for i in 0..n {
+            smv[i] = self.sm_read(grp[i] as usize, (slot[i] >> 16) as usize);
+        }
+        for i in 0..n {
+            self.t_pair[idx[i]] = self.pair_slot_next(slot[i], bit);
+        }
+        for i in 0..n {
+            let g = grp[i] as usize;
+            let p_tab = 4096 - ((slot[i] & 0xFFFF) >> 4) as i32;
+            let sm_slot = g * 256 + (slot[i] >> 16) as usize;
+            self.pair_group_next(bit, g, sm_slot, (smv[i] >> 4) as i32, p_tab);
+        }
+        true
+    }
 }
 
 // ------------------------------------------------ measurement-only ablations
@@ -3392,6 +3696,88 @@ mod ablate {
 
 #[cfg(feature = "cm-ablate")]
 pub use ablate::set_ablate;
+
+/// The same switches, one level down: **candidate implementations of a stage, which are
+/// byte-identical to the shipped ones by construction**, so a probe can A/B a rewrite of
+/// the hot loop inside one process without the archive ever differing between the arms.
+///
+/// `ablate` answers "what does this stage cost?" by deleting it. This answers "is the new
+/// body faster than the old one?" by running both. That distinction matters because the
+/// two questions need the same thing - one process, alternating arms - but only the second
+/// one may be used to decide what ships: an ablation's arm cannot produce an archive, so
+/// its speed is not a speed anyone can have.
+///
+/// A set bit means "run the candidate body". With the feature off the accessor is a
+/// constant `false` and every candidate disappears from the shipped code.
+#[cfg(feature = "cm-ablate")]
+mod variant {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    /// `train`'s merged-slot body split in two: the 32-bit slot's own read-modify-write
+    /// stays sequential (two groups can hash to one slot), the per-group StateMap and
+    /// weight halves move to a second sweep, where every address is independent.
+    pub const V_TRAIN_SPLIT: u32 = 1 << 0;
+    /// `train`'s merged-slot body as one batch: every slot address computed once, every
+    /// 32-bit load issued before any store, every store issued back to back. Falls back to
+    /// the sequential body for a bit whose slots are not all distinct.
+    pub const V_TRAIN_BATCH: u32 = 1 << 1;
+    /// `train` reuses the StateMap value `predict` read for the same group instead of
+    /// reading the cell a second time (the groups' cells are disjoint, so it is the same
+    /// value).
+    pub const V_TRAIN_STASH: u32 = 1 << 2;
+    /// The mixer's dot product and weight update specialised on the input count, so the
+    /// loops are unrolled instead of running against a runtime length.
+    pub const V_MIX_DOT: u32 = 1 << 3;
+    /// The mixer's weight update, the same way.
+    pub const V_MIX_UPD: u32 = 1 << 4;
+    /// The merged-slot lane's table accesses masked by the length of the table they index,
+    /// so the bounds check - and the panic branch behind it - fold away.
+    pub const V_TIGHT: u32 = 1 << 5;
+    static M: AtomicU32 = AtomicU32::new(u32::MAX);
+    #[inline(always)]
+    pub fn on(bit: u32) -> bool {
+        let m = match M.load(Ordering::Relaxed) {
+            u32::MAX => {
+                let v = std::env::var("CM_VARIANT")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                M.store(v, Ordering::Relaxed);
+                v
+            }
+            v => v,
+        };
+        m & bit != 0
+    }
+    /// Set the mask from a probe, so both arms of an A/B run inside one process.
+    pub fn set_variant(mask: u32) {
+        M.store(mask, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "cm-ablate")]
+pub use variant::set_variant;
+
+/// Live mixer inputs for a parameter set, so a probe can say which `n` it measured.
+/// Measurement only: the value is `Mixer::new`'s argument and nothing else reads it.
+#[cfg(feature = "cm-ablate")]
+pub fn probe_n_inputs(p: &CmParams) -> usize {
+    p.model.n_inputs() + if p.exp2 & (0x1f0 | 0x4000) != 0 { 10 } else { 0 }
+}
+
+#[cfg(not(feature = "cm-ablate"))]
+mod variant {
+    #![allow(dead_code)]
+    pub const V_TRAIN_SPLIT: u32 = 1 << 0;
+    pub const V_TRAIN_BATCH: u32 = 1 << 1;
+    pub const V_TRAIN_STASH: u32 = 1 << 2;
+    pub const V_MIX_DOT: u32 = 1 << 3;
+    pub const V_MIX_UPD: u32 = 1 << 4;
+    pub const V_TIGHT: u32 = 1 << 5;
+    #[inline(always)]
+    pub fn on(_bit: u32) -> bool {
+        false
+    }
+}
 
 #[cfg(not(feature = "cm-ablate"))]
 mod ablate {
@@ -3532,6 +3918,9 @@ trait SlotRead {
 }
 
 trait SlotWrite {
+    /// Which writer this is, so `train` can send the merged-slot lane to a body written
+    /// for it (`variant::V_TRAIN_*`) and leave every other writer on the generic one.
+    const PAIR: bool = false;
     fn write(m: &mut CmModel, idx: usize, bit: u32, g: usize);
 }
 
@@ -3548,6 +3937,7 @@ impl SlotRead for PairRead {
 }
 
 impl SlotWrite for PairWrite {
+    const PAIR: bool = true;
     #[inline(always)]
     fn write(m: &mut CmModel, idx: usize, bit: u32, g: usize) {
         m.bump_pair(idx, bit, g)
@@ -3698,10 +4088,32 @@ impl CmModel {
             self.pred[g & (SM_GROUPS - 1)].set(pr);
             return pr;
         }
-        let slot = self.t_pair[idx];
+        let tight = variant::on(variant::V_TIGHT);
+        let tn = self.t_pair.len();
+        let sn = self.sm.len();
+        let wn = self.w_isse.len();
+        let slot = if tight {
+            self.t_pair[idx & (tn - 1)]
+        } else {
+            self.t_pair[idx]
+        };
         let p_tab = 4096 - (((slot & 0xFFFF) >> 4) as i32);
-        let p_st = (self.sm[g * 256 + (slot >> 16) as usize] >> 4) as i32;
-        let w = self.w_isse[g * 2];
+        let sm_slot = if tight {
+            (g * 256 + (slot >> 16) as usize) & (sn - 1)
+        } else {
+            g * 256 + (slot >> 16) as usize
+        };
+        let sm_val = self.sm[sm_slot];
+        if variant::on(variant::V_TRAIN_STASH) {
+            // Hand the cell to `train`, which would otherwise read it a second time.
+            self.sm_v[g & (SM_GROUPS - 1)].set(sm_val);
+        }
+        let p_st = (sm_val >> 4) as i32;
+        let w = if tight {
+            self.w_isse[(g * 2) & (wn - 1)]
+        } else {
+            self.w_isse[g * 2]
+        };
         let pr = (p_st + (((p_tab - p_st) * w) >> 16)).clamp(1, P_MAX as i32 - 1) as u32;
         self.pred[g & (SM_GROUPS - 1)].set(pr);
         pr
@@ -3738,6 +4150,9 @@ impl CmModel {
     /// counter all share one 32-bit slot.
     #[inline(always)]
     fn bump_pair(&mut self, idx: usize, bit: u32, g: usize) {
+        if variant::on(variant::V_TIGHT) {
+            return self.bump_pair_tight(idx, bit, g);
+        }
         let slot = self.t_pair[idx];
         let low = (slot & 0xFFFF) as u32;
         let st = (slot >> 16) as usize;
@@ -3770,6 +4185,46 @@ impl CmModel {
         let (n0, n1) = self.discount((st >> 4) as u32, (st & 15) as u32, bit);
         self.t_pair[idx] =
             (((n0 << 4) | n1) << 16) | (((npc as u32) << 4) | ncc);
+    }
+
+    /// `bump_pair` with every index masked by the length of the table it indexes.
+    ///
+    /// `self.mask` *is* `t_pair.len() - 1`, but it is a struct field, so the optimiser
+    /// cannot relate the two and every access keeps a bounds check with a panic branch
+    /// behind it - a dozen of them per coded bit in `feed` and another dozen here. Written
+    /// as `idx & (len - 1)` the comparison `idx <= len - 1 < len` is provable in the same
+    /// function and the branch disappears. Neither mask can change a value: `self.mask` is
+    /// exactly `len - 1`, `g * 256 + st` is at most 6655 of 8192 cells, and `g * 2` at most
+    /// 50 of 64 weights.
+    #[inline(always)]
+    fn bump_pair_tight(&mut self, idx: usize, bit: u32, g: usize) {
+        let tn = self.t_pair.len();
+        let sn = self.sm.len();
+        let wn = self.w_isse.len();
+        let slot = self.t_pair[idx & (tn - 1)];
+        let low = slot & 0xFFFF;
+        let st = (slot >> 16) as usize;
+        let p_tab = 4096 - ((low >> 4) as i32);
+        let sm_slot = (g * 256 + st) & (sn - 1);
+        let p_st = (self.sm[sm_slot] >> 4) as i32;
+        let w = self.w_isse[(g * 2) & (wn - 1)];
+        let pr = self.pred[g & (SM_GROUPS - 1)].get() as i32;
+        let err = ((bit as i32) << PROB_BITS) - pr;
+        self.w_isse[(g * 2) & (wn - 1)] =
+            (w + (((p_tab - p_st) * err) >> 8)).clamp(-(1 << 16), 1 << 16);
+        let v = self.sm[sm_slot];
+        let c = (v & 15) as usize;
+        let target = if bit == 1 { 4096 } else { 0 };
+        let np = (p_st + (((target - p_st) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
+        let nc = if c < 15 { c + 1 } else { 15 } as u16;
+        self.sm[sm_slot] = ((np as u16) << 4) | nc;
+        let pc = (low >> 4) as i32;
+        let cc = (low & 15) as usize;
+        let target0 = if bit == 0 { 4096 } else { 0 };
+        let npc = (pc + (((target0 - pc) * ADAPT_RECIP[cc]) >> 16)).clamp(1, 4095);
+        let ncc = if cc < 15 { cc + 1 } else { 15 } as u32;
+        let (n0, n1) = self.discount((st >> 4) as u32, (st & 15) as u32, bit);
+        self.t_pair[idx & (tn - 1)] = (((n0 << 4) | n1) << 16) | (((npc as u32) << 4) | ncc);
     }
 
     /// Count-pair update: a StateMap per context group, and the probability table kept
