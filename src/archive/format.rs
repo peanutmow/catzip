@@ -1,4 +1,4 @@
-//! CAT format 1.9: header, footer, records, block headers.
+//! CAT format 1.10: header, footer, records, block headers.
 //!
 //! The layout is in `the format specification`; this module is the single place where its byte
 //! offsets live. Nothing here trusts a length or an offset it read: every field
@@ -53,6 +53,12 @@ pub const VERSION_MINOR_SPARSE_DIGESTS: u16 = 8;
 /// stops costing is the per-member table: 8 B for every file member, on a `tiny` archive
 /// 144 B of 845.
 pub const VERSION_MINOR_BLOCK_DIGESTS: u16 = 9;
+/// 1.10: a block may carry filter 9 (`BCJ2`), the x86-64 displacement converter on top
+/// of `BCJ`'s branch test. The filter id lives in the index, so without a declaration a
+/// 1.9 reader meets the id and reports *corruption* on an archive that is not corrupt -
+/// the one thing the feature word exists to prevent. An archive that uses no filter-9
+/// block stays at 1.9 and is byte-identical to what this writer produced before.
+pub const VERSION_MINOR_BCJ2: u16 = 10;
 
 /// 1.4: the metadata region may be a single `META_PACK` record whose body is one
 /// codec payload. A reader that does not know kind 6 stops (it is a *required*
@@ -145,6 +151,13 @@ pub mod features {
     /// block id and take the next field as the offset, which is corruption it would report
     /// far from the cause, so this is a required bit.
     pub const SPAN_CONTINUATION: u32 = 1 << 9;
+    /// At least one block carries filter 9, the x86-64 displacement converter (minor 10).
+    /// A reader that does not implement the filter has no way to tell "a filter I cannot
+    /// invert" from "a corrupt index", so without the bit it would report corruption on a
+    /// sound archive; with it, it refuses at the header and says which capability is
+    /// missing. Set only when a block actually chose the filter, so an archive that does
+    /// not use it keeps the feature word (and the bytes) it has today.
+    pub const BCJ2: u32 = 1 << 10;
     pub const KNOWN: u32 = CDC
         | HISTORY
         | PQ
@@ -154,7 +167,8 @@ pub mod features {
         | BLOCK_DIGESTS
         | DEDUP_BY_INDEX
         | LEAN_BLOCKS
-        | SPAN_CONTINUATION;
+        | SPAN_CONTINUATION
+        | BCJ2;
 }
 
 /// Record kinds. 0x00..0x7f are required: a reader that does not know one must

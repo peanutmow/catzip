@@ -90,7 +90,7 @@ there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 636 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 637 tests: unit + round-trip + corruption + fuzz smoke
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 cargo test --release --features stats --test fast_work   # 1 more: counted work, not time
 ```
@@ -120,12 +120,13 @@ measured.
 
 ## Status, honestly
 
-This is a research-grade format, not a product. The container is at **1.9**: 1.0 plus
+This is a research-grade format, not a product. The container is at **1.10**: 1.0 plus
 cross-block history (1.1), the PAQ lane (1.2), front-coded metadata (1.3), a packed
 metadata region (1.4), the chunk map (1.5), anchor history (1.6), Windows device names
 (1.7), one digest per file member (1.8) and, at 1.9, one XXH64 per block over its
 decoded bytes, a 12-byte block header (`LEAN_BLOCKS`) and a `dedup` entry that names
-the entry it reuses. Each of those is declared in `required_features` or by a required
+the entry it reuses; 1.10 adds filter 9 (`BCJ2`), the x86-64 displacement converter
+that an `ultra` archive declares with the `BCJ2` feature bit. Each of those is declared in `required_features` or by a required
 record kind, so a reader that predates it refuses such an archive instead of misreading
 it — the cross-block history of 1.1 alone took the snapshot corpus from 27.554 to
 48.814. There is no encryption and no in-place update.
