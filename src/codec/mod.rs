@@ -1904,9 +1904,9 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
     // asks, the line-pair lane (78) and its continuing-match twin (80) always, its
     // second-layer twin (81) on big blocks, the bucketed pair (85 on blocks of 8 MiB and
     // up, 86 below - one of the two, never both), the column lane (71) where its slice
-    // trial asks, and the timestamp delta lane (79) where every line of the block is
-    // stamped. The charge below is an upper bound: every gated lane is counted as if it
-    // ran.
+    // trial asks, and the timestamp delta lanes (79 and 90, on the same gate) where every
+    // line of the block is stamped. The charge below is an upper bound: every gated lane is
+    // counted as if it ran.
 /// `max`/`mid` run two (`cm_dense_payload`'s shorter arm), the primary lane being a pair
 /// lane whenever the block looks dense. The counts are the *candidate set*, not the peak
 /// concurrency - that is the planner's job. An earlier sweep raised `ultra` from 7 to 8 by adding
@@ -1915,7 +1915,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// match model, and to 13 with method 83; method 84 is one more pair lane again.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 16,
+        Profile::Ultra => 17,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1925,17 +1925,20 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
-        // The sixteen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
+        // The seventeen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
         // (78), line-pair with the continuing match model (80), second layer with the same
         // model (81, big blocks only), the bucketed line-pair lane (85 or 86, exactly one
         // of the two per block), line-column (82), line-column with the continuing match
         // model (83), that lane with the two wider switches (84), the same lane with the
-        // per-context learning-rate schedule (88), the column lane (71) and the timestamp
-        // delta lane (79). Twelve hold the 32-bit pair slot (V20, V24, the
-        // layer lanes, the line pair lanes, 81, 82, 83, 84, 88, 85/86 and 79); the three
-        // plain-table lanes are V11, line-indirect and the column lane, and three of them
-        // (82/83/84) run only where the line-column trial fires - charged here as if they
-        // always did, which is the conservative side of a memory bound.
+        // per-context learning-rate schedule (88), the column lane (71) and the two
+        // timestamp lanes on the same gate - the delta field (79) and the delta lane (90).
+        // Fourteen hold the 32-bit pair slot (V20, V24, the layer lanes, the line pair
+        // lanes, 81, 82, 83, 84, 88, 85/86, 79 and 90); the three plain-table lanes are
+        // V11, line-indirect and the column lane, and three of them (82/83/84) run only
+        // where the line-column trial fires - charged here as if they always did, which is
+        // the conservative side of a memory bound. 79 and 90 are gated on the same
+        // `logts::worth_it`, so a block that reaches one reaches both.
+        17 => 14 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         16 => 13 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         15 => 12 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         14 => 11 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
@@ -2406,6 +2409,14 @@ fn cm_dense_payload(
     // the payload it shipped with, and no corpus but a log reaches it.
     let ts_worth = effort >= 3 && crate::logts::worth_it(filtered);
     let ts_job = || cm::encode_line_ts_block(filtered, cmp);
+    // The delta *lane* (method 90) beside the delta *field* (79): the same model over a
+    // transform that sizes the field to the block's widest delta and moves it out of the
+    // line head into one plane per decimal digit. Both are gated on the same
+    // `logts::worth_it`, so the pass is paid on the same blocks and no other corpus can
+    // reach either; 90 is compared by size *after* 79, so a block where 79 wins keeps 79's
+    // payload and nothing can grow. Measured on `logs` at the container: see the measurement log
+    // an earlier sweep.
+    let ts_lane_job = || cm::encode_line_ts_lane_block(filtered, cmp);
     // The record-date delta lane (method 87): method 82's lane over a block whose
     // *column* of dates - a CSV's `timestamp`, at one byte offset on every line - was
     // replaced by the second-deltas between consecutive rows. It is the same series as
@@ -2453,7 +2464,7 @@ fn cm_dense_payload(
     // and compared by size, so a block where 84's one global rate still wins keeps 84's
     // payload - which is what makes it a candidate and not a replacement.
     let lc_mm_wide_lr_job = || cm::encode_line_col_mm_wide_lr_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(16);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(18);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2482,6 +2493,7 @@ fn cm_dense_payload(
     }
     if ts_worth {
         jobs.push(&ts_job);
+        jobs.push(&ts_lane_job);
     }
     if rd_worth {
         jobs.push(&rd_job);
@@ -2508,6 +2520,7 @@ fn cm_dense_payload(
         lcol_worth.then(|| results.next().expect("line col, continuing match, wider, per-context rate"));
     let col = column_worth.then(|| results.next().expect("column lane"));
     let ts = ts_worth.then(|| results.next().expect("line timestamp"));
+    let ts_lane = ts_worth.then(|| results.next().expect("line timestamp lane"));
     let rd = rd_worth.then(|| results.next().expect("line col, record date"));
     // Every job pushed above is consumed exactly once, in the order it was pushed. Without
     // this a candidate can be *computed and thrown away* - which is what happened to the
@@ -2604,6 +2617,13 @@ fn cm_dense_payload(
     // Method 79 over the timestamp-delta block. Last in the order on purpose: a block
     // where two payloads tie keeps the one an earlier build wrote.
     best = match ts {
+        Some(t) if t.len() < best.len() => t,
+        _ => best,
+    };
+    // Method 90 over the delta lane: the same model as 79 with the field sized to the
+    // block's widest delta and moved out of the line head. Immediately after 79 and by the
+    // same rule, so a block 79 still wins keeps 79's payload byte for byte.
+    best = match ts_lane {
         Some(t) if t.len() < best.len() => t,
         _ => best,
     };
