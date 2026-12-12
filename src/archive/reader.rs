@@ -3706,6 +3706,13 @@ impl Archive {
             return Err(Error::Corrupt("member has no spans"));
         }
         let mut written = 0u64;
+        // A 1.9 archive proves every byte of the member with the digest of the block that
+        // holds it (`check_block_digest`), so there is no member digest to compare and no
+        // reason to build one: the pass this skips is a full read of the member's bytes at
+        // hashing speed, on the one path (`--stdout`) that writes to a pipe. The directory
+        // walk has skipped it since 1.9 landed (`hash_members` in `extract_staged`); this
+        // path kept computing it and dropping it, which is a pass that answered no question.
+        let hash_member = !self.block_digests();
         let mut h = Xxh64::new();
         match self.cdc {
             // A chunk map makes a member's runs jump around the stored stream, so there is
@@ -3714,7 +3721,7 @@ impl Archive {
             Some(_) => self.stream_spans(&spans, sink, &mut h, &mut written)?,
             None => self.stream_forward(&spans, sink, &mut h, &mut written)?,
         }
-        if !self.block_digests() && h.digest() != e.digest {
+        if hash_member && h.digest() != e.digest {
             return Err(Error::Corrupt("member digest mismatch"));
         }
         Ok(written)
@@ -3825,7 +3832,9 @@ impl Archive {
                 }
                 sink.write_all(&raw[a..z])
                     .map_err(|err| Error::io_text(format!("write: {err}")))?;
-                h.update(&raw[a..z]);
+                if !self.block_digests() {
+                    h.update(&raw[a..z]);
+                }
                 *written += sp.len;
                 si += 1;
             }
@@ -3860,7 +3869,9 @@ impl Archive {
             }
             sink.write_all(&block[a..z])
                 .map_err(|err| Error::io_text(format!("write: {err}")))?;
-            h.update(&block[a..z]);
+            if !self.block_digests() {
+                h.update(&block[a..z]);
+            }
             *written += sp.len;
         }
         Ok(())

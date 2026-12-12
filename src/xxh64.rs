@@ -46,37 +46,48 @@ fn avalanche(mut h: u64) -> u64 {
     h
 }
 
+/// One 32-byte stripe: the four lanes, each taking the next 8 bytes.
+///
+/// `c` is exactly 32 bytes, so the four loads are the loop's own bound check and the
+/// conversions are plain unaligned reads - which is what the old per-lane
+/// `copy_from_slice(&b[i..i + 8])` compiled to *only* when the optimiser could prove
+/// `i + 8 <= len` on every iteration. Measured on this box at a 1 MiB buffer, min of 21:
+/// 10.8-12.4 GB/s before and 15.5-18.0 after, depending on what the other tenants were doing
+/// (`a measurement probe`), for the same 64-bit value.
+#[inline(always)]
+fn stripe(v: &mut [u64; 4], c: &[u8]) {
+    v[0] = round(v[0], u64::from_le_bytes(c[0..8].try_into().unwrap()));
+    v[1] = round(v[1], u64::from_le_bytes(c[8..16].try_into().unwrap()));
+    v[2] = round(v[2], u64::from_le_bytes(c[16..24].try_into().unwrap()));
+    v[3] = round(v[3], u64::from_le_bytes(c[24..32].try_into().unwrap()));
+}
+
+/// The four lanes folded into one value.
+#[inline(always)]
+fn merge_lanes(v: [u64; 4]) -> u64 {
+    let mut h = v[0]
+        .rotate_left(1)
+        .wrapping_add(v[1].rotate_left(7))
+        .wrapping_add(v[2].rotate_left(12))
+        .wrapping_add(v[3].rotate_left(18));
+    h = merge(h, v[0]);
+    h = merge(h, v[1]);
+    h = merge(h, v[2]);
+    h = merge(h, v[3]);
+    h
+}
+
 /// XXH64 of `data` with seed 0.
 pub fn xxh64(data: &[u8]) -> u64 {
     let len = data.len();
-    let mut i = 0usize;
-    let mut h: u64;
-    if len >= 32 {
-        let mut v1 = P1.wrapping_add(P2);
-        let mut v2 = P2;
-        let mut v3 = 0u64;
-        let mut v4 = 0u64.wrapping_sub(P1);
-        while i + 32 <= len {
-            v1 = round(v1, read_u64(data, i));
-            v2 = round(v2, read_u64(data, i + 8));
-            v3 = round(v3, read_u64(data, i + 16));
-            v4 = round(v4, read_u64(data, i + 24));
-            i += 32;
-        }
-        h = v1
-            .rotate_left(1)
-            .wrapping_add(v2.rotate_left(7))
-            .wrapping_add(v3.rotate_left(12))
-            .wrapping_add(v4.rotate_left(18));
-        h = merge(h, v1);
-        h = merge(h, v2);
-        h = merge(h, v3);
-        h = merge(h, v4);
-    } else {
-        h = P5;
+    let mut v = [P1.wrapping_add(P2), P2, 0u64, 0u64.wrapping_sub(P1)];
+    let mut it = data.chunks_exact(32);
+    for c in &mut it {
+        stripe(&mut v, c);
     }
+    let mut h = if len >= 32 { merge_lanes(v) } else { P5 };
     h = h.wrapping_add(len as u64);
-    h = tail(h, &data[i..]);
+    h = tail(h, it.remainder());
     avalanche(h)
 }
 
@@ -132,10 +143,12 @@ impl Xxh64 {
     }
 
     fn stripe(&mut self, b: &[u8]) {
-        self.v1 = round(self.v1, read_u64(b, 0));
-        self.v2 = round(self.v2, read_u64(b, 8));
-        self.v3 = round(self.v3, read_u64(b, 16));
-        self.v4 = round(self.v4, read_u64(b, 24));
+        let mut v = [self.v1, self.v2, self.v3, self.v4];
+        stripe(&mut v, b);
+        self.v1 = v[0];
+        self.v2 = v[1];
+        self.v3 = v[2];
+        self.v4 = v[3];
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
@@ -153,10 +166,11 @@ impl Xxh64 {
             self.buflen = 0;
             data = &data[need..];
         }
-        while data.len() >= 32 {
-            self.stripe(&data[..32]);
-            data = &data[32..];
+        let mut it = data.chunks_exact(32);
+        for c in &mut it {
+            self.stripe(c);
         }
+        data = it.remainder();
         if !data.is_empty() {
             self.buf[..data.len()].copy_from_slice(data);
             self.buflen = data.len();
@@ -185,6 +199,39 @@ impl Xxh64 {
     }
 }
 
+/// The pre-2026-12 loop, kept as an independent reference for the swap that replaced it.
+///
+/// The shipped `xxh64` now reads through `chunks_exact(32)`; this one walks a byte counter
+/// and copies each lane out by hand. They must agree on every input, or the crate has two
+/// ideas of what its own digest is - and every archive written before the swap would fail its
+/// block digests with an "archive is damaged" error, which is the worst way for a checksum
+/// to be wrong.
+#[cfg(test)]
+fn xxh64_byte_counter(data: &[u8]) -> u64 {
+    let len = data.len();
+    let mut i = 0usize;
+    let mut h: u64;
+    if len >= 32 {
+        let mut v1 = P1.wrapping_add(P2);
+        let mut v2 = P2;
+        let mut v3 = 0u64;
+        let mut v4 = 0u64.wrapping_sub(P1);
+        while i + 32 <= len {
+            v1 = round(v1, read_u64(data, i));
+            v2 = round(v2, read_u64(data, i + 8));
+            v3 = round(v3, read_u64(data, i + 16));
+            v4 = round(v4, read_u64(data, i + 24));
+            i += 32;
+        }
+        h = merge_lanes([v1, v2, v3, v4]);
+    } else {
+        h = P5;
+    }
+    h = h.wrapping_add(len as u64);
+    h = tail(h, &data[i..]);
+    avalanche(h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +250,23 @@ mod tests {
         let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
         assert_eq!(xxh64(&data), xxh64(&data));
         assert_ne!(xxh64(&data), xxh64(&data[1..]));
+    }
+
+    /// The swap that made this loop faster must not have changed one bit of its answer:
+    /// every length across two stripe boundaries, both shapes, and a byte pattern that
+    /// changes every byte.
+    #[test]
+    fn the_stripe_loop_agrees_with_the_byte_counter_on_every_length() {
+        for n in 0..=600usize {
+            let data: Vec<u8> = (0..n)
+                .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8)
+                .collect();
+            assert_eq!(xxh64(&data), xxh64_byte_counter(&data), "length {n}");
+            let z = vec![0u8; n];
+            assert_eq!(xxh64(&z), xxh64_byte_counter(&z), "zeros {n}");
+            let f = vec![0xFFu8; n];
+            assert_eq!(xxh64(&f), xxh64_byte_counter(&f), "ones {n}");
+        }
     }
 
     #[test]
