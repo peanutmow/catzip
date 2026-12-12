@@ -25,6 +25,48 @@ pub fn compress(archive: &std::path::Path, inputs: &[std::path::PathBuf], opts: 
 
 pub use crate::codec::Profile;
 
+/// `CAT_SPAWN_TRACE=1`: how many OS threads a pack or an extract started, named at the
+/// site that started it.
+///
+/// A thread is not free and its price is not visible in wall time when there is work to
+/// hide it behind, so the count is measured rather than reasoned about: the question
+/// "does a `-T 1` run still pay for the pipeline" is answered by how many threads it
+/// spawns, and each one can then be priced against the in-process spawn floor
+/// (`a measurement probe floor`). Diagnostic only; the answer is one relaxed atomic load at
+/// a site that is about to create a thread.
+pub(crate) mod spawn_trace {
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    static ON: AtomicU8 = AtomicU8::new(0);
+
+    /// Whether `CAT_SPAWN_TRACE` asked for the count, read once.
+    pub(crate) fn on() -> bool {
+        match ON.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let v = std::env::var_os("CAT_SPAWN_TRACE").is_some();
+                ON.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+                v
+            }
+        }
+    }
+
+    /// Record one thread about to be spawned.
+    pub(crate) fn note(what: &str) {
+        if on() {
+            let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            eprintln!("spawn: {what} #{n}");
+        }
+    }
+
+    /// The threads counted so far in this process, across every pack and extract.
+    pub(crate) fn total() -> usize {
+        COUNT.load(Ordering::Relaxed)
+    }
+}
+
 /// `FILE_SHARE_READ`, the value `winnt.h` gives it. Spelled out because this crate takes
 /// no dependencies, and used by [`take_staging`].
 #[cfg(windows)]
