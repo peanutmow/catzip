@@ -1739,6 +1739,49 @@ fn m15_hash(v: u32, bits: u32) -> usize {
     (v.wrapping_mul(0x9E37_79B1) >> (32 - bits)) as usize
 }
 
+/// The match length past the four bytes the hash proved, capped at `matchlimit`.
+///
+/// [`crate::lz::common_prefix_from`] answers "how long do these two runs agree" with a
+/// 32-byte first round and a four-way unrolled test. That is the right shape for the LZ
+/// lanes' long matches and the wrong one here: on `json` 62 % of method 15's matches end
+/// below 16 bytes and 22 % are exactly four, so the wide round spends six loads the answer
+/// cannot use and its single test resolves a length the data rarely has. Asked as plain
+/// eight-byte rounds - one load a side, one xor, one `tzcnt`, one test - the same exact
+/// answer costs the block 2.9 % (`csv`) to 8.4 % (`json`) less to reach
+/// (`a measurement probe`, per-block minima paired against a frozen copy of the previous
+/// encoder over 21 reps), and the component probe prices one extension call at 15-16 % of
+/// `json`'s whole encode (`a measurement probe`, the `dupext` arm).
+///
+/// Unrolling it *wider* is worse, not better: sixteen bytes a round is 4-8 points behind
+/// this one on `json` and `csv` (level on `binaries`), because the branch it saves is the
+/// one that matters and the loads it saves are the ones the prefetcher already had.
+/// Two-stage shapes (`ext8`: one `u64` a side, then the wide ladder) are also behind,
+/// because the test between the stages splits near 50/50 on text and mispredicts.
+///
+/// The answer is exactly `common_prefix_from`'s at the same offset - an 8-byte compare is
+/// that function's own inner round - so no token stream can move, and
+/// `tests::m15_extend_agrees_with_the_generic_prefix` pins it over every length and every
+/// offset.
+#[inline]
+fn m15_extend(data: &[u8], start: usize, m: usize, matchlimit: usize) -> usize {
+    let max = matchlimit - start - M15_MIN_MATCH;
+    let x = &data[start + M15_MIN_MATCH..];
+    let y = &data[m + M15_MIN_MATCH..];
+    let mut n = 0usize;
+    while n + 8 <= max {
+        let d = u64::from_le_bytes(x[n..n + 8].try_into().unwrap())
+            ^ u64::from_le_bytes(y[n..n + 8].try_into().unwrap());
+        if d != 0 {
+            return n + (d.trailing_zeros() >> 3) as usize;
+        }
+        n += 8;
+    }
+    while n < max && x[n] == y[n] {
+        n += 1;
+    }
+    n
+}
+
 std::thread_local! {
     /// The parser's one hash table, reused across blocks per worker.
     static LZ4_TABLE: std::cell::RefCell<Vec<u32>> =
@@ -1769,6 +1812,18 @@ fn m15_put_len(out: &mut Vec<u8>, mut rem: usize) {
 /// `[15][flags = 0][tokens]` for the plain form. A body shorter than the block is not
 /// produced: the caller stores the block instead (method 0), exactly as the lane's other
 /// methods do.
+///
+/// The parse is LZ4's own effort: one probe per position, insert only at probe positions,
+/// no lazy pass, 2^16 buckets. The table width is the one lever here that also moves
+/// *payload bytes*, and the sweep in `a measurement probe` (the `bits*` and `cand*` arms) says
+/// it is not a free win: against 2^16, a 2^15 table is +8 % on `binaries` and +10.7 % on
+/// `canterbury` but four points *slower* on `json` and 1.5 on `logs`, for +0.12 % of
+/// payload; 2^14 is +22 % on `binaries` for +0.82 % of payload, and 2^12 is +62 % for
+/// +3.7 %. A trade whose sign flips by corpus is not a speed fix, so the width stays where
+/// it is and the archives stay byte-identical. (What the profile computes for itself -
+/// `codec::fastest_params`' `hash_bits`, from `FASTEST_HASH_BITS` sized to the block - still
+/// does not reach this encoder. That is a defect for whoever owns the width decision, and
+/// the numbers above are what it would cost to settle it either way.)
 pub fn encode_lz4_block(data: &[u8], p: &Lz4Params) -> Vec<u8> {
     encode_lz4_with::<M15_LZ4>(data, p)
 }
@@ -1862,13 +1917,7 @@ fn m15_encode_tokens<const G: u8>(data: &[u8], p: &Lz4Params, out: &mut Vec<u8>)
                 start -= 1;
                 m -= 1;
             }
-            let len = M15_MIN_MATCH
-                + crate::lz::common_prefix_from(
-                    &data[start + M15_MIN_MATCH..],
-                    &data[m + M15_MIN_MATCH..],
-                    0,
-                    matchlimit - start - M15_MIN_MATCH,
-                );
+            let len = M15_MIN_MATCH + m15_extend(data, start, m, matchlimit);
             // One-step lazy matching: ask whether the *next* position starts a longer
             // match, and if it does, spend a literal byte to take it.
             // Only from a match that starts where the search is: the cursor then
@@ -1880,13 +1929,7 @@ fn m15_encode_tokens<const G: u8>(data: &[u8], p: &Lz4Params, out: &mut Vec<u8>)
                 if c2 != u32::MAX as usize && c2 < start + 1 && start + 1 - c2 <= window
                     && m15_u32(data, c2) == v2
                 {
-                    let l2 = M15_MIN_MATCH
-                        + crate::lz::common_prefix_from(
-                            &data[start + 1 + M15_MIN_MATCH..],
-                            &data[c2 + M15_MIN_MATCH..],
-                            0,
-                            matchlimit - start - 1 - M15_MIN_MATCH,
-                        );
+                    let l2 = M15_MIN_MATCH + m15_extend(data, start + 1, c2, matchlimit);
                     if l2 > len + 1 {
                         ip += 1;
                         continue;
@@ -3841,5 +3884,63 @@ mod lz4_tests {
         // A destination shorter than the block is refused rather than overrun.
         let mut tiny = vec![0u8; 8];
         assert!(decode_block_in_place(&m15, &mut tiny, data.len()).is_err());
+    }
+
+    /// `m15_extend` is a *shape* of the same answer, not a new one.
+    ///
+    /// It replaced `common_prefix_from` on the encoder's hot path because an eight-byte
+    /// round is the right shape for method 15's short matches, and that is the kind of
+    /// change that can quietly move a token stream: an off-by-one at the cap, an early exit
+    /// one byte too soon, or the wrong slice origin all produce a stream that still
+    /// decodes, just to a different (shorter) match. So this asks it against the generic
+    /// prefix for every agreement length up to 64, every offset up to 8, and three
+    /// end-of-block rooms - the cap included, because the cap is where the two
+    /// implementations' *bounds* differ.
+    #[test]
+    fn m15_extend_agrees_with_the_generic_prefix() {
+        let mut checked = 0usize;
+        let start = 16usize;
+        for len in 0..64usize {
+            for offset in 1..=8usize {
+                for agree in 0..=len {
+                    // One run at `start` and one at `start - offset`, agreeing for exactly
+                    // `agree` bytes past the four the hash already proved.
+                    let n = len + 48;
+                    let mut data = vec![0u8; n];
+                    let mut r = Rng::new((len * 131 + offset * 17 + agree) as u64 + 1);
+                    for b in data.iter_mut() {
+                        *b = r.byte();
+                    }
+                    let m = start - offset;
+                    let at = start + M15_MIN_MATCH;
+                    let mt = m + M15_MIN_MATCH;
+                    for i in 0..agree {
+                        data[at + i] = data[mt + i];
+                    }
+                    // the agreement ends here, whatever the byte was
+                    data[at + agree] = data[mt + agree].wrapping_add(1);
+                    for cap_room in [M15_LASTLITERALS, M15_LASTLITERALS + 8, 4] {
+                        let matchlimit = data.len() - cap_room;
+                        if matchlimit <= start + M15_MIN_MATCH {
+                            continue;
+                        }
+                        let want = crate::lz::common_prefix_from(
+                            &data[at..],
+                            &data[mt..],
+                            0,
+                            matchlimit - start - M15_MIN_MATCH,
+                        );
+                        let got = m15_extend(&data, start, m, matchlimit);
+                        assert_eq!(
+                            got, want,
+                            "len {len} offset {offset} agree {agree} room {cap_room}: \
+                             {got} != {want}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked >= 64 * 8 * 8, "only {checked} cases");
     }
 }
