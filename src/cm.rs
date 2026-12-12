@@ -257,24 +257,83 @@ pub const MATCH_BUCKET: usize = 4;
 /// Verified length a fresh match needs for each [`MM_VERIFY_SHIFT`] setting.
 pub const MM_VERIFY: [usize; 4] = [6, 8, 12, 16];
 
-/// The mixing/SSE experiments of an earlier sweep, on the only two switch bits the three words
-/// still had free (`exp` bit 14 and `exp3` bit 14; `exp3` bits 8-9 are
-/// [`MM_VERIFY_MASK`], and every other bit of both words is a switch or a rate).
+/// The mixing/SSE experiments of an earlier sweep, on the switch bits the three words still had
+/// free (`exp` bit 14 and `exp3` bit 14, plus `exp3` bit 15 which [`SSE_LEN`] took when it
+/// came back; `exp3` bits 8-9 are [`MM_VERIFY_MASK`], and every other bit of both words is
+/// a switch or a rate).
 ///
-/// A **standalone SSE keyed on the match-length bucket**: `apm3` already keys on the
 /// A **per-context mixer learning rate**: one saturating 8-bit visit counter per
 /// mixer context, and a shift that is faster while a context is fresh and slower once
 /// it is settled, instead of the one global `mixer_lr` every context shares.
 ///
-/// `exp` bit 14. Every lower bit of `exp` is a model selector, 15 is above the `0x7fff`
-/// the decoder accepts, and `exp3` has no bit to spare at all (0-2 are the rate
-/// experiment, 3-6 its offsets, 7-13 the match switches, 14 `MM_PROBE_BIG`). The bit
-/// was `SSE_LEN`'s - a probe-only match-length stage, measured at -201 B pooled on the
-/// seven slices and rejected next to the -2,692 this lane gives - so the shipped switch
-/// takes it and `SSE_LEN` is gone. A draft of this lane used `exp3` bit 14 instead,
-/// which made every bucket probe that carries `MM_PROBE_BIG` silently turn the
+/// `exp` bit 14. Every lower bit of `exp` is a model selector and 15 is above the
+/// `0x7fff` the decoder accepts, so this was the last bit in the word. It was
+/// [`SSE_LEN`]'s until an earlier sweep priced both and this one gave -2,692 B against that
+/// stage's -201 B; the stage moved to the third word rather than disappearing, which is
+/// what [`SSE_LEN`] is. A draft of this lane used `exp3` bit 14
+/// instead, which made every bucket probe that carries `MM_PROBE_BIG` silently turn the
 /// per-context rate on; the probe/lane equivalence test caught it.
 pub const LR_CTX: u16 = 0x4000;
+
+/// A **standalone SSE keyed on the match-length bucket**, blended into the *first*
+/// layer's average: the seven buckets the mixer selector uses (`len_bucket`) crossed
+/// with the partial byte, joining `apm1`-`apm3` in the sum the first mixer's output is
+/// averaged against. `apm3` keys on the matched length too, but only as one of four
+/// sources in that average, and `apm5` refines the *second* layer's output instead -
+/// the bucket is a different use of the signal in each place.
+///
+/// `exp3` bit 15, the last bit the three switch words had: `exp` and `exp2` are full to
+/// their 15-bit ceilings and `exp3` was full to 14, so the third word is accepted at 16
+/// bits now (`0x7fff` -> `0xffff` in `encode_experiment3` and `decode_block`). No
+/// payload written before this bit existed can be carrying it: the reader refused
+/// anything above `0x7fff`, so widening the ceiling reinterprets nothing.
+///
+/// **Priced twice, refused twice, and the second answer is the one that settles it.**
+///
+/// An earlier sweep measured the stage at -201 B pooled over the seven 1 MiB middle slices on
+/// method 81's lane and rejected it beside [`LR_CTX`] - a decisive refusal, because the bit
+/// `LR_CTX` took was the one it was living in. But method 81 has not won a block since, so
+/// that figure could not say whether the stage pays on a lane the ladder actually lands on.
+/// Priced again on the lanes that now win (`an earlier benchmark --grid g4`, coded body,
+/// seven 1 MiB middle slices at 2^27, whole slice as one block, negative is smaller):
+///
+/// | slice | 83 | +len | 84 | +len | 88 | +len | 89 | +len |
+/// |---|---:|---:|---:|---:|---:|---:|---:|---:|
+/// | `binaries` | 304,022 | **303,919** | 299,897 | **299,808** | 299,201 | **299,135** | 299,522 | 299,534 |
+/// | `logs` | 66,046 | **65,989** | 65,780 | **65,721** | 65,643 | **65,586** | 65,502 | **65,494** |
+/// | `json` | 91,564 | **91,512** | 91,389 | **91,340** | 91,238 | **91,191** | 91,190 | **91,188** |
+/// | `csv` | 109,395 | **109,361** | 109,192 | **109,159** | 108,999 | **108,970** | 109,130 | **109,128** |
+/// | `enwik8` | 243,830 | **243,822** | 243,594 | **243,588** | 242,800 | 242,806 | 244,461 | 244,471 |
+/// | `tree` | 143,242 | 143,249 | 143,223 | 143,231 | 142,767 | 142,776 | 143,645 | 143,651 |
+/// | `canterbury` | 142,086 | 142,098 | 142,017 | 142,030 | 141,720 | 141,741 | 142,400 | 142,409 |
+/// | pooled | 1,100,185 | **1,099,950** | 1,095,092 | **1,094,877** | 1,092,368 | **1,092,205** | 1,095,850 | 1,095,875 |
+/// | delta | | **-235** | | **-215** | | **-163** | | **+25** |
+///
+/// Over all fifteen slices the four rows are -313, -301, -253 and +34 B, and 89 at the 2^24
+/// match tables is +33. So the bucket settles the question the way the bucket was suspected
+/// of settling it, and it settles it in both directions at once: on 83 and 84 the stage pays
+/// a little (five slices smaller, two larger - the shape an earlier sweep recorded), on **88 it pays
+/// less**, and on **89 it does not pay at all**. 89 already carries the match-table bucket,
+/// the second mixer layer and the sparse pair, and the layer's own `apm5` is keyed on the
+/// same seven buckets crossed with the same partial byte, so on that lane the 19th input is
+/// a duplicate of an input that is already there.
+///
+/// Shipping it was then tried and withdrawn. An id above 90 - 88 plus this bit and nothing
+/// else - was built, registered, pinned and run at the container as a nineteenth `ultra`
+/// candidate, and it moved **not one byte**: all thirteen harness corpora came out
+/// byte-identical to master (24,962,295 B in both arms). That is the same conclusion round
+/// 16 reached for the same stage on a different lane, and the reason is visible in the table
+/// above: the four corpora where the stage *helps* 88's lane (`binaries`, `logs`, `json`,
+/// `csv`) are the four another lane already wins by more, and on the four where 88's lane
+/// does win (`enwik8`, `tree`, `canterbury`, `silesia`) the stage makes it *worse* - so a
+/// block that reached 88 lost it to 89 or to the pair lane, and a block 88 wins is one
+/// where the stage is 6-29 B larger.
+///
+/// An id that never wins still costs a whole model pass on every block the trial fires on,
+/// so the id is gone and the bit stays probe-only. It is worth keeping for exactly what it
+/// just bought: `combined_grid.py --grid g4` can now price any future mixing change against
+/// a match-length stage without a rebuild.
+pub const SSE_LEN: u16 = 0x8000;
 
 /// V24 state-pair with the sharpened mixer selector.
 pub const METHOD_CM_TUNED_V25_STATE_PAIR: u8 = 62;
@@ -727,14 +786,17 @@ pub const METHOD_CM_LINE_COL_MM_WIDE_LR: u8 = 88;
 /// counter's ceiling rather than an arbitrary number.
 const LR_CTX_SCHED: (u32, u32, u32) = (16, 255, 255);
 
-/// Apply method 88's schedule to a parameter set.
+/// Apply the per-context learning rate's schedule when the bit is set.
 ///
-/// One function for both directions, for the reason an earlier sweep exists (`method_big_match`):
+/// One function for every caller, for the reason an earlier sweep exists (`method_big_match`):
 /// the encoder's builder and the decoder's reconstruction are two places, and a lane that
-/// is described in only one of them writes payloads its own reader cannot reproduce. A
-/// method that does not carry the schedule is left exactly as it was.
-fn apply_lr_ctx_sched(p: &mut CmParams, method: u8) {
-    if method == METHOD_CM_LINE_COL_MM_WIDE_LR {
+/// is described in only one of them writes payloads its own reader cannot reproduce. It
+/// takes the *bit* rather than a method byte because it has two kinds of caller - the
+/// shipped id table ([`params_for_method`]) and the probe channel, where [`LR_CTX`] is a
+/// switch word bit and a row labelled with it has to mean what method 88 means. A
+/// parameter set that does not carry the schedule is left exactly as it was.
+fn apply_lr_ctx_sched(p: &mut CmParams, lr_ctx: bool) {
+    if lr_ctx {
         let (w1, w2, cool) = LR_CTX_SCHED;
         p.lr_warm1 = w1;
         p.lr_warm2 = w2;
@@ -1215,7 +1277,7 @@ pub fn encode_line_col_mm_wide_lr_block(data: &[u8], mem: &CmParams) -> Vec<u8> 
     p.exp = LINE_COL_MM_WIDE_LR_EXP;
     p.exp2 = LINE_COL_MM_WIDE_EXP2;
     p.exp3 = LINE_COL_MM_WIDE_EXP3;
-    apply_lr_ctx_sched(&mut p, METHOD_CM_LINE_COL_MM_WIDE_LR);
+    apply_lr_ctx_sched(&mut p, true);
     encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LR)
 }
 
@@ -1409,12 +1471,12 @@ pub fn encode_record_v21_with(data: &[u8], mem: &CmParams, record: usize) -> Vec
 /// Two things still differ from a shipped payload and both matter to a caller:
 /// `declared_memory` reports `u64::MAX` for method 41, so an archive carrying a
 /// probe block decodes one block at a time, and the decoder reads `mem_bits` as a
-/// *bit count* here instead of a byte figure. A switch word is masked to the 15 bits
-/// the decoder accepts, so a probe run cannot write a payload that refuses to read.
+/// *bit count* here instead of a byte figure. The first two switch words are masked to
+/// the 15 bits the decoder accepts - the third is accepted whole, because all sixteen of
+/// its bits are assigned - so a probe run cannot write a payload that refuses to read.
 ///
-/// `exp3` is the third word: `exp` and `exp2` are full. No bit of it is assigned
-/// yet, so `encode_experiment` (the two-word form, kept for every existing caller)
-/// is exactly `encode_experiment3(.., .., .., .., 0)`.
+/// `exp3` is the third word: `exp` and `exp2` are full. `encode_experiment`, the two-word
+/// form kept for every existing caller, is exactly `encode_experiment3(.., .., .., .., 0)`.
 pub fn encode_experiment(data: &[u8], mem: &CmParams, exp: u16, exp2: u16) -> Vec<u8> {
     encode_experiment3(data, mem, exp, exp2, 0)
 }
@@ -1498,11 +1560,11 @@ pub fn encode_experiment3(data: &[u8], mem: &CmParams, exp: u16, exp2: u16, exp3
     }
     // Mask each switch channel to the bits `decode_block` accepts, so a probe run
     // cannot write a payload the decoder would reject. The encoder and the decoder
-    // agree on the same 15 bits per word; anything above them is a caller mistake,
-    // not a format.
+    // agree on the same bits per word; anything above them is a caller mistake, not a
+    // format. The third word needs no mask: all sixteen of its bits are assigned, bit 15
+    // being `SSE_LEN`, and the reader accepts the word whole for the same reason.
     let exp = exp & 0x7fff;
     let exp2 = exp2 & 0x7fff;
-    let exp3 = exp3 & 0x7fff;
     // The probe writes the *bit count* where every other method writes a byte
     // figure, and the decoder rejects anything above 2^27: clamp here so a probe
     // encode can never produce a payload its own decoder refuses.
@@ -1533,6 +1595,12 @@ pub fn encode_experiment3(data: &[u8], mem: &CmParams, exp: u16, exp2: u16, exp3
     p.exp2 = exp2;
     p.exp3 = exp3;
     p.mem_bits = mem_bits;
+    // The per-context rate's *schedule* is not in any switch word - it is a constant of the
+    // lane, which is why method 88 needs an id. The probe's `LR_CTX` bit therefore has to
+    // imply the same schedule, or a row labelled `exp` bit 14 codes a different lane from
+    // 88 and the difference is invisible. `CM_PROBE_LR_W1/W2/COOL` still sweep the knees,
+    // because `probe_overrides` runs after this.
+    apply_lr_ctx_sched(&mut p, exp & LR_CTX != 0);
     // `MM_PROBE_BIG` (see it) is the one switch word bit that names a `CmParams` field
     // rather than an `exp`/`exp2` switch, because the match-table size is not a model
     // switch: it is what the bucket depth divides.
@@ -2202,6 +2270,9 @@ pub struct CmParams {
     /// every shipped method byte, which is why an `exp3 = 0` payload is byte-identical to
     /// the two-word form; `Model::V29` carries its own rate offset separately, so its
     /// payloads do not depend on this word.
+    ///
+    /// Bit 15 is [`SSE_LEN`], the one bit above the `0x7fff` this word was accepted at
+    /// until a stage needed a home that `exp` and `exp2` no longer had.
     pub exp3: u16,
     /// Whether the match tables scale to 2^24 slots instead of the shipped 2^20.
     ///
@@ -3148,6 +3219,12 @@ pub struct CmModel {
     apm4: Apm,
     /// SSE stage keyed on (match bucket, partial byte) - 1792 contexts, `exp2` bit2.
     apm5: Apm,
+    /// SSE stage keyed on (seven-bucket match length, partial byte) - 1792 contexts,
+    /// [`SSE_LEN`]. Unlike `apm5` this one hangs off the *first* layer, so it is in the
+    /// average every payload uses rather than inside a layered one.
+    apm_len: Apm,
+    /// Whether [`SSE_LEN`] is set, kept beside the table so the hot loop reads one bool.
+    sse_len: bool,
     /// Visit count per first-mixer context, for [`LR_CTX`]. Empty unless the bit is set.
     mix_hits: Vec<u8>,
     /// Fourth SSE stage keyed on the *byte the match model predicts* (`exp` bit 4).
@@ -3444,6 +3521,12 @@ impl CmModel {
                 if p.exp2 & 4 != 0 { 7 * 256 } else { 1 },
                 p.apm_rate,
             ),
+            apm_len: Apm::new(
+                tables(),
+                if p.exp3 & SSE_LEN != 0 { 7 * 256 } else { 1 },
+                p.apm_rate,
+            ),
+            sse_len: p.exp3 & SSE_LEN != 0,
             mix_hits: if p.exp & LR_CTX != 0 {
                 vec![0u8; mixer_ctxs]
             } else {
@@ -4237,6 +4320,16 @@ impl CmModel {
             let w = self.sse_weights;
             let mut tot = w[0] + w[1] + w[2] + w[3];
             let mut sum = p * w[0] + a1 * w[1] + a2 * w[2] + a3 * w[3];
+            // Standalone match-length SSE (`exp3` bit 15): the same seven buckets the
+            // second layer's `apm5` uses, on the first layer's output, so it refines the
+            // average every payload uses instead of only a layered one.
+            if self.sse_len {
+                let al = self
+                    .apm_len
+                    .pp(self.tb, p, (len_bucket << 8) | (c0 & 0xFF) as usize);
+                sum += al;
+                tot += 1;
+            }
             // Whether the match-byte stage produced a live prediction this bit; the
             // second layer below uses it both as an input and as a gate.
             let mut a4_live = 0u32;
@@ -4400,6 +4493,12 @@ impl CmModel {
             self.apm1.update(bit);
             self.apm2.update(bit);
             self.apm3.update(bit);
+            // `apm3` is walked in both arms of `predict`, so it always trains; the
+            // match-length stage only exists inside the `has_match_sse` arm, and its
+            // update has to follow the same test or encoder and decoder part company.
+            if self.sse_len && self.model.has_match_sse() {
+                self.apm_len.update(bit);
+            }
         }
         if self.exp & 256 != 0 && self.model.has_match_sse() {
             self.apm_mb.update(bit);
@@ -6120,7 +6219,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
 /// reasoning `apply_lr_ctx_sched` itself exists for.
 fn params_for_method(method: u8) -> Option<CmParams> {
     let mut p = params_for_method_inner(method)?;
-    apply_lr_ctx_sched(&mut p, method);
+    apply_lr_ctx_sched(&mut p, method == METHOD_CM_LINE_COL_MM_WIDE_LR);
     Some(p)
 }
 
@@ -6319,10 +6418,14 @@ fn decode_inner(
             return Err(Error::Corrupt("experimental switches out of range"));
         }
         params.exp2 = exp2 as u16;
-        if exp3 & !0x7fff != 0 {
+        // The third word is the one accepted whole: bit 15 is `SSE_LEN`, and no payload
+        // written while the ceiling was `0x7fff` can be carrying it, because it was
+        // refused. The first two keep their 15 bits.
+        if exp3 & !0xffff != 0 {
             return Err(Error::Corrupt("experimental switches out of range"));
         }
         params.exp3 = exp3 as u16;
+        apply_lr_ctx_sched(&mut params, exp & LR_CTX as u64 != 0);
         if exp3 & MM_PROBE_V29 as u64 != 0 {
             params.model = Model::V29;
         } else if exp2 & 0x200 != 0 {
@@ -6354,7 +6457,7 @@ fn decode_inner(
         // The per-context rate schedule (method 88) travels with the method byte, not in
         // the payload, so the reader rebuilds it from the same one function the encoder's
         // builder calls.
-        apply_lr_ctx_sched(&mut params, method);
+        apply_lr_ctx_sched(&mut params, true);
     }
     // The two big-match methods carry their table size in the byte, and the declared
     // memory follows from it, so the decoder rebuilds the same tables the encoder used.
@@ -6830,13 +6933,20 @@ mod tests {
         decode_block(&enc3, &mut out3, data.len(), &p).expect("a payload with exp3 decodes");
         assert_eq!(out3, data);
 
-        // The two-word form *is* the three-word form with a zero third word, and both
-        // are masked to the 15 bits the decoder accepts.
+        // The two-word form *is* the three-word form with a zero third word. The first two
+        // words are masked to the 15 bits the decoder accepts; the third is not masked at
+        // all any more, because `SSE_LEN` took bit 15 and every bit of it is assigned - so
+        // 0x9abc and 0x1abc are two different switch words and not one.
         assert_eq!(encode_experiment(&data, &p, 0, 0), encode_experiment3(&data, &p, 0, 0, 0));
-        assert_eq!(
+        assert_ne!(
             encode_experiment3(&data, &p, 0, 0, 0x9abc),
             encode_experiment3(&data, &p, 0, 0, 0x1abc),
-            "switches above bit 14 must be dropped"
+            "the third word is taken whole: bit 15 is `SSE_LEN`"
+        );
+        assert_eq!(
+            encode_experiment3(&data, &p, 0, 0, 0x9abc),
+            encode_experiment3(&data, &p, 0, 0, SSE_LEN | 0x1abc),
+            "the two words differ by exactly the stage bit"
         );
     }
 
@@ -6854,9 +6964,12 @@ mod tests {
         let mut out = Vec::new();
         let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
         assert!(format!("{err}").contains("experimental table size out of range"));
-        // exp3 = 0x8000 is above the 0x7fff the decoder accepts (LEB128: 0x80 0x80 0x02).
+        // exp3 = 0x10000 is above the mask the decoder accepts. The mask moved from
+        // `0x7fff` to `0xffff` when `SSE_LEN` took bit 15, so the ceiling the reader
+        // enforces moved with it (LEB128: 0x80 0x80 0x04) - and 0x8000, which used to be
+        // this half of the test, is a switch bit now.
         let payload = [
-            METHOD_CM_EXPERIMENT, 0, 0, 0x80, 0x80, 0x02, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            METHOD_CM_EXPERIMENT, 0, 0, 0x80, 0x80, 0x04, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         let mut out = Vec::new();
         let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
@@ -7246,7 +7359,7 @@ mod tests {
         // shipped lanes in this space use.
         let v29 = MM_PROBE_V29;
         let cont = MM_CONTINUE | MM_CONTINUE2;
-        let rows: [(&str, Vec<u8>, [u16; 3]); 6] = [
+        let rows: [(&str, Vec<u8>, [u16; 3]); 9] = [
             (
                 "78",
                 encode_line_pair_block(&data, &p),
@@ -7280,6 +7393,26 @@ mod tests {
                     0x10,
                     v29 | cont | MM_BUCKET | MM_PROBE_BIG,
                 ],
+            ),
+            // The three ids that carry the line-column family's whole `exp2` stack, so the
+            // lane a `combined_grid.py` row stands in for is proved and not assumed. 82 is
+            // covered above; 84 and 89 are the two the ladder actually lands on, and 88 is
+            // the lane whose one difference from 84 is a `exp` bit the probe now reads as
+            // the schedule as well.
+            (
+                "84",
+                encode_line_col_mm_wide_block(&data, &p),
+                [SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2, v29 | cont],
+            ),
+            (
+                "88",
+                encode_line_col_mm_wide_lr_block(&data, &p),
+                [LINE_COL_MM_WIDE_LR_EXP, LINE_COL_MM_WIDE_EXP2, v29 | cont],
+            ),
+            (
+                "89",
+                encode_line_col_layer_block(&data, &p),
+                [SELECTOR_EXP, LINE_COL_LAYER_EXP2, v29 | cont | MM_BUCKET],
             ),
         ];
         for (name, lane, [exp, exp2, exp3]) in rows {
@@ -7606,12 +7739,13 @@ mod tests {
         assert_eq!(lane.exp3, LINE_COL_MM_WIDE_EXP3, "84's third word, unchanged");
         assert_eq!((lane.lr_warm1, lane.lr_warm2, lane.lr_cool), LR_CTX_SCHED);
         assert!(lane.adaptive && lane.sharp_apm);
-        let mut fresh = CmParams::max();
-        let pristine = (fresh.lr_warm1, fresh.lr_warm2, fresh.lr_cool);
-        apply_lr_ctx_sched(&mut fresh, METHOD_CM_LINE_COL_MM_WIDE);
+        // ... and 84's record is left on the defaults, because 84's byte does not name the
+        // schedule and the probe's `LR_CTX` bit - which does - is clear in it.
+        let fresh = params_for_method(METHOD_CM_LINE_COL_MM_WIDE)
+            .expect("method 84 names a parameter record");
         assert_eq!(
             (fresh.lr_warm1, fresh.lr_warm2, fresh.lr_cool),
-            pristine,
+            (4, 16, 96),
             "method 84 must keep the default schedule: its payloads do not carry 88's"
         );
 
@@ -7762,7 +7896,10 @@ mod tests {
         // else: bits 0-2 are the rate experiments, 3-6 their offsets, 8-9
         // `MM_VERIFY_MASK` and 11 the probe's model selector, none of which any shipped
         // byte sets, and 14 is `MM_PROBE_BIG`, probe-only. That leaves the third word
-        // full, which is why the per-context learning rate lives in `exp` bit 14.
+        // full, which is why the per-context learning rate lives in `exp` bit 14 - and
+        // why `SSE_LEN` took bit 15, the one bit above the ceiling the word used to be read
+        // at. No id sets that bit: the stage was priced and refused (`SSE_LEN`), so a
+        // shipped payload's third word still never exceeds `0x7fff`.
         assert_eq!(
             exp3,
             MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET,
