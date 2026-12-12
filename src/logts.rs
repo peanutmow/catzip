@@ -290,7 +290,11 @@ fn render_ts_into(ms: u64, out: &mut [u8; TS_LEN]) {
 }
 
 /// Days from 1970-01-01 to `y-m-d`, proleptic Gregorian (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+///
+/// Shared with [`crate::recdate`], whose `YYYY-MM-DDTHH:MM:SSZ` shape is the same
+/// calendar one field shorter: two copies of this would be two chances to disagree about
+/// which day a block's first line is on, and the inverse of a transform cannot disagree.
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -300,8 +304,8 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// The inverse of [`days_from_civil`].
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+/// The inverse of [`days_from_civil`], shared with [`crate::recdate`].
+pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;

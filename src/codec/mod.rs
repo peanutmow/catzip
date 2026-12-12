@@ -1915,7 +1915,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// match model, and to 13 with method 83; method 84 is one more pair lane again.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 15,
+        Profile::Ultra => 16,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1925,7 +1925,7 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
-        // The fifteen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
+        // The sixteen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
         // (78), line-pair with the continuing match model (80), second layer with the same
         // model (81, big blocks only), the bucketed line-pair lane (85 or 86, exactly one
         // of the two per block), line-column (82), line-column with the continuing match
@@ -1936,6 +1936,7 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
         // plain-table lanes are V11, line-indirect and the column lane, and three of them
         // (82/83/84) run only where the line-column trial fires - charged here as if they
         // always did, which is the conservative side of a memory bound.
+        16 => 13 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         15 => 12 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         14 => 11 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         11 => 8 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
@@ -2405,6 +2406,22 @@ fn cm_dense_payload(
     // the payload it shipped with, and no corpus but a log reaches it.
     let ts_worth = effort >= 3 && crate::logts::worth_it(filtered);
     let ts_job = || cm::encode_line_ts_block(filtered, cmp);
+    // The record-date delta lane (method 87): method 82's lane over a block whose
+    // *column* of dates - a CSV's `timestamp`, at one byte offset on every line - was
+    // replaced by the second-deltas between consecutive rows. It is the same series as
+    // method 79's and the same reason it compresses badly, at the one place 79 cannot
+    // reach: `logts` parses `line[0..24]` and a table's date is eleven columns in.
+    // `recdate::worth_it` is the same kind of instrument - one allocation-free pass that
+    // answers yes only when the lines carry a canonical 20-byte date at one offset, the
+    // series is monotone and the block is that table - so a block that is not one declines
+    // there and costs that pass and nothing more; the same pass `logts::worth_it` charges
+    // on every block anyway. A date at the head of the line declines by construction,
+    // because that is 79's shape and offering it twice would give every log block two
+    // candidates where one already wins.
+    // Compared by size and last in the order, so a block where it does not win keeps the
+    // payload it shipped with.
+    let rd_worth = effort >= 3 && crate::recdate::worth_it(filtered);
+    let rd_job = || cm::encode_line_col_ts_block(filtered, cmp);
     // Method 78 plus the four switches no shipped byte could set: the column contexts
     // (`exp2` bit 7), a second first-layer mixer (bit 12), learned match confidence
     // (bit 13) and the indirect word model (bit 14). An earlier sweep's dead-lane audit found them
@@ -2436,7 +2453,7 @@ fn cm_dense_payload(
     // and compared by size, so a block where 84's one global rate still wins keeps 84's
     // payload - which is what makes it a candidate and not a replacement.
     let lc_mm_wide_lr_job = || cm::encode_line_col_mm_wide_lr_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(15);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(16);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2466,6 +2483,9 @@ fn cm_dense_payload(
     if ts_worth {
         jobs.push(&ts_job);
     }
+    if rd_worth {
+        jobs.push(&rd_job);
+    }
     let mut results = run_wave(&jobs, cm_tables).into_iter();
     let here = results.next().expect("primary lane");
     let other = (effort >= 2).then(|| results.next().expect("alt primary"));
@@ -2488,6 +2508,19 @@ fn cm_dense_payload(
         lcol_worth.then(|| results.next().expect("line col, continuing match, wider, per-context rate"));
     let col = column_worth.then(|| results.next().expect("column lane"));
     let ts = ts_worth.then(|| results.next().expect("line timestamp"));
+    let rd = rd_worth.then(|| results.next().expect("line col, record date"));
+    // Every job pushed above is consumed exactly once, in the order it was pushed. Without
+    // this a candidate can be *computed and thrown away* - which is what happened to the
+    // record-date lane on its first afternoon: it was pushed fifteenth, the fourteen
+    // `next()` calls above never asked for a fifteenth, and `csv` measured byte-identical
+    // to no lane at all while the lane's own payload was 1.8 % smaller. A wave is the one
+    // place in the codec where the number of producers and the number of consumers can
+    // drift apart silently, so it is checked here rather than counted by hand.
+    assert!(
+        results.next().is_none(),
+        "run_wave returned more payloads than the ladder consumes: a candidate is computed \
+         and then discarded"
+    );
     // The candidates above are the same five, compared in the same order: the selector on
     // the state-pair lane (0.8-1.3 % on 4 MiB slices, the measurement log §2.61) and the indirect
     // line lane (method 70: -0.81 % json, -0.83 % a source tree). `run_wave` runs them in
@@ -2572,6 +2605,13 @@ fn cm_dense_payload(
     // where two payloads tie keeps the one an earlier build wrote.
     best = match ts {
         Some(t) if t.len() < best.len() => t,
+        _ => best,
+    };
+    // Method 87 over the record-date delta block: 82's lane over the same records with
+    // the date column replaced by its second-deltas. After 79 and by the same rule - a
+    // tie keeps the payload an earlier build wrote.
+    best = match rd {
+        Some(d) if d.len() < best.len() => d,
         _ => best,
     };
     // The tail - priming on the predecessor's tail, V23's line contexts, and the sharpened

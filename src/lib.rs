@@ -27,6 +27,7 @@ pub mod huff;
 pub mod pq;
 pub mod rans;
 pub mod rc;
+pub mod recdate;
 pub mod records;
 pub mod scratch;
 pub mod stats;
