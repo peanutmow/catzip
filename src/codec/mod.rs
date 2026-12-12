@@ -1931,10 +1931,13 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// (`t_long`, 8 MiB), priced in its arm below. The number returned is one larger than the
 /// lanes, because 85 and 86 are the two arms of a single slot and the charge counts both.
 /// An earlier sweep priced a twentieth (88 plus a match-length SSE stage) and did not keep it: it
-/// moved no corpus, and the switch bit is retired.
+/// moved no corpus, and the switch bit is retired. The twentieth that did ship is method
+/// 92, 91's lane plus the agreement stage (`exp4` bit 6) - also one pair lane, and the
+/// second id to allocate `t_long`, which is why the 8 MiB stays charged once and not per
+/// candidate: both lanes hold the same table and only one of them runs per block.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 19,
+        Profile::Ultra => 20,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1959,8 +1962,8 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
         // block that reaches one reaches both. Method 91 is the only pair lane that
         // allocates a table of its own on top of the counter table: `t_long`, 8 MiB, priced
         // here so the plan is not optimistic by that much for every block that runs it.
-        19 => {
-            16 * cm::candidate_bytes(bits, big, true)
+        20 => {
+            17 * cm::candidate_bytes(bits, big, true)
                 + 3 * cm::candidate_bytes(bits, big, false)
                 + cm::LONG_TABLE_BYTES
         }
@@ -2507,7 +2510,15 @@ fn cm_dense_payload(
     // *this* feature the sample is not a predictor and a gate would skip its second-largest
     // win. Speed is the only thing that pays for it, and that is not what `ultra` sells.
     let lc_mm_long_job = || cm::encode_line_col_mm_wide_long_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(19);
+    // Method 92: 91's lane plus the agreement stage - one SSE keyed on whether the first
+    // layer's own decision agrees with the bit the match model expects. The stage costs
+    // 24 KiB and a table read per coded bit; what it buys on the fifteen 1 MiB slices is
+    // small and concentrated (`binaries` -0.15 %, nine of fifteen smaller, two larger),
+    // which is a candidate's shape and not a replacement's. Ungated, exactly like 91: the
+    // 64 KiB sample that gates the other lanes mis-reads this family on `binaries`, and
+    // the ladder's compare-by-size keeps every block where it does not win.
+    let lc_mm_long_agree_job = || cm::encode_line_col_mm_wide_long_agree_block(filtered, cmp);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(20);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2530,9 +2541,8 @@ fn cm_dense_payload(
             jobs.push(&lc_mm_wide_job);
             jobs.push(&lc_mm_wide_lr_job);
             jobs.push(&lc_layer_job);
-        }
-        if lcol_worth {
             jobs.push(&lc_mm_long_job);
+            jobs.push(&lc_mm_long_agree_job);
         }
     }
     if column_worth {
@@ -2567,6 +2577,8 @@ fn cm_dense_payload(
         lcol_worth.then(|| results.next().expect("line col, continuing match, wider, per-context rate"));
     let lc_layer = lcol_worth.then(|| results.next().expect("line col, bucket, layer, sparse"));
     let lc_mm_long = lcol_worth.then(|| results.next().expect("line col, wider, long contexts"));
+    let lc_mm_long_agree =
+        lcol_worth.then(|| results.next().expect("line col, wider, long contexts, agreement"));
     let col = column_worth.then(|| results.next().expect("column lane"));
     let ts = ts_worth.then(|| results.next().expect("line timestamp"));
     let ts_lane = ts_worth.then(|| results.next().expect("line timestamp lane"));
@@ -2670,6 +2682,13 @@ fn cm_dense_payload(
     // already in the ladder - the two compete for `binaries` and `json`, and 91's gain on a
     // block is the difference from whatever the ladder already reached there.
     best = match lc_mm_long {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    // Method 92, 91's lane plus the agreement stage, immediately after it and by the same
+    // rule - so a block where 91 still wins keeps 91's payload byte for byte, and a block
+    // where neither wins keeps whatever 83/84/88/89 wrote.
+    best = match lc_mm_long_agree {
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };

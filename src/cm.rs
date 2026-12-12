@@ -299,8 +299,9 @@ const LONG_DEDICATED: u16 = LONG_DED8 | LONG_DED12;
 /// ones, each at a fixed offset so any combination costs the same layout.
 const LONG_WINDOW: usize = 6;
 /// `exp3` bit 15 is the "a fourth switch word follows" marker, so `exp4` itself has bits 0-5
-/// assigned (below); bits 6 and above are unassigned, and a payload may only carry what the
-/// decoder accepts.
+/// assigned to the long contexts below and bit 6 to [`AGREE_APM`]; bits 7 and above are
+/// unassigned, and a payload may only carry what the decoder accepts
+/// ([`EXP4_ASSIGNED`]).
 const EXP4_MASK: u16 = LONG_SHARED | LONG_DEDICATED;
 /// `exp3` bit 15 marks a payload that carries a fourth switch word. `exp3` used to be
 /// masked to `0x7fff`, so no payload written before this bit existed can have it set.
@@ -315,6 +316,67 @@ const LONG_SLOTS: usize = 1 << 22;
 /// top of every table `candidate_bytes` already prices, and a plan that left it out
 /// would be optimistic by 8 MiB per block for the one lane that carries it.
 pub const LONG_TABLE_BYTES: u64 = (LONG_SLOTS * 2) as u64;
+
+// ------------------------------------------------ the model/match agreement stage
+//
+// The mixing stages every shipped lane carries key on the *match* (its length bucket or
+// the byte it expects) or on the *partial byte*, and never on the one signal the first
+// layer already produces about itself: whether its own decision points at the byte the
+// match model is predicting, and how sure it is. `apm1`/`apm2` key on
+// (previous byte, c0) and (c0); `apm3` on (match-length bucket, c0); `apm5` on the same
+// bucket with the second layer's output; `apm_mb` on (the expected byte, c0). None of
+// them can express "a long match is live and the model's own vote is the *other* way",
+// which is exactly the disagreement the match model's linear confidence input (and the
+// learned `MCONF` map) can only price in aggregate.
+
+/// `exp4` bit 6: an SSE stage keyed on the **agreement between the model and the match
+/// model**, and on the partial byte.
+///
+/// The key is one of three codes - `0` when no match prediction is live, `1` when the
+/// first layer's own decision agrees with the bit the match model expects, `2` when it
+/// disagrees - times the partial byte: [`AGREE_CTXS`] cells of 33 buckets, 50,688 B. `0` is
+/// a cell of its own because the agreement is *undefined* without a match prediction, so
+/// those bits code exactly as they would without the stage.
+///
+/// `p` is the *first layer's* output after `MIX2`'s two-mixer average, and `agree` is the
+/// per-bit form of the byte-level question: "the first layer's argmax byte against the
+/// byte the match model predicts". A full 8-bit argmax would need 255 mixer evaluations
+/// per coded byte - the mixer's own input vector only exists for the bit being coded - so
+/// the *decision* at the bit being coded, not the argmax byte, is what is compared. It is
+/// the same information at a hundredth of the cost.
+///
+/// **Two of the three parts the stage was designed with were measured away**, and both
+/// numbers are in `an earlier benchmark` / `_g8.csv`:
+///
+/// * **The confidence band is not in the key.** With `|stretch(p)| >> 8` in it - eight
+///   log-odds bands, seventeen codes - the stage is worth +262 B pooled on method 91's
+///   lane against +412 B for the three-code key on the same fifteen 1 MiB slices, i.e.
+///   the band is not what is costing it, but it buys nothing either: `Apm::pp` already
+///   indexes its 33 buckets along `stretch(pr)`, so banding `|p - 1/2|` as well splits one
+///   calibration curve into eight, each learned from an eighth of the evidence.
+/// * **The position decides the sign.** Refining the lane's *final* probability - the
+///   shape the stage was built in first, and what `apm4`/`apm5` do to the second layer -
+///   costs +412 B pooled; the same table as one more term in the *first layer's* weighted
+///   sum, at [`AGREE_WEIGHT`], is worth **-318 B** at 2^20 match tables and **-548 B** at
+///   2^24. That is where it ships, and it is where `apm3` and `apm_mb` sit: a term that
+///   refines `p` and is then weighed with it, not a post-hoc correction of the blend.
+pub const AGREE_APM: u16 = 0x0040;
+
+/// Every bit of the fourth switch word the decoder accepts and the probe channel may
+/// write: the long-context window plus the agreement stage. Kept apart from [`EXP4_MASK`]
+/// because that one decides the *mixer stride* (the six long-context input slots), which
+/// this stage does not touch - it is an APM, not a mixer input.
+const EXP4_ASSIGNED: u16 = EXP4_MASK | AGREE_APM;
+
+/// Cells of [`AGREE_APM`]: the three agreement codes crossed with the partial byte - no
+/// match, agree, disagree. 768 cells of 33 two-byte buckets is 50,688 B, a third of what
+/// `apm4` holds and an eighty-fifth of the 4.3 MiB `apm1` allocates under `sharp_apm`.
+const AGREE_CTXS: usize = 3 * 256;
+
+/// Weight the stage's term carries in the first layer's weighted sum - `apm3`'s own
+/// (`CmParams::BLEND[3]`), because it is the same kind of term: a calibration of the
+/// match state that the mixer's linear confidence input cannot express.
+const AGREE_WEIGHT: u32 = 2;
 
 
 /// The mixing experiments of an earlier sweep, on the last two switch bits the three words had
@@ -957,6 +1019,57 @@ const LINE_COL_MM_WIDE_LONG_EXP4: u16 = LONG_DED8 | LONG_ORDER8 | SKIP_248 | WOR
 /// combinations - order-12 was the largest of them and is probe-only.
 pub const METHOD_CM_LINE_COL_MM_WIDE_LONG: u8 = 91;
 
+/// The fourth switch word method 92 is: 91's, plus [`AGREE_APM`]. Nothing else moves, so
+/// the two ids differ in exactly one stage.
+const LINE_COL_MM_WIDE_LONG_AGREE_EXP4: u16 = LINE_COL_MM_WIDE_LONG_EXP4 | AGREE_APM;
+
+/// Method 91's lane plus the **agreement stage** ([`AGREE_APM`]): one SSE stage keyed on
+/// whether the first layer's own decision agrees with the bit the match model expects,
+/// crossed with the partial byte.
+///
+/// The signal is the one no shipped mixing stage uses: not the match (its length bucket
+/// or the byte it expects) and not the partial byte, but whether the model's own decision
+/// agrees with the match model's. Measured on 91's lane over the fifteen 1 MiB middle
+/// slices at 2^27 (`combined_grid.py --grid g7` and `--grid g8`,
+/// `an earlier benchmark`, `_g8.csv`), against 91:
+///
+/// | slice | 91 | **92** | delta |
+/// |---|---:|---:|---:|
+/// | `binaries` | 298,605 | **298,451** | **-154** |
+/// | `enwik8` | 243,452 | **243,413** | -39 |
+/// | `tree` | 142,837 | **142,791** | -46 |
+/// | `smallfiles` | 50,968 | **50,933** | -35 |
+/// | `big9` | 245,289 | **245,261** | -28 |
+/// | `manymem` | 2,165 | **2,151** | -14 |
+/// | `logs` | 65,412 | **65,404** | -8 |
+/// | `json` | 90,849 | **90,843** | -6 |
+/// | `versioned` | 84,696 | **84,691** | -5 |
+/// | `media` | 1,011,981 | **1,011,980** | -1 |
+/// | `csv` | 108,810 | 108,812 | +2 |
+/// | `silesia` | 243,071 | 243,080 | +9 |
+/// | `canterbury` | 141,660 | 141,667 | +7 |
+/// | `bigrand`, `random` | — | byte-identical | 0 |
+/// | **pooled** | **4,831,313** | **4,830,995** | **-318 (-0.007 %)** |
+///
+/// and at the 2^24 match tables a block of 8 MiB and up runs: -548 B pooled, `binaries`
+/// -152. Three of the fifteen slices are larger, by 2-9 B, which is the shape of a
+/// candidate and not a replacement: the ladder compares payloads by size and keeps the
+/// smaller, so a block where 92 does not win keeps the payload 91 wrote.
+///
+/// At the container's own geometry - an **8 MiB** middle slice of `binaries` at 2^24
+/// counter and match tables, which is what `ultra` gives a block of that size - 91 codes
+/// 2,469,584 B and 92 **2,468,697 B, -887 (-0.036 %)**: the gain grows with the block, as
+/// a table that converges over 8 MiB rather than 1 MiB should. And it lands there: at the
+/// container `binaries` goes **4,048,325 -> 4,046,479 (-1,846, -0.046 %)** while `big9`,
+/// `canterbury`, `bigrand` and `tiny` are byte-identical. 92 replaces 91 only where it is
+/// smaller, and `binaries` is the corpus where that lane wins blocks at all;
+/// `the measurement log` §123.2 has the table and the state of the series.
+///
+/// Cost: 50,688 B of table (only on a block that runs the lane), one indexed read and two
+/// writes per coded bit while a match is live, and one more pair-lane pass per block that
+/// the line-column trial admits - `ultra`'s twentieth candidate.
+pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE: u8 = 92;
+
 
 /// Method 83's lane with three more switches, all of them found by the round-15
 /// combination search: a [`MATCH_BUCKET`]-way bucket on the match table, the second mixer
@@ -1343,6 +1456,19 @@ pub fn encode_line_col_mm_wide_long_block(data: &[u8], mem: &CmParams) -> Vec<u8
 }
 
 
+/// Method 91's lane plus the agreement stage (method 92): see
+/// [`METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE`]. Every switch is 91's; the fourth word adds
+/// [`AGREE_APM`], and the decoder derives it from the id.
+pub fn encode_line_col_mm_wide_long_agree_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = LINE_COL_MM_WIDE_EXP2;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+    p.exp4 = LINE_COL_MM_WIDE_LONG_AGREE_EXP4;
+    encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE)
+}
+
 /// Method 84's lane with the per-context mixer learning rate (method 88), see
 /// [`METHOD_CM_LINE_COL_MM_WIDE_LR`]. One bit of `exp` differs from
 /// [`encode_line_col_mm_wide_block`], and the decoder derives it from the id.
@@ -1662,7 +1788,7 @@ pub fn encode_experiment4(
     // the mask above is `0x7fff` and the marker is OR-ed in after it.
     let exp = exp & 0x7fff;
     let exp2 = exp2 & 0x7fff;
-    let exp4 = exp4 & EXP4_MASK;
+    let exp4 = exp4 & EXP4_ASSIGNED;
     // The marker has to be set on a word the decoder reads before it knows the
     // layout, so it goes in `exp3` - whose bit 15 no earlier payload could carry.
     let exp3 = (exp3 & 0x7fff) | if exp4 != 0 { EXP3_HAS_EXP4 } else { 0 };
@@ -2659,7 +2785,9 @@ fn method_exp3(method: u8) -> u16 {
         }
         METHOD_CM_LINE_COL_MM_WIDE => LINE_COL_MM_WIDE_EXP3,
         METHOD_CM_LINE_COL_MM_WIDE_LR => LINE_COL_MM_WIDE_EXP3,
-        METHOD_CM_LINE_COL_MM_WIDE_LONG => LINE_COL_MM_WIDE_EXP3,
+        METHOD_CM_LINE_COL_MM_WIDE_LONG | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE => {
+            LINE_COL_MM_WIDE_EXP3
+        }
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => {
             MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET
         }
@@ -2674,6 +2802,7 @@ fn method_exp3(method: u8) -> u16 {
 fn method_exp4(method: u8) -> u16 {
     match method {
         METHOD_CM_LINE_COL_MM_WIDE_LONG => LINE_COL_MM_WIDE_LONG_EXP4,
+        METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE => LINE_COL_MM_WIDE_LONG_AGREE_EXP4,
         _ => 0,
     }
 }
@@ -2736,7 +2865,9 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         METHOD_CM_LINE_COL_LAYER_BUCKET => Some((SELECTOR_EXP, LINE_COL_LAYER_EXP2)),
         // 91 is 84 plus the long-context word, which lives in a switch word of its
         // own (`method_exp4`); the two it shares with 84 are 84's exactly.
-        METHOD_CM_LINE_COL_MM_WIDE_LONG => Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2)),
+        METHOD_CM_LINE_COL_MM_WIDE_LONG | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE => {
+            Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2))
+        }
         _ => None,
     }
 }
@@ -3421,6 +3552,11 @@ pub struct CmModel {
     /// distinguish "matches 30 bytes and expects `,`" from "matches 30 bytes and
     /// expects `9`". 256 * 256 cells, allocated only when the bit is set.
     apm_mb: Apm,
+    /// Fifth SSE stage, the one keyed on the first layer's *agreement* with the match
+    /// model ([`AGREE_APM`], `exp4` bit 6): seventeen agreement/confidence codes times
+    /// the partial byte. Allocation is one cell unless the bit is set, so the ceiling
+    /// `model_bytes` charges the APM family against is not paid by lanes that do not ask.
+    apm_agree: Apm,
 }
 
 #[inline]
@@ -3698,6 +3834,11 @@ impl CmModel {
             apm_mb: Apm::new(
                 tables(),
                 if p.exp & 256 != 0 { 256 * 256 } else { 1 },
+                p.apm_rate,
+            ),
+            apm_agree: Apm::new(
+                tables(),
+                if p.exp4 & AGREE_APM != 0 { AGREE_CTXS } else { 1 },
                 p.apm_rate,
             ),
             exp2: p.exp2,
@@ -4640,6 +4781,24 @@ impl CmModel {
                     a4_live = 1;
                 }
             }
+            // The agreement stage ([`AGREE_APM`]): one more term in the weighted sum,
+            // refining `p`, in the position `apm3` and `apm_mb` occupy. `pp` runs on every
+            // bit - the no-match cell included - so `update` trains the cell this bit
+            // selected; only a live prediction is weighed into the sum.
+            if self.exp4 & AGREE_APM != 0 {
+                let (key, live) = match self.match_prediction() {
+                    Some(expected) => {
+                        let agree = usize::from((p >= P_MAX / 2) as u32 == expected);
+                        ((2 - agree) * 256 + (self.c0 & 0xFF) as usize, true)
+                    }
+                    None => (0, false),
+                };
+                let s = self.apm_agree.pp(self.tb, p, key);
+                if live {
+                    sum += s * AGREE_WEIGHT;
+                    tot += AGREE_WEIGHT;
+                }
+            }
             let first = div_recip(sum, tot).clamp(1, P_MAX - 1);
             // Second layer (`exp2` bit 0): the four or five probability sources above
             // are combined by a fixed average today. They are not equally good -
@@ -4776,6 +4935,12 @@ impl CmModel {
         }
         if self.exp & 256 != 0 && self.model.has_match_sse() {
             self.apm_mb.update(bit);
+        }
+        // The agreement stage sits *after* the lane's own blend, so unlike `apm_mb` it is
+        // trained on every lane and outside the `has_match_sse` gate -
+        // `predict`'s `agree_stage` is the last thing every path runs.
+        if self.exp4 & AGREE_APM != 0 {
+            self.apm_agree.update(bit);
         }
         // The second layer trains on the same input vector `predict` stored, and the
         // two extra SSE stages only exist inside it, so they follow its switch.
@@ -6362,7 +6527,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_LINE_TS_LANE => Model::V29,
         METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM | METHOD_CM_LINE_COL_MM_WIDE => Model::V29,
         METHOD_CM_LINE_COL_MM_WIDE_LR | METHOD_CM_LINE_COL_TS => Model::V29,
-        METHOD_CM_LINE_COL_MM_WIDE_LONG => Model::V29,
+        METHOD_CM_LINE_COL_MM_WIDE_LONG | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE => Model::V29,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => Model::V29,
         METHOD_CM_LINE_COL_LAYER_BUCKET => Model::V29,
         METHOD_CM_SECOND_LAYER_BM_MM => Model::V11,
@@ -6447,6 +6612,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_COL_MM_WIDE_LR
             | METHOD_CM_LINE_COL_LAYER_BUCKET
             | METHOD_CM_LINE_COL_MM_WIDE_LONG
+            | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
             | METHOD_CM_LINE_PAIR_BM_BUCKET
             | METHOD_CM_LINE_PAIR_BUCKET
             | METHOD_CM_EXPERIMENT
@@ -6506,6 +6672,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_COL_MM_WIDE_LR
                 | METHOD_CM_LINE_COL_LAYER_BUCKET
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG
+                | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
                 | METHOD_CM_LINE_PAIR_BM_BUCKET
                 | METHOD_CM_LINE_PAIR_BUCKET
                 | METHOD_CM_EXPERIMENT
@@ -6785,7 +6952,7 @@ fn decode_inner(
         }
         params.exp3 = (exp3 & 0x7fff) as u16;
         apply_lr_ctx_sched(&mut params, exp & LR_CTX as u64 != 0);
-        if exp4 & !(EXP4_MASK as u64) != 0 {
+        if exp4 & !(EXP4_ASSIGNED as u64) != 0 {
             return Err(Error::Corrupt("experimental switches out of range"));
         }
         params.exp4 = exp4 as u16;
@@ -7338,10 +7505,11 @@ mod tests {
         let mut out = Vec::new();
         let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
         assert!(format!("{err}").contains("experimental switches out of range"));
-        // A fourth word *above* its own mask is refused the same way: bit 6 is not a
-        // long context and a payload claiming it is not one this build wrote.
+        // A fourth word *above* its own mask is refused the same way: bit 7 is neither a
+        // long context nor the agreement stage, and a payload claiming it is not one this
+        // build wrote. (Bit 6 stood here until the agreement stage claimed it.)
         let payload = [
-            METHOD_CM_EXPERIMENT, 0, 0, 0x80, 0x80, 0x02, 0x40, 16, 0, 0, 0, 0, 0, 0, 0, 0,
+            METHOD_CM_EXPERIMENT, 0, 0, 0x80, 0x80, 0x02, 0x80, 16, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         let mut out = Vec::new();
         let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
@@ -8370,6 +8538,83 @@ mod tests {
         }
     }
 
+    /// Method 92 must be the *probe configuration* its sweep measured - 91's lane plus
+    /// `AGREE_APM` and nothing else - and its 49 KiB stage must not move the declared
+    /// memory: it is an APM, and `model_bytes` charges that family a ceiling.
+    #[test]
+    fn method_92_codes_the_probe_configuration_its_sweep_measured() {
+        let data = repeated_block();
+        let p = CmParams::clamped(&CmParams {
+            mem_bits: 20,
+            ..CmParams::max()
+        });
+        let mut probe_p = adaptive_params(Model::V29, &p);
+        probe_p.sharp_apm = true;
+        probe_p.exp = SELECTOR_EXP;
+        probe_p.exp2 = LINE_COL_MM_WIDE_EXP2;
+        probe_p.exp3 = MM_PROBE_V29 | MM_CONTINUE | MM_CONTINUE2;
+        let probe = encode_experiment4(
+            &data,
+            &probe_p,
+            probe_p.exp,
+            probe_p.exp2,
+            probe_p.exp3,
+            LINE_COL_MM_WIDE_LONG_AGREE_EXP4,
+        );
+        let enc = encode_line_col_mm_wide_long_agree_block(&data, &p);
+        assert_eq!(enc[0], METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE);
+        assert_eq!(
+            coded_body(&enc, 1),
+            coded_body(&probe, 5),
+            "method 92 must code the body its sweep priced (exp4 {:#06x})",
+            LINE_COL_MM_WIDE_LONG_AGREE_EXP4
+        );
+        // One stage apart from 91, and the stage has to move bytes on repeat-heavy input.
+        let m91 = encode_line_col_mm_wide_long_block(&data, &p);
+        assert_ne!(m91, enc, "method 92 must differ from 91");
+        // The byte is the whole switch set.
+        let enc_lane = {
+            let mut q = adaptive_params(Model::V29, &p);
+            q.sharp_apm = true;
+            q.exp = SELECTOR_EXP;
+            q.exp2 = LINE_COL_MM_WIDE_EXP2;
+            q.exp3 = MM_CONTINUE | MM_CONTINUE2;
+            q.exp4 = LINE_COL_MM_WIDE_LONG_EXP4;
+            q
+        };
+        let lane = payload_params(METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE, decoder_mem_bytes(&enc_lane))
+            .expect("method 92 names a parameter record");
+        assert_eq!(lane.model, Model::V29);
+        assert_eq!(lane.exp, SELECTOR_EXP);
+        assert_eq!(lane.exp2, LINE_COL_MM_WIDE_EXP2);
+        assert_eq!(lane.exp3, MM_CONTINUE | MM_CONTINUE2);
+        assert_eq!(
+            lane.exp4,
+            LINE_COL_MM_WIDE_LONG_EXP4 | AGREE_APM,
+            "the fourth switch word is the method byte's, not the caller's"
+        );
+        assert!(lane.adaptive && lane.sharp_apm);
+        // The stage costs 49 KiB and `model_bytes` already charges the APM family 4 MiB,
+        // so the two ids must declare the *same* figure - if this moves, the reader's
+        // budget for a 92 block is being divided by a number the writer never reserved.
+        assert_eq!(
+            decoder_mem_bytes(&lane),
+            decoder_mem_bytes(&enc_lane),
+            "the agreement stage must not move the declared memory"
+        );
+        // The shipped key is three codes wide: 768 cells of 33 two-byte buckets.
+        assert_eq!(AGREE_CTXS, 3 * 256, "three codes per partial byte");
+        assert_eq!(AGREE_CTXS * 33 * 2, 50_688, "the stage's own table, in bytes");
+        assert!(
+            (AGREE_CTXS * 33 * 2) as u64 <= MIXER_BYTES_MAX,
+            "and it has to fit the ceiling that prices it"
+        );
+        // Decode the way the container does.
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, data.len(), &p).expect("method 92 decodes");
+        assert_eq!(out, data, "method 92 must round-trip exactly");
+    }
+
     /// The audit this round started from, as an assertion: the switch bits a *shipped*
     /// method byte can reach.
     ///
@@ -8458,20 +8703,28 @@ mod tests {
             0,
             "the two-way bucket (bit 13) is still probe-only: no id sets it"
         );
-        // exp4, the fourth word, exists because the first three are full. Method 91 is its
-        // only reader: 0 (order-8 through the shared table), 2 (the word prefix), 3 (the
-        // (2,4,8) skip-gram) and 4 (order-8 in the table of its own). The rest stay
-        // probe-only: 1 (order-12 through the shared table), 5 (order-12 in the dedicated
-        // table) - both measured and rejected in an earlier sweep (§119.5).
+        // exp4, the fourth word, exists because the first three are full. Two ids read it.
+        // Method 91 sets 0 (order-8 through the shared table), 2 (the word prefix), 3 (the
+        // (2,4,8) skip-gram) and 4 (order-8 in the table of its own); method 92 adds bit 6,
+        // the agreement stage. The rest stay probe-only: 1 (order-12 through the shared
+        // table) and 5 (order-12 in the dedicated table) were measured and rejected in
+        // an earlier sweep (§119.5), and 6's own shape bits - the confidence band, the two blends -
+        // were retired with the sweep that chose the shape, so a bit that is *not* in this
+        // word any more cannot be asked for.
         assert_eq!(
             exp4,
-            LONG_ORDER8 | WORD_POS | SKIP_248 | LONG_DED8,
+            LONG_ORDER8 | WORD_POS | SKIP_248 | LONG_DED8 | AGREE_APM,
             "the `exp4` bits a shipped byte sets"
         );
         assert_eq!(
             exp4,
+            LINE_COL_MM_WIDE_LONG_EXP4 | AGREE_APM,
+            "methods 91 and 92 are the whole of what reaches the fourth word"
+        );
+        assert_eq!(
+            method_exp4(METHOD_CM_LINE_COL_MM_WIDE_LONG),
             LINE_COL_MM_WIDE_LONG_EXP4,
-            "method 91 is the whole of what reaches the fourth word"
+            "and 91 is the fourth word without the stage"
         );
         assert_eq!(
             exp4 & (LONG_ORDER12 | LONG_DED12),
@@ -9208,6 +9461,13 @@ mod tests {
             // Method 91 allocates a table of its own (`t_long`) on top of the counter
             // table, so it is the case that would catch a term priced on one side only.
             ("line col wide long", encode_line_col_mm_wide_long_block(&data, &mem)),
+            // ... and method 92 is the same lane plus a 49 KiB APM, which is inside the
+            // `MIXER_BYTES_MAX` ceiling `model_bytes` charges every stage of that family
+            // against: the figure must not move between the two ids.
+            (
+                "line col wide long agree",
+                encode_line_col_mm_wide_long_agree_block(&data, &mem),
+            ),
         ];
         for (name, payload) in cases {
             let method = payload[0];
@@ -10459,6 +10719,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (89, 231, 0xc09407dde56315a5),
         (90, 392, 0xfba616360cf89372),
         (91, 228, 0x3f7d1a58a76697a6),
+        (92, 228, 0xfc19af028882aa59),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
