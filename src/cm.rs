@@ -644,6 +644,69 @@ const LINE_COL_MM_WIDE_EXP2: u16 = LINE_COL_EXP2 | 0x20 | 0x100;
 /// costs keeps the payload it already had.
 pub const METHOD_CM_LINE_COL_MM_WIDE: u8 = 84;
 
+/// Method 82's lane over a block whose per-record date column was replaced by its
+/// second-deltas (method 87).
+///
+/// The model is method 82's - same contexts, same counters, same five switch bits - over
+/// the bytes [`crate::recdate::encode`] produces instead of the block. Everything the lane
+/// knows about a line still holds; what is gone is the 20-byte date text, which is 11 bytes
+/// more per line than the fixed-width delta that carries the same series.
+///
+/// Why 82 and not 78: it is the lane that wins `csv` in the first place. On the whole
+/// corpus at 2^27, 78 codes it to 518,156 B and 82 to 517,540, so pairing the transform
+/// with 82 compares it against the best payload `csv` already has.
+///
+/// Why a method byte and not a filter: §5.2 is explicit that a delta predictor is a model
+/// of the stream, not a reversible byte transform, because it needs the block's first
+/// timestamp and the field's offset as state and an inverse that walks line by line. The
+/// payload is `[87][uvar mem][uvar delta_len][uvar first_secs][uvar off][stream]`.
+/// `delta_len` is the transformed body's length (a contraction whose size the reader cannot
+/// derive from the block's) and the other two are [`crate::recdate::Layout`].
+///
+/// Measured at `ultra` on `an earlier benchmark`, two numbers for two questions. Through
+/// one method-82 lane at 2^27 over the whole 5,036,036 B corpus: 517,540 B untransformed,
+/// **508,298 B** with the dates replaced by 9-digit deltas, -9,242 B (-1.79 %), header
+/// inside that - the mechanism works. At the container the archive goes 510,736 ->
+/// **508,529 B, -2,207 B (-0.432 %)**, which is the smaller number because 510,736 was
+/// never a method-82 payload: the block's shipped payload was already better than 82 could
+/// code it to, so most of the transform's advantage over *82* had been banked by another
+/// lane. A block whose dates do not sit at one offset, or are not monotone, or whose date is
+/// at the head of the line (method 79's shape) declines here and returns a stored payload.
+pub const METHOD_CM_LINE_COL_TS: u8 = 87;
+
+/// The line-col lane over the block's per-record date deltas (method 87). Declines -
+/// returns a stored payload - when the block is not a dated delimited table.
+pub fn encode_line_col_ts_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let stored = |d: &[u8]| {
+        let mut out = Vec::with_capacity(d.len() + 1);
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(d);
+        out
+    };
+    let Some((stream, l)) = crate::recdate::encode(data) else {
+        return stored(data);
+    };
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = LINE_COL_EXP2;
+    let p = &p.clamped();
+    let mut out = Vec::with_capacity(stream.len() / 3 + 32);
+    out.push(METHOD_CM_LINE_COL_TS);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
+    // The transformed body is shorter than the block and the reader cannot derive it
+    // from the block's length, exactly as method 71's transposed body cannot.
+    crate::varint::write_varint(&mut out, stream.len() as u64);
+    crate::varint::write_varint(&mut out, l.first);
+    crate::varint::write_varint(&mut out, l.off as u64);
+    let body_start = out.len();
+    encode_stream(&stream, p, &mut out);
+    if out.len() - body_start >= data.len() {
+        return stored(data);
+    }
+    out
+}
+
 /// Method 85: method 80's lane with a [`MATCH_BUCKET`]-way bucket at 2^24 match slots
 /// ([`encode_line_pair_mm_bucket_block`]).
 ///
@@ -2128,7 +2191,9 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         | METHOD_CM_LINE_PAIR_BM_BUCKET
         | METHOD_CM_LINE_PAIR_BUCKET => Some((SELECTOR_EXP, 0x10)),
         METHOD_CM_SECOND_LAYER_BM_MM => Some((LAYER_EXP, LAYER_EXP2)),
-        METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM => Some((SELECTOR_EXP, LINE_COL_EXP2)),
+        METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM | METHOD_CM_LINE_COL_TS => {
+            Some((SELECTOR_EXP, LINE_COL_EXP2))
+        }
         // 84 is 83 plus the two probe bits for the wider sparse pair and the two-byte
         // indirect history, so its `exp2` word is the one difference between the ids.
         METHOD_CM_LINE_COL_MM_WIDE => Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2)),
@@ -5505,7 +5570,10 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_V27_INDIRECT => Model::V28,
         METHOD_CM_LINE_IND => Model::V23,
         METHOD_CM_LINE_PAIR | METHOD_CM_LINE_TS | METHOD_CM_LINE_PAIR_MM => Model::V29,
-        METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM | METHOD_CM_LINE_COL_MM_WIDE => Model::V29,
+        METHOD_CM_LINE_COL
+        | METHOD_CM_LINE_COL_MM
+        | METHOD_CM_LINE_COL_MM_WIDE
+        | METHOD_CM_LINE_COL_TS => Model::V29,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => Model::V29,
         METHOD_CM_SECOND_LAYER_BM_MM => Model::V11,
         METHOD_CM_COLUMN => Model::V23,
@@ -5584,6 +5652,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_COL
             | METHOD_CM_LINE_COL_MM
             | METHOD_CM_LINE_COL_MM_WIDE
+            | METHOD_CM_LINE_COL_TS
             | METHOD_CM_LINE_PAIR_BM_BUCKET
             | METHOD_CM_LINE_PAIR_BUCKET
             | METHOD_CM_EXPERIMENT
@@ -5638,6 +5707,7 @@ fn params_for_method(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_COL
                 | METHOD_CM_LINE_COL_MM
                 | METHOD_CM_LINE_COL_MM_WIDE
+                | METHOD_CM_LINE_COL_TS
                 | METHOD_CM_LINE_PAIR_BM_BUCKET
                 | METHOD_CM_LINE_PAIR_BUCKET
                 | METHOD_CM_EXPERIMENT
@@ -5822,6 +5892,26 @@ fn decode_inner(
     } else {
         (0, 0)
     };
+    // The record-date lane (87) carries the same shape of extra state - the transformed
+    // body's length, the block's first timestamp in seconds - plus the two facts the
+    // inverse cannot derive from the transformed bytes: where the date was in the line and
+    // how many bytes at the head of the block were copied verbatim.
+    let rdate = if method == METHOD_CM_LINE_COL_TS {
+        let len = crate::varint::read_varint(payload, &mut hpos)? as usize;
+        let first = crate::varint::read_varint(payload, &mut hpos)?;
+        let off = crate::varint::read_varint(payload, &mut hpos)? as usize;
+        Some((
+            crate::recdate::Layout {
+                off,
+                dated: 0,
+                literal: 0,
+                first,
+            },
+            len,
+        ))
+    } else {
+        None
+    };
     let mut params = CmParams {
         exp2: 0,
         exp3: 0,
@@ -5900,6 +5990,19 @@ fn decode_inner(
             return Err(Error::Corrupt("timestamp delta length out of range"));
         }
         delta_len
+    } else if method == METHOD_CM_LINE_COL_TS {
+        // Same argument: 20 bytes of date become 9, so `delta_len < expected_len` holds
+        // for every block the encoder accepted. The offset and the head length are the
+        // two fields a corrupt header can put outside the block, and both are refused
+        // here rather than left to the inverse.
+        let (l, len) = rdate.ok_or(Error::Corrupt("record-date layout missing"))?;
+        if len < crate::recdate::SECS_LEN || len >= expected_len {
+            return Err(Error::Corrupt("record-date delta length out of range"));
+        }
+        if l.off == 0 || l.off + crate::recdate::TS_LEN > expected_len {
+            return Err(Error::Corrupt("record-date offset out of range"));
+        }
+        len
     } else {
         expected_len
     };
@@ -5933,6 +6036,11 @@ fn decode_inner(
     if method == METHOD_CM_LINE_TS {
         decoded = crate::logts::decode(&decoded, first_ms, expected_len)
             .ok_or(Error::Corrupt("timestamp delta does not invert"))?;
+    }
+    if method == METHOD_CM_LINE_COL_TS {
+        let (l, _) = rdate.ok_or(Error::Corrupt("record-date layout missing"))?;
+        decoded = crate::recdate::decode(&decoded, l, expected_len)
+            .ok_or(Error::Corrupt("record-date delta does not invert"))?;
     }
     if filter != crate::filters::FILTER_NONE {
         crate::filters::decode(filter, &mut decoded);
@@ -8421,14 +8529,43 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         out
     }
 
+    /// The input method 87 is pinned against: a delimited table whose second column is
+    /// a date, at one byte offset on every line, monotone, behind a header row.
+    ///
+    /// It is the shape the transform exists for and nothing else: the fixture above has
+    /// no date, and `log_fixture`'s date is at the head of the line, which 87 declines by
+    /// construction because that is method 79's shape. Its text is built by
+    /// [`crate::recdate::text`], so a change to the canonical spelling moves this fixture
+    /// and the digest below it - the pin working, not a hole in it.
+    fn date_fixture() -> Vec<u8> {
+        let mut out = b"id,timestamp,name
+".to_vec();
+        let mut secs = 1_730_000_020u64;
+        for i in 0..48u32 {
+            out.extend_from_slice(
+                format!(
+                    "{},{},{}",
+                    100_000 + i,
+                    String::from_utf8(crate::recdate::text(secs).to_vec()).expect("ascii"),
+                    ["alpha", "beta", "gamma"][(i % 3) as usize]
+                )
+                .as_bytes(),
+            );
+            out.push(b'\n');
+            secs += 3 + (i as u64 * 7) % 900;
+        }
+        out
+    }
+
     /// The input method `method` is pinned against. One shape per transform: the
-    /// fixture above is a fixed-schema table (the column and record lanes need one) and
-    /// `log_fixture` is a stamped log (the timestamp lane needs one).
+    /// fixture above is a fixed-schema table (the column and record lanes need one),
+    /// `log_fixture` is a stamped log (the timestamp lane needs one) and `date_fixture`
+    /// is a dated table (the record-date lane needs one).
     fn input_for(method: u8) -> Vec<u8> {
-        if method == METHOD_CM_LINE_TS {
-            log_fixture()
-        } else {
-            fixture()
+        match method {
+            METHOD_CM_LINE_TS => log_fixture(),
+            METHOD_CM_LINE_COL_TS => date_fixture(),
+            _ => fixture(),
         }
     }
 
@@ -8517,6 +8654,14 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
                 .expect("the fixture is a stamped log, so the timestamp lane takes it");
             crate::varint::write_varint(&mut out, stream.len() as u64);
             crate::varint::write_varint(&mut out, first);
+            coded = stream;
+        } else if method == METHOD_CM_LINE_COL_TS {
+            crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+            let (stream, l) = crate::recdate::encode(data)
+                .expect("the fixture is a dated table, so the record-date lane takes it");
+            crate::varint::write_varint(&mut out, stream.len() as u64);
+            crate::varint::write_varint(&mut out, l.first);
+            crate::varint::write_varint(&mut out, l.off as u64);
             coded = stream;
         } else if is_dictionary(method) {
             crate::varint::write_varint(&mut out, DICT_ID as u64);
@@ -8657,6 +8802,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (84, 226, 0xe0bffaa3858c8fd6),
         (85, 254, 0xe3e8d1dec3ec9a15),
         (86, 254, 0x0c1bd50b4001ccf9),
+        (87, 167, 0xe186e9ed6a714cd7),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
@@ -8671,16 +8817,21 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
     /// is a stored one.
     const TS_DECODED_XXH64: u64 = 0xeef48eb076c584ee;
 
+    /// The digest of [`date_fixture`]: what method 87 has to hand back. A third value
+    /// for the same reason as the second - a transform that declines cannot code an
+    /// input it does not model, and a *stored* payload would pin nothing.
+    const RDATE_DECODED_XXH64: u64 = 0xc79e45728cff7146;
+
     #[test]
     fn every_frozen_method_id_matches_its_pinned_payload_and_decodes_the_pinned_bytes() {
         let mut failures: Vec<String> = Vec::new();
         let mut regenerated: Vec<(u8, usize, u64)> = Vec::new();
         for &(method, len, hash) in PINS {
             let fx = input_for(method);
-            let want = if method == METHOD_CM_LINE_TS {
-                TS_DECODED_XXH64
-            } else {
-                DECODED_XXH64
+            let want = match method {
+                METHOD_CM_LINE_TS => TS_DECODED_XXH64,
+                METHOD_CM_LINE_COL_TS => RDATE_DECODED_XXH64,
+                _ => DECODED_XXH64,
             };
             let payload = build(method, &fx);
             regenerated.push((method, payload.len(), xxh(&payload)));
@@ -8774,6 +8925,10 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         println!("    ];");
         println!("    const DECODED_XXH64: u64 = {:#018x};", xxh(&fixture()));
         println!("    const TS_DECODED_XXH64: u64 = {:#018x};", xxh(&log_fixture()));
+        println!(
+            "    const RDATE_DECODED_XXH64: u64 = {:#018x};",
+            xxh(&date_fixture())
+        );
     }
 }
 
