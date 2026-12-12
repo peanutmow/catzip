@@ -1248,8 +1248,13 @@ pub fn encode_with_history(
         // which exists to arbitrate between them - is skipped whole. `filtered` borrows
         // `data` at this profile (no filter is chosen above), so this is one parse of the
         // block and one write of its tokens.
+        //
+        // An empty payload means the lane itself reported the block as incompressible
+        // (`fast::encode_block_stored`): the stream did not beat the block, nothing that a
+        // stored block would read was written, and no second buffer was built for it. The
+        // arm below treats empty as "store".
         if profile == Profile::Fastest {
-            fast::encode_block(&filtered, &fp)
+            fast::encode_block_stored(&filtered, &fp).unwrap_or_default()
         } else {
         // `huff` is opt-in (CLI `--huff`): the token stream goes through the Huffman
         // stage. `wide` is opt-in too (`--wide`): the same stream with a distance
@@ -1334,7 +1339,12 @@ pub fn encode_with_history(
             // `fast` asks whether a block is one random region repeated and hands that to a
             // greedy LZ pass, which is a full second encode for a ratio this profile does
             // not sell; the block is stored and the bytes are the input's own.
-            if fast_payload.len() + 1 < data.len() {
+            //
+            // An empty payload is the lane's own "it did not beat the block" answer, and
+            // it is the same condition as the length test below (`encode_block_stored`
+            // returns `None` exactly where `len + 1 >= data.len()`); both are read so that
+            // an empty payload can never be mistaken for a codec-1 block of zero bytes.
+            if !fast_payload.is_empty() && fast_payload.len() + 1 < data.len() {
                 Encoded {
                     codec: CODEC_FAST,
                     filter: FILTER_NONE,

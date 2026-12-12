@@ -1842,6 +1842,55 @@ fn encode_lz4_with<const G: u8>(data: &[u8], p: &Lz4Params) -> Vec<u8> {
     out
 }
 
+/// The same block encode, reporting the one outcome its only caller cannot use: the
+/// payload was not shorter than the block, so the block will be stored (`None`), and the
+/// stream that lost is dropped instead of being wrapped.
+///
+/// [`encode_lz4_with`] answers that case with `[METHOD_STORED] + data`, a fresh
+/// `data.len() + 1` allocation and a copy of the whole block, so that a *reader* can tell
+/// the two forms apart. `fastest` does not need the distinction: its arm compares
+/// `payload.len() + 1` against `data.len()` and stores the block itself
+/// (`codec::Encoded::stored`, no copy at all), so that second buffer is written and then
+/// dropped - on a 1 MiB block that allocates and copies a megabyte to decide a comparison
+/// one subtraction would settle. Measured on 60 blocks of 1 MiB of incompressible data:
+/// 464 MB/s through `encode_block`, 1117 MB/s through this function, 1983 MB/s for the
+/// parse alone (the earlier notes). Storing an incompressible block
+/// therefore cost more in the payload nobody read than in the coding the profile is named
+/// for - and the sampler that was supposed to skip that coding would have had to pay a
+/// trial half as expensive as what it saved.
+///
+/// The verdict is the caller's, not the encoder's: `None` means exactly the condition
+/// `fastest` already applies (`len + 1 >= data.len()`), so every archive is byte-identical
+/// to what `encode_block` produced for the same block. Any other profile still needs the
+/// wrapped form and keeps using [`encode_block`].
+pub fn encode_block_stored(data: &[u8], p: &FastParams) -> Option<Vec<u8>> {
+    if p.lz4 || lz4_experiment_on() {
+        crate::stats::bump(crate::stats::Counter::FastBlockEncodes, 1);
+        // `encode_block` reaches this lane through `encode_lz4_block`, which builds its
+        // parameters from `Lz4Params::lz4()` and never reads `FastParams`; the same here,
+        // so the parse is the same parse.
+        let mut out = Vec::with_capacity(data.len() / 2 + 32);
+        out.push(METHOD_TOKENS_LZ4);
+        out.push(0);
+        m15_encode_tokens::<M15_LZ4>(data, &Lz4Params::lz4(), &mut out);
+        // `out.len() + 1 >= data.len()` is the arm's test, and it is one byte stricter
+        // than the encoder's own (`out.len() >= data.len() + 1`): a stream that saves
+        // exactly one byte still stores, because the block header costs two.
+        if out.len() + 1 >= data.len() {
+            return None;
+        }
+        return Some(out);
+    }
+    // Not the method-15 lane: keep the old answer and the old rounding, and ask the same
+    // question the arm asks.
+    let v = encode_block(data, p);
+    if v.len() + 1 >= data.len() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
 /// Encode an already-tokenised word stream as a method-15 payload: the word transform
 /// is a *pre-transform*, so its output is what the tokens describe and the flags byte
 /// says a reader must expand it.
@@ -3762,6 +3811,42 @@ mod lz4_tests {
         // and the same input through the plain grammar is refused rather than shipped
         let plain = plain_payload(&data, &Lz4Params::lz4(), M15_LZ4);
         assert!(plain.len() > data.len());
+    }
+
+    /// `fastest`'s arm reads [`encode_block_stored`] instead of [`encode_block`], so the
+    /// two have to agree on every block: `None` exactly where the arm would store, and
+    /// otherwise the identical stream. The one-byte boundary is the interesting case - a
+    /// stream that saves exactly one byte is a store, because the block header costs two.
+    #[test]
+    fn the_storing_lane_agrees_with_the_block_encode() {
+        let mut r = Rng::new(99);
+        let mut fixtures: Vec<Vec<u8>> = shapes().into_iter().map(|(_, d)| d).collect();
+        fixtures.push((0..200_000).map(|_| r.byte()).collect());
+        fixtures.push((0..4096).map(|_| r.byte()).collect());
+        fixtures.push(vec![0u8; 100_000]);
+        fixtures.push(b"abcd".repeat(50_000));
+        let p = FastParams {
+            lz4: true,
+            ..FastParams::fast()
+        };
+        for data in fixtures {
+            if data.is_empty() {
+                continue;
+            }
+            let full = encode_block(&data, &p);
+            match encode_block_stored(&data, &p) {
+                None => assert!(
+                    full.len() + 1 >= data.len(),
+                    "stored a {} byte block the lane coded to {}",
+                    data.len(),
+                    full.len()
+                ),
+                Some(v) => {
+                    assert_eq!(v, full, "a coded block must keep its bytes");
+                    assert!(v.len() + 1 < data.len(), "{} for {}", v.len(), data.len());
+                }
+            }
+        }
     }
 
     /// The skip-ahead is a real encoder path: on input that cannot be coded the parse
