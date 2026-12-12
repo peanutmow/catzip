@@ -1065,6 +1065,51 @@ static POOL_BLOCKS: AtomicUsize = AtomicUsize::new(0);
 static POOL_BUSY_NS: AtomicUsize = AtomicUsize::new(0);
 static POOL_AVAIL_NS: AtomicUsize = AtomicUsize::new(0);
 
+/// Stage instrumentation, printed by `write_archive` when `CAT_STAGE_TRACE` is set.
+///
+/// `CAT_PHASE_TRACE` splits a pack into walk/digest/plan/data, and `data` is the whole
+/// pipeline: read, encode and write. A pipeline that stops scaling cannot be diagnosed
+/// from `data` alone, because the three stages fail differently - a read that is not
+/// overlapped and a write that is not overlapped both show up as the same flat number,
+/// and so does a pool with nothing to do.
+///
+/// Four clocks, all per process (they accumulate across archives, like `POOL_*`, so a
+/// one-archive CLI run is the case they are meant for):
+///
+/// * `feed`  the producer's `next_block`, which on the caller's thread is the read. With
+///   the pipeline thread on, this thread only *waits* on the bounded channel, so `feed`
+///   is then the exposed read time rather than the read time.
+/// * `enc`   `encode_window`: the whole window, so it includes the emitting this thread
+///   does while the pool is still working. It is the window's wall clock, not a stage of
+///   its own, and that is the number a pipeline change has to move.
+/// * `emit`  the sum of the per-block emit work: header format, `write_all` of every
+///   payload, the digests, the parity. Summed across blocks, so with the streamed emit it
+///   can exceed `enc` only if the emitter were the only thing running.
+/// * `spawn` the part of the window spent inside `std::thread::scope` spawning the
+///   workers, which is what says whether a window is big enough to pay for its threads.
+///
+/// Measured on the tree before the streamed emit they are what named the bound: at
+/// `-T 24` on `binaries`, `feed` 9.6 ms + `enc` 14.3 ms + `emit` 7.4 ms, three serial
+/// stages with the emitter's 7.4 ms constant at *every* thread count.
+static STAGE_FEED_NS: AtomicUsize = AtomicUsize::new(0);
+static STAGE_ENC_NS: AtomicUsize = AtomicUsize::new(0);
+static STAGE_EMIT_NS: AtomicUsize = AtomicUsize::new(0);
+static STAGE_SPAWN_NS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether `CAT_STAGE_TRACE` asked for the stage clocks, read once.
+fn stage_trace() -> bool {
+    static ON: AtomicUsize = AtomicUsize::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("CAT_STAGE_TRACE").is_some();
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
 /// Whether `CAT_POOL_TRACE` asked for the scheduler counters, read once.
 ///
 /// The inflight pair used to be unconditional, which put four contended atomic
@@ -1109,7 +1154,27 @@ fn block_digests(raw: &[u8], enc: &codec::Encoded) -> (u64, u64) {
     }
 }
 
-fn encode_window(
+/// Run one window's blocks through the pool, handing each encoded block to `sink` in
+/// **block order**, as soon as every block before it is ready.
+///
+/// The sink is what lets a pack overlap its two serial ends. Until an earlier sweep this
+/// function joined every worker and returned the whole window, and only then did
+/// `flush_window` begin writing payloads - so a window was `encode` (parallel) followed
+/// by `emit` (one thread, nothing else running), and the archive's own pipeline was
+/// `read + encode + write` added together rather than overlapped. `CAT_STAGE_TRACE=1`
+/// on `binaries` at `-T 24` prices it: `emit` is a constant 7.3-9.4 ms at *every* thread
+/// count, which is 24 % of a 31.3 ms pack, and `feed` (the read) grows from 1.6 ms at
+/// `-T 1` to 9.6 ms at `-T 24` with nothing to hide behind. Neither stage has any
+/// dependency on the other: block `i` is written from its own payload and its own raw
+/// bytes, so writing block 0 while blocks 1.. are still encoding changes *when* the
+/// write happens and not one byte of what it writes.
+///
+/// Blocks complete out of order, so results land in `slots` and the sink is called for
+/// the longest ready prefix (`ready`). The order they are written is still the order
+/// they were handed in, which is what keeps the archive identical; the order they are
+/// *encoded* in never mattered (`encode_with_history` is a pure function of the block,
+/// its history and the knobs).
+fn encode_window<F>(
     blocks: &[(u32, Vec<u8>)],
     first_index: u32,
     profile: Profile,
@@ -1119,10 +1184,14 @@ fn encode_window(
     words: codec::WordMode,
     knobs: codec::Knobs,
     series: bool,
-) -> Vec<EncodedBlock> {
+    mut sink: F,
+) -> Result<()>
+where
+    F: FnMut(usize, EncodedBlock) -> Result<()>,
+{
     let n = blocks.len();
     if n == 0 {
-        return Vec::new();
+        return Ok(());
     }
 
     // A block may run its two candidate passes side by side when the window has more
@@ -1176,15 +1245,12 @@ fn encode_window(
         Some((first_index + i as u32 - 1, blocks[i - 1].1.as_slice()))
     };
     if threads <= 1 || n == 1 {
-        return blocks
-            .iter()
-            .enumerate()
-            .map(|(i, (_, b))| {
-                let enc = codec::encode_with_history(b, profile, history_for(i), words, knobs);
-                let (stored, raw_digest) = block_digests(b, &enc);
-                (enc, stored, raw_digest)
-            })
-            .collect();
+        for (i, (_, b)) in blocks.iter().enumerate() {
+            let enc = codec::encode_with_history(b, profile, history_for(i), words, knobs);
+            let (stored, raw_digest) = block_digests(b, &enc);
+            sink(i, (enc, stored, raw_digest))?;
+        }
+        return Ok(());
     }
     let workers = threads.min(n);
     // One block is a pure function of its bytes, its history and the knobs, so *which*
@@ -1192,8 +1258,8 @@ fn encode_window(
     // policy a free variable, and `CAT_CLAIM` is the seam that puts both policies in one
     // binary so they can be measured against each other in one window:
     //
-    //   0 (default)  the shared queue: one `fetch_add` per block, and a mutex to publish
-    //                the payload into its slot.
+    //   0 (default)  the shared queue: one `fetch_add` per block, and a channel to publish
+    //                the payload to the emitting thread.
     //   1            a per-worker stride: worker `w` takes blocks `w, w + workers, ...`,
     //                collects them in its own `Vec` and hands it back at join. No atomic,
     //                no lock. This is the variant that answers "is the queue the cost?"
@@ -1210,7 +1276,7 @@ fn encode_window(
         (enc, stored, raw_digest)
     };
     let t_window = Instant::now();
-    let out: Vec<EncodedBlock> = if stride {
+    if stride {
         let parts: Vec<Vec<(usize, EncodedBlock)>> = std::thread::scope(|s| {
             let mut hs = Vec::with_capacity(workers);
             for w in 0..workers {
@@ -1241,26 +1307,38 @@ fn encode_window(
             }
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
+        // A stride hands every block back, so the order to write in is the index order
+        // and not the order the vectors came back in.
         let mut slots: Vec<Option<EncodedBlock>> = (0..n).map(|_| None).collect();
         for (i, enc) in parts.into_iter().flatten() {
             slots[i] = Some(enc);
         }
-        slots.into_iter().map(|o| o.unwrap()).collect()
+        for (i, enc) in slots.into_iter().enumerate() {
+            sink(i, enc.unwrap())?;
+        }
     } else {
         let next = AtomicUsize::new(0);
-        let slots: Mutex<Vec<Option<EncodedBlock>>> =
-            Mutex::new((0..n).map(|_| None).collect());
+        // Unbounded on purpose: a worker must never block on the emitter, because the
+        // emitter is the thread that is supposed to be busy writing. The number of
+        // payloads in flight is bounded by the window itself (`n` blocks), which is the
+        // same memory the old `slots` vector held.
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, EncodedBlock)>();
         // Pool instrumentation (`CAT_POOL_TRACE=1`): how many blocks of this window are
         // actually being encoded at the same time. Wall time cannot tell a pool that runs
         // 16 of 24 workers from one that runs 24 - a starved pool just looks like a slow
         // codec - so the number is counted here and reported by `write_archive`.
         let inflight = AtomicUsize::new(0);
+        let spawn_stages = stage_trace();
+        let mut slots: Vec<Option<EncodedBlock>> = (0..n).map(|_| None).collect();
+        let mut ready = 0usize;
+        let mut failure: Option<Error> = None;
         std::thread::scope(|s| {
+            let t_spawn = spawn_stages.then(Instant::now);
             for _ in 0..workers {
                 let inflight = &inflight;
                 let encode_one = &encode_one;
                 let next = &next;
-                let slots = &slots;
+                let tx = tx.clone();
                 s.spawn(move || {
                     let mut busy = 0usize;
                     let mut done = 0usize;
@@ -1284,7 +1362,11 @@ fn encode_window(
                         if trace {
                             inflight.fetch_sub(1, Ordering::Relaxed);
                         }
-                        slots.lock().unwrap()[i] = Some(enc);
+                        // A dead receiver means the pack has already failed and the
+                        // emitter stopped; there is nothing left to encode for.
+                        if tx.send((i, enc)).is_err() {
+                            break;
+                        }
                     }
                     if trace {
                         POOL_BUSY_NS.fetch_add(busy, Ordering::Relaxed);
@@ -1292,14 +1374,37 @@ fn encode_window(
                     }
                 });
             }
+            if let Some(t) = t_spawn {
+                STAGE_SPAWN_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
+            }
+            // Only the workers hold a sender now, so this is the count of live producers.
+            drop(tx);
+            let mut stop = false;
+            for _ in 0..n {
+                let Ok((i, enc)) = rx.recv() else {
+                    break;
+                };
+                slots[i] = Some(enc);
+                while !stop && ready < n {
+                    let Some(enc) = slots[ready].take() else {
+                        break;
+                    };
+                    if let Err(e) = sink(ready, enc) {
+                        // Record it and keep draining: the workers are still running and a
+                        // scoped thread joins when this closure returns, so returning here
+                        // would leave them sending into a channel nobody reads.
+                        failure = Some(e);
+                        stop = true;
+                        break;
+                    }
+                    ready += 1;
+                }
+            }
         });
-        slots
-            .into_inner()
-            .unwrap()
-            .into_iter()
-            .map(|o| o.unwrap())
-            .collect()
-    };
+        if let Some(e) = failure {
+            return Err(e);
+        }
+    }
     if trace {
         POOL_WORKERS.fetch_max(workers, Ordering::Relaxed);
         POOL_WINDOW.fetch_max(n, Ordering::Relaxed);
@@ -1309,7 +1414,7 @@ fn encode_window(
             Ordering::Relaxed,
         );
     }
-    out
+    Ok(())
 }
 
 fn allocate(
@@ -1950,10 +2055,18 @@ impl<'a> DataWriter<'a> {
         }
         let items = std::mem::take(pending);
         let first_index = self.blocks.len() as u32;
-        let tail = if self.history_tail.is_empty() {
+        let stages = stage_trace();
+        // Both of these are read by `encode_window` while the emit closure holds `&mut
+        // self`, so they are lifted out of `self` first. `history_tail` is *taken*, not
+        // copied: the emit loop no longer touches it (the buffers go back to the pool
+        // after the window), so the field is empty for the duration and set once at the
+        // end.
+        let series_plan = self.series_plan;
+        let tail_buf = std::mem::take(&mut self.history_tail);
+        let tail = if tail_buf.is_empty() {
             None
         } else {
-            Some(self.history_tail.as_slice())
+            Some(tail_buf.as_slice())
         };
         let words = if opts.words {
             codec::WordMode::Force
@@ -1992,21 +2105,17 @@ impl<'a> DataWriter<'a> {
             .map(|a| (0u32, a));
         let mut knobs = opts.knobs();
         knobs.cm_tables = cm_tables;
-        let encoded = encode_window(
-            &items,
-            first_index,
-            opts.profile,
-            threads,
-            tail,
-            anchor,
-            words,
-            knobs,
-            self.series_plan,
-        );
-        self.anchor_tail = anchor_buf.take();
-        for ((raw_len, raw), (enc, stored_hash, raw_hash)) in
-            items.into_iter().zip(encoded.into_iter())
-        {
+        let t_enc = stages.then(Instant::now);
+        // The window streams: `encode_window` calls this closure for block `i` the moment
+        // every block before `i` has finished, so the payloads are written while the pool
+        // is still encoding the rest of the window instead of after it. Nothing in here
+        // depends on the encode being complete - a block's payload is built from that
+        // block and its own header - and the closure is called in block order, so the
+        // archive bytes are the ones the old join-then-write loop produced.
+        let write_one = |i: usize, (enc, stored_hash, raw_hash): EncodedBlock| -> Result<()> {
+            let raw_len = items[i].0;
+            let raw = &items[i].1;
+            let t_emit = stages.then(Instant::now);
             let index = self.blocks.len() as u32;
             // Keep the archive's first block as the anchor later windows prime from.
             // Unconditional: block 0 never uses history itself, so `enc.history` says
@@ -2108,14 +2217,54 @@ impl<'a> DataWriter<'a> {
             // The fast lane keeps it when the plan cut one block per version: a series
             // longer than one window would otherwise start each window from a cold block,
             // which is one full version per window.
-            let keep_history = matches!(opts.profile, Profile::Max | Profile::Mid)
-                || (self.series_plan && opts.profile == Profile::Fast);
-            self.history_tail = if keep_history {
-                raw
+            //
+            // The buffers themselves are handed back *after* the window has finished, not
+            // here: the closure only ever borrows `items`, because the pool is still
+            // reading those bytes while the emitter runs.
+            if let Some(t) = t_emit {
+                STAGE_EMIT_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
+            }
+            Ok(())
+        };
+        let streamed = encode_window(
+            &items,
+            first_index,
+            opts.profile,
+            threads,
+            tail,
+            anchor,
+            words,
+            knobs,
+            series_plan,
+            write_one,
+        );
+        if let Some(t) = t_enc {
+            STAGE_ENC_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
+        }
+        // The anchor the streaming emit may have captured from block 0 comes first: on the
+        // first window `anchor_buf` is empty and the emit set the field, so an unconditional
+        // `anchor_buf.take()` here would wipe it and every later window of an `ultra` pack
+        // would lose its priming - a different archive, and a slower one. On a later window
+        // the field is empty for the duration (it was taken into `anchor_buf`) and this puts
+        // it back.
+        if self.anchor_tail.is_none() {
+            self.anchor_tail = anchor_buf.take();
+        }
+        streamed?;
+        // Every block is written; now the raw buffers are ours again. The last one is the
+        // next window's history where the profile uses one, exactly as before.
+        let keep_history = matches!(opts.profile, Profile::Max | Profile::Mid)
+            || (series_plan && opts.profile == Profile::Fast);
+        let last = items.len().saturating_sub(1);
+        for (i, (_, raw)) in items.into_iter().enumerate() {
+            if keep_history && i == last {
+                self.history_tail = raw;
             } else {
                 pool_give(&self.block_pool, raw);
-                Vec::new()
-            };
+            }
+        }
+        if !keep_history {
+            self.history_tail = Vec::new();
         }
         Ok(())
     }
@@ -3607,6 +3756,7 @@ fn write_archive(
         _ => threads < cores,
     };
     let spare = by_memory.saturating_sub(window);
+    let stages = stage_trace();
     let depth = if pipe_on {
         window.min(threads.max(1)).min(spare)
     } else {
@@ -3640,8 +3790,16 @@ fn write_archive(
             )
         };
         if depth == 0 {
-            while let Some(block) = feed.next_block()? {
-                seal(block, &mut dw, &mut pending, &mut pending_mem)?;
+            loop {
+                let t = stages.then(Instant::now);
+                let next = feed.next_block();
+                if let Some(t) = t {
+                    STAGE_FEED_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
+                }
+                match next? {
+                    Some(block) => seal(block, &mut dw, &mut pending, &mut pending_mem)?,
+                    None => break,
+                }
             }
         } else {
             // One producer, one consumer, and both ends survive an error: the feeder
@@ -3663,7 +3821,13 @@ fn write_archive(
                         }
                     }
                 });
-                for msg in rx {
+                loop {
+                    let t = stages.then(Instant::now);
+                    let msg = rx.recv();
+                    if let Some(t) = t {
+                        STAGE_FEED_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
+                    }
+                    let Ok(msg) = msg else { break };
                     seal(msg?, &mut dw, &mut pending, &mut pending_mem)?;
                 }
                 Ok(())
@@ -3691,11 +3855,27 @@ fn write_archive(
             POOL_BLOCKS.load(Ordering::Relaxed),
             // Busy worker-time over available worker-time: the fraction of the pool a
             // window actually used, which is the number a block size has to be judged by.
+            // Since the emit is streamed, the window's wall clock now includes the write
+            // this thread does while the pool encodes, so this reads *lower* for the same
+            // amount of encoding than it did before that change - compare it across
+            // geometries within one build, not across builds.
             100.0 * POOL_BUSY_NS.load(Ordering::Relaxed) as f64
                 / (POOL_AVAIL_NS.load(Ordering::Relaxed).max(1) as f64),
         );
     }
     dw.patch_header_features()?;
+    if std::env::var_os("CAT_STAGE_TRACE").is_some() {
+        let ms = |a: &AtomicUsize| a.load(Ordering::Relaxed) as f64 / 1e6;
+        eprintln!(
+            "stages: profile={} threads={} feed={:.1}ms enc={:.1}ms emit={:.1}ms spawn={:.1}ms",
+            opts.profile.name(),
+            threads,
+            ms(&STAGE_FEED_NS),
+            ms(&STAGE_ENC_NS),
+            ms(&STAGE_EMIT_NS),
+            ms(&STAGE_SPAWN_NS),
+        );
+    }
     // No "plan and data pass disagree" check here any more: it was the half-filled buffer's
     // report, and the buffer is gone. `BlockFeed::next_block` returns `None` only when the
     // plan is exhausted and reports the same error, under the same message, the moment a
