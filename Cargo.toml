@@ -12,23 +12,28 @@ repository = "https://example.invalid/cat"
 # `the earlier format/`, `the earlier experiments/`, `cat/`, `inputs/` and the input-format reports. `the release notes`
 # documents the list; `a regression test
 # suite_reads` fails if a document the suite reads is missing from it.
+# Every root document is anchored with a leading `/`. Without it a bare `README.md` is a
+# gitignore-style pattern that matches *any* `README.md` at any depth, and the crate carried
+# fourteen of them - all of them extracted third-party test trees under `an earlier benchmark`, which is
+# gitignored and therefore invisible in `git status`. `cargo package --list` shows it; see
+# the release notes.
 include = [
-    "Cargo.toml",
-    "src/**",
-    "tests**",
-    "measurement probes**",
-    "the design notes",
-    "the design notes",
-    "the report",
-    "the work log",
-    "the measurement log",
-    "NOTICE.md",
-    "README.md",
-    "the release notes",
-    "the format specification",
-    "the notes",
-    "the ZPAQ comparison",
-    "the earlier notes**",
+    "/Cargo.toml",
+    "/src/**",
+    "/tests**",
+    "/measurement probes**",
+    "/the design notes",
+    "/the design notes",
+    "/the report",
+    "/the work log",
+    "/the measurement log",
+    "/NOTICE.md",
+    "/README.md",
+    "/the release notes",
+    "/the format specification",
+    "/the notes",
+    "/the ZPAQ comparison",
+    "/the earlier notes**",
 ]
 
 [dependencies]
