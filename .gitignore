@@ -26,3 +26,7 @@ __pycache__/
 
 # release binaries are published, not committed
 /site/downloads/
+
+# local scratch: corpus slices and per-run archives
+/slice/
+/w/
