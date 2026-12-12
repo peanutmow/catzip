@@ -746,7 +746,7 @@ pub fn encode_block(data: &[u8], p: &FastParams) -> Vec<u8> {
     // for it, because the feature bit that would make the payload legal in an archive
     // is not part of this revision.
     if p.lz4 || lz4_experiment_on() {
-        return encode_lz4_block(data, &Lz4Params::lz4());
+        return encode_lz4_block(data, &Lz4Params::from_fast(p));
     }
     let inner = encode_block_raw(data, p);
     if inner.first() != Some(&METHOD_STORED) {
@@ -793,7 +793,7 @@ fn encode_tokenised_with(
             tokenised,
             raw_len,
             method == METHOD_TOKENS_WORDS_1B,
-            &Lz4Params::lz4(),
+            &Lz4Params::from_fast(p),
         );
     }
     let mut out = Vec::with_capacity(tokenised.len() / 2 + 32);
@@ -1700,6 +1700,23 @@ pub struct Lz4Params {
 }
 
 impl Lz4Params {
+    /// The method-15 lane as one profile asks for it: LZ4's own effort, with the hash
+    /// table sized by the caller instead of by the constant.
+    ///
+    /// `FastParams::hash_bits` is what `codec::fastest_params` computes for the block
+    /// (`FASTEST_HASH_BITS`, scaled down for small blocks) and what `--hash-bits` sets.
+    /// Until this existed the m15 encoder built itself from [`Lz4Params::lz4`] and never
+    /// read it, so the profile's own width was dead and `--hash-bits` did nothing at
+    /// `fastest` - a defect three rounds' measurements recorded and none fixed. The width
+    /// is encoder-only: the reader never learns it, so the payload decodes the same either
+    /// way and only which matches are found moves.
+    pub fn from_fast(p: &FastParams) -> Self {
+        Self {
+            hash_bits: p.hash_bits,
+            ..Self::lz4()
+        }
+    }
+
     /// The shipped configuration: LZ4's own effort, one table, no chain.
     pub fn lz4() -> Self {
         Self {
@@ -1814,16 +1831,19 @@ fn m15_put_len(out: &mut Vec<u8>, mut rem: usize) {
 /// methods do.
 ///
 /// The parse is LZ4's own effort: one probe per position, insert only at probe positions,
-/// no lazy pass, 2^16 buckets. The table width is the one lever here that also moves
-/// *payload bytes*, and the sweep in `a measurement probe` (the `bits*` and `cand*` arms) says
-/// it is not a free win: against 2^16, a 2^15 table is +8 % on `binaries` and +10.7 % on
-/// `canterbury` but four points *slower* on `json` and 1.5 on `logs`, for +0.12 % of
-/// payload; 2^14 is +22 % on `binaries` for +0.82 % of payload, and 2^12 is +62 % for
-/// +3.7 %. A trade whose sign flips by corpus is not a speed fix, so the width stays where
-/// it is and the archives stay byte-identical. (What the profile computes for itself -
-/// `codec::fastest_params`' `hash_bits`, from `FASTEST_HASH_BITS` sized to the block - still
-/// does not reach this encoder. That is a defect for whoever owns the width decision, and
-/// the numbers above are what it would cost to settle it either way.)
+/// and no lazy pass unless the caller asks. The table width is the caller's too:
+/// [`Lz4Params::lz4`] keeps 2^16, which is what every band and grammar probe in this tree
+/// is measured at, and a profile that sizes the width for itself passes its own through
+/// [`Lz4Params::from_fast`].
+///
+/// An earlier sweep priced the width as a *flip* - "+8 % on `binaries` and +10.7 % on
+/// `canterbury` but four points slower on `json`" - and left 2^16 with the archives
+/// byte-identical, recording that `codec::fastest_params`' `hash_bits` reached nothing.
+/// An earlier sweep measured it again on eight corpora, arms rotating, per-block minima
+/// (`a measurement probe`): 2^15 is **+2.3 to +12.7 % of pack on six of the eight**
+/// for **+0.08 to +0.31 % of payload**, and `json`'s regression is not there (+2.3 %
+/// against a ±3 % floor). The width is not a flip; the wiring that had never existed is
+/// what `fastest` now uses, and the earlier notes has both tables.
 pub fn encode_lz4_block(data: &[u8], p: &Lz4Params) -> Vec<u8> {
     encode_lz4_with::<M15_LZ4>(data, p)
 }
@@ -1866,13 +1886,12 @@ fn encode_lz4_with<const G: u8>(data: &[u8], p: &Lz4Params) -> Vec<u8> {
 pub fn encode_block_stored(data: &[u8], p: &FastParams) -> Option<Vec<u8>> {
     if p.lz4 || lz4_experiment_on() {
         crate::stats::bump(crate::stats::Counter::FastBlockEncodes, 1);
-        // `encode_block` reaches this lane through `encode_lz4_block`, which builds its
-        // parameters from `Lz4Params::lz4()` and never reads `FastParams`; the same here,
-        // so the parse is the same parse.
+        // The parse is `encode_block`'s parse: same lane, and the same parameters, which
+        // now come from the profile (`Lz4Params::from_fast`) instead of a constant.
         let mut out = Vec::with_capacity(data.len() / 2 + 32);
         out.push(METHOD_TOKENS_LZ4);
         out.push(0);
-        m15_encode_tokens::<M15_LZ4>(data, &Lz4Params::lz4(), &mut out);
+        m15_encode_tokens::<M15_LZ4>(data, &Lz4Params::from_fast(p), &mut out);
         // `out.len() + 1 >= data.len()` is the arm's test, and it is one byte stricter
         // than the encoder's own (`out.len() >= data.len() + 1`): a stream that saves
         // exactly one byte still stores, because the block header costs two.
@@ -4093,5 +4112,49 @@ mod lz4_tests {
             }
         }
         assert!(checked >= 64 * 8 * 8, "only {checked} cases");
+    }
+
+    /// The profile's table width reaches the parser, and only the width moves.
+    ///
+    /// `codec::fastest_params` computes `hash_bits` for the block and `--hash-bits` sets
+    /// it, but the method-15 encoder used to build itself from `Lz4Params::lz4()` and read
+    /// neither: the profile's width was dead code and the flag did nothing at `fastest`.
+    /// [`Lz4Params::from_fast`] is the wiring. What it may change is *which matches are
+    /// found* - never how a payload decodes - so this asserts three things: the two widths
+    /// produce different streams on text (the wiring is live), both round-trip to the same
+    /// bytes, and the payload keeps the method byte and the grammar the reader follows.
+    #[test]
+    fn the_profiles_table_width_reaches_the_parser() {
+        let mut text = Vec::new();
+        for i in 0..24_000u32 {
+            text.extend_from_slice(format!("record {i}: the same words again and again\n").as_bytes());
+        }
+        let wide = FastParams {
+            hash_bits: 16,
+            lz4: true,
+            ..FastParams::fast()
+        };
+        let narrow = FastParams { hash_bits: 15, ..wide };
+        let a = encode_block(&text, &wide);
+        let b = encode_block(&text, &narrow);
+        assert_eq!(a.first(), Some(&METHOD_TOKENS_LZ4), "method byte moved");
+        assert_eq!(b.first(), Some(&METHOD_TOKENS_LZ4), "method byte moved");
+        assert!(
+            a != b,
+            "the table width did not reach the parser: 2^15 and 2^16 produced one stream"
+        );
+        for payload in [&a, &b] {
+            let mut out = Vec::new();
+            decode_block(payload, &mut out, text.len()).expect("decode");
+            assert_eq!(out, text, "a payload did not round-trip");
+        }
+        // the deep check that the width is read: a profile that asks for a width the
+        // constant would never give must produce a different stream again
+        let odd = FastParams { hash_bits: 18, ..wide };
+        let c = encode_block(&text, &odd);
+        assert!(c != a, "2^18 and 2^16 produced one stream");
+        let mut out = Vec::new();
+        decode_block(&c, &mut out, text.len()).expect("decode");
+        assert_eq!(out, text);
     }
 }

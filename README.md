@@ -30,7 +30,10 @@ cat compress guarded.cat ~/projects --recovery 32   # one XOR parity record per 
 `--huff`, `--wide`, `--rans` and `--blocks` exist for measurement and are off by
 default; `cat --help` lists every flag it documents and its measured cost.
 `--depth` and `--hash-bits` are parsed too, but they are not in the help text and
-nothing measured is claimed for them.
+nothing measured is claimed for them - except that `--hash-bits` is live at
+`fastest`, where it sets the method-15 table width the profile sizes for itself
+(`FASTEST_HASH_BITS`); until round 19 that value reached nothing and the flag did
+nothing at all there.
 
 ## CAT Studio — the desktop app
 
@@ -91,7 +94,7 @@ there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 729 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 730 tests: unit + round-trip + corruption + fuzz smoke
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 cargo test --release --features stats --test fast_work   # 1 more: counted work, not time
 ```
