@@ -1915,7 +1915,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// match model, and to 13 with method 83; method 84 is one more pair lane again.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 14,
+        Profile::Ultra => 15,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1925,16 +1925,18 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
-        // The fourteen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
+        // The fifteen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
         // (78), line-pair with the continuing match model (80), second layer with the same
         // model (81, big blocks only), the bucketed line-pair lane (85 or 86, exactly one
         // of the two per block), line-column (82), line-column with the continuing match
-        // model (83), that lane with the two wider switches (84), the column lane (71) and
-        // the timestamp delta lane (79). Eleven hold the 32-bit pair slot (V20, V24, the
-        // layer lanes, the line pair lanes, 81, 82, 83, 84, 85/86 and 79); the three
+        // model (83), that lane with the two wider switches (84), the same lane with the
+        // per-context learning-rate schedule (88), the column lane (71) and the timestamp
+        // delta lane (79). Twelve hold the 32-bit pair slot (V20, V24, the
+        // layer lanes, the line pair lanes, 81, 82, 83, 84, 88, 85/86 and 79); the three
         // plain-table lanes are V11, line-indirect and the column lane, and three of them
         // (82/83/84) run only where the line-column trial fires - charged here as if they
         // always did, which is the conservative side of a memory bound.
+        15 => 12 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         14 => 11 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         11 => 8 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         8 => 5 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
@@ -2428,7 +2430,13 @@ fn cm_dense_payload(
     // `tree` +18 B). Offered after its parents and compared by size, so a block where it
     // does not win keeps the payload an earlier candidate wrote.
     let lc_mm_wide_job = || cm::encode_line_col_mm_wide_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(14);
+    // Method 88: 84's lane with a per-context mixer learning rate. It is the same lane
+    // and the same switch words; only the shift the mixer's weight update uses changes,
+    // and it changes per context instead of once per block. Offered immediately after 84
+    // and compared by size, so a block where 84's one global rate still wins keeps 84's
+    // payload - which is what makes it a candidate and not a replacement.
+    let lc_mm_wide_lr_job = || cm::encode_line_col_mm_wide_lr_block(filtered, cmp);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(15);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2449,6 +2457,7 @@ fn cm_dense_payload(
             jobs.push(&lc_job);
             jobs.push(&lc_mm_job);
             jobs.push(&lc_mm_wide_job);
+            jobs.push(&lc_mm_wide_lr_job);
         }
     }
     if column_worth {
@@ -2475,6 +2484,8 @@ fn cm_dense_payload(
     let lc_mm = lcol_worth.then(|| results.next().expect("line col, continuing match"));
     let lc_mm_wide =
         lcol_worth.then(|| results.next().expect("line col, continuing match, wider"));
+    let lc_mm_wide_lr =
+        lcol_worth.then(|| results.next().expect("line col, continuing match, wider, per-context rate"));
     let col = column_worth.then(|| results.next().expect("column lane"));
     let ts = ts_worth.then(|| results.next().expect("line timestamp"));
     // The candidates above are the same five, compared in the same order: the selector on
@@ -2542,6 +2553,13 @@ fn cm_dense_payload(
     // compared by the same rule, so the one corpus where it is 18 bytes worse than 83 on a
     // slice keeps 83's payload.
     best = match lc_mm_wide {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    // Method 88: 84's lane with the per-context mixer learning rate. Compared immediately
+    // after 84, so a block where the one global rate is still the better answer keeps 84's
+    // payload byte for byte - this candidate can only ever shrink a block.
+    best = match lc_mm_wide_lr {
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };

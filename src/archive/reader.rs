@@ -46,6 +46,15 @@ const MAX_HISTORY_CHAIN: usize = 1 << 16;
 /// this call and nothing else; the arithmetic in `decode_slots` is the whole policy.
 const DECODE_BUDGET: u64 = 8 << 30;
 
+/// Chunks the extract walk keeps a cheap-decode archive split into, at least.
+///
+/// The walk overlaps the decode of chunk N+1 with the write of chunk N, so one chunk is
+/// the case where the pipeline degenerates: decode everything, then write everything.
+/// Three rather than two, because with two the second chunk's decode has to finish before
+/// the first chunk's write is over for anything more to happen - three keeps decode
+/// running across both writes.
+const MIN_CHUNKS: usize = 3;
+
 /// Blocks that may decode at once: the budget divided by the declared memory of the
 /// largest worker in the chunk, never zero.
 ///
@@ -2946,10 +2955,49 @@ impl Archive {
             .unwrap_or(0)
             .max(1);
         let by_bytes = ((self.budget.0 / 4) / widest).max(1) as usize;
+        // The chunk is `threads` blocks, and the writer plans a block count of about
+        // `PLAN_WIDTH` (24) - so at `-T 24` the archive is **one chunk** and the pipeline
+        // has nothing to overlap: every block decodes, and only then does the first byte
+        // get written. That is the whole of the extract curve's inversion, and it is not
+        // a codec effect: `binaries` extracts at 622 MB/s at `-T 4` (six chunks), 577 at
+        // `-T 8` (three) and 457 at `-T 24` (one), measured best-of-5 in one session
+        // (`an earlier benchmark`, `an earlier benchmark`).
+        //
+        // So the chunk is also capped so the walk keeps at least `MIN_CHUNKS` of them. The
+        // cap can only bind when the archive has fewer than `MIN_CHUNKS * threads` blocks,
+        // which is the small-archive case it is for; on an archive with many blocks the
+        // thread count is still the SMALLER of the two and nothing changes.
+        //
+        // It is deliberately not applied to the ratio lanes. Their decode is the expensive
+        // half and a narrower chunk is fewer workers on it, so paying decode time to hide
+        // write time would be the wrong trade - a CM or PAQ block declares hundreds of MiB
+        // of table and those are exactly the blocks that want every thread. So the test is
+        // on the codec in the index: only an archive whose blocks are all cheap to decode
+        // (the speed lanes' `store`/`fast`/`lz`) is re-chunked.
+        // `CAT_XCHUNK` is the seam: `0` keeps the old single-chunk walk, `n` asks for `n`.
+        let min_chunks = match std::env::var("CAT_XCHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            Some(0) => 1,
+            Some(n) => n,
+            None => MIN_CHUNKS,
+        };
+        let cheap_decode = wanted.iter().all(|&k| {
+            !matches!(
+                self.index.blocks[k].codec,
+                crate::codec::CODEC_CM | crate::codec::CODEC_PQ
+            )
+        });
+        let by_overlap = if cheap_decode && !chained_archive {
+            wanted.len().div_ceil(min_chunks.max(1)).max(1)
+        } else {
+            usize::MAX
+        };
         let window = if chained_archive {
             (threads.max(1) * 2).min(by_bytes).max(1)
         } else {
-            threads.max(1).min(by_bytes).max(1)
+            threads.max(1).min(by_bytes).min(by_overlap).max(1)
         };
         let chunk_at = |i: usize| -> Vec<usize> { wanted[i..(i + window).min(wanted.len())].to_vec() };
         // The decode workers' handles and payload buffers, opened once for the whole walk
