@@ -3133,6 +3133,15 @@ impl Archive {
                                         // direct mode this keeps it on disk if a later block
                                         // is refused (the format specification §9).
                                         staged.finish(sl.entry);
+                                        // A complete member is not cached. Its handle has
+                                        // no next slice to serve - this walk pushes a
+                                        // member's slices in ascending file order, so the
+                                        // slice that ends at `size` is its last - and
+                                        // holding it only delays the close: a shard used
+                                        // to keep up to `cache_cap` finished members open
+                                        // and close them in one burst. The cache is for
+                                        // members that are still arriving.
+                                        continue;
                                     }
                                     shard
                                         .cached
