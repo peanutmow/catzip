@@ -2111,15 +2111,45 @@ fn m15_chunk<const CH: usize>(dst: &mut [u8], op: usize, off: usize) {
 
 /// Copy `len` bytes of history from `op - off` to `op`.
 ///
-/// Four chunk regimes by how far back the pattern is - a chunk is never longer than the
-/// distance it travels from, so no chunk can overlap itself - and the doubling rule below
-/// four. `dst` carries `M15_SLACK` bytes past `op + len`, so the last chunk of a regime is
-/// a whole chunk and there is no tail case; the bytes a chunk writes past `len` are inside
-/// the slack or are rewritten by the next token.
+/// The chunk width is chosen by the match *length* first and the distance second, because
+/// on this lane a match is usually short and usually far: on `binaries` 45 % of a block's
+/// matches are exactly four bytes and a further 18 % are five, while 91 % of its offsets
+/// are at least 32 (`a measurement probe`'s `stats` mode, and the same shape on `csv` and
+/// `canterbury`). Choosing by distance alone therefore stores 32 bytes to produce four, and
+/// the loop's cost is the store-forwarding of the *next* token's load against exactly those
+/// stores: a match of `n <= 8` now moves as one 8-byte store, `n <= 16` as a 16-byte one,
+/// `n <= 32` as a 32-byte one, and only a longer match reaches the distance-keyed chunk
+/// loop (a chunk is never longer than the distance it travels from, so no chunk can overlap
+/// itself) or the doubling rule below a distance of four.
+///
+/// Measured with `a measurement probe`'s `n:1` arm - the same loop with this width choice and
+/// nothing else changed - against the shipped loop's own copy: **+15.1 % `binaries`,
+/// +9.8 % `canterbury`, +7.3 % `json`, +3.4 % `csv`** (21 reps, the sum of the per-block
+/// minima, both arms byte-checked against the library decoder first). Two further arms
+/// price the parts: narrowing only the tier's own 32-byte move is −3.8…+0.8 % (`n:2`, the
+/// extra compares cost what the narrower store saves) and a 4-byte chunk for the four-byte
+/// matches is 2-13 points *behind* the 8-byte one (`n:4`), so eight bytes is where this
+/// stops.
+///
+/// `dst` carries `M15_SLACK` bytes past `op + len`, so no chunk needs a tail case; the bytes
+/// a chunk writes past `len` are inside the slack or are rewritten by the next token, so
+/// the narrower store decodes to the same block either way.
 #[inline]
 fn m15_copy_match(dst: &mut [u8], op: usize, off: usize, len: usize) {
     debug_assert!(off >= 1 && off <= op);
     debug_assert!(op + len <= dst.len());
+    if len <= 8 && off >= 8 {
+        m15_chunk::<8>(dst, op, off);
+        return;
+    }
+    if len <= 16 && off >= 16 {
+        m15_chunk::<16>(dst, op, off);
+        return;
+    }
+    if len <= M15_SLACK && off >= M15_SLACK {
+        m15_chunk::<M15_SLACK>(dst, op, off);
+        return;
+    }
     if off >= 32 {
         let mut done = 0usize;
         while done < len {
