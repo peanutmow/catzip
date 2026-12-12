@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 /// Workers a run uses when the caller does not say: one per core.
@@ -1742,8 +1742,300 @@ fn seal_block(
     Ok(())
 }
 
+/// One unit of work for the writer thread: bytes it already owns, so the emit loop hands a
+/// payload over instead of copying it.
+enum Job {
+    /// A block record: the header bytes, then the payload where it lies. `recycle` says the
+    /// payload buffer is a block buffer out of the pool and goes back to it once written.
+    Block {
+        rec: Vec<u8>,
+        payload: Vec<u8>,
+        recycle: bool,
+    },
+    /// Bytes that go out as they lie - the recovery record.
+    Bytes(Vec<u8>),
+}
+
+/// Write one block record: the header, then the payload where it lies.
+///
+/// Two writes, not one. Building one record meant copying every stored byte into `rec`
+/// first, which is a full extra pass over the archive; the codec already left the payload
+/// in its own buffer, so write that where it lies. The record header is smaller than the
+/// `BufWriter`'s buffer and is flushed by the payload write behind it, so this is still one
+/// syscall per block in the common case.
+///
+/// A payload this large is written where it lies. `BufWriter::write_all` only bypasses its
+/// own buffer at or above the buffer's capacity (1 MiB), so a 512 KiB stored block -
+/// `fast`'s geometry - was memcpy'd into it first, and that copy costs more than the
+/// `flush` + direct write it replaces. Below the threshold the buffered path stays, so a
+/// tree of small blocks still coalesces into one syscall, and at 1 MiB the two paths are
+/// the same one, so this is a no-op exactly there (measured: +2.3 % and +3.4 % at 512 KiB
+/// blocks, against controls reading -0.4 % and -0.5 %, and +1.65 % at 1 MiB where nothing
+/// changes - which is this box's bias floor for a change of this size).
+fn write_block_record<W: Write>(w: &mut BufWriter<W>, rec: &[u8], payload: &[u8]) -> Result<()> {
+    w.write_all(rec).map_err(io)?;
+    const DIRECT_MIN: usize = 256 << 10;
+    if payload.len() >= DIRECT_MIN {
+        w.flush().map_err(io)?;
+        w.get_mut().write_all(payload).map_err(io)?;
+    } else {
+        w.write_all(payload).map_err(io)?;
+    }
+    Ok(())
+}
+
+/// Whether this profile holds a raw block across windows as the next one's history.
+///
+/// `ultra` is not in the list: `encode_window`'s `history_for` returns the archive anchor
+/// for every block of that profile, so a predecessor would be a whole raw block of
+/// retention nothing indexes. The fast lane holds it when the plan cut one block per
+/// version, so a series longer than one window does not start each window cold.
+fn keeps_history(profile: Profile, series_plan: bool) -> bool {
+    matches!(profile, Profile::Max | Profile::Mid) || (series_plan && profile == Profile::Fast)
+}
+
+/// How deep the writer thread's queue is, or `None` to keep every write on the caller.
+///
+/// Four things have to hold, and each of them is a correctness rule rather than a tuning
+/// choice except the last:
+///
+/// - the sink is a **file**: a stream is not seekable, so the header patch could not reach
+///   it and the archive would come out wrong rather than slow;
+/// - the profile does not **keep history** (`keeps_history`): the raw block is the next
+///   window's dictionary, so that buffer cannot leave the emit loop;
+/// - the plan has more than one block, or there is nothing to run behind;
+/// - the caller asked for **fewer threads than the machine has** (`spare_core`). This one
+///   is the read pipeline's rule (`CAT_PIPE`), and it is the one a measurement could
+///   overturn: the write has to happen anyway and its thread is mostly in the kernel, so it
+///   may be free even when the pool holds every core. Until a measurement says otherwise,
+///   the pool keeps its cores; `an earlier benchmark --threads 24 --a CAT_EMIT=0 --b
+///   CAT_EMIT=1` is what would answer it, and `an earlier benchmark` is the run.
+///
+/// The depth is one window: a window's writes have to be able to run under the next
+/// window's encode, and one window of payloads is memory the pass already holds.
+#[allow(clippy::too_many_arguments)]
+fn emit_queue_depth(
+    seam: Option<u32>,
+    file_backed: bool,
+    spare_core: bool,
+    blocks: usize,
+    profile: Profile,
+    series_plan: bool,
+    window: usize,
+) -> Option<usize> {
+    if !file_backed {
+        return None;
+    }
+    match seam {
+        Some(0) => None,
+        Some(1) => Some(window.max(2)),
+        _ => {
+            let worth_it = spare_core && blocks > 1 && !keeps_history(profile, series_plan);
+            if worth_it {
+                Some(window.max(2))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The writer thread: write every job in the order it was queued, and hand the writer back.
+///
+/// Order is the whole contract. The queue is FIFO, the emit loop pushes in record order, so
+/// the bytes land exactly as they would have on the calling thread - which is why this
+/// changes a pack's wall clock and not its archive.
+fn writer_thread<W: Write>(
+    mut w: BufWriter<W>,
+    rx: std::sync::mpsc::Receiver<Job>,
+    pool: BlockPool,
+) -> Result<BufWriter<W>> {
+    while let Ok(job) = rx.recv() {
+        match job {
+            Job::Block {
+                rec,
+                payload,
+                recycle,
+            } => {
+                let t = emit_trace_on().then(Instant::now);
+                write_block_record(&mut w, &rec, &payload)?;
+                if let Some(t) = t {
+                    EMIT_BUSY_NS.fetch_add(
+                        t.elapsed().as_nanos() as u64,
+                        Ordering::Relaxed,
+                    );
+                    EMIT_JOBS.fetch_add(1, Ordering::Relaxed);
+                }
+                if recycle {
+                    pool_give(&pool, payload);
+                }
+            }
+            Job::Bytes(b) => w.write_all(&b).map_err(io)?,
+        }
+    }
+    Ok(w)
+}
+
+/// The file half of a [`Sink`], on its own so it can be moved to the writer thread.
+///
+/// `Sink` itself cannot go: its stream half holds a `dyn Write` that is not `Send`, and a
+/// pipe is not seekable, so it could not be patched either. Only a file is ever queued, and
+/// the two halves are rebuilt into a `Sink` when the thread hands the writer back. The
+/// `CAT_SINK=null` seam is honoured here too - a measurement that prices the write has to
+/// price the write, on whichever thread it runs.
+struct FileSink<'a>(&'a mut File);
+
+impl Write for FileSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if sink_null() {
+            return Ok(buf.len());
+        }
+        self.0.write(buf)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        if sink_null() {
+            return Ok(());
+        }
+        self.0.write_all(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if sink_null() {
+            return Ok(());
+        }
+        self.0.flush()
+    }
+}
+
+/// `CAT_EMIT_TRACE=1`: what the writer thread did, so "the write is overlapped" is a
+/// measurement and not a belief. Printed after the data phase, next to the pool's trace.
+static EMIT_JOBS: AtomicUsize = AtomicUsize::new(0);
+static EMIT_BUSY_NS: AtomicU64 = AtomicU64::new(0);
+static EMIT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static EMIT_TRACE: AtomicU8 = AtomicU8::new(0);
+
+fn emit_trace_on() -> bool {
+    match EMIT_TRACE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("CAT_EMIT_TRACE").is_some();
+            EMIT_TRACE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// The data pass's write target.
+///
+/// Read, encode and write were serialized inside a window: `flush_window` encoded the
+/// window, then wrote it, and the pool sat idle for the second half. The read has its own
+/// thread (`CAT_PIPE`); the write gets one too, because on a speed lane the write is not a
+/// rounding error - on the 62.9 MB stored corpus it is ~30 ms of a 75 ms pack at `-T 1`
+/// (`CAT_SINK=null` prices it exactly), and it is the one phase whose byte count cannot
+/// shrink.
+///
+/// What moves is the *ownership* of the payload buffer, not a copy of it: a stored block's
+/// payload is the block's own `Vec`, a coded block's is the encoder's, and both are handed
+/// over as they are. The archive is byte-identical because the thread writes the same
+/// records in the same order at the same file position - only the thread differs.
+enum Emit<'a> {
+    /// On the calling thread, as it has always been.
+    Here(BufWriter<Sink<'a>>),
+    /// Queued to the writer thread.
+    Queued(Option<std::sync::mpsc::SyncSender<Job>>),
+    /// The writer thread has been told to finish and has not handed the buffer back yet.
+    /// Nothing may be written in this state, so a write here is an error and not a panic:
+    /// it would mean the emit loop ran past its own shutdown.
+    Finished,
+}
+
+impl<'a> Emit<'a> {
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Emit::Here(w) => w.flush(),
+            // The thread flushes behind its own writes; the queue itself holds nothing.
+            Emit::Queued(_) => Ok(()),
+            Emit::Finished => Ok(()),
+        }
+    }
+
+    /// Any bytes that are not a block record - the recovery record.
+    fn bytes(&mut self, b: &[u8]) -> Result<()> {
+        match self {
+            Emit::Here(w) => w.write_all(b).map_err(io),
+            Emit::Queued(Some(tx)) => tx.send(Job::Bytes(b.to_vec())).map_err(stopped),
+            Emit::Queued(None) | Emit::Finished => Err(stopped_err()),
+        }
+    }
+
+    /// One block record, with the payload handed over as an owned buffer.
+    fn block(&mut self, rec: Vec<u8>, payload: Vec<u8>, recycle: bool) -> Result<()> {
+        match self {
+            // Someone turned the thread off between two blocks; write it here rather than
+            // lose it. Only reachable if the seam moves after the pass has started.
+            Emit::Here(w) => write_block_record(w, &rec, &payload),
+            Emit::Queued(Some(tx)) => {
+                let t = emit_trace_on().then(Instant::now);
+                let r = tx
+                    .send(Job::Block {
+                        rec,
+                        payload,
+                        recycle,
+                    })
+                    .map_err(stopped);
+                if let Some(t) = t {
+                    EMIT_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                r
+            }
+            Emit::Queued(None) | Emit::Finished => Err(stopped_err()),
+        }
+    }
+
+    /// The sink, when writes still happen here. `None` while the thread holds it.
+    fn sink_mut(&mut self) -> Option<&mut Sink<'a>> {
+        match self {
+            Emit::Here(w) => Some(w.get_mut()),
+            _ => None,
+        }
+    }
+
+    /// Tell the writer thread there is nothing more to write. The sender is dropped, which
+    /// is what ends its `recv` loop; the buffer comes back from `join`.
+    fn finish(&mut self) {
+        // Only the queued target has anything to finish. The inline one is left alone: its
+        // `BufWriter` is the writer the index and footer are written through next.
+        if let Emit::Queued(tx) = self {
+            *tx = None;
+            *self = Emit::Finished;
+        }
+    }
+
+    /// Take the writer back, once the thread is joined.
+    fn into_writer(self) -> Option<BufWriter<Sink<'a>>> {
+        match self {
+            Emit::Here(w) => Some(w),
+            _ => None,
+        }
+    }
+}
+
+/// A send that failed because the writer thread has stopped: the thread's own error is the
+/// one that matters, and the caller returns that when it joins.
+fn stopped<T>(_: std::sync::mpsc::SendError<T>) -> Error {
+    stopped_err()
+}
+
+fn stopped_err() -> Error {
+    Error::io(
+        "the writer thread stopped before the data pass finished".to_string(),
+        &std::io::Error::other("writer thread stopped"),
+    )
+}
+
 struct DataWriter<'a> {
-    w: BufWriter<Sink<'a>>,
+    /// Where the data pass's bytes go. See [`Emit`].
+    out: Emit<'a>,
     pos: u64,
     blocks: Vec<BlockDesc>,
     /// XXH64 of every block's *decoded* bytes, in block order: the index's digest table as
@@ -1848,7 +2140,7 @@ impl<'a> DataWriter<'a> {
             // any reader that does not define it (`format::BLOCK_FLAG_KNOWN`, the format specification §5).
             minor = minor.max(format::VERSION_MINOR_ANCHOR);
         }
-        self.w.flush().map_err(io)?;
+        self.out.flush().map_err(io)?;
         let header = format::Header {
             major: format::VERSION_MAJOR,
             minor: minor.max(format::VERSION_MINOR_BCJ2),
@@ -1860,8 +2152,11 @@ impl<'a> DataWriter<'a> {
             header_bytes: format::HEADER_BYTES as u32,
         };
         let end = self.pos;
-        match self.w.get_mut() {
-            Sink::File(f) => {
+        // Runs after the data pass and after the writer thread has handed the buffer
+        // back, so the sink is reachable here; `None` would mean a patch issued while the
+        // thread still held it, which cannot happen and is refused rather than skipped.
+        match self.out.sink_mut() {
+            Some(Sink::File(f)) => {
                 f.seek(SeekFrom::Start(0))
                     .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
                 f.write_all(&header.encode()).map_err(io)?;
@@ -1869,23 +2164,35 @@ impl<'a> DataWriter<'a> {
                     .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
             }
             // A stream declared them already, because it had to.
-            Sink::Stream(_) => {}
+            Some(Sink::Stream(_)) => {}
+            None => {
+                return Err(Error::io(
+                    "header patch while the writer thread holds the archive".to_string(),
+                    &std::io::Error::other("writer busy"),
+                ))
+            }
         }
         Ok(())
     }
 
-    /// XOR one block payload into this group's parity shard, and close the group
-    /// when it holds enough blocks.
+    /// XOR one block payload into this group's parity shard, and say when the group has to
+    /// be closed.
+    ///
+    /// Two steps, not one, because the record a full group emits has to land *after* the
+    /// block that filled it - that is where it has always been in the stream, and a repair
+    /// reads the records in that order. The XOR happens while the payload is still on this
+    /// thread; the record goes out through [`DataWriter::write_parity`] once the block it
+    /// covers has been handed over.
     ///
     /// The group's payloads are treated as one stream chopped into [`REC_SHARD`]
     /// byte shards, all XORed into a single 16 KiB line. That keeps the cost one
     /// shard per group whatever the blocks weigh, instead of one whole block -
     /// stored payloads vary a lot in size, and padding parity to the largest one
     /// is what makes a whole-block scheme expensive on small archives.
-    fn parity_add(&mut self, payload: &[u8]) -> Result<()> {
+    fn parity_add(&mut self, payload: &[u8]) -> Result<bool> {
         let group = match self.rec_group {
             Some(n) => n,
-            None => return Ok(()),
+            None => return Ok(false),
         };
         if self.group_count == 0 {
             self.group_first = self.blocks.len() as u32;
@@ -1899,10 +2206,7 @@ impl<'a> DataWriter<'a> {
         }
         self.group_bytes += payload.len() as u64;
         self.group_count += 1;
-        if self.group_count >= group {
-            self.write_parity()?;
-        }
-        Ok(())
+        Ok(self.group_count >= group)
     }
 
     /// Emit the current group's parity as a record a reader can skip.
@@ -1929,7 +2233,7 @@ impl<'a> DataWriter<'a> {
         // A skippable record: an older reader knows its length and ignores it.
         format::record_header(kinds::SKIP, body.len(), &mut rec);
         rec.extend_from_slice(&body);
-        self.w.write_all(&rec).map_err(io)?;
+        self.out.bytes(&rec)?;
         self.pos += rec.len() as u64;
         self.group_index += 1;
         self.group_count = 0;
@@ -2004,10 +2308,14 @@ impl<'a> DataWriter<'a> {
             self.series_plan,
         );
         self.anchor_tail = anchor_buf.take();
-        for ((raw_len, raw), (enc, stored_hash, raw_hash)) in
+        for ((raw_len, mut raw), (mut enc, stored_hash, raw_hash)) in
             items.into_iter().zip(encoded.into_iter())
         {
             let index = self.blocks.len() as u32;
+            // Held for the next window's history, so it outlives every read of `raw` in
+            // this body - which is also why the writer thread cannot take this profile's
+            // buffers (see `keeps_history`).
+            let keep_history = keeps_history(opts.profile, self.series_plan);
             // Keep the archive's first block as the anchor later windows prime from.
             // Unconditional: block 0 never uses history itself, so `enc.history` says
             // nothing about whether it is a usable anchor.
@@ -2016,7 +2324,8 @@ impl<'a> DataWriter<'a> {
                 self.anchor_tail = Some(raw[tail_at..].to_vec());
             }
             // The block's own bytes are the payload when it stored, so the borrow has to
-            // be taken before `raw` moves into `history_tail` at the end of this body.
+            // be taken before `raw` moves into `history_tail` - or into the writer thread's
+            // queue - at the end of this body.
             let payload = enc.stored_bytes(&raw);
             let stored_len = payload.len() as u32;
             // Both digests came back from the worker that encoded this block (`block_digests`),
@@ -2047,31 +2356,40 @@ impl<'a> DataWriter<'a> {
             format::record_header(kinds::BLOCK, hb.len() + payload.len(), &mut rec);
             let header_off = self.pos + rec.len() as u64;
             rec.extend_from_slice(&hb);
-            // Two writes, not one. Building one record meant copying every stored byte
-            // into `rec` first, which is a full extra pass over the archive; the codec
-            // already left the payload in its own buffer, so write that where it lies.
-            // The record header is smaller than the `BufWriter`'s buffer and is flushed
-            // by the payload write behind it, so this is still one syscall per block in
-            // the common case.
+            // The record's two parts go out as they always did - see `write_block_record`
+            // for the flush discipline - but *when* they go out is now a choice: inline on
+            // this thread, or queued to the writer thread that runs a window behind the
+            // pool. The queued form hands over the payload buffer itself, so it copies
+            // nothing; the inline form still borrows it where it lies, which is what keeps
+            // the block buffer free for the pool to recycle on the same thread.
             let record_len = rec.len() as u64 + payload.len() as u64;
-            self.w.write_all(&rec).map_err(io)?;
-            // A payload this large is written where it lies. `BufWriter::write_all` only
-            // bypasses its own buffer at or above the buffer's capacity (1 MiB), so a
-            // 512 KiB stored block - `fast`'s geometry - was memcpy'd into it first, and
-            // that copy costs more than the `flush` + direct write it replaces. Below the
-            // threshold the buffered path stays, so a tree of small blocks still coalesces
-            // into one syscall, and at 1 MiB the two paths are the same one, so this is a
-            // no-op exactly there (measured: +2.3 % and +3.4 % at 512 KiB blocks, against
-            // controls reading -0.4 % and -0.5 %, and +1.65 % at 1 MiB where nothing
-            // changes - which is this box's bias floor for a change of this size).
-            const DIRECT_MIN: usize = 256 << 10;
-            if payload.len() >= DIRECT_MIN {
-                self.w.flush().map_err(io)?;
-                self.w.get_mut().write_all(payload).map_err(io)?;
-            } else {
-                self.w.write_all(payload).map_err(io)?;
+            // Every read of the payload happens before it may leave this thread: parity,
+            // and the two capability bits the payload's own first bytes decide.
+            let close_group = self.parity_add(payload)?;
+            if enc.codec == crate::codec::CODEC_FAST && crate::fast::carries_lz4(payload) {
+                self.used_fast_lz4 = true;
             }
-            self.parity_add(payload)?;
+            if enc.codec == crate::codec::CODEC_FAST && crate::fast::carries_coded_model(payload) {
+                self.used_coded_model = true;
+            }
+            let queued = matches!(self.out, Emit::Queued(_));
+            if queued {
+                let owner = if enc.codec == crate::codec::CODEC_STORE {
+                    std::mem::take(&mut raw)
+                } else {
+                    std::mem::take(&mut enc.payload)
+                };
+                self.out.block(rec, owner, !keep_history)?;
+            } else {
+                match &mut self.out {
+                    Emit::Here(w) => write_block_record(w, &rec, payload)?,
+                    _ => unreachable!("the branch above covered every non-inline target"),
+                }
+            }
+            // After the block it covers, which is where it has always been in the stream.
+            if close_group {
+                self.write_parity()?;
+            }
             self.blocks.push(BlockDesc {
                 record_offset: header_off,
                 raw_len,
@@ -2094,25 +2412,11 @@ impl<'a> DataWriter<'a> {
             if enc.filter == crate::codec::FILTER_BCJ2 {
                 self.used_bcj2 = true;
             }
-            if enc.codec == crate::codec::CODEC_FAST && crate::fast::carries_lz4(payload) {
-                self.used_fast_lz4 = true;
-            }
-            if enc.codec == crate::codec::CODEC_FAST && crate::fast::carries_coded_model(payload) {
-                self.used_coded_model = true;
-            }
-            // Held only for the next window's history, so it outlives every read of
-            // `raw` in this body and no longer keeps the block alive while it is written.
-            // `ultra` is not in the list: `encode_window`'s `history_for` returns the
-            // archive anchor for every block of that profile, so a predecessor would be a
-            // whole raw block of retention nothing indexes.
-            // The fast lane keeps it when the plan cut one block per version: a series
-            // longer than one window would otherwise start each window from a cold block,
-            // which is one full version per window.
-            let keep_history = matches!(opts.profile, Profile::Max | Profile::Mid)
-                || (self.series_plan && opts.profile == Profile::Fast);
             self.history_tail = if keep_history {
                 raw
             } else {
+                // Empty when the payload was queued: the buffer went to the writer thread,
+                // which hands it back to the pool itself once the bytes are out.
                 pool_give(&self.block_pool, raw);
                 Vec::new()
             };
@@ -3530,7 +3834,7 @@ fn write_archive(
     // returns them (see `BlockPool`).
     let block_pool: BlockPool = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut dw = DataWriter {
-        w,
+        out: Emit::Here(w),
         pos,
         series_plan: large_align,
         history_tail: Vec::new(),
@@ -3612,7 +3916,44 @@ fn write_archive(
     } else {
         0
     };
-    {
+
+    // ---- the write's own thread -------------------------------------------
+    // The write is the third phase of the data pass and the only one that had no thread of
+    // its own. It has one now, because on a speed lane it is not a rounding error: the
+    // 62.9 MB stored corpus writes a 63 MB archive, the file behind the sink sustains
+    // ~2 GB/s on this box, and the emit loop therefore spends ~30 ms of a ~75 ms pack
+    // inside `write_all` at `-T 1` (`CAT_SINK=null` prices it: the same pack with every
+    // write turned into a no-op, 45 ms against 75 ms).
+    //
+    // What is queued is the payload buffer itself, not a copy of it - a stored block hands
+    // over its own block buffer, a coded block the encoder's payload - so the only thing
+    // that changes is which thread calls `write`. That is also why the queue depth is a
+    // window: a window's writes have to be able to run under the next window's encode, and
+    // one window of payloads is memory the pass already holds.
+    //
+    // Two things are excluded by construction rather than by tuning. `keeps_history` says
+    // the raw block is the next window's dictionary, so that buffer cannot leave the emit
+    // loop. A stream is excluded because it is not seekable: it cannot be patched, so it
+    // stays on the calling thread where the header patch can reach it.
+    //
+    // `CAT_EMIT` is the seam: `0` keeps every write on the calling thread, `1` forces the
+    // thread at any width. Unset or unknown is the shipped policy.
+    // A stream is not a candidate whatever the seam says: it cannot be seeked, so the
+    // header patch could not reach it and the archive would be wrong rather than slow.
+    let file_backed = matches!(dw.out.sink_mut(), Some(Sink::File(_)));
+    let emit_depth = emit_queue_depth(
+        std::env::var("CAT_EMIT").ok().and_then(|v| v.parse::<u32>().ok()),
+        file_backed,
+        threads < cores,
+        block_raw.len(),
+        opts.profile,
+        dw.series_plan,
+        window,
+    );
+    let data = |dw: &mut DataWriter<'_>,
+                pending: &mut Vec<(u32, Vec<u8>)>,
+                pending_mem: &mut u64|
+     -> Result<()> {
         let mut feed = BlockFeed::new(
             &scanned,
             &entries,
@@ -3641,7 +3982,7 @@ fn write_archive(
         };
         if depth == 0 {
             while let Some(block) = feed.next_block()? {
-                seal(block, &mut dw, &mut pending, &mut pending_mem)?;
+                seal(block, dw, pending, pending_mem)?;
             }
         } else {
             // One producer, one consumer, and both ends survive an error: the feeder
@@ -3664,14 +4005,100 @@ fn write_archive(
                     }
                 });
                 for msg in rx {
-                    seal(msg?, &mut dw, &mut pending, &mut pending_mem)?;
+                    seal(msg?, dw, pending, pending_mem)?;
                 }
                 Ok(())
             })?;
         }
-    }
-    dw.flush_window(&mut pending, opts, threads, cm_tables)?;
+        dw.flush_window(pending, opts, threads, cm_tables)
+    };
+    std::thread::scope(|s| -> Result<()> {
+        let mut joiner = None;
+        if let Some(emit_depth) = emit_depth {
+            // Take the writer off this thread: flush what the metadata region left in it,
+            // then hand the file to the queue. Until the buffer comes back `out` refuses
+            // every write rather than letting one slip past the thread's back.
+            let here = std::mem::replace(&mut dw.out, Emit::Finished);
+            match here {
+                Emit::Here(w) => {
+                    let sink = w.into_inner().map_err(|e| {
+                        Error::io(format!("flush before the writer thread: {e}"), e.error())
+                    })?;
+                    match sink {
+                        Sink::File(f) => {
+                            let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(emit_depth);
+                            dw.out = Emit::Queued(Some(tx));
+                            let pool = dw.block_pool.clone();
+                            let w = BufWriter::with_capacity(1 << 20, FileSink(f));
+                            joiner = Some(s.spawn(move || writer_thread(w, rx, pool)));
+                        }
+                        // Unreachable through the policy above; refuse rather than quietly
+                        // change how the archive is written.
+                        Sink::Stream(_) => {
+                            return Err(Error::io(
+                                "the writer thread needs a seekable sink".to_string(),
+                                &std::io::Error::other("stream sink"),
+                            ))
+                        }
+                    }
+                }
+                _ => {
+                    return Err(Error::io(
+                        "the writer was already handed to a thread".to_string(),
+                        &std::io::Error::other("writer busy"),
+                    ))
+                }
+            }
+        }
+        // A panic in the pass must not leave this scope joining a thread that is still
+        // waiting on a sender the frame owns: the queue is closed first and the panic is
+        // then resumed unchanged, so a bug still reports itself instead of hanging.
+        let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            data(&mut dw, &mut pending, &mut pending_mem)
+        }));
+        let panicked = body.is_err();
+        // Whatever the pass decided, the thread is told to finish and its buffer comes back
+        // before anything else touches the file. The pass's own error is returned only if
+        // the writer has none: a full disk has to surface as the write failure it is, not
+        // as the queue that noticed it.
+        dw.out.finish();
+        if let Some(h) = joiner {
+            match h.join() {
+                Ok(Ok(w)) => {
+                    let f = w.into_inner().map_err(|e| {
+                        Error::io(format!("flush from the writer thread: {e}"), e.error())
+                    })?;
+                    dw.out = Emit::Here(BufWriter::with_capacity(1 << 20, Sink::File(f.0)));
+                }
+                // The write failed and the pass is about to report it. If the pass itself
+                // panicked, that panic is the one to raise.
+                Ok(Err(e)) if !panicked => return Err(e),
+                Ok(Err(_)) | Err(_) if !panicked => {
+                    return Err(Error::io(
+                        "the writer thread stopped without reporting why".to_string(),
+                        &std::io::Error::other("writer thread stopped"),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        match body {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    })?;
     phase.mark("data");
+    if emit_trace_on() {
+        let jobs = EMIT_JOBS.swap(0, Ordering::Relaxed);
+        let busy = EMIT_BUSY_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        let wait = EMIT_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        eprintln!(
+            "emit: jobs={} writer_busy={busy:.1}ms producer_blocked={wait:.1}ms \
+             threads={threads} window={window} depth={:?}",
+            jobs,
+            emit_depth
+        );
+    }
     if std::env::var_os("CAT_POOL_TRACE").is_some() {
         eprintln!(
             "pool: profile={} threads={} block={}KiB per_block={}MiB by_memory={} window={} \
@@ -3707,7 +4134,12 @@ fn write_archive(
     let per_codec = dw.per_codec;
     let blocks_written = dw.blocks;
     let block_digests = dw.raw_digests;
-    let mut w = dw.w;
+    let mut w = dw.out.into_writer().ok_or_else(|| {
+        Error::io(
+            "the writer was not handed back before the index".to_string(),
+            &std::io::Error::other("writer busy"),
+        )
+    })?;
     let index = Index {
         blocks: blocks_written,
         digests: block_digests,
@@ -3767,6 +4199,116 @@ fn write_archive(
 
 fn io(e: std::io::Error) -> Error {
     Error::io(format!("write: {e}"), &e)
+}
+
+#[cfg(test)]
+mod emit_tests {
+    use super::{emit_queue_depth, keeps_history, writer_thread, BlockPool, Job};
+    use crate::codec::Profile;
+    use std::fs;
+    use std::io::BufWriter;
+    use std::sync::mpsc::sync_channel;
+    use std::sync::{Arc, Mutex};
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let base = std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(".tmp/tests");
+        let _ = fs::create_dir_all(&base);
+        base.join(format!("cat-{tag}-{}.bin", std::process::id()))
+    }
+
+    /// The one property the writer thread has: the bytes land in the order the emit loop
+    /// queued them, and a payload buffer that came from the block pool goes back to it.
+    ///
+    /// Both payload sizes are here on purpose: 4 KiB goes through the `BufWriter`, 300 KiB
+    /// past `DIRECT_MIN` and straight at the file, which are two different code paths in
+    /// `write_block_record`.
+    #[test]
+    fn the_thread_writes_in_order_and_gives_the_buffer_back() {
+        let path = scratch("emit-order");
+        let f = fs::File::create(&path).unwrap();
+        // Deep enough for every job below: the thread is started after the sends, so a
+        // queue that filled would block the sender and hang the test rather than test it.
+        let (tx, rx) = sync_channel(4);
+        let pool: BlockPool = Arc::new(Mutex::new(Vec::new()));
+        let big = vec![b'B'; 300 << 10];
+        tx.send(Job::Block {
+            rec: b"HDR-A".to_vec(),
+            payload: vec![b'A'; 4096],
+            recycle: false,
+        })
+        .unwrap();
+        tx.send(Job::Bytes(b"PARITY".to_vec())).unwrap();
+        tx.send(Job::Block {
+            rec: b"HDR-B".to_vec(),
+            payload: big.clone(),
+            recycle: true,
+        })
+        .unwrap();
+        drop(tx);
+        let w = writer_thread(BufWriter::new(f), rx, pool.clone()).expect("writer thread");
+        drop(w);
+
+        let mut want = Vec::new();
+        want.extend_from_slice(b"HDR-A");
+        want.extend_from_slice(&[b'A'; 4096]);
+        want.extend_from_slice(b"PARITY");
+        want.extend_from_slice(b"HDR-B");
+        want.extend_from_slice(&big);
+        let got = fs::read(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(got.len(), want.len(), "the thread wrote a different number of bytes");
+        assert!(got == want, "the thread wrote the jobs out of order or short");
+
+        let held = pool.lock().unwrap();
+        assert_eq!(held.len(), 1, "the recycled payload has to come back to the pool");
+        // It comes back with its bytes still in it and its capacity intact; the clear is
+        // `pool_take`'s job, and that is the next assertion.
+        assert!(held[0].capacity() >= 300 << 10, "the capacity has to survive");
+        drop(held);
+        let got = super::pool_take(&pool, 1024);
+        assert_eq!(got.len(), 0, "a buffer taken from the pool arrives empty");
+        assert!(got.capacity() >= 300 << 10, "and keeps the capacity it was given back with");
+    }
+
+    /// A profile that keeps the raw block across windows cannot hand that buffer to a
+    /// thread, so the policy has to refuse it by name rather than by luck.
+    #[test]
+    fn a_profile_that_keeps_history_is_never_queued() {
+        assert!(keeps_history(Profile::Max, false));
+        assert!(keeps_history(Profile::Mid, false));
+        assert!(keeps_history(Profile::Fast, true), "a series plan makes `fast` keep it");
+        assert!(!keeps_history(Profile::Fast, false));
+        for p in [Profile::Fastest, Profile::Balanced, Profile::Ultra] {
+            assert!(!keeps_history(p, false), "{p:?} must not hold a block back");
+        }
+        for p in [Profile::Max, Profile::Mid] {
+            assert_eq!(
+                emit_queue_depth(None, true, true, 8, p, false, 4),
+                None,
+                "{p:?} keeps history, so its writes stay on the calling thread"
+            );
+        }
+        assert_eq!(
+            emit_queue_depth(None, true, true, 8, Profile::Fast, true, 4),
+            None,
+            "a series plan makes `fast` keep history too"
+        );
+    }
+
+    #[test]
+    fn the_policy_needs_a_file_and_a_core_to_spare() {
+        let (p, w) = (Profile::Fastest, 4);
+        assert_eq!(emit_queue_depth(None, false, true, 8, p, false, w), None, "stream sink");
+        assert_eq!(emit_queue_depth(None, true, false, 8, p, false, w), None, "no spare core");
+        assert_eq!(emit_queue_depth(None, true, true, 1, p, false, w), None, "one block");
+        assert_eq!(emit_queue_depth(Some(0), true, true, 8, p, false, w), None, "seam off");
+        assert_eq!(emit_queue_depth(None, true, true, 8, p, false, w), Some(w));
+        // The seam can force it on for a measurement, and still not onto a stream.
+        assert_eq!(emit_queue_depth(Some(1), true, false, 8, p, false, w), Some(w));
+        assert_eq!(emit_queue_depth(Some(1), false, true, 8, p, false, w), None);
+    }
 }
 
 #[cfg(test)]
@@ -4136,7 +4678,7 @@ mod header_patch_tests {
         f.write_all(&first.encode()).unwrap();
         {
             let mut dw = DataWriter {
-                w: BufWriter::new(Sink::File(&mut f)),
+                out: Emit::Here(BufWriter::new(Sink::File(&mut f))),
                 pos: HEADER_BYTES as u64,
                 raw_digests: Vec::new(),
                 series_plan: false,
@@ -4161,7 +4703,7 @@ mod header_patch_tests {
                 per_codec: [0; 5],
             };
             dw.patch_header_features().unwrap();
-            dw.w.flush().unwrap();
+            dw.out.flush().unwrap();
         }
         let bytes = fs::read(&path).unwrap();
         let _ = fs::remove_file(&path);
