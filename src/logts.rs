@@ -67,10 +67,32 @@ pub fn worth_it(block: &[u8]) -> bool {
 
 /// The first timestamp of a block that passes the gate; `None` for a block that does not.
 pub fn first_ts(block: &[u8]) -> Option<u64> {
+    shape(block).map(|s| s.first)
+}
+
+/// What a block that passes the gate is, as far as the two timestamp lanes need to know.
+///
+/// One gate, one pass, and both lanes read the same answer: [`encode`] (method 79) needs
+/// only `first`, [`encode_lanes`] (method 90) also needs the widest delta, because that
+/// is what sizes its planes, and the line count, because the planes are that many bytes
+/// long. A second walk over the same bytes would be a second chance for the two lanes to
+/// disagree about where a line ends.
+pub struct Shape {
+    /// The block's first timestamp, in milliseconds from the epoch.
+    pub first: u64,
+    /// The largest delta between consecutive lines (0 for a block of one line).
+    pub widest: u64,
+    /// Lines in the block.
+    pub lines: usize,
+}
+
+/// The shape of a block that passes the gate; `None` for a block that does not.
+pub fn shape(block: &[u8]) -> Option<Shape> {
     let mut pos = 0usize;
     let mut lines = 0usize;
     let mut first = 0u64;
     let mut prev = 0u64;
+    let mut widest = 0u64;
     while pos < block.len() {
         let (line, next) = line_at(block, pos);
         let ts = parse_ts(line)?;
@@ -84,12 +106,33 @@ pub fn first_ts(block: &[u8]) -> Option<u64> {
             if delta > DELTA_MAX {
                 return None;
             }
+            widest = widest.max(delta);
         }
         prev = ts;
         lines += 1;
         pos = next;
     }
-    (lines >= MIN_LINES).then_some(first)
+    (lines >= MIN_LINES).then_some(Shape {
+        first,
+        widest,
+        lines,
+    })
+}
+
+/// Decimal digits a delta of this size needs: the width of one plane of method 90.
+///
+/// Sizing the field to the block instead of the format is the whole of method 90: a
+/// twelve-digit field spends nine digits on the leading zeros of a series whose deltas are
+/// under a thousand, and a delta lane that is nine planes of `0` is nine planes of nothing.
+/// Total for every value [`DELTA_MAX`] admits, and 1 for a block whose deltas are all zero.
+pub fn width_for(widest: u64) -> usize {
+    let mut w = 1usize;
+    let mut v = widest;
+    while v >= 10 {
+        v /= 10;
+        w += 1;
+    }
+    w.min(DELTA_WIDTH)
 }
 
 /// Split a block into the timestamp delta stream of §5.1.3 method 79.
@@ -158,6 +201,172 @@ pub fn decode(stream: &[u8], first_ms: u64, raw_len: usize) -> Option<Vec<u8>> {
         pos = next;
     }
     (out.len() == raw_len).then_some(out)
+}
+
+/// The transformed block of method 90, and the four facts its body does not carry.
+///
+/// The delta lane, as opposed to method 79's delta *field*. 79 spends twelve digits of
+/// every line on a value whose magnitude is bounded by the widest legal gap and not by the
+/// data, and it spends them **inline**, where the digits of consecutive deltas are a whole
+/// line apart and no context of the model can see two of them at once. Here the two are
+/// separated:
+///
+/// * the **body lane** is every line with its timestamp removed, terminator and all, in
+///   order - so it is exactly the block minus its 24-byte head-of-line timestamps, and the
+///   line model still sees one line after another;
+/// * then `width` **planes**, one per decimal digit of the delta, most significant first:
+///   plane `k` holds digit `k` of every delta, so two neighbouring bytes of a plane are two
+///   neighbouring lines' same-significance digit, and a plane is `lines` bytes long.
+///
+/// `width` is [`width_for`] of the block's widest delta, so a block whose deltas are all
+/// under a thousand pays three planes and not twelve, and a block with one 31-year gap in
+/// it pays for the gap and not for the series. A plane of constant `0` costs the coder
+/// almost nothing; a plane of a real digit costs its own entropy and nothing else. What the
+/// two changes are worth on `logs` is measured rather than assumed, and it is smaller than
+/// the round-16 estimate it came from: the field's *information* is 65,347 B inline against
+/// 63,278 B as a lane (10.212 against 9.887 bits a line, for a series whose own entropy is
+/// 9.803), and bearing twelve bytes at the head of every line - information or not - is
+/// another 1,409 B that the body lane does not pay at all.
+///
+/// Measured on `an earlier benchmark` (5,083,864 B, 51,200 lines, one block) at
+/// method 79's model: 298,803 B for the shipped payload, **295,325 B** for this lane.
+pub struct Lanes {
+    /// The transformed body: the body lane, then `width` planes.
+    pub stream: Vec<u8>,
+    /// The block's first timestamp, in milliseconds from the epoch.
+    pub first_ms: u64,
+    /// Decimal digits per delta, i.e. bytes per plane, 1..=[`DELTA_WIDTH`].
+    pub width: usize,
+    /// Lines in the block, i.e. deltas in the lane, i.e. bytes in one plane.
+    pub lines: usize,
+    /// The widest delta in the block. Encoder-side information: it is what sized
+    /// [`Lanes::width`], and the decoder recovers the deltas from the planes instead of
+    /// trusting a figure in the payload it could not check.
+    pub widest: u64,
+}
+
+/// Split a block into the two lanes of method 90.
+///
+/// `None` when the block is not the shape [`worth_it`] describes, exactly as [`encode`]:
+/// one gate, so a block either lane can take is a block the other can too.
+pub fn encode_lanes(block: &[u8]) -> Option<Lanes> {
+    let s = shape(block)?;
+    let width = width_for(s.widest);
+    // The body lane loses TS_LEN per line and the planes add `width` per line, so the
+    // stream is shorter than the block whenever `width < TS_LEN` - always, and the
+    // decoder relies on it to bound the body lane.
+    let mut stream = Vec::with_capacity(block.len());
+    let mut deltas: Vec<u64> = Vec::with_capacity(s.lines);
+    let mut prev = s.first;
+    let mut pos = 0usize;
+    while pos < block.len() {
+        let (line, next) = line_at(block, pos);
+        let ts = parse_ts(line)?;
+        let delta = if pos == 0 { 0 } else { ts - prev };
+        debug_assert!(delta <= DELTA_MAX);
+        deltas.push(delta);
+        stream.extend_from_slice(&line[TS_LEN..]);
+        // A block whose last line has no newline keeps not having one.
+        if next > pos + line.len() {
+            stream.push(b'\n');
+        }
+        prev = ts;
+        pos = next;
+    }
+    debug_assert_eq!(deltas.len(), s.lines);
+    // The planes, most significant digit first. Written as ASCII digits so the coder sees
+    // one symbol alphabet per plane and so the stream of a plane is legible in a dump.
+    let mut scale = 10u64.pow(width as u32 - 1);
+    for _ in 0..width {
+        for &d in &deltas {
+            stream.push(b'0' + ((d / scale) % 10) as u8);
+        }
+        scale /= 10;
+    }
+    Some(Lanes {
+        stream,
+        first_ms: s.first,
+        width,
+        lines: s.lines,
+        widest: s.widest,
+    })
+}
+
+/// Undo [`encode_lanes`]: `stream` is the transformed body the decoder pulled out of the
+/// coder, and the three other arguments are what the payload declared.
+///
+/// `None` is corruption - a declared width outside `1..=`[`DELTA_WIDTH`], a line count that
+/// does not fit the block, a stream of the wrong length, a plane byte that is not a decimal
+/// digit, a running value past [`MS_MAX`], a body lane that does not split into exactly
+/// `lines` lines - and the caller turns it into the block's error rather than writing a
+/// guess into an archive. Totality is the same obligation [`decode`] has: every byte of the
+/// output is a function of the block's declared length and the stream, and a stream that
+/// cannot produce exactly that many bytes is refused, not truncated.
+pub fn decode_lanes(
+    stream: &[u8],
+    first_ms: u64,
+    width: usize,
+    lines: usize,
+    raw_len: usize,
+) -> Option<Vec<u8>> {
+    if first_ms > MS_MAX || width == 0 || width > DELTA_WIDTH || lines == 0 {
+        return None;
+    }
+    // The body lane is what the block lost: one timestamp per line. Its length is not
+    // carried anywhere, it is `raw_len` minus those timestamps - which is also the bound
+    // that keeps a declared `lines` from reading past the block.
+    let body_len = raw_len.checked_sub(lines.checked_mul(TS_LEN)?)?;
+    if body_len == 0 || stream.len() != body_len.checked_add(width.checked_mul(lines)?)? {
+        return None;
+    }
+    let (body, planes) = stream.split_at(body_len);
+    let mut out = Vec::with_capacity(raw_len.min(1 << 20));
+    let mut ts = first_ms;
+    let mut pos = 0usize;
+    let scale = 10u64.pow(width as u32 - 1);
+    for i in 0..lines {
+        let mut delta = 0u64;
+        let mut mul = scale;
+        for k in 0..width {
+            let b = planes[k * lines + i];
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            delta = delta.checked_add((b - b'0') as u64 * mul)?;
+            mul /= 10;
+        }
+        if i == 0 && delta != 0 {
+            // The first line's predecessor is the block's first timestamp, so its field is
+            // zero by construction; a nonzero one is a stream this lane did not write.
+            return None;
+        }
+        ts = ts.checked_add(delta)?;
+        if ts > MS_MAX {
+            return None;
+        }
+        // A line of its own needs at least its terminator, and no line may overrun the
+        // declared length: nothing about a stream may turn a 4 MiB block into an
+        // allocation of a different size or into a walk that does not terminate.
+        if pos == body_len && i + 1 < lines {
+            return None;
+        }
+        let (line, next) = line_at(body, pos);
+        // `line_at` never runs past the end of `body` and never returns `next == pos`
+        // except at the very end, which is the one case the guard above allows; so the
+        // walk consumes a body byte per line or stops.
+        let newline = next > pos + line.len();
+        if out.len() + TS_LEN + line.len() + newline as usize > raw_len {
+            return None;
+        }
+        render_ts(ts, &mut out);
+        out.extend_from_slice(line);
+        if newline {
+            out.push(b'\n');
+        }
+        pos = next;
+    }
+    // Every body byte is one line's, and the walk has to end where the lane does.
+    (pos == body_len && out.len() == raw_len).then_some(out)
 }
 
 /// The bytes of the line starting at `pos`, up to and **excluding** the newline that
@@ -538,5 +747,191 @@ mod tests {
         }
         assert_eq!(at, stream.len());
         assert_eq!(stream_rest, block_rest);
+    }
+
+    /// The same fixture, with every delta multiplied by `gap`: the shape a series with a
+    /// wider gap has, without a second generator.
+    fn log_gapped(lines: usize, gap: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut ms = 1_730_000_000_206u64;
+        for i in 0..lines {
+            out.extend_from_slice(&stamp(ms));
+            out.extend_from_slice(format!(" INFO [svc] request completed n={i}\n").as_bytes());
+            ms += (7 + (i as u64 * 13) % 5_000) * gap;
+        }
+        out
+    }
+
+    #[test]
+    fn the_delta_lane_round_trips_and_is_the_block_minus_its_timestamps() {
+        let block = log(40);
+        let l = encode_lanes(&block).expect("a stamped log");
+        assert_eq!(l.first_ms, 1_730_000_000_206);
+        assert_eq!(l.lines, 40);
+        // The width is the widest delta's digits, not the format's.
+        assert_eq!(l.widest, 501);
+        assert_eq!(l.width, width_for(l.widest));
+        assert_eq!(l.width, 3);
+        assert_eq!(l.stream.len(), block.len() - 40 * TS_LEN + 40 * l.width);
+        assert_eq!(
+            decode_lanes(&l.stream, l.first_ms, l.width, l.lines, block.len()),
+            Some(block.clone())
+        );
+
+        // The body lane comes first and is exactly the block with every timestamp cut
+        // out - no reformatting, no reordering, no newline added or dropped.
+        let body: Vec<u8> = block
+            .split_inclusive(|&b| b == b'\n')
+            .flat_map(|line| line[TS_LEN..].iter().copied())
+            .collect();
+        assert_eq!(&l.stream[..body.len()], &body[..]);
+    }
+
+    #[test]
+    fn the_planes_are_one_digit_per_line_most_significant_first() {
+        let block = log(40);
+        let l = encode_lanes(&block).unwrap();
+        let body_len = l.stream.len() - l.width * l.lines;
+        let mut prev = l.first_ms;
+        let mut want = Vec::new();
+        for (i, line) in block.split_inclusive(|&b| b == b'\n').enumerate() {
+            let ts = parse_ts(line).unwrap();
+            want.push(if i == 0 { 0 } else { ts - prev });
+            prev = ts;
+        }
+        for k in 0..l.width {
+            for (i, &d) in want.iter().enumerate() {
+                let digit = (d / 10u64.pow(l.width as u32 - 1 - k as u32)) % 10;
+                assert_eq!(
+                    l.stream[body_len + k * l.lines + i],
+                    b'0' + digit as u8,
+                    "plane {k} line {i}"
+                );
+            }
+        }
+        // The planes are a lane of their own, not an interleaving: the bodies end and the
+        // planes begin, and plane k of line i sits at body_len + k * lines + i.
+        assert_eq!(l.stream.len(), body_len + l.width * l.lines);
+    }
+
+    #[test]
+    fn the_width_follows_the_widest_delta_and_never_the_format() {
+        // The plane count is the data's, not DELTA_WIDTH's: 1 for a series that does not
+        // move, and the digits of the one widest gap for a series that does.
+        assert_eq!(width_for(0), 1);
+        assert_eq!(width_for(9), 1);
+        assert_eq!(width_for(10), 2);
+        assert_eq!(width_for(999), 3);
+        assert_eq!(width_for(1_000), 4);
+        assert_eq!(width_for(5_739_212), 7);
+        assert_eq!(width_for(DELTA_MAX), DELTA_WIDTH);
+
+        // A block whose deltas all fit three digits pays three planes and not twelve, and
+        // a block with a thousand-fold gap pays for the gap.
+        let narrow = encode_lanes(&log(40)).unwrap();
+        assert_eq!(narrow.width, 3);
+        let wide = log_gapped(40, 1_000);
+        let l = encode_lanes(&wide).unwrap();
+        assert_eq!(l.widest, 501_000);
+        assert_eq!(l.width, 6);
+        assert!(l.width > narrow.width);
+        assert_eq!(
+            decode_lanes(&l.stream, l.first_ms, l.width, l.lines, wide.len()),
+            Some(wide)
+        );
+    }
+
+    #[test]
+    fn both_lanes_take_exactly_the_blocks_the_one_gate_takes() {
+        // One gate, two transforms: a block the gate refuses must be refused by both, or
+        // the ladder could offer a lane a payload the other cannot write.
+        let mut mixed = log(40);
+        let at = mixed.iter().position(|&b| b == b'\n').unwrap() + 1;
+        mixed.splice(at..at, b"no date here\n".iter().copied());
+        let mut back = log(40);
+        back[TS_LEN..TS_LEN + 19].copy_from_slice(b"2024-10-26T03:33:20");
+        let cases = vec![log(40), log_gapped(40, 1_000), b"".to_vec(), log(8), mixed, back];
+        for c in cases {
+            assert_eq!(worth_it(&c), encode_lanes(&c).is_some(), "{} bytes", c.len());
+            if let Some(l) = encode_lanes(&c) {
+                assert_eq!(
+                    decode_lanes(&l.stream, l.first_ms, l.width, l.lines, c.len()),
+                    Some(c),
+                    "the lane has to invert the block the gate accepted"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_final_line_without_a_newline_survives_the_lane_round_trip() {
+        let mut block = log(40);
+        block.pop();
+        let l = encode_lanes(&block).unwrap();
+        assert_eq!(
+            decode_lanes(&l.stream, l.first_ms, l.width, l.lines, block.len()),
+            Some(block)
+        );
+    }
+
+    #[test]
+    fn the_lane_inverse_refuses_a_stream_it_did_not_write() {
+        let block = log(40);
+        let l = encode_lanes(&block).unwrap();
+        let (s, first, w, n) = (&l.stream, l.first_ms, l.width, l.lines);
+        let ok = |x: &[u8], f: u64, ww: usize, nn: usize, raw: usize| {
+            decode_lanes(x, f, ww, nn, raw)
+        };
+        assert_eq!(ok(s, first, w, n, block.len()), Some(block.clone()));
+        let body_len = s.len() - w * n;
+
+        // A declared width outside the field, and a line count of zero.
+        assert!(ok(s, first, 0, n, block.len()).is_none());
+        assert!(ok(s, first, DELTA_WIDTH + 1, n, block.len()).is_none());
+        assert!(ok(s, first, w, 0, block.len()).is_none());
+
+        // A plane byte that is not a decimal digit.
+        let mut bad = s.clone();
+        let last = bad.len() - 1;
+        bad[last] = b'x';
+        assert!(ok(&bad, first, w, n, block.len()).is_none());
+
+        // A first field that is not zero: the encoder's first line always writes one.
+        let mut nonzero = s.clone();
+        nonzero[body_len] = b'1';
+        assert!(ok(&nonzero, first, w, n, block.len()).is_none());
+
+        // The right stream against the wrong declared length, and the wrong line count.
+        assert!(ok(s, first, w, n, block.len() - 1).is_none());
+        assert!(ok(s, first, w, n, block.len() + 1).is_none());
+        assert!(ok(s, first, w, n + 1, block.len()).is_none());
+        assert!(ok(s, first, w, n - 1, block.len()).is_none());
+
+        // A line count that cannot fit the block at all.
+        assert!(ok(s, first, w, block.len(), block.len()).is_none());
+
+        // A running value past the calendar the shape can name.
+        assert!(ok(s, MS_MAX + 1, w, n, block.len()).is_none());
+        let mut over = s.clone();
+        for k in 0..w {
+            over[body_len + k * n] = b'9';
+        }
+        assert!(ok(&over, MS_MAX - 1, w, n, block.len()).is_none());
+
+        // A body lane that does not split into the declared number of lines: an extra line
+        // break inside it, with the stream still the declared length, has to be refused
+        // rather than walked off the end.
+        let mut extra = s.clone();
+        let at = extra[..body_len].iter().position(|&b| b == b' ').unwrap();
+        extra[at] = b'\n';
+        assert!(ok(&extra, first, w, n, block.len()).is_none());
+
+        // Every prefix of a valid stream is either a refusal or a block of the declared
+        // length, and never a panic.
+        for cut in (0..s.len()).step_by(397) {
+            if let Some(out) = ok(&s[..cut], first, w, n, block.len()) {
+                assert_eq!(out.len(), block.len());
+            }
+        }
     }
 }

@@ -994,6 +994,75 @@ pub fn encode_line_ts_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     out
 }
 
+/// Method 79's lane over the **delta lane** rather than the delta field (method 90).
+///
+/// The model, the switches and the table size are method 79's, byte for byte; the only
+/// difference is the bytes it codes. [`crate::logts::encode_lanes`] replaces each 24-byte
+/// timestamp with a digit plane of its own instead of twelve digits at the head of the
+/// line, and sizes the field to the block's widest delta rather than to the format's
+/// twelve digits:
+///
+/// * 79 spends **twelve bytes** of every line on a value whose magnitude is bounded by the
+///   widest *legal* gap (31.7 years) and not by the data, and it spends them inline, where
+///   the digits of two consecutive deltas are a whole line apart and no context of the
+///   model can see both at once. On `logs` that is 298,803 B of payload for a series whose
+///   first-order deltas carry 9.803 bits a line. Of the difference, **10.21 bits/line is the
+///   delta's own information** (measured against the same stream with every digit replaced
+///   by `0`: 298,803 against 233,456) and **1,409 B is bearing twelve digits at the head of
+///   every line at all** (233,456 against 232,047 for the block with no timestamps in it).
+///   An earlier sweep priced the field at 15.220 bits/line from a stream that kept the timestamps
+///   and replaced every other byte with a space, which prices the model's *calibration* and
+///   not the field: the same twelve-digit fields cost 15.11 bits/line there and 10.11 in
+///   the payload. `the measurement log` §122.1 has the five-row table.
+/// * 90 puts the rest of every line - the body lane - first, so the line model sees the
+///   same one-line-after-another stream it would see without a timestamp at all, and then
+///   appends the deltas as `width` digit planes, so two neighbouring bytes of a plane are
+///   two neighbouring lines' same-significance digit. That measures **295,325 B** on the
+///   same bytes at the same model: 9.887 bits/line, 538 B above the series' own entropy
+///   and 3,478 B under 79's payload.
+///
+/// Why a *new* id and not a change to 79: 79's stream is shipped, so its bytes are a
+/// contract. A reader that predates 90 refuses the block ("unknown cm method byte") rather
+/// than decoding it into different bytes, which is the additive axis in the format specification §5.1.3.
+/// Offered as a candidate beside 79 and compared by size, so a block where 79 wins keeps
+/// 79's payload and nothing can grow.
+pub const METHOD_CM_LINE_TS_LANE: u8 = 90;
+
+/// Method 79's lane over the block's delta lane (method 90). Declines - returns a stored
+/// payload - when the block is not a stamped log, and when the coded body would not be
+/// smaller than the block itself.
+pub fn encode_line_ts_lane_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let stored = |d: &[u8]| {
+        let mut out = Vec::with_capacity(d.len() + 1);
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(d);
+        out
+    };
+    let Some(l) = crate::logts::encode_lanes(data) else {
+        return stored(data);
+    };
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = 0x10;
+    let p = &p.clamped();
+    let mut out = Vec::with_capacity(l.stream.len() / 3 + 32);
+    out.push(METHOD_CM_LINE_TS_LANE);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
+    // What the inverse cannot derive from the transformed bytes: how many lines there are
+    // (a plane is that many bytes long, and the body lane splits into that many lines), the
+    // block's first timestamp, and the width of one delta field.
+    crate::varint::write_varint(&mut out, l.lines as u64);
+    crate::varint::write_varint(&mut out, l.first_ms);
+    crate::varint::write_varint(&mut out, l.width as u64);
+    let body_start = out.len();
+    encode_stream(&l.stream, p, &mut out);
+    if out.len() - body_start >= data.len() {
+        return stored(data);
+    }
+    out
+}
+
 /// The line lane on merged pair counters with the **continuing** match model
 /// ([`METHOD_CM_LINE_PAIR_MM`], method 80).
 ///
@@ -2411,6 +2480,7 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         | METHOD_CM_COLUMN
         | METHOD_CM_LINE_PAIR
         | METHOD_CM_LINE_TS
+        | METHOD_CM_LINE_TS_LANE
         | METHOD_CM_LINE_PAIR_MM
         | METHOD_CM_LINE_PAIR_BM_BUCKET
         | METHOD_CM_LINE_PAIR_BUCKET => Some((SELECTOR_EXP, 0x10)),
@@ -5847,6 +5917,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_V27_INDIRECT => Model::V28,
         METHOD_CM_LINE_IND => Model::V23,
         METHOD_CM_LINE_PAIR | METHOD_CM_LINE_TS | METHOD_CM_LINE_PAIR_MM => Model::V29,
+        METHOD_CM_LINE_TS_LANE => Model::V29,
         METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM | METHOD_CM_LINE_COL_MM_WIDE => Model::V29,
         METHOD_CM_LINE_COL_MM_WIDE_LR | METHOD_CM_LINE_COL_TS => Model::V29,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => Model::V29,
@@ -5923,6 +5994,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             | METHOD_CM_COLUMN
             | METHOD_CM_LINE_PAIR
             | METHOD_CM_LINE_TS
+            | METHOD_CM_LINE_TS_LANE
             | METHOD_CM_LINE_PAIR_MM
             | METHOD_CM_SECOND_LAYER_BM_MM
             | METHOD_CM_LINE_COL
@@ -5980,6 +6052,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
                 | METHOD_CM_COLUMN
                 | METHOD_CM_LINE_PAIR
                 | METHOD_CM_LINE_TS
+                | METHOD_CM_LINE_TS_LANE
                 | METHOD_CM_LINE_PAIR_MM
                 | METHOD_CM_SECOND_LAYER_BM_MM
                 | METHOD_CM_LINE_COL
@@ -6183,6 +6256,18 @@ fn decode_inner(
     } else {
         (0, 0)
     };
+    // The delta lane (90) carries three figures the transformed bytes cannot supply: the
+    // line count (one plane is that many bytes long), the first timestamp, and the width
+    // of one delta field. Its stream's length follows from the block's, so unlike 79 it
+    // does not travel.
+    let tsl = if method == METHOD_CM_LINE_TS_LANE {
+        let lines = crate::varint::read_varint(payload, &mut hpos)? as usize;
+        let first = crate::varint::read_varint(payload, &mut hpos)?;
+        let width = crate::varint::read_varint(payload, &mut hpos)? as usize;
+        Some((lines, first, width))
+    } else {
+        None
+    };
     // The record-date lane (87) carries the same shape of extra state - the transformed
     // body's length, the block's first timestamp in seconds - plus the two facts the
     // inverse cannot derive from the transformed bytes: where the date was in the line and
@@ -6294,6 +6379,27 @@ fn decode_inner(
             return Err(Error::Corrupt("timestamp delta length out of range"));
         }
         delta_len
+    } else if method == METHOD_CM_LINE_TS_LANE {
+        // The delta lane loses one timestamp per line and adds `width` digits per line, so
+        // its stream is `block - lines*TS_LEN + width*lines`: shorter than the block for
+        // every width the field admits (12 < 24), which is what bounds it here. A line
+        // count that cannot fit the block, a width outside the field and a body lane of
+        // zero bytes are all refused before the coder runs.
+        let (lines, _, width) = tsl.ok_or(Error::Corrupt("timestamp lane header missing"))?;
+        if width == 0 || width > crate::logts::DELTA_WIDTH || lines == 0 {
+            return Err(Error::Corrupt("timestamp lane width out of range"));
+        }
+        let stamps = lines
+            .checked_mul(crate::logts::TS_LEN)
+            .ok_or(Error::Corrupt("timestamp lane line count out of range"))?;
+        let body = expected_len
+            .checked_sub(stamps)
+            .ok_or(Error::Corrupt("timestamp lane line count out of range"))?;
+        if body == 0 {
+            return Err(Error::Corrupt("timestamp lane has no body"));
+        }
+        body.checked_add(width * lines)
+            .ok_or(Error::Corrupt("timestamp lane length out of range"))?
     } else if method == METHOD_CM_LINE_COL_TS {
         // Same argument: 20 bytes of date become 9, so `delta_len < expected_len` holds
         // for every block the encoder accepted. The offset and the head length are the
@@ -6340,6 +6446,12 @@ fn decode_inner(
     if method == METHOD_CM_LINE_TS {
         decoded = crate::logts::decode(&decoded, first_ms, expected_len)
             .ok_or(Error::Corrupt("timestamp delta does not invert"))?;
+    }
+    if method == METHOD_CM_LINE_TS_LANE {
+        let (lines, first, width) =
+            tsl.ok_or(Error::Corrupt("timestamp lane header missing"))?;
+        decoded = crate::logts::decode_lanes(&decoded, first, width, lines, expected_len)
+            .ok_or(Error::Corrupt("timestamp lane does not invert"))?;
     }
     if method == METHOD_CM_LINE_COL_TS {
         let (l, _) = rdate.ok_or(Error::Corrupt("record-date layout missing"))?;
@@ -6532,6 +6644,96 @@ pub fn decode_block_with_dicts<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The delta lane is method 79's model over a narrower field, and it has to prove the
+    /// four things that make it shippable: it round-trips through the container's decoder,
+    /// it is smaller than 79 on the bytes 79 exists for, the *declared* header is the
+    /// transform's own (so the inverse can be reached at all), and it declines on a block
+    /// 79 declines rather than writing a payload it cannot read.
+    #[test]
+    fn the_delta_lane_is_method_79s_model_over_a_narrower_field() {
+        // One stamped line every ~80 bytes, deltas under a thousand and *unpredictable*
+        // like the corpus's are: a delta series with a cycle in it is a series the inline
+        // field can learn from its own digits, which is not the shape this lane is for.
+        let mut data = Vec::new();
+        let mut ms = 1_730_000_000_206u64;
+        let mut x = 0x2545_F491u32;
+        for i in 0..4_000u32 {
+            data.extend_from_slice(&crate::logts::text(ms));
+            data.extend_from_slice(
+                format!(
+                    " INFO [api-gateway] request completed status={} duration_ms={} n={i}\n",
+                    200 + i % 5,
+                    1_000 + (i * 37) % 997
+                )
+                .as_bytes(),
+            );
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            ms += (x % 900) as u64;
+        }
+        let p = CmParams {
+            mem_bits: 20,
+            ..CmParams::max()
+        };
+        let field = encode_line_ts_block(&data, &p);
+        let lane = encode_line_ts_lane_block(&data, &p);
+        assert_eq!(field[0], METHOD_CM_LINE_TS);
+        assert_eq!(lane[0], METHOD_CM_LINE_TS_LANE);
+
+        // The pane is a lane and not a field: 79 spends twelve bytes a line on it, the lane
+        // spends the widest delta's digits, so the *stream* is shorter by nine bytes a line
+        // before a single byte is coded.
+        let l = crate::logts::encode_lanes(&data).expect("a stamped log");
+        assert_eq!(l.width, crate::logts::width_for(l.widest));
+        assert!(l.width < 6, "width {} on a sub-second series", l.width);
+
+        for (name, payload) in [("79", &field), ("90", &lane)] {
+            let mut back = Vec::new();
+            decode_block(payload, &mut back, data.len(), &CmParams::max())
+                .unwrap_or_else(|e| panic!("method {name}: {e:?}"));
+            assert_eq!(back, data, "method {name} must round-trip exactly");
+        }
+        assert!(
+            lane.len() < field.len(),
+            "the narrower field must be smaller: 90 {} B against 79 {} B",
+            lane.len(),
+            field.len()
+        );
+
+        // A block that is not a stamped log is declined by both, and a declined payload is
+        // a stored one - so the candidate can only ever cost a pass, never a byte.
+        let mut prose = data.clone();
+        prose.splice(
+            0..crate::logts::TS_LEN,
+            b"the date is 2024-10-27 and that is".iter().copied(),
+        );
+        assert_eq!(encode_line_ts_lane_block(&prose, &p)[0], crate::lz::METHOD_STORED);
+        assert_eq!(encode_line_ts_block(&prose, &p)[0], crate::lz::METHOD_STORED);
+
+        // The header a corrupt archive could carry: a width outside the field, a line count
+        // that cannot fit the block, and a line count of zero are refused *before* the
+        // coder runs, not left to the inverse.
+        let mut hdr = 1usize;
+        crate::varint::read_varint(&lane, &mut hdr).expect("mem");
+        // `[90][mem][lines][first_ms][width][stream]`
+        for (lines, width) in [(0u64, 3u64), (60_000, 3), (600, 0), (600, 13)] {
+            let mut bad = vec![METHOD_CM_LINE_TS_LANE];
+            let mut at = 1usize;
+            let mem = crate::varint::read_varint(&lane, &mut at).expect("mem");
+            crate::varint::write_varint(&mut bad, mem);
+            crate::varint::write_varint(&mut bad, lines);
+            crate::varint::write_varint(&mut bad, 1_730_000_000_206);
+            crate::varint::write_varint(&mut bad, width);
+            bad.extend_from_slice(&lane[at..]);
+            let mut out = Vec::new();
+            assert!(
+                decode_block(&bad, &mut out, data.len(), &CmParams::max()).is_err(),
+                "a header of lines={lines} width={width} must be refused"
+            );
+        }
+    }
+
     /// The probe switch channel is 13 bits wide and both sides must agree on it:
     /// `encode_experiment` masks what `decode_block` accepts, so a caller that
     /// passes junk switches still writes a payload that reads back, and anything
@@ -9106,7 +9308,7 @@ mod pinned_method_bytes {
     //! different bytes"), and the method-14 shift collision is the same failure
     //! class arriving through the shift rather than through the model.
     //!
-    //! The pins are xxh64 digests rather than byte dumps: 57 payloads would be
+    //! The pins are xxh64 digests rather than byte dumps: 68 payloads would be
     //! ~60 KiB of fixture that nobody can review. Each row is
     //! `(method, payload_len, payload_xxh64)`. The *decoded* output is pinned per input
     //! shape rather than per method, in [`DECODED_XXH64`] and [`TS_DECODED_XXH64`],
@@ -9222,7 +9424,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
     /// is a dated table (the record-date lane needs one).
     fn input_for(method: u8) -> Vec<u8> {
         match method {
-            METHOD_CM_LINE_TS => log_fixture(),
+            METHOD_CM_LINE_TS | METHOD_CM_LINE_TS_LANE => log_fixture(),
             METHOD_CM_LINE_COL_TS => date_fixture(),
             _ => fixture(),
         }
@@ -9314,6 +9516,14 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
             crate::varint::write_varint(&mut out, stream.len() as u64);
             crate::varint::write_varint(&mut out, first);
             coded = stream;
+        } else if method == METHOD_CM_LINE_TS_LANE {
+            crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+            let l = crate::logts::encode_lanes(data)
+                .expect("the fixture is a stamped log, so the delta lane takes it");
+            crate::varint::write_varint(&mut out, l.lines as u64);
+            crate::varint::write_varint(&mut out, l.first_ms);
+            crate::varint::write_varint(&mut out, l.width as u64);
+            coded = l.stream;
         } else if method == METHOD_CM_LINE_COL_TS {
             crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
             let (stream, l) = crate::recdate::encode(data)
@@ -9464,6 +9674,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (87, 162, 0xfc4be68936146d7d),
         (88, 194, 0xda5f9718208ed244),
         (89, 231, 0xc09407dde56315a5),
+        (90, 392, 0xfba616360cf89372),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
@@ -9490,7 +9701,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         for &(method, len, hash) in PINS {
             let fx = input_for(method);
             let want = match method {
-                METHOD_CM_LINE_TS => TS_DECODED_XXH64,
+                METHOD_CM_LINE_TS | METHOD_CM_LINE_TS_LANE => TS_DECODED_XXH64,
                 METHOD_CM_LINE_COL_TS => RDATE_DECODED_XXH64,
                 _ => DECODED_XXH64,
             };
