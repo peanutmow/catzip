@@ -1928,7 +1928,8 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// with methods 84, 88 and 87, and an earlier sweep to 18 with the digit-plane timestamp lane (90)
 /// beside the delta field (79) it shares its gate with. The number returned is one larger
 /// than the lanes, because 85 and 86 are the two arms of a single slot and the charge
-/// counts both.
+/// counts both. An earlier sweep priced a nineteenth (88 plus a match-length SSE stage) and did not
+/// keep it: it moved no corpus, see `cm::SSE_LEN`.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
         Profile::Ultra => 18,
