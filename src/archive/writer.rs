@@ -651,6 +651,7 @@ fn walk_parallel(
             for part in level.chunks(chunk) {
                 let err = &err;
                 let got = &got;
+                crate::archive::spawn_trace::note("walk");
                 s.spawn(move || {
                     let mut mine = Vec::with_capacity(part.len());
                     for path in part {
@@ -1289,6 +1290,7 @@ where
             let mut hs = Vec::with_capacity(workers);
             for w in 0..workers {
                 let encode_one = &encode_one;
+                crate::archive::spawn_trace::note("pool");
                 hs.push(s.spawn(move || {
                     let mut mine: Vec<(usize, EncodedBlock)> = Vec::new();
                     let mut busy = 0usize;
@@ -1347,6 +1349,7 @@ where
                 let encode_one = &encode_one;
                 let next = &next;
                 let tx = tx.clone();
+                crate::archive::spawn_trace::note("pool");
                 s.spawn(move || {
                     let mut busy = 0usize;
                     let mut done = 0usize;
@@ -4189,6 +4192,7 @@ fn write_archive(
                 // receiver, which is what makes `send` return and the thread exit.
                 let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>>>(depth);
                 std::thread::scope(|s| -> Result<()> {
+                    crate::archive::spawn_trace::note("feed");
                     s.spawn(move || loop {
                         match feed.next_block() {
                             Ok(Some(block)) => {
@@ -4236,6 +4240,7 @@ fn write_archive(
                             dw.out = Emit::Queued(Some(tx));
                             let pool = dw.block_pool.clone();
                             let w = BufWriter::with_capacity(1 << 20, FileSink(f));
+                            crate::archive::spawn_trace::note("emit");
                             joiner = Some(s.spawn(move || writer_thread(w, rx, pool)));
                         }
                         // Unreachable through the policy above; refuse rather than quietly
@@ -4340,6 +4345,18 @@ fn write_archive(
             ms(&STAGE_ENC_NS),
             ms(&STAGE_EMIT_NS),
             ms(&STAGE_SPAWN_NS),
+        );
+    }
+    if crate::archive::spawn_trace::on() {
+        eprintln!(
+            "spawns: pack profile={} threads={} window={} blocks={} depth={} emit_depth={:?} total={}",
+            opts.profile.name(),
+            threads,
+            window,
+            block_raw.len(),
+            depth,
+            emit_depth,
+            crate::archive::spawn_trace::total(),
         );
     }
     // No "plan and data pass disagree" check here any more: it was the half-filled buffer's

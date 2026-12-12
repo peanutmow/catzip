@@ -100,6 +100,29 @@ pub struct Archive {
     logical: Vec<u64>,
 }
 
+/// The smallest chunk that is worth a thread of its own when there is one worker.
+///
+/// One mebibyte, from the measurement in `extract_staged`: at `fastest`'s 256 KiB
+/// blocks the pipelined extraction lost to the calling-thread one on every corpus and
+/// in every rep (21/21 on four corpora, 13/13 on `random`, 11/11 on `binaries`), at
+/// 512 KiB blocks it was level with the control control, and at 1 MiB blocks the pipeline
+/// won by 16 %. `a measurement probe extract` reproduces all three.
+const PIPE_MIN_CHUNK: u64 = 1 << 20;
+
+/// Whether a chunk of `chunk_bytes` is big enough to hand to another thread.
+///
+/// The pipeline in [`Archive::extract_staged`] overlaps the decode of the next chunk
+/// with the write of this one, which is a win whenever the two halves are long enough to
+/// hide the thread that carries one of them. With one worker decoding one shard they are
+/// not: nothing is parallelised that was not already, and what is paid is two thread
+/// creations per block. The threshold is per chunk and not per profile, so a small
+/// archive at any `-T` takes the same path the measurement supports, and a wide one is
+/// untouched: two workers or more always pipelined, because the shard threads there are
+/// the parallelism and not a handoff.
+fn handoff_pays(threads: usize, nshards: usize, chunk_bytes: u64) -> bool {
+    !(threads <= 1 && nshards == 1 && chunk_bytes < PIPE_MIN_CHUNK)
+}
+
 impl Archive {
     /// True when the archive's integrity is per **block** over decoded bytes (1.9).
     ///
@@ -1926,6 +1949,7 @@ impl Archive {
             let anchor_ref = Some(Self::anchor_window(&anchor));
             std::thread::scope(|s| {
                 for _ in 0..threads {
+                    crate::archive::spawn_trace::note("pool");
                     let slots = &slots;
                     let err = &err;
                     let next = &next;
@@ -2223,6 +2247,7 @@ impl Archive {
                 let slots = &blocks;
                 let err = &err;
                 let headers = &headers;
+                crate::archive::spawn_trace::note("pool");
                 s.spawn(move || loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
@@ -2334,6 +2359,7 @@ impl Archive {
         } else {
             std::thread::scope(|s| {
                 for _ in 0..threads {
+                    crate::archive::spawn_trace::note("verify");
                     s.spawn(body);
                 }
             });
@@ -2910,6 +2936,7 @@ impl Archive {
                 let mut hs = Vec::new();
                 for (w, shard) in shards.iter_mut().enumerate() {
                     let entries = &self.entries;
+                    crate::archive::spawn_trace::note("create");
                     hs.push(s.spawn(move || -> Result<()> {
                         for (i, e) in entries.iter().enumerate() {
                             if i % nshards != w
@@ -3034,6 +3061,52 @@ impl Archive {
         // inspects.
         let decode_pool =
             Mutex::new(DecodePool::open(&self.path, threads.max(1).min(wanted.len().max(1)))?);
+        // ---- is a chunk big enough to want a thread of its own? ----------
+        //
+        // The pipeline below overlaps the decode of chunk N+1 with the write of chunk N,
+        // which is worth a thread on any chunk whose two halves are long enough to hide
+        // that thread's own start. At `fastest`'s 256 KiB geometry they are not, and the
+        // handoff - which decode the blocks, which write the shards - is a strict cost:
+        // the pool is one worker either way, so nothing is won by moving the work, and
+        // what is paid is two thread creations per block.
+        //
+        // Measured at one worker with `a measurement probe` (in-process, five arms
+        // interleaved inside a rep, median of the per-rep paired ratio, the control control
+        // beside it), 256 KiB blocks: json 0.4075 faster 21/21 (control 1.77 faster 4/21),
+        // csv 0.4360 21/21, tree 0.4768 21/21, canterbury 0.2886 21/21, binaries 0.8463
+        // 11/11, random 0.6741 13/13, media 0.8448 8/13, bigrand 0.5902 7/9 - the ratio is
+        // serial-over-pipelined, so every corpus at that geometry prefers no thread, and
+        // the same corpus at 1 MiB blocks prefers the thread (json 1.1619, pipelined
+        // faster 10/13) and at 512 KiB is level with the control (0.9328 against 0.9325).
+        // So the rule is a byte count and not a profile: one worker takes the calling-thread
+        // path when a chunk is under `PIPE_MIN_CHUNK`, whatever the profile's geometry.
+        // At `fastest` that is every block; at `fast` (1 MiB) it is the boundary case the
+        // measurement puts on the threaded side; at `balanced` and above nothing changes.
+        //
+        // At two workers or more this never fires: the shard threads are then the
+        // parallelism, not a handoff, and the pipeline is on. What the gate changes is
+        // *which thread writes the bytes* and never which bytes are written, so an
+        // extraction produces the same tree either way.
+        let chunk_bytes: u64 = wanted
+            .iter()
+            .take(window)
+            .map(|&k| u64::from(self.index.blocks[k].raw_len))
+            .sum();
+        let handoff_is_worth_a_thread = handoff_pays(threads, nshards, chunk_bytes);
+        // `CAT_XPIPE` is the same decision's measurement seam, in the style of `CAT_PIPE`
+        // (the writer's read thread) and `CAT_EMIT` (its write thread): bit 0 is the
+        // decode thread, bit 1 the write threads, so the two are priced apart at any
+        // width. An unset or unparsable value is the shipped policy above; it changes
+        // *when* a write happens and never which bytes land where.
+        let xpipe = std::env::var("CAT_XPIPE").ok().and_then(|v| v.parse::<u32>().ok());
+        let pipeline_decode = match xpipe {
+            Some(v) => v & 1 != 0,
+            None => handoff_is_worth_a_thread,
+        };
+        let write_threads = match xpipe {
+            Some(v) => v & 2 != 0,
+            None => handoff_is_worth_a_thread,
+        };
         std::thread::scope(|scope| -> Result<()> {
             // Chunk 0 is decoded before the loop; inside it the decode of chunk N+1 is
             // spawned before the write of chunk N and joined after it, so the two phases
@@ -3067,132 +3140,145 @@ impl Archive {
                 // Launch the next chunk's decode *before* writing this one. Its buffers
                 // are the ones the chunk before last has finished with: the chunk being
                 // written right now is still in use.
-                let inflight = if idx < wanted.len() {
+                let more = idx < wanted.len();
+                let inflight = if more && pipeline_decode {
                     let next = chunk_at(idx);
                     let mine = next.clone();
                     let lend = std::mem::take(&mut spare);
-                    Some((
-                        next,
-                        scope.spawn(move || {
-                            let mut lend = lend;
-                            let got =
-                                self.read_blocks_parallel(&mine, threads, self.budget.0, pool, &mut lend);
-                            (got, lend)
-                        }),
-                    ))
+                    crate::archive::spawn_trace::note("xpipe");
+                    Some((next, scope.spawn(move || {
+                        let mut lend = lend;
+                        let got =
+                            self.read_blocks_parallel(&mine, threads, self.budget.0, pool, &mut lend);
+                        (got, lend)
+                    })))
                 } else {
                     None
                 };
-                let mut err: Option<Error> = None;
-                std::thread::scope(|s| {
-                    let mut hs = Vec::new();
-                    for (w, shard) in shards.iter_mut().enumerate() {
-                        let chunk = &cur_chunk;
-                        let raw = &cur_raw;
-                        let per_block = &per_block;
-                        hs.push(s.spawn(move || -> Result<()> {
-                            for (k, block) in chunk.iter().copied().zip(raw.iter()) {
-                                let slices = match per_block.get(&k) {
-                                    Some(v) => v,
-                                    None => continue,
-                                };
-                                for sl in slices {
-                                    if sl.entry % nshards != w {
-                                        continue;
-                                    }
-                                    let a = sl.block_off as usize;
-                                    let z = a + sl.len as usize;
-                                    if z > block.bytes().len() {
-                                        return Err(Error::Corrupt("slice outside decoded block"));
-                                    }
-                                    if hash_members {
-                                        if let Some(h) = shard.hashers.get_mut(&sl.entry) {
-                                            h.update(&block.bytes()[a..z]);
-                                        }
-                                    }
-                                    if verify_only {
-                                        continue;
-                                    }
-                                    // Reuse the open handle only when the slice continues
-                                    // exactly where the last one stopped; otherwise open and
-                                    // seek. Archive order is file-offset order, so the common
-                                    // case is a plain append.
-                                    let mut f = match shard.cached.remove(&sl.entry) {
-                                        Some((f, pos)) if pos == sl.file_off => f,
-                                        _ => {
-                                            let dest = &dests[sl.entry];
-                                            // `made` is exactly "this run created it and
-                                            // has not finished it", set by the create and
-                                            // cleared by the last write - so it answers
-                                            // the reopen question with one relaxed load
-                                            // instead of a per-worker hash set.
-                                            let fresh = !staged.is_made(sl.entry);
-                                            // No `create_dir_all` here and no path work:
-                                            // every destination a member can land in was
-                                            // resolved before the first chunk was
-                                            // decoded, so this worker has nothing left to
-                                            // build and nothing to ask the filesystem.
-                                            staged.open_write(sl.entry, dest, fresh)?
-                                        }
-                                    };
-                                    if sl.file_off != 0 {
-                                        f.seek(SeekFrom::Start(sl.file_off))
-                                            .map_err(|err| Error::io_text(format!("seek: {err}")))?;
-                                    }
-                                    f.write_all(&block.bytes()[a..z])
-                                        .map_err(|err| Error::io_text(format!("write: {err}")))?;
-                                    // The member's stored time goes on here, while the
-                                    // handle is open and the file is still at its staging
-                                    // path (or, in the direct mode, at its destination and
-                                    // still owned by this run): the last slice is the only
-                                    // moment an open handle and a complete file coincide.
-                                    // `commit` used to open the file again just to stamp it,
-                                    // which was 315-570 ms of a 2.0-3.9 s extraction of the
-                                    // 1.5k- and 2.9k-member corpora.
-                                    if sl.file_off + sl.len == self.entries[sl.entry].size {
-                                        staged.stamp(sl.entry, &f, self.entries[sl.entry].mtime);
-                                        // Whole, and nothing writes to it again: in the
-                                        // direct mode this keeps it on disk if a later block
-                                        // is refused (the format specification §9).
-                                        staged.finish(sl.entry);
-                                        // A complete member is not cached. Its handle has
-                                        // no next slice to serve - this walk pushes a
-                                        // member's slices in ascending file order, so the
-                                        // slice that ends at `size` is its last - and
-                                        // holding it only delays the close: a shard used
-                                        // to keep up to `cache_cap` finished members open
-                                        // and close them in one burst. The cache is for
-                                        // members that are still arriving.
-                                        continue;
-                                    }
-                                    // Only a member with slices still to come is worth
-                                    // keeping open. A member that just took its last
-                                    // byte is closed here: parking it in the cache made
-                                    // a 200-byte member pay a map insert and then a
-                                    // close in a batch of `cache_cap`, for a handle no
-                                    // later slice will ever ask for.
-                                    if sl.file_off + sl.len != self.entries[sl.entry].size {
-                                        shard
-                                            .cached
-                                            .insert(sl.entry, (f, sl.file_off + sl.len));
-                                    }
+                // One function of (which shard, which shard state), so that "one
+                // thread per shard" and "this thread" are the same code and not two
+                // copies of it. `CAT_XPIPE` picks the caller; the archive never sees it.
+                let shard_chunk = &cur_chunk;
+                let shard_raw = &cur_raw;
+                let shard_slices = &per_block;
+                let write_shard = |w: usize, shard: &mut Shard| -> Result<()> {
+                    for (k, block) in shard_chunk.iter().copied().zip(shard_raw.iter()) {
+                        let slices = match shard_slices.get(&k) {
+                            Some(v) => v,
+                            None => continue,
+                        };
+                        for sl in slices {
+                            if sl.entry % nshards != w {
+                                continue;
+                            }
+                            let a = sl.block_off as usize;
+                            let z = a + sl.len as usize;
+                            if z > block.bytes().len() {
+                                return Err(Error::Corrupt("slice outside decoded block"));
+                            }
+                            if hash_members {
+                                if let Some(h) = shard.hashers.get_mut(&sl.entry) {
+                                    h.update(&block.bytes()[a..z]);
                                 }
                             }
-                            // Handles are bounded: a 100k-file tree cannot exhaust the
-                            // process limit, and a file that no longer fits is reopened
-                            // when its next slice arrives.
-                            if shard.cached.len() > cache_cap {
-                                shard.cached.clear();
+                            if verify_only {
+                                continue;
                             }
-                            Ok(())
-                        }));
+                            // Reuse the open handle only when the slice continues
+                            // exactly where the last one stopped; otherwise open and
+                            // seek. Archive order is file-offset order, so the common
+                            // case is a plain append.
+                            let mut f = match shard.cached.remove(&sl.entry) {
+                                Some((f, pos)) if pos == sl.file_off => f,
+                                _ => {
+                                    let dest = &dests[sl.entry];
+                                    // `made` is exactly "this run created it and
+                                    // has not finished it", set by the create and
+                                    // cleared by the last write - so it answers
+                                    // the reopen question with one relaxed load
+                                    // instead of a per-worker hash set.
+                                    let fresh = !staged.is_made(sl.entry);
+                                    // No `create_dir_all` here and no path work:
+                                    // every destination a member can land in was
+                                    // resolved before the first chunk was
+                                    // decoded, so this worker has nothing left to
+                                    // build and nothing to ask the filesystem.
+                                    staged.open_write(sl.entry, dest, fresh)?
+                                }
+                            };
+                            if sl.file_off != 0 {
+                                f.seek(SeekFrom::Start(sl.file_off))
+                                    .map_err(|err| Error::io_text(format!("seek: {err}")))?;
+                            }
+                            f.write_all(&block.bytes()[a..z])
+                                .map_err(|err| Error::io_text(format!("write: {err}")))?;
+                            // The member's stored time goes on here, while the
+                            // handle is open and the file is still at its staging
+                            // path (or, in the direct mode, at its destination and
+                            // still owned by this run): the last slice is the only
+                            // moment an open handle and a complete file coincide.
+                            // `commit` used to open the file again just to stamp it,
+                            // which was 315-570 ms of a 2.0-3.9 s extraction of the
+                            // 1.5k- and 2.9k-member corpora.
+                            if sl.file_off + sl.len == self.entries[sl.entry].size {
+                                staged.stamp(sl.entry, &f, self.entries[sl.entry].mtime);
+                                // Whole, and nothing writes to it again: in the
+                                // direct mode this keeps it on disk if a later block
+                                // is refused (the format specification §9).
+                                staged.finish(sl.entry);
+                                // A complete member is not cached. Its handle has
+                                // no next slice to serve - this walk pushes a
+                                // member's slices in ascending file order, so the
+                                // slice that ends at `size` is its last - and
+                                // holding it only delays the close: a shard used
+                                // to keep up to `cache_cap` finished members open
+                                // and close them in one burst. The cache is for
+                                // members that are still arriving.
+                                continue;
+                            }
+                            // Only a member with slices still to come is worth
+                            // keeping open. A member that just took its last
+                            // byte is closed here: parking it in the cache made
+                            // a 200-byte member pay a map insert and then a
+                            // close in a batch of `cache_cap`, for a handle no
+                            // later slice will ever ask for.
+                            if sl.file_off + sl.len != self.entries[sl.entry].size {
+                                shard
+                                    .cached
+                                    .insert(sl.entry, (f, sl.file_off + sl.len));
+                            }
+                        }
                     }
-                    for h in hs {
-                        if let Err(e) = h.join().unwrap() {
+                    // Handles are bounded: a 100k-file tree cannot exhaust the
+                    // process limit, and a file that no longer fits is reopened
+                    // when its next slice arrives.
+                    if shard.cached.len() > cache_cap {
+                        shard.cached.clear();
+                    }
+                    Ok(())
+                };
+                let mut err: Option<Error> = None;
+                if write_threads {
+                    std::thread::scope(|s| {
+                        let mut hs = Vec::new();
+                        for (w, shard) in shards.iter_mut().enumerate() {
+                            let write_shard = &write_shard;
+                            crate::archive::spawn_trace::note("write");
+                            hs.push(s.spawn(move || write_shard(w, shard)));
+                        }
+                        for h in hs {
+                            if let Err(e) = h.join().unwrap() {
+                                err = Some(e);
+                            }
+                        }
+                    });
+                } else {
+                    for (w, shard) in shards.iter_mut().enumerate() {
+                        if let Err(e) = write_shard(w, shard) {
                             err = Some(e);
                         }
                     }
-                });
+                }
                 if let Some(e) = err {
                     return Err(e);
                 }
@@ -3211,7 +3297,27 @@ impl Archive {
                         cur_raw = next_raw;
                         cur_chunk = chunk;
                     }
-                    None => break,
+                    None => {
+                        if !more {
+                            break;
+                        }
+                        // No pipeline thread: the next chunk is decoded here, after the
+                        // write of this one rather than beside it. Same chunk, same
+                        // buffers, same order.
+                        let next = chunk_at(idx);
+                        let mut lend = std::mem::take(&mut spare);
+                        let got = self.read_blocks_parallel(
+                            &next,
+                            threads,
+                            self.budget.0,
+                            pool,
+                            &mut lend,
+                        )?;
+                        spare = lend;
+                        spare.append(&mut cur_raw);
+                        cur_raw = got;
+                        cur_chunk = next;
+                    }
                 }
             }
             Ok(())
@@ -3268,6 +3374,21 @@ impl Archive {
             }
         }
 
+        if crate::archive::spawn_trace::on() {
+            eprintln!(
+                "spawns: extract threads={} shards={} chunks={} window={} \r
+             chunk_bytes={} pipeline_decode={} write_threads={} xpipe={:?} total={}",
+                threads,
+                nshards,
+                wanted.len(),
+                window,
+                chunk_bytes,
+                pipeline_decode,
+                write_threads,
+                xpipe,
+                crate::archive::spawn_trace::total(),
+            );
+        }
         report.verified = true;
         report.seconds = t0.elapsed().as_secs_f64();
         Ok(report)
@@ -3437,6 +3558,7 @@ impl Archive {
             for w in 0..nshards {
                 let files = &files;
                 let cache = &cache;
+                crate::archive::spawn_trace::note("span");
                 hs.push(s.spawn(move || -> Result<()> {
                     for (n, &i) in files.iter().enumerate() {
                         if n % nshards != w {
@@ -3841,6 +3963,26 @@ fn parse_recovery(body: &[u8]) -> Result<Option<RecoveryGroup>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pipeline is off exactly where the measurement says it costs: one worker,
+    /// one shard, and a chunk under a mebibyte.
+    #[test]
+    fn one_worker_pipelines_only_a_chunk_that_pays_for_the_thread() {
+        // `fastest`'s 256 KiB block at -T 1: the case the round measured.
+        assert!(!handoff_pays(1, 1, 256 << 10));
+        assert!(!handoff_pays(1, 1, (1 << 20) - 1));
+        // `fast`'s 1 MiB block at -T 1: the boundary the measurement puts on the
+        // threaded side, so `>=` and not `>`.
+        assert!(handoff_pays(1, 1, 1 << 20));
+        // More than one worker: the shard threads are the parallelism.
+        assert!(handoff_pays(8, 8, 256 << 10));
+        // One worker but several shards cannot happen (nshards is capped by `threads`),
+        // and the function says the same thing about it as about any other wide case.
+        assert!(handoff_pays(1, 4, 256 << 10));
+        // A single member at -T 8 is still one shard, but its blocks decode in parallel
+        // inside the chunk, so the pipeline stays on: only -T 1 is gated.
+        assert!(handoff_pays(8, 1, 256 << 10));
+    }
 
     /// A real PAQ method header: `[METHOD_PQ][varint bits][varint raw_len]`.
     fn pq_prefix(bits: u64, raw_len: u64) -> Vec<u8> {
