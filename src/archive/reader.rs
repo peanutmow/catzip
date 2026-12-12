@@ -76,7 +76,7 @@ impl Default for DecodeBudget {
         DecodeBudget(DECODE_BUDGET)
     }
 }
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 pub struct Archive {
@@ -962,35 +962,47 @@ enum WriteMode {
 /// proved. What a refusal leaves behind in that mode is documented in the format specification §9.
 struct Staged {
     mode: WriteMode,
-    /// Destination of every member this run has created and not finished, by entry index.
-    /// In [`WriteMode::Stage`] it is filled by the create pass, which resolves the
-    /// destination anyway, so the commit loop does not walk the path a second time. In
-    /// [`WriteMode::Direct`] it is filled by the first write and emptied by the last one,
-    /// which makes it the list of members a refusal still has to delete - the partial one,
-    /// and nothing that already finished. It used to be a second `Vec` that was searched
-    /// once per member.
-    dests: Mutex<HashMap<usize, PathBuf>>,
-    /// Stored mtime of every member this run has created, by entry index. Restoring it has
-    /// to happen on the *staging* file: the rename is what puts the member in place, and
-    /// renaming does not touch the time (the format specification 2.3 stores it; the writer has recorded it
-    /// since 1.0 and the reader used to drop it on the floor).
+    /// One flag per entry: set when this run creates the member's file, cleared when the
+    /// member is whole ([`WriteMode::Direct`]) or moved into place
+    /// ([`WriteMode::Stage`]). It is the list of files a refusal has to delete, and the
+    /// only thing a create costs besides the create itself.
     ///
-    /// An entry leaves this map as soon as the time has been applied - which is done on a
-    /// handle the extraction already holds (the staging file's own handle, at the last
-    /// write, or the create handle for an empty member) instead of opening the file a
-    /// second time just to stamp it. That extra open/close cost 315-570 ms of a 2.0-3.9 s
-    /// extraction of the 1,554- and 2,925-member corpora; see
-    /// the earlier notes. A member whose slices never reach its declared
-    /// size keeps its entry and is still stamped by `commit`.
-    mtimes: Mutex<HashMap<usize, i64>>,
+    /// It used to be a `Mutex<HashMap<usize, PathBuf>>` that the per-member path locked
+    /// four times - on the create, on the "has this run created it yet" question, on the
+    /// timestamp and on the finish - plus a second map for the timestamps. On a flat
+    /// 8,000-member archive removing them was 1.14x at `-T 1` and 1.20x at `-T 24` of the
+    /// whole extraction (`an earlier benchmark`, the same build with the maps replaced by the
+    /// four bare filesystem calls). Nothing the maps *held* was expensive: every member's
+    /// destination is known from the entries before a worker starts, so it is resolved
+    /// once up front ([`Staged::dests`]) and read without a lock, and "has it been
+    /// created" is one relaxed byte store.
+    made: Vec<AtomicBool>,
+    /// Destination of every member, by entry index, resolved once on the calling thread
+    /// before the first worker exists. Read by the write path without a lock; a `Mutex`
+    /// only because it is filled after this value is shared. Empty under `verify_only`.
+    ///
+    /// It replaced a `Mutex<HashMap<usize, PathBuf>>` that the convenience of "resolve the
+    /// path where it is used" kept on the hot path: a lock, a hash lookup and a `PathBuf`
+    /// clone per member, for an answer that was fully determined before the first block
+    /// was decoded.
+    dests: Mutex<Vec<PathBuf>>,
+    /// One flag per entry: the archive's stored time has been applied to the member.
+    ///
+    /// This has to be remembered because the time goes on at the member's last write, on
+    /// the handle already open, and `commit` would otherwise open the file a second time
+    /// just to stamp it - 315-570 ms of a 2.0-3.9 s extraction of the 1,5xx- and
+    /// 2,9xx-member corpora (the earlier notes). A map answered "has it
+    /// been stamped" before; a byte answers it for a fortieth of the traffic.
+    stamped: Vec<AtomicBool>,
 }
 
 impl Staged {
-    fn new(mode: WriteMode) -> Self {
+    fn new(mode: WriteMode, entries: usize) -> Self {
         Self {
             mode,
-            dests: Mutex::new(HashMap::new()),
-            mtimes: Mutex::new(HashMap::new()),
+            made: (0..entries).map(|_| AtomicBool::new(false)).collect(),
+            dests: Mutex::new(Vec::new()),
+            stamped: (0..entries).map(|_| AtomicBool::new(false)).collect(),
         }
     }
 
@@ -1004,7 +1016,13 @@ impl Staged {
         }
     }
 
-    /// Create a member's file, register it, and hand back the handle.
+    /// Record that this run created the member and still owns it, so a refusal deletes it
+    /// and a commit moves it. One relaxed store, and one cache line per 64 entries.
+    fn mark_made(&self, i: usize) {
+        self.made[i].store(true, Ordering::Relaxed);
+    }
+
+    /// Create a member's file and register it, and hand back the handle.
     ///
     /// In [`WriteMode::Stage`] the path is the staging file `<dest>.cat-partial`, and
     /// creating it is a claim on that *name*: [`take_staging`] unlinks whatever is already
@@ -1022,17 +1040,14 @@ impl Staged {
     /// `<dest>` is one it admits to overwriting. The create is
     /// [`crate::archive::create_member`], which refuses a reparse point at that name as
     /// part of opening it (the format specification §6), so no separate stat precedes it.
-    fn create(&self, i: usize, dest: &Path, mtime: i64) -> Result<File> {
+    fn create(&self, i: usize, dest: &Path) -> Result<File> {
         let path = self.write_path(dest);
         let f = match self.mode {
             WriteMode::Stage => take_staging(&path)?,
             // One open, and the open is what refuses a link at the member's own name.
             WriteMode::Direct => crate::archive::create_member(&path)?,
         };
-        self.dests.lock().unwrap().insert(i, dest.to_path_buf());
-        if mtime != 0 {
-            self.mtimes.lock().unwrap().insert(i, mtime);
-        }
+        self.mark_made(i);
         Ok(f)
     }
 
@@ -1045,53 +1060,54 @@ impl Staged {
     /// purpose: a member's first write is the first moment its bytes are proved, so that
     /// is where the file appears, and a member made entirely of blocks that never verify
     /// never exists at all.
-    fn open_write(&self, i: usize, dest: &Path, mtime: i64, fresh: bool) -> Result<File> {
+    fn open_write(&self, i: usize, dest: &Path, fresh: bool) -> Result<File> {
         if fresh {
-            return self.create(i, dest, mtime);
+            return self.create(i, dest);
         }
         let path = self.write_path(dest);
         crate::archive::open_staging_for_write(&path)
             .map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))
     }
 
-    /// Where entry `i` is going, if this run has created its file and not finished it.
-    fn dest(&self, i: usize) -> Option<PathBuf> {
-        self.dests.lock().unwrap().get(&i).cloned()
-    }
-
-    /// Stamp entry `i` with its stored time on a handle the caller already holds, and
-    /// forget the entry so `commit` does not open the file again. `handle` must be the
-    /// member's own handle, opened for writing.
-    fn stamp_mtime(&self, i: usize, handle: &File) {
-        let mtime = self.mtimes.lock().unwrap().remove(&i);
-        if let Some(mtime) = mtime {
-            apply_mtime(handle, mtime);
-        }
-    }
-
     /// The member's last byte is written: it is whole, and nothing will be written to it
     /// again. In [`WriteMode::Direct`] it is already at its destination and this is what
     /// takes it off the list a refusal deletes - a member that finished stays on disk even
     /// when a block later in the archive fails (the format specification §9). In [`WriteMode::Stage`] the
-    /// member is still a staging file and `commit` moves it.
+    /// member is still a staging file and `commit` moves it, so the flag stays set.
     fn finish(&self, i: usize) {
         if self.mode == WriteMode::Direct {
-            self.dests.lock().unwrap().remove(&i);
+            self.made[i].store(false, Ordering::Relaxed);
         }
     }
 
+    /// Whether entry `i` is a file this run created and has not finished.
+    fn is_made(&self, i: usize) -> bool {
+        self.made[i].load(Ordering::Relaxed)
+    }
+
+    /// Give entry `i` the modification time the archive recorded for it, on a handle this
+    /// run already holds, and remember that it has one so `commit` does not open the file
+    /// again for the same reason.
+    fn stamp(&self, i: usize, handle: &File, mtime: i64) {
+        if self.stamped[i].swap(true, Ordering::Relaxed) || mtime == 0 {
+            return;
+        }
+        apply_mtime(handle, mtime);
+    }
+
     /// Move one verified member into place and forget its staging file.
-    fn commit(&self, i: usize) -> Result<()> {
-        let Some(dest) = self.dests.lock().unwrap().remove(&i) else {
+    fn commit(&self, i: usize, dest: &Path, mtime: i64) -> Result<()> {
+        if !self.is_made(i) {
             return Ok(());
-        };
-        let part = self.write_path(&dest);
+        }
+        self.made[i].store(false, Ordering::Relaxed);
+        let part = self.write_path(dest);
         // The mtime goes on before the rename, while the bytes are still at a path this
         // run owns: a rename preserves the time on both platforms, and setting it after
         // the member is visible would leave a window where a watcher sees "now". The
         // common path applied it at the last write; this is the fallback for a member
         // whose bytes never reached the size the metadata declares.
-        if let Some(mtime) = self.mtimes.lock().unwrap().remove(&i) {
+        if mtime != 0 && !self.stamped[i].swap(true, Ordering::Relaxed) {
             if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part) {
                 apply_mtime(&f, mtime);
             }
@@ -1101,20 +1117,19 @@ impl Staged {
             // and its blocks were proved before that, so there is nothing to move.
             return Ok(());
         }
-        if let Err(e) = fs::rename(&part, &dest) {
-            // The entry left `dests` above, and that map is now the whole list of staging
-            // files a failed run still has to delete - so a rename that fails here is the
-            // last chance to remove this one. Without it, a destination that cannot be
-            // replaced (a directory, a file another process holds open) leaves
+        if let Err(e) = fs::rename(&part, dest) {
+            // The entry left the made list above, and that list is now the whole set of
+            // staging files a failed run still has to delete - so a rename that fails here
+            // is the last chance to remove this one. Without it, a destination that cannot
+            // be replaced (a directory, a file another process holds open) leaves
             // `<dest>.cat-partial` behind for good, which is the case the staging design
             // exists to prevent. `a regression test`:
             // `a_failed_rename_still_deletes_its_staging_file`.
             let _ = fs::remove_file(&part);
-            return Err(Error::io(format!(
-                "rename {} -> {}: {e}",
-                part.display(),
-                dest.display()
-            ), &e));
+            return Err(Error::io(
+                format!("rename {} -> {}: {e}", part.display(), dest.display()),
+                &e,
+            ));
         }
         Ok(())
     }
@@ -1127,11 +1142,17 @@ impl Staged {
     /// leaves no half-written file behind. A member that finished before the failure stays:
     /// its bytes came from blocks that verified, and that is the trade the format specification §9 documents.
     fn discard(&self) {
-        let mut mtimes = self.mtimes.lock().unwrap();
-        for (_i, dest) in self.dests.lock().unwrap().drain() {
-            let _ = fs::remove_file(self.write_path(&dest));
+        let dests = self.dests.lock().unwrap();
+        for (i, made) in self.made.iter().enumerate() {
+            if !made.load(Ordering::Relaxed) {
+                continue;
+            }
+            let Some(dest) = dests.get(i) else { continue };
+            if dest.as_os_str().is_empty() {
+                continue;
+            }
+            let _ = fs::remove_file(self.write_path(dest));
         }
-        mtimes.clear();
     }
 }
 
@@ -2658,7 +2679,7 @@ impl Archive {
         } else {
             WriteMode::Stage
         };
-        let staged = Staged::new(mode);
+        let staged = Staged::new(mode, self.entries.len());
         let r = self.extract_staged(outdir, selectors, threads, verify_only, &staged);
         if r.is_err() {
             // Nothing half-written survives: in the staged mode no member is visible until
@@ -2826,11 +2847,6 @@ impl Archive {
         struct Shard {
             hashers: HashMap<usize, Xxh64>,
             cached: HashMap<usize, (File, u64)>,
-            /// The directories this run proved and created before the first chunk, plus
-            /// the member names this worker has checked since. One copy per worker, so
-            /// the path a member is written to costs one hash lookup per component and
-            /// no lock; the set it starts from is the one the pass below filled.
-            parents: pathsafe::Parents,
         }
         // A 1.9 archive has no member table: its content integrity is the block digest,
         // checked when the block is decoded, so collecting a per-member hash here would
@@ -2851,11 +2867,23 @@ impl Archive {
         // Directories, never files: a member's file still appears only when its first
         // verified block does, so a refused archive still leaves no member behind
         // (the format specification §9, the earlier notes).
+        //
+        // The same pass resolves every member's *destination*: the parent directory
+        // proved and created, then the member's own path built, once each, here, on this
+        // thread. The write path below then reads `dests[i]` and does no path work at all
+        // - no allocation, no filesystem question, no lock. The member's own name is
+        // still checked, by the create itself: `create_member` opens with
+        // `FILE_FLAG_OPEN_REPARSE_POINT`, so the open is what refuses a link there
+        // (the format specification §6) and there is no window between a question and the create.
+        let mut dests_guard = staged.dests.lock().unwrap();
+        dests_guard.resize(self.entries.len(), PathBuf::new());
         if !verify_only {
             for &i in &files {
                 parents.parent_dir(&self.entries[i].path)?;
+                dests_guard[i] = parents.destination(&self.entries[i].path)?;
             }
         }
+        let dests: &[PathBuf] = &dests_guard;
         // Open handles per worker. Bounded so 24 workers cannot hold 100k files open;
         // an evicted file is reopened when its next slice arrives.
         let cache_cap = (4096 / nshards).max(64);
@@ -2863,7 +2891,6 @@ impl Archive {
             .map(|_| Shard {
                 hashers: HashMap::new(),
                 cached: HashMap::new(),
-                parents: parents.clone(),
             })
             .collect();
         for &i in &files {
@@ -2891,10 +2918,10 @@ impl Archive {
                             {
                                 continue;
                             }
-                            // The directories exist already (the pass above), so this
-                            // is a lookup and the member's own name check.
-                            let dest = shard.parents.destination(&e.path)?;
-                            let fh = staged.create(i, &dest, e.mtime)?;
+                            // The path was resolved by the pass above; the create is
+                            // what checks the member's own name.
+                            let dest = &dests[i];
+                            let fh = staged.create(i, dest)?;
                             // Deliberately *not* `set_len(e.size)`: the size is a
                             // declared field of an untrusted archive, and pre-sizing
                             // meant a crafted directory could ask for terabytes of
@@ -2909,7 +2936,7 @@ impl Archive {
                                 // No slice will ever arrive, so this is the only handle
                                 // this member gets: apply its time here and let `commit`
                                 // skip the open it used to spend on it.
-                                staged.stamp_mtime(i, &fh);
+                                staged.stamp(i, &fh, e.mtime);
                             }
                             if shard.cached.len() < cache_cap {
                                 shard.cached.insert(i, (fh, 0));
@@ -3078,8 +3105,8 @@ impl Archive {
                                     if z > block.bytes().len() {
                                         return Err(Error::Corrupt("slice outside decoded block"));
                                     }
-                                    if let Some(h) = shard.hashers.get_mut(&sl.entry) {
-                                        if hash_members {
+                                    if hash_members {
+                                        if let Some(h) = shard.hashers.get_mut(&sl.entry) {
                                             h.update(&block.bytes()[a..z]);
                                         }
                                     }
@@ -3093,24 +3120,19 @@ impl Archive {
                                     let mut f = match shard.cached.remove(&sl.entry) {
                                         Some((f, pos)) if pos == sl.file_off => f,
                                         _ => {
-                                            let known = staged.dest(sl.entry);
-                                            let dest = match &known {
-                                                Some(d) => d.clone(),
-                                                None => shard
-                                                    .parents
-                                                    .destination(&self.entries[sl.entry].path)?,
-                                            };
-                                            let fresh = known.is_none();
-                                            // No `create_dir_all` here: every directory a
-                                            // member can land in was created before the
-                                            // first chunk was decoded, so this worker has
-                                            // nothing left to make.
-                                            staged.open_write(
-                                                sl.entry,
-                                                &dest,
-                                                self.entries[sl.entry].mtime,
-                                                fresh,
-                                            )?
+                                            let dest = &dests[sl.entry];
+                                            // `made` is exactly "this run created it and
+                                            // has not finished it", set by the create and
+                                            // cleared by the last write - so it answers
+                                            // the reopen question with one relaxed load
+                                            // instead of a per-worker hash set.
+                                            let fresh = !staged.is_made(sl.entry);
+                                            // No `create_dir_all` here and no path work:
+                                            // every destination a member can land in was
+                                            // resolved before the first chunk was
+                                            // decoded, so this worker has nothing left to
+                                            // build and nothing to ask the filesystem.
+                                            staged.open_write(sl.entry, dest, fresh)?
                                         }
                                     };
                                     if sl.file_off != 0 {
@@ -3128,15 +3150,23 @@ impl Archive {
                                     // which was 315-570 ms of a 2.0-3.9 s extraction of the
                                     // 1.5k- and 2.9k-member corpora.
                                     if sl.file_off + sl.len == self.entries[sl.entry].size {
-                                        staged.stamp_mtime(sl.entry, &f);
+                                        staged.stamp(sl.entry, &f, self.entries[sl.entry].mtime);
                                         // Whole, and nothing writes to it again: in the
                                         // direct mode this keeps it on disk if a later block
                                         // is refused (the format specification §9).
                                         staged.finish(sl.entry);
                                     }
-                                    shard
-                                        .cached
-                                        .insert(sl.entry, (f, sl.file_off + sl.len));
+                                    // Only a member with slices still to come is worth
+                                    // keeping open. A member that just took its last
+                                    // byte is closed here: parking it in the cache made
+                                    // a 200-byte member pay a map insert and then a
+                                    // close in a batch of `cache_cap`, for a handle no
+                                    // later slice will ever ask for.
+                                    if sl.file_off + sl.len != self.entries[sl.entry].size {
+                                        shard
+                                            .cached
+                                            .insert(sl.entry, (f, sl.file_off + sl.len));
+                                    }
                                 }
                             }
                             // Handles are bounded: a 100k-file tree cannot exhaust the
@@ -3206,9 +3236,9 @@ impl Archive {
                 if e.size != 0 {
                     continue;
                 }
-                let dest = parents.destination(&e.path)?;
-                let fh = staged.create(i, &dest, e.mtime)?;
-                staged.stamp_mtime(i, &fh);
+                let dest = &dests[i];
+                let fh = staged.create(i, dest)?;
+                staged.stamp(i, &fh, e.mtime);
                 staged.finish(i);
             }
         }
@@ -3217,18 +3247,15 @@ impl Archive {
             // `<another member>.cat-partial`, and then the two renames have one correct
             // order: the shorter staging name has to vacate the other's destination
             // before the longer one lands on it. In the direct mode every finished member
-            // has already left `dests`, so this loop finds nothing to move.
+            // has already left the made list, so this loop finds nothing to move.
             let mut order: Vec<(usize, usize)> = files
                 .iter()
-                .filter_map(|&i| {
-                    staged
-                        .dest(i)
-                        .map(|d| (staging_path(&d).as_os_str().len(), i))
-                })
+                .filter(|&&i| staged.is_made(i))
+                .map(|&i| (staging_path(&dests[i]).as_os_str().len(), i))
                 .collect();
             order.sort_unstable();
             for (_, i) in order {
-                staged.commit(i)?;
+                staged.commit(i, &dests[i], self.entries[i].mtime)?;
             }
         }
 
@@ -3382,41 +3409,47 @@ impl Archive {
         // arrives, so a refused archive still leaves no member behind (the format specification §9). What it
         // can leave is the empty directories this pass created, which §9.1 states for the
         // block path and which is now also true here.
+        //
+        // The destinations are resolved in the same pass, once each, for the same reason
+        // the block walk does it: the path is fully determined by the entries, so asking
+        // for it per member on the worker pays a lock and a hash lookup for an answer this
+        // thread already had.
+        let mut dests_guard = staged.dests.lock().unwrap();
+        dests_guard.resize(self.entries.len(), PathBuf::new());
         if !verify_only {
             for &i in &files {
                 parents.parent_dir(&self.entries[i].path)?;
+                dests_guard[i] = parents.destination(&self.entries[i].path)?;
             }
         }
+        let dests: &[PathBuf] = &dests_guard;
         std::thread::scope(|s| -> Result<()> {
             let mut hs = Vec::new();
             for w in 0..nshards {
                 let files = &files;
                 let cache = &cache;
-                // One copy of the proved set per worker, so the member path below takes no
-                // lock and no syscall beyond the member's own name.
-                let mut shard = parents.clone();
                 hs.push(s.spawn(move || -> Result<()> {
                     for (n, &i) in files.iter().enumerate() {
                         if n % nshards != w {
                             continue;
                         }
                         let e = &self.entries[i];
-                        let dest = shard.destination(&e.path)?;
+                        let dest = &dests[i];
                         let mut h = Xxh64::new();
                         let spans = self.spans(i);
                         if spans.is_empty() {
                             // A zero-length member still has to exist on disk; its
                             // digest is the digest of nothing.
                             if !verify_only {
-                                let fh = staged.create(i, &dest, e.mtime)?;
-                                staged.stamp_mtime(i, &fh);
+                                let fh = staged.create(i, dest)?;
+                                staged.stamp(i, &fh, e.mtime);
                                 drop(fh);
                             }
                         } else {
                             let mut f = if verify_only {
                                 None
                             } else {
-                                Some(staged.create(i, &dest, e.mtime)?)
+                                Some(staged.create(i, dest)?)
                             };
                             // Spans arrive in content order, so a handle only ever
                             // moves forward; the seek is for the runs that skip.
@@ -3444,7 +3477,7 @@ impl Archive {
                             // Same rule as the block pass: the stored time goes on while
                             // the handle is open, so `commit` never reopens the file.
                             if let Some(f) = f.as_ref() {
-                                staged.stamp_mtime(i, f);
+                                staged.stamp(i, f, e.mtime);
                             }
                             // Closed before the digest is checked: the rename that makes
                             // this member visible cannot move a file a handle still holds
@@ -3456,7 +3489,7 @@ impl Archive {
                         }
                         // Verified, so it may become visible.
                         if !verify_only {
-                            staged.commit(i)?;
+                            staged.commit(i, dest, e.mtime)?;
                         }
                     }
                     Ok(())
@@ -4107,6 +4140,195 @@ mod dedup_tests {
             resolve_dedup_spans(&mut entries).is_err(),
             "an `original` on a member that is not a copy"
         );
+    }
+    use super::{staging_path, Staged, WriteMode};
+    use std::fs;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    /// A scratch directory for one test, beside the crate for the reason
+    /// `scratch_file` gives: under a POSIX shell on Windows `TEMP` is `/tmp`, which the
+    /// Windows API cannot create a file in.
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(".tmp/staged-scratch")
+            .join(format!("{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A direct member's whole life on the rollback list is create -> made, last write ->
+    /// not made. Nothing else may clear the flag: `discard` relies on it being exactly the
+    /// set of files this run still owns, and the write path relies on it being exactly the
+    /// set of members that already have a file (so a reopened slice must not truncate).
+    #[test]
+    fn the_last_write_is_what_takes_a_direct_member_off_the_rollback_list() {
+        let dir = scratch_dir("direct");
+        let staged = Staged::new(WriteMode::Direct, 2);
+        let dest = dir.join("a.bin");
+        let f = staged.create(0, &dest).unwrap();
+        assert!(dest.exists(), "a direct member is created at its destination");
+        assert!(
+            staged.is_made(0),
+            "a created member is one a refusal has to delete"
+        );
+        assert!(
+            !staged.is_made(1),
+            "an entry this run never created must not be reported as its own"
+        );
+        staged.finish(0);
+        assert!(
+            !staged.is_made(0),
+            "a whole member stays on disk when a later block is refused (the format specification §9)"
+        );
+        drop(f);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `discard` deletes the members this run created and never finished, and only those.
+    #[test]
+    fn discard_deletes_the_unfinished_members_and_keeps_the_finished_ones() {
+        let dir = scratch_dir("discard");
+        let staged = Staged::new(WriteMode::Direct, 3);
+        let finished = dir.join("finished.bin");
+        let partial = dir.join("partial.bin");
+        let unused = dir.join("never-created.bin");
+        {
+            let mut dg = staged.dests.lock().unwrap();
+            dg.resize(3, PathBuf::new());
+            dg[0] = finished.clone();
+            dg[1] = partial.clone();
+            dg[2] = unused.clone();
+        }
+        let mut f = staged.create(0, &finished).unwrap();
+        f.write_all(b"whole").unwrap();
+        staged.finish(0);
+        let mut g = staged.create(1, &partial).unwrap();
+        g.write_all(b"half").unwrap();
+        drop(g);
+        drop(f);
+        staged.discard();
+        assert!(
+            finished.exists(),
+            "a member that finished keeps its bytes even when a later block fails"
+        );
+        assert!(
+            !partial.exists(),
+            "a member that never finished must not be left behind"
+        );
+        assert!(
+            !unused.exists(),
+            "an entry this run never created must not be created by the cleanup"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// In the staged mode `finish` deliberately does nothing: the member is still a
+    /// `.cat-partial` this run owns until its digest matches and `commit` moves it.
+    #[test]
+    fn a_staged_member_stays_owned_until_its_commit_lands_it() {
+        let dir = scratch_dir("stage");
+        let staged = Staged::new(WriteMode::Stage, 3);
+        let dest = dir.join("m.bin");
+        let stale = dir.join("stale.bin");
+        {
+            let mut dg = staged.dests.lock().unwrap();
+            dg.resize(3, PathBuf::new());
+            dg[0] = dest.clone();
+            dg[1] = stale.clone();
+            fs::write(staging_path(&stale), b"left over").unwrap();
+        }
+        let mut f = staged.create(0, &dest).unwrap();
+        f.write_all(b"bytes").unwrap();
+        drop(f);
+        staged.finish(0);
+        assert!(
+            staged.is_made(0),
+            "a staged member is still the run's to move or delete after its last write"
+        );
+        assert!(
+            !dest.exists(),
+            "nothing is visible at the destination before the digest has matched"
+        );
+        assert!(
+            staging_path(&dest).exists(),
+            "the bytes are at the staging name until the commit"
+        );
+        staged.commit(0, &dest, 0).unwrap();
+        assert!(!staged.is_made(0));
+        assert_eq!(fs::read(&dest).unwrap(), b"bytes");
+        assert!(
+            !staging_path(&dest).exists(),
+            "the staging name is gone once the member has landed"
+        );
+        // A second commit must be a no-op, not a second rename of a file that is gone.
+        staged.commit(0, &dest, 0).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"bytes");
+        // And a refusal still deletes a staging file that was never committed.
+        staged.create(1, &stale).unwrap();
+        staged.discard();
+        assert!(
+            !staging_path(&stale).exists(),
+            "discard removes the staging files of a refused staged run"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The stored time goes on once, on the handle the last write already holds. `commit`
+    /// must not open the file a second time for the same reason - that second open/close
+    /// cost 315-570 ms of a 2.0-3.9 s extraction of the 1,5xx- and 2,9xx-member corpora
+    /// (the earlier notes) - so it is handed the entry's time to use as a
+    /// *fallback* and has to see that the write already did it.
+    ///
+    /// The probe here is deliberately a different time: if the commit re-applied, the file
+    /// would carry that one instead.
+    #[test]
+    fn the_stored_time_is_applied_once_and_the_commit_does_not_repeat_it() {
+        use std::time::{Duration, SystemTime};
+        let when = |t: i64| SystemTime::UNIX_EPOCH + Duration::from_secs(t as u64);
+        const AT_WRITE: i64 = 1_600_000_000;
+        const AT_COMMIT: i64 = 1_500_000_000;
+
+        let dir = scratch_dir("stamp");
+        let staged = Staged::new(WriteMode::Stage, 1);
+        let dest = dir.join("s.bin");
+        {
+            let mut dg = staged.dests.lock().unwrap();
+            dg.resize(1, PathBuf::new());
+            dg[0] = dest.clone();
+        }
+        let mut f = staged.create(0, &dest).unwrap();
+        f.write_all(b"x").unwrap();
+        staged.stamp(0, &f, AT_WRITE);
+        // Stamping twice on a live handle is the same question and must not re-apply.
+        staged.stamp(0, &f, AT_COMMIT);
+        drop(f);
+        let part = staging_path(&dest);
+        assert_eq!(
+            fs::metadata(&part).unwrap().modified().unwrap(),
+            when(AT_WRITE),
+            "the time the last write applied is the one the file carries"
+        );
+        staged.commit(0, &dest, AT_COMMIT).unwrap();
+        assert_eq!(
+            fs::metadata(&dest).unwrap().modified().unwrap(),
+            when(AT_WRITE),
+            "the commit re-stamped a member the last write had already stamped"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A run that stops before the destination pass - a refused case collision, a
+    /// directory it cannot create - has created nothing, so `discard` must walk an empty
+    /// path list rather than index one.
+    #[test]
+    fn a_discard_before_a_destination_was_resolved_deletes_nothing() {
+        let staged = Staged::new(WriteMode::Direct, 4);
+        staged.discard();
+        assert!(!staged.is_made(0));
+        assert!(staged.dests.lock().unwrap().is_empty());
     }
 }
 
