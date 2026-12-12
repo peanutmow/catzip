@@ -1925,16 +1925,18 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
-        // The fourteen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
+        // The fifteen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
         // (78), line-pair with the continuing match model (80), second layer with the same
         // model (81, big blocks only), the bucketed line-pair lane (85 or 86, exactly one
         // of the two per block), line-column (82), line-column with the continuing match
-        // model (83), that lane with the two wider switches (84), the column lane (71) and
-        // the timestamp delta lane (79). Eleven hold the 32-bit pair slot (V20, V24, the
-        // layer lanes, the line pair lanes, 81, 82, 83, 84, 85/86 and 79); the three
+        // model (83), that lane with the two wider switches (84), the same lane with the
+        // per-context learning-rate schedule (88), the column lane (71) and the timestamp
+        // delta lane (79). Twelve hold the 32-bit pair slot (V20, V24, the
+        // layer lanes, the line pair lanes, 81, 82, 83, 84, 88, 85/86 and 79); the three
         // plain-table lanes are V11, line-indirect and the column lane, and three of them
         // (82/83/84) run only where the line-column trial fires - charged here as if they
         // always did, which is the conservative side of a memory bound.
+        15 => 12 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         14 => 11 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         11 => 8 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
         8 => 5 * cm::candidate_bytes(bits, big, true) + 3 * cm::candidate_bytes(bits, big, false),
