@@ -2158,6 +2158,33 @@ fn m15_chunk<const CH: usize>(dst: &mut [u8], op: usize, off: usize) {
     *d = *src;
 }
 
+/// The literal run's 32-byte arm as a fixed-size move: `&[u8; 32]` in, `&[u8; 32]` out - one
+/// load and one store a side, the same four instructions [`m15_chunk`] compiles to for a run
+/// of literals that is 17 to 32 bytes long, which on these corpora is most of the runs that
+/// reach this arm at all.
+///
+/// It replaces a `copy_from_slice` of two 32-byte windows. The windows are the ones the caller
+/// already tested - `ip + 32 <= ts.len()` and `op + 32 <= dst.len()`, the second because the
+/// destination always has a whole [`M15_SLACK`] of room - and only the first `lit` bytes are
+/// the run: the rest is slack the next token overwrites, exactly as with every other chunk.
+///
+/// Measured (`a measurement probe`'s `curil`/`curi` arms - identical loops, this one expression
+/// the difference) at **-0.4…+2.4 %, median +1.0 %**, 14 of 15 paired medians non-negative.
+/// That is at the edge of what this box resolves, so it banks a fraction of a percent and no
+/// more.
+#[inline(always)]
+fn m15_lit32(dst: &mut [u8], op: usize, ts: &[u8], ip: usize) {
+    let src: &[u8; 32] = match ts[ip..ip + 32].try_into() {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let d: &mut [u8; 32] = match <&mut [u8; 32]>::try_from(&mut dst[op..op + 32]) {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    *d = *src;
+}
+
 /// Copy `len` bytes of history from `op - off` to `op`.
 ///
 /// The chunk width is chosen by the match *length* first and the distance second, because
@@ -2183,7 +2210,16 @@ fn m15_chunk<const CH: usize>(dst: &mut [u8], op: usize, off: usize) {
 /// `dst` carries `M15_SLACK` bytes past `op + len`, so no chunk needs a tail case; the bytes
 /// a chunk writes past `len` are inside the slack or are rewritten by the next token, so
 /// the narrower store decodes to the same block either way.
-#[inline]
+///
+/// **`inline(always)` is this function's most expensive line, and it is the whole change.** The
+/// shipped loop used to call it - `2ece166`'s build contains `callq m15_copy_match` inside
+/// `m15_token_loop` - and the general path carries 30-59 % of this lane's tokens, so every
+/// match paid a call, a return and four arguments to move four to thirty-two bytes. Nothing
+/// about the copy changes, and no byte of any stream does: the same chunks move from the same
+/// offsets to the same place, the loop just stops paying for the trip.
+/// `a measurement probe`'s `curi`/`cur` arms are the control measurement - identical source, this one
+/// attribute - and §2 of the earlier notes has the numbers.
+#[inline(always)]
 fn m15_copy_match(dst: &mut [u8], op: usize, off: usize, len: usize) {
     debug_assert!(off >= 1 && off <= op);
     debug_assert!(op + len <= dst.len());
@@ -2335,7 +2371,7 @@ fn m15_token_loop<const G: u8, const TIER: bool>(
             } else if lit <= 16 && ip + 16 <= ilen {
                 dst[op..op + 16].copy_from_slice(&ts[ip..ip + 16]);
             } else if lit <= M15_SLACK && ip + M15_SLACK <= ilen {
-                dst[op..op + M15_SLACK].copy_from_slice(&ts[ip..ip + M15_SLACK]);
+                m15_lit32(dst, op, ts, ip);
             } else {
                 dst[op..op + lit].copy_from_slice(&ts[ip..ip + lit]);
             }
