@@ -257,83 +257,91 @@ pub const MATCH_BUCKET: usize = 4;
 /// Verified length a fresh match needs for each [`MM_VERIFY_SHIFT`] setting.
 pub const MM_VERIFY: [usize; 4] = [6, 8, 12, 16];
 
-/// The mixing/SSE experiments of an earlier sweep, on the switch bits the three words still had
-/// free (`exp` bit 14 and `exp3` bit 14, plus `exp3` bit 15 which [`SSE_LEN`] took when it
-/// came back; `exp3` bits 8-9 are [`MM_VERIFY_MASK`], and every other bit of both words is
-/// a switch or a rate).
+// -------------------------------------------------- the long-context switches
+//
+// These live in the fourth switch word (`exp4`), because `exp` and `exp2` are full and
+// `exp3` has one usable bit left and spends it on the fourth-word marker. `exp` bit 14 is
+// `LR_CTX`, `exp3` bits 8-9 are `MM_VERIFY_MASK`, `exp3` bit 14 is the probe-only
+// match-table size and `exp3` bit 15 marks a payload that carries `exp4`, so the word
+// travels in the probe payload behind a bit no earlier writer could set - a probe run
+// costs no rebuild and a three-word payload written before this word existed still decodes.
+
+/// An **order-8** hashed context as one more mixer input, into the model's own counter
+/// table (the six orders of `ORDERS_V3` are 1..=6, so this is the first context on the
+/// lane that can see a whole short word).
+pub const LONG_ORDER8: u16 = 0x0001;
+/// The same at **order-12**.
+pub const LONG_ORDER12: u16 = 0x0002;
+/// A **word-prefix** context: the rolling hash of the current alphanumeric run joined
+/// with the number of bytes into it. The two shipped word contexts are the run itself
+/// (`word_hash`) and the run joined with the previous word (`word_pair`), and neither can
+/// tell "`spe`" from "`spection`" where a prefix model can.
+pub const WORD_POS: u16 = 0x0004;
+/// A **sparse skip-gram**: the bytes at distance 2, 4 and 8 as one context. The shipped
+/// sparse context is (-2,-3), the wide pair adds (1,2,4) and (2,5), the stride context is
+/// (-8,-16) - the geometric ladder 2,4,8 was the one shape none of them had.
+pub const SKIP_248: u16 = 0x0008;
+/// An order-8 context in the **dedicated 2^22-slot table** `CmModel::t_long` instead of
+/// the shared one: a long context hashes to a slot nothing else uses, so it cannot evict
+/// the short orders that carry the block, and it costs 8 MiB instead of diluting a
+/// 2^27-slot table.
+pub const LONG_DED8: u16 = 0x0010;
+/// The same for order-12, in the same 2^22-slot table.
+pub const LONG_DED12: u16 = 0x0020;
+
+/// Bits of `exp4` that add a mixer input to the model's own counter table. Each takes one
+/// fixed slot of the probe window, in this order (`h_long[0]`, `h_long[1]`, the word
+/// prefix, the skip-gram).
+const LONG_SHARED: u16 = LONG_ORDER8 | LONG_ORDER12 | WORD_POS | SKIP_248;
+/// Bits of `exp4` that read the dedicated `t_long` table (2^22 slots).
+const LONG_DEDICATED: u16 = LONG_DED8 | LONG_DED12;
+/// Slots of the probe window `exp4` claims: four shared-table inputs and two dedicated
+/// ones, each at a fixed offset so any combination costs the same layout.
+const LONG_WINDOW: usize = 6;
+/// `exp3` bit 15 is the "a fourth switch word follows" marker, so `exp4` itself has bits 0-5
+/// assigned (below); bits 6 and above are unassigned, and a payload may only carry what the
+/// decoder accepts.
+const EXP4_MASK: u16 = LONG_SHARED | LONG_DEDICATED;
+/// `exp3` bit 15 marks a payload that carries a fourth switch word. `exp3` used to be
+/// masked to `0x7fff`, so no payload written before this bit existed can have it set.
+const EXP3_HAS_EXP4: u16 = 0x8000;
+
+/// Slots of the dedicated long-context table (`exp4` bits 4/5): 2^22 slots of two bytes,
+/// so 8 MiB - a tenth of the 2^27-slot pair table `ultra` allocates, and a figure
+/// `model_bytes` prices exactly, which is what keeps the reader's budget honest.
+const LONG_SLOTS: usize = 1 << 22;
+
+/// Bytes [`LONG_SLOTS`] holds, for the writer's pool plan: method 91 allocates it on
+/// top of every table `candidate_bytes` already prices, and a plan that left it out
+/// would be optimistic by 8 MiB per block for the one lane that carries it.
+pub const LONG_TABLE_BYTES: u64 = (LONG_SLOTS * 2) as u64;
+
+
+/// The mixing experiments of an earlier sweep, on the last two switch bits the three words had
+/// free (`exp` bit 14 and `exp3` bit 14; `exp3` bits 8-9 are [`MM_VERIFY_MASK`], and every
+/// other bit of both words is a switch or a rate).
 ///
 /// A **per-context mixer learning rate**: one saturating 8-bit visit counter per
 /// mixer context, and a shift that is faster while a context is fresh and slower once
 /// it is settled, instead of the one global `mixer_lr` every context shares.
 ///
 /// `exp` bit 14. Every lower bit of `exp` is a model selector and 15 is above the
-/// `0x7fff` the decoder accepts, so this was the last bit in the word. It was
-/// [`SSE_LEN`]'s until an earlier sweep priced both and this one gave -2,692 B against that
-/// stage's -201 B; the stage moved to the third word rather than disappearing, which is
-/// what [`SSE_LEN`] is. A draft of this lane used `exp3` bit 14
+/// `0x7fff` the decoder accepts, so this was the last bit in the word. It was a
+/// match-length SSE stage's until an earlier sweep priced both, and this one gave -2,692 B against
+/// that stage's -201 B. A draft of this lane used `exp3` bit 14
 /// instead, which made every bucket probe that carries `MM_PROBE_BIG` silently turn the
 /// per-context rate on; the probe/lane equivalence test caught it.
 pub const LR_CTX: u16 = 0x4000;
 
-/// A **standalone SSE keyed on the match-length bucket**, blended into the *first*
-/// layer's average: the seven buckets the mixer selector uses (`len_bucket`) crossed
-/// with the partial byte, joining `apm1`-`apm3` in the sum the first mixer's output is
-/// averaged against. `apm3` keys on the matched length too, but only as one of four
-/// sources in that average, and `apm5` refines the *second* layer's output instead -
-/// the bucket is a different use of the signal in each place.
-///
-/// `exp3` bit 15, the last bit the three switch words had: `exp` and `exp2` are full to
-/// their 15-bit ceilings and `exp3` was full to 14, so the third word is accepted at 16
-/// bits now (`0x7fff` -> `0xffff` in `encode_experiment3` and `decode_block`). No
-/// payload written before this bit existed can be carrying it: the reader refused
-/// anything above `0x7fff`, so widening the ceiling reinterprets nothing.
-///
-/// **Priced twice, refused twice, and the second answer is the one that settles it.**
-///
-/// An earlier sweep measured the stage at -201 B pooled over the seven 1 MiB middle slices on
-/// method 81's lane and rejected it beside [`LR_CTX`] - a decisive refusal, because the bit
-/// `LR_CTX` took was the one it was living in. But method 81 has not won a block since, so
-/// that figure could not say whether the stage pays on a lane the ladder actually lands on.
-/// Priced again on the lanes that now win (`an earlier benchmark --grid g4`, coded body,
-/// seven 1 MiB middle slices at 2^27, whole slice as one block, negative is smaller):
-///
-/// | slice | 83 | +len | 84 | +len | 88 | +len | 89 | +len |
-/// |---|---:|---:|---:|---:|---:|---:|---:|---:|
-/// | `binaries` | 304,022 | **303,919** | 299,897 | **299,808** | 299,201 | **299,135** | 299,522 | 299,534 |
-/// | `logs` | 66,046 | **65,989** | 65,780 | **65,721** | 65,643 | **65,586** | 65,502 | **65,494** |
-/// | `json` | 91,564 | **91,512** | 91,389 | **91,340** | 91,238 | **91,191** | 91,190 | **91,188** |
-/// | `csv` | 109,395 | **109,361** | 109,192 | **109,159** | 108,999 | **108,970** | 109,130 | **109,128** |
-/// | `enwik8` | 243,830 | **243,822** | 243,594 | **243,588** | 242,800 | 242,806 | 244,461 | 244,471 |
-/// | `tree` | 143,242 | 143,249 | 143,223 | 143,231 | 142,767 | 142,776 | 143,645 | 143,651 |
-/// | `canterbury` | 142,086 | 142,098 | 142,017 | 142,030 | 141,720 | 141,741 | 142,400 | 142,409 |
-/// | pooled | 1,100,185 | **1,099,950** | 1,095,092 | **1,094,877** | 1,092,368 | **1,092,205** | 1,095,850 | 1,095,875 |
-/// | delta | | **-235** | | **-215** | | **-163** | | **+25** |
-///
-/// Over all fifteen slices the four rows are -313, -301, -253 and +34 B, and 89 at the 2^24
-/// match tables is +33. So the bucket settles the question the way the bucket was suspected
-/// of settling it, and it settles it in both directions at once: on 83 and 84 the stage pays
-/// a little (five slices smaller, two larger - the shape an earlier sweep recorded), on **88 it pays
-/// less**, and on **89 it does not pay at all**. 89 already carries the match-table bucket,
-/// the second mixer layer and the sparse pair, and the layer's own `apm5` is keyed on the
-/// same seven buckets crossed with the same partial byte, so on that lane the 19th input is
-/// a duplicate of an input that is already there.
-///
-/// Shipping it was then tried and withdrawn. An id above 90 - 88 plus this bit and nothing
-/// else - was built, registered, pinned and run at the container as a nineteenth `ultra`
-/// candidate, and it moved **not one byte**: all thirteen harness corpora came out
-/// byte-identical to master (24,962,295 B in both arms). That is the same conclusion round
-/// 16 reached for the same stage on a different lane, and the reason is visible in the table
-/// above: the four corpora where the stage *helps* 88's lane (`binaries`, `logs`, `json`,
-/// `csv`) are the four another lane already wins by more, and on the four where 88's lane
-/// does win (`enwik8`, `tree`, `canterbury`, `silesia`) the stage makes it *worse* - so a
-/// block that reached 88 lost it to 89 or to the pair lane, and a block 88 wins is one
-/// where the stage is 6-29 B larger.
-///
-/// An id that never wins still costs a whole model pass on every block the trial fires on,
-/// so the id is gone and the bit stays probe-only. It is worth keeping for exactly what it
-/// just bought: `combined_grid.py --grid g4` can now price any future mixing change against
-/// a match-length stage without a rebuild.
-pub const SSE_LEN: u16 = 0x8000;
+// `exp3` bit 15 is the fourth-switch-word marker (`EXP3_HAS_EXP4`), not a switch. A
+// standalone match-length SSE stage - the seven mixer buckets crossed with the partial
+// byte, blended into the first layer's average - was priced there twice: -201 B pooled on
+// 81's lane in an earlier sweep, and -313/-301/-253/+34 B on 83/84/88/89 over fifteen 1 MiB slices
+// in an earlier sweep, where the bucket lane's own `apm5` already keys on the same seven buckets.
+// It was built as an `ultra` candidate twice and moved no container corpus either time, so
+// the stage is gone and the bit belongs to `exp4`. The tables are in `the measurement log`
+// §122.5 and `an earlier benchmark`; `combined_grid.py --grid g4` still
+// prices a match-length stage against any future mixing change without a rebuild.
 
 /// V24 state-pair with the sharpened mixer selector.
 pub const METHOD_CM_TUNED_V25_STATE_PAIR: u8 = 62;
@@ -897,6 +905,59 @@ pub const METHOD_CM_LINE_PAIR_BM_BUCKET: u8 = 85;
 /// larger - stays exact in both cases.
 pub const METHOD_CM_LINE_PAIR_BUCKET: u8 = 86;
 
+/// The long-context word method 91 adds to method 84's lane: `exp4` bit 4 (the
+/// dedicated order-8 context, a 2^22-slot table of its own), bit 0 (the same order-8
+/// context through the shared counter table), bit 3 (the (2,4,8) skip-gram) and bit 2
+/// (the word-prefix context).
+///
+/// Order-12 is *not* here, and that is the one number in the sweep that argued with
+/// the others: the shared order-12 context is worth -658 B on a 1 MiB `tree` slice but
+/// costs +41 B on `enwik8` and +210 B on `canterbury`, and every combination carrying
+/// it lost to the same combination without it (an earlier sweep, §119.5).
+const LINE_COL_MM_WIDE_LONG_EXP4: u16 = LONG_DED8 | LONG_ORDER8 | SKIP_248 | WORD_POS;
+
+/// Method 84's lane plus four long contexts (method 91): the *fourth* probe switch word's
+/// surviving bits, as one more id.
+///
+/// Method 84 is the lane `ultra` wins the text and source-tree corpora with and it carries
+/// no context longer than order 6: [`Model::V29`]'s orders are 1..=6 and the only
+/// longer-range information any payload can reach is the 6-byte match model. Three features
+/// (six bits) were built for the round-16 sweep; four of the six bits are here, all as extra
+/// mixer inputs on the same model, the same pair counters and the same switch groups as 84:
+///
+/// * an **order-8** context in a table of its own (`t_long`, 2^22 slots, 8 MiB - `exp4`
+///   bit 4), plus the same context through the shared counter table (bit 0). The
+///   dedicated table is what makes it pay: hashed into a 2^27-slot table that six short
+///   orders also own, the same context measured -0.075 % on `canterbury`; in a table that
+///   nothing else indexes, -0.149 %.
+/// * a **word-prefix** context (`exp4` bit 2): the current alphanumeric run joined with how
+///   many bytes into it the model is. The two word contexts every `V29` lane carries are the
+///   run itself and the run joined with the previous word; neither can tell `spe` at offset
+///   3 from `spe` at offset 9, and this one is worth -0.052 % inside the set (-182 B
+///   `canterbury`, -198 B `enwik8`, -109 B `tree`, -57 B `silesia`, -63 B `binaries`).
+/// * a **sparse skip-gram** of the bytes at distance 2, 4 and 8 (`exp4` bit 3), the one
+///   shape in the geometric ladder none of the shipped sparse contexts has. Alone it is a
+///   wash on text and -0.32 % on `binaries` / -0.44 % on `json`.
+///
+/// Measured on 1 MiB middle slices at 2^27, whole slice as one block, against 84:
+///
+/// | slice | 84 | **91** | delta |
+/// |---|---:|---:|---:|
+/// | `canterbury` | 142,025 | **141,670** | **-0.250 %** |
+/// | `enwik8` | 243,602 | **243,462** | -0.057 % |
+/// | `silesia` | 243,354 | **243,081** | **-0.112 %** |
+/// | `tree` | 143,231 | **142,847** | -0.268 % |
+/// | `binaries` | 299,905 | **298,615** | **-0.430 %** |
+/// | `json` | 91,397 | **90,859** | **-0.589 %** |
+/// | pooled | 1,163,514 | **1,160,534** | **-0.256 %** |
+///
+/// Every one of the six is smaller, which is why this is a candidate beside 84 and not a
+/// replacement: the ladder compares by size, so a block where it does not win keeps the
+/// payload it had, whether 84 or the round-17 combined lane (89) wrote it. `the measurement log` §119 has the container series and the rejected
+/// combinations - order-12 was the largest of them and is probe-only.
+pub const METHOD_CM_LINE_COL_MM_WIDE_LONG: u8 = 91;
+
+
 /// Method 83's lane with three more switches, all of them found by the round-15
 /// combination search: a [`MATCH_BUCKET`]-way bucket on the match table, the second mixer
 /// layer (`exp2` bit 0), the sparse pair (bit 5) and the 16-bit indirect history (bit 8).
@@ -1268,6 +1329,20 @@ pub fn encode_line_col_mm_wide_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE)
 }
 
+/// Method 84's lane plus the long-context word (method 91), see
+/// [`METHOD_CM_LINE_COL_MM_WIDE_LONG`]. Every switch is 84's except `exp4`, which the
+/// decoder derives from the id: `LINE_COL_MM_WIDE_LONG_EXP4`.
+pub fn encode_line_col_mm_wide_long_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = LINE_COL_MM_WIDE_EXP2;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+    p.exp4 = LINE_COL_MM_WIDE_LONG_EXP4;
+    encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG)
+}
+
+
 /// Method 84's lane with the per-context mixer learning rate (method 88), see
 /// [`METHOD_CM_LINE_COL_MM_WIDE_LR`]. One bit of `exp` differs from
 /// [`encode_line_col_mm_wide_block`], and the decoder derives it from the id.
@@ -1551,7 +1626,29 @@ fn probe_env(name: &str) -> Option<u32> {
 
 /// The three-word form of [`encode_experiment`]; see it for the payload layout and
 /// the two ways a probe payload is not a shipped one.
+///
+/// It is exactly `encode_experiment4(.., .., .., .., 0)`, and a zero fourth word is
+/// not written at all, so every payload this entry point can produce is
+/// byte-identical to the one it produced before the long-context word existed.
 pub fn encode_experiment3(data: &[u8], mem: &CmParams, exp: u16, exp2: u16, exp3: u16) -> Vec<u8> {
+    encode_experiment4(data, mem, exp, exp2, exp3, 0)
+}
+
+/// The four-word form: `[41][uvar exp][uvar exp2][uvar exp3][uvar exp4][uvar
+/// mem_bits][stream]`, with the fourth word present only when it is non-zero.
+///
+/// `exp3` bit 15 is the marker: it was masked off by every earlier writer (the words
+/// are masked to `0x7fff`), so a payload that carries it is one this build wrote and
+/// a three-word payload keeps decoding exactly as it did. `exp4` is the long-context
+/// word - see [`CmParams::exp4`] for the six bits.
+pub fn encode_experiment4(
+    data: &[u8],
+    mem: &CmParams,
+    exp: u16,
+    exp2: u16,
+    exp3: u16,
+    exp4: u16,
+) -> Vec<u8> {
     if data.len() < 32 {
         let mut out = Vec::with_capacity(data.len() + 1);
         out.push(crate::lz::METHOD_STORED);
@@ -1561,10 +1658,14 @@ pub fn encode_experiment3(data: &[u8], mem: &CmParams, exp: u16, exp2: u16, exp3
     // Mask each switch channel to the bits `decode_block` accepts, so a probe run
     // cannot write a payload the decoder would reject. The encoder and the decoder
     // agree on the same bits per word; anything above them is a caller mistake, not a
-    // format. The third word needs no mask: all sixteen of its bits are assigned, bit 15
-    // being `SSE_LEN`, and the reader accepts the word whole for the same reason.
+    // format. The third word's bit 15 is the fourth-word marker rather than a switch, so
+    // the mask above is `0x7fff` and the marker is OR-ed in after it.
     let exp = exp & 0x7fff;
     let exp2 = exp2 & 0x7fff;
+    let exp4 = exp4 & EXP4_MASK;
+    // The marker has to be set on a word the decoder reads before it knows the
+    // layout, so it goes in `exp3` - whose bit 15 no earlier payload could carry.
+    let exp3 = (exp3 & 0x7fff) | if exp4 != 0 { EXP3_HAS_EXP4 } else { 0 };
     // The probe writes the *bit count* where every other method writes a byte
     // figure, and the decoder rejects anything above 2^27: clamp here so a probe
     // encode can never produce a payload its own decoder refuses.
@@ -1593,7 +1694,8 @@ pub fn encode_experiment3(data: &[u8], mem: &CmParams, exp: u16, exp2: u16, exp3
     p.sharp_apm = true;
     p.exp = exp;
     p.exp2 = exp2;
-    p.exp3 = exp3;
+    p.exp3 = exp3 & 0x7fff;
+    p.exp4 = exp4;
     p.mem_bits = mem_bits;
     // The per-context rate's *schedule* is not in any switch word - it is a constant of the
     // lane, which is why method 88 needs an id. The probe's `LR_CTX` bit therefore has to
@@ -1613,6 +1715,9 @@ pub fn encode_experiment3(data: &[u8], mem: &CmParams, exp: u16, exp2: u16, exp3
     crate::varint::write_varint(&mut out, exp as u64);
     crate::varint::write_varint(&mut out, exp2 as u64);
     crate::varint::write_varint(&mut out, exp3 as u64);
+    if exp4 != 0 {
+        crate::varint::write_varint(&mut out, exp4 as u64);
+    }
     crate::varint::write_varint(&mut out, p.mem_bits as u64);
     encode_stream(data, &p, &mut out);
     out
@@ -1773,7 +1878,15 @@ const NWORD: usize = 2;
 /// per model is `Model::n_inputs`; the mixer and the input array are sized for
 /// the largest model and the extra slots stay zero, which is what lets one
 /// implementation serve every generation without changing their arithmetic.
-const MAXINPUTS: usize = MAXORDERS + NWORD + 22;
+///
+/// The 28: order-0, match, bias, match2 and the two stride slots (6), `V10`'s three
+/// record contexts (3), the four wide sparse pairs `n_extra` (`V6`/`V7`/`V18`/`V19`/
+/// `V21`/`V22`) plus the two line contexts, the ten slots the `exp2` probe window can
+/// claim, and the six the `exp4` long-context window claims. The largest model is
+/// `V21` (nine orders, ten extra inputs) with both windows full: 9 + 2 + 4 + 10 + 10 + 6
+/// = 41 = `MAXORDERS + NWORD + 28`. `next_slots` pushes the four shared long-context
+/// slots but not the two dedicated ones, so its list is shorter than that.
+const MAXINPUTS: usize = MAXORDERS + NWORD + 28;
 
 /// Contexts of the second mixer layer: 7 match buckets x 16 high nibbles x 8 bit
 /// positions.
@@ -2271,9 +2384,32 @@ pub struct CmParams {
     /// the two-word form; `Model::V29` carries its own rate offset separately, so its
     /// payloads do not depend on this word.
     ///
-    /// Bit 15 is [`SSE_LEN`], the one bit above the `0x7fff` this word was accepted at
+    /// Bit 15 is the fourth-switch-word marker, the one bit above the `0x7fff` this word
+    /// was accepted at before method 91 existed
     /// until a stage needed a home that `exp` and `exp2` no longer had.
     pub exp3: u16,
+    /// Fourth switch word for the probe channel: the *long-context* experiments, which
+    /// have no bit left in any of the three words above.
+    ///
+    /// `exp` and `exp2` carry fifteen live bits each and `exp3` spends twelve on the
+    /// match-model switches (0-6 rates, 7/10 the continuing pointers, 8-9 the verify
+    /// length, 11 the lane selector, 12/13 the bucket) and keeps bit 15 as the "a fourth
+    /// word follows" marker, so the long-context family needed a word of its own. Bits:
+    ///
+    /// * 0 - an **order-8** hashed context as one more mixer input, into the model's own
+    ///   counter table (`h_long[0]`).
+    /// * 1 - the same for **order-12** (`h_long[1]`).
+    /// * 2 - a **word-prefix** context: the current alphanumeric run *and the position
+    ///   inside it*, which is the one thing the two shipped word contexts cannot see.
+    /// * 3 - a **sparse skip-gram**: the bytes at distance 2, 4 and 8 as one context.
+    /// * 4 - an order-8 context in a **dedicated 2^22-slot table** (`t_long`) instead of
+    ///   the shared one, so the long context cannot dilute the six orders that win.
+    /// * 5 - the same for order-12, in the same 2^22-slot table.
+    ///
+    /// Zero on every shipped method byte, which is why an `exp4 = 0` payload is
+    /// byte-identical to the three-word form: the word is not written at all unless a bit
+    /// is set (see `encode_experiment4`).
+    pub exp4: u16,
     /// Whether the match tables scale to 2^24 slots instead of the shipped 2^20.
     ///
     /// The two tables are 4 MiB each at 2^20 and 64 MiB each at 2^24, which is the
@@ -2320,6 +2456,7 @@ impl CmParams {
             exp: 0,
             exp2: 0,
             exp3: 0,
+            exp4: 0,
             big_match: false,
         }
     }
@@ -2342,6 +2479,7 @@ impl CmParams {
             exp: 0,
             exp2: 0,
             exp3: 0,
+            exp4: 0,
             big_match: false,
         }
     }
@@ -2364,6 +2502,7 @@ impl CmParams {
             exp: 0,
             exp2: 0,
             exp3: 0,
+            exp4: 0,
             big_match: false,
         }
     }
@@ -2400,6 +2539,7 @@ impl CmParams {
             exp: 0,
             exp2: 0,
             exp3: 0,
+            exp4: 0,
             big_match: false,
         }
     }
@@ -2427,6 +2567,7 @@ impl CmParams {
             exp: 0,
             exp2: 0,
             exp3: 0,
+            exp4: 0,
             big_match: false,
         }
     }
@@ -2450,12 +2591,29 @@ impl CmParams {
             exp: 0,
             exp2: 0,
             exp3: 0,
+            exp4: 0,
             big_match: false,
         }
     }
 }
 
 /// Declared decoder memory for this method (counters + hash table + tables).
+/// Bytes of tables a payload allocates that are neither the counter table nor the two
+/// match tables: today only method 91's dedicated long-context table (`t_long`).
+///
+/// It has to be priced *on both sides*: `decoder_mem_bytes` adds it so the figure a
+/// payload declares is what it holds, and `mem_bits_from_declared` subtracts it before
+/// dividing, because a constant term left in the dividend is read back as extra
+/// counter slots - at 2^16 a 8 MiB table recovered a 2^21-bit counter table and the
+/// block decoded to rubbish.
+fn extra_table_bytes(exp4: u16) -> u64 {
+    if exp4 & LONG_DEDICATED != 0 {
+        LONG_TABLE_BYTES
+    } else {
+        0
+    }
+}
+
 pub fn decoder_mem_bytes(p: &CmParams) -> u64 {
     // Clamped for the same reason `CmModel::new` is: the declared figure is what the
     // decoder reconstructs the table size from, and it cannot reconstruct more than
@@ -2465,6 +2623,7 @@ pub fn decoder_mem_bytes(p: &CmParams) -> u64 {
     (1u64 << p.mem_bits.clamp(16, 27)) * p.model.slot_bytes()
         + slots * 4 * p.model.match_tables()
         + 64 * 1024
+        + extra_table_bytes(p.exp4)
 }
 
 /// Does this method byte carry the 2^24 match tables?
@@ -2500,10 +2659,21 @@ fn method_exp3(method: u8) -> u16 {
         }
         METHOD_CM_LINE_COL_MM_WIDE => LINE_COL_MM_WIDE_EXP3,
         METHOD_CM_LINE_COL_MM_WIDE_LR => LINE_COL_MM_WIDE_EXP3,
+        METHOD_CM_LINE_COL_MM_WIDE_LONG => LINE_COL_MM_WIDE_EXP3,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => {
             MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET
         }
         METHOD_CM_LINE_COL_LAYER_BUCKET => MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET,
+        _ => 0,
+    }
+}
+
+/// The fourth switch word a method byte *is*: the long-context family, which has no
+/// bit left in any of the three words above. Zero for every method but 91, so no
+/// payload written before it existed changes by one byte.
+fn method_exp4(method: u8) -> u16 {
+    match method {
+        METHOD_CM_LINE_COL_MM_WIDE_LONG => LINE_COL_MM_WIDE_LONG_EXP4,
         _ => 0,
     }
 }
@@ -2515,9 +2685,9 @@ fn method_exp3(method: u8) -> u16 {
 /// declared figure minus those constants divided by the slot width. The result is
 /// clamped to `16..=27` bits: a hostile header cannot make the decoder allocate more
 /// than 256 MiB of counters, and a truncated one cannot make it allocate nothing.
-fn mem_bits_from_declared(declared: u64, model: Model, big_match: bool) -> u32 {
+fn mem_bits_from_declared(declared: u64, model: Model, big_match: bool, extra: u64) -> u32 {
     let slots: u64 = if big_match { 1 << 24 } else { 1 << 20 };
-    let fixed: u64 = slots * 4 * model.match_tables() + 64 * 1024;
+    let fixed: u64 = slots * 4 * model.match_tables() + 64 * 1024 + extra;
     let per = declared.saturating_sub(fixed) / model.slot_bytes();
     let bits = 63 - per.max(1).leading_zeros();
     // 2^27 is the ceiling: a 32 MiB block puts two input bytes in every slot of a
@@ -2564,6 +2734,9 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         METHOD_CM_LINE_COL_MM_WIDE => Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2)),
         METHOD_CM_LINE_COL_MM_WIDE_LR => Some((LINE_COL_MM_WIDE_LR_EXP, LINE_COL_MM_WIDE_EXP2)),
         METHOD_CM_LINE_COL_LAYER_BUCKET => Some((SELECTOR_EXP, LINE_COL_LAYER_EXP2)),
+        // 91 is 84 plus the long-context word, which lives in a switch word of its
+        // own (`method_exp4`); the two it shares with 84 are 84's exactly.
+        METHOD_CM_LINE_COL_MM_WIDE_LONG => Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2)),
         _ => None,
     }
 }
@@ -2608,6 +2781,9 @@ fn model_bytes(p: &CmParams) -> u64 {
     }
     if p.exp2 & 0x100 != 0 {
         bytes += 2 << 16; // ind16
+    }
+    if p.exp4 & LONG_DEDICATED != 0 {
+        bytes += (LONG_SLOTS * 2) as u64; // t_long, the dedicated long contexts
     }
     if p.exp2 & 0x4000 != 0 {
         bytes += 1 << 16; // ind_word
@@ -2726,7 +2902,7 @@ fn payload_params(method: u8, declared: u64) -> Option<CmParams> {
     let mut p = params_for_method(method).unwrap_or_else(CmParams::max);
     p.model = model;
     p.big_match = big_match;
-    p.mem_bits = mem_bits_from_declared(declared, model, big_match);
+    p.mem_bits = mem_bits_from_declared(declared, model, big_match, extra_table_bytes(method_exp4(method)));
     if let Some((exp, exp2)) = method_switches(method) {
         p.exp = exp;
         p.exp2 = exp2;
@@ -2734,6 +2910,7 @@ fn payload_params(method: u8, declared: u64) -> Option<CmParams> {
         // leaves `exp3` at zero, and the probe method's own `exp3` (read from its
         // payload) is never overwritten by this.
         p.exp3 = method_exp3(method);
+        p.exp4 = method_exp4(method);
     }
     Some(p)
 }
@@ -3120,6 +3297,22 @@ pub struct CmModel {
     ind16: Vec<u16>,
     /// Model contexts built from (context hash, remembered byte).
     h_ind: [u32; 3],
+    /// Long-context hashes (`exp4` bits 0 and 1): an order-8 and an order-12 context,
+    /// hashed into the counter table the six short orders share.
+    h_long: [u32; 2],
+    /// Word-prefix context (`exp4` bit 2): the current alphanumeric run joined with
+    /// how many bytes into it the model already is.
+    h_wordpos: u32,
+    /// Bytes into the current word, for the prefix context above.
+    word_pos: u32,
+    /// Sparse skip-gram (`exp4` bit 3): the bytes at distance 2, 4 and 8.
+    h_skipgram: u32,
+    /// Dedicated long-context counters (`exp4` bits 4/5): 2^22 slots of the same
+    /// `(p12 << 4) | count` layout the plain table keeps, in a table of their own so
+    /// a long context cannot evict a short one. Empty unless a bit asks for it.
+    t_long: Vec<u16>,
+    /// The slot each dedicated long context read this bit, for `train`.
+    long_idx: [usize; 2],
     /// Two more sparse contexts (`exp2` bit 5): the (1,2,4) triple and the (2,5) pair.
     h_sparse2: [u32; 2],
     /// Column contexts (`exp2` bit 7): (column, one line back) and (column, two lines
@@ -3133,6 +3326,8 @@ pub struct CmModel {
     discount_early: bool,
     /// Probe switches (method 41): see [`CmParams::exp`].
     exp: u16,
+    /// Fourth switch word: the long-context family (see [`CmParams::exp4`]).
+    exp4: u16,
     /// Experimental wider sparse family (measurement only).
     h_extra: [u32; 4],
     n_extra: usize,
@@ -3219,12 +3414,6 @@ pub struct CmModel {
     apm4: Apm,
     /// SSE stage keyed on (match bucket, partial byte) - 1792 contexts, `exp2` bit2.
     apm5: Apm,
-    /// SSE stage keyed on (seven-bucket match length, partial byte) - 1792 contexts,
-    /// [`SSE_LEN`]. Unlike `apm5` this one hangs off the *first* layer, so it is in the
-    /// average every payload uses rather than inside a layered one.
-    apm_len: Apm,
-    /// Whether [`SSE_LEN`] is set, kept beside the table so the hot loop reads one bool.
-    sse_len: bool,
     /// Visit count per first-mixer context, for [`LR_CTX`]. Empty unless the bit is set.
     mix_hits: Vec<u8>,
     /// Fourth SSE stage keyed on the *byte the match model predicts* (`exp` bit 4).
@@ -3291,6 +3480,7 @@ impl CmModel {
             + self.w_isse.len() * 4
             + self.ind.len()
             + self.ind16.len() * 2
+            + self.t_long.len() * 2
             + self.ind_word.len()
             + self.sm_match.len() * 2
             + self.match_h.len() * 4
@@ -3344,6 +3534,13 @@ impl CmModel {
         // mixer's stride still stopped at `base` - a feature that measured nothing.
         if p.exp2 & (0x1f0 | 0x4000) != 0 {
             n_in += 10;
+        }
+        // The fourth switch word's long-context window sits past both of the above,
+        // six fixed slots for the six bits (`exp4`), so a lane that sets any of them
+        // widens the stride once. Every bit has its own slot whatever the others are:
+        // four shared-table inputs, then the two dedicated slots.
+        if p.exp4 & EXP4_MASK != 0 {
+            n_in += LONG_WINDOW;
         }
         Self {
             tb: tables(),
@@ -3464,6 +3661,17 @@ impl CmModel {
             },
             ind_word_pending: 0,
             h_word_ind: 0,
+            h_long: [0; 2],
+            h_wordpos: 0,
+            word_pos: 0,
+            h_skipgram: 0,
+            t_long: if p.exp4 & LONG_DEDICATED != 0 {
+                vec![1 << 15; LONG_SLOTS]
+            } else {
+                Vec::new()
+            },
+            long_idx: [0; 2],
+            exp4: p.exp4,
             sm_match: if p.exp2 & 0x2000 != 0 {
                 vec![32768u16; 16 * 2 * 8]
             } else {
@@ -3521,12 +3729,6 @@ impl CmModel {
                 if p.exp2 & 4 != 0 { 7 * 256 } else { 1 },
                 p.apm_rate,
             ),
-            apm_len: Apm::new(
-                tables(),
-                if p.exp3 & SSE_LEN != 0 { 7 * 256 } else { 1 },
-                p.apm_rate,
-            ),
-            sse_len: p.exp3 & SSE_LEN != 0,
             mix_hits: if p.exp & LR_CTX != 0 {
                 vec![0u8; mixer_ctxs]
             } else {
@@ -3614,6 +3816,25 @@ impl CmModel {
             }
             self.h_extra[i] = h;
         }
+        // Long contexts (`exp4`). Each hash is computed only when its bit is set, and
+        // the two dedicated-table bits share the hash with the shared-table ones.
+        if self.exp4 & (LONG_ORDER8 | LONG_DED8) != 0 {
+            self.h_long[0] = hash_history(data, pos, 8, 0x51ED_2701);
+        }
+        if self.exp4 & (LONG_ORDER12 | LONG_DED12) != 0 {
+            self.h_long[1] = hash_history(data, pos, 12, 0xC2B2_AE35);
+        }
+        if self.exp4 & SKIP_248 != 0 {
+            // Bytes at distance 2, 4 and 8: the geometric ladder none of the shipped
+            // sparse contexts (2,3), (1,4), (8,16), (1,2,4), (2,5) covers.
+            let mut hg: u32 = 0x811C_9DC5 ^ 0x4F1B_BCD3;
+            for d in [2usize, 4, 8] {
+                if pos >= d {
+                    hg = (hg ^ data[pos - d] as u32).wrapping_mul(0x0100_0193);
+                }
+            }
+            self.h_skipgram = hg;
+        }
         for (i, &order) in self.model.orders().iter().enumerate() {
             self.h[i] = hash_history(data, pos, order, 0x9E37_79B1u32.wrapping_mul(i as u32 + 1));
         }
@@ -3625,9 +3846,14 @@ impl CmModel {
                     .word_hash
                     .wrapping_mul(0x0100_0193)
                     .wrapping_add(b.to_ascii_lowercase() as u32 + 1);
+                // How far into the run the model is (`exp4` bit 2 keeps it):
+                // clipped at 31, because a prefix model wants "a word of about
+                // this shape" and the 32nd byte of a run is not more of it.
+                self.word_pos = (self.word_pos + 1).min(31);
             } else if self.word_hash != 0 {
                 self.prev_word = self.word_hash;
                 self.word_hash = 0;
+                self.word_pos = 0;
             }
             // Outside a word, keep the context distinct from the order-0 model
             // (which also keys on c0 alone).
@@ -3639,6 +3865,15 @@ impl CmModel {
             .word_hash
             .wrapping_mul(0x9E37_79B1)
             .wrapping_add(self.prev_word.rotate_left(11));
+        if self.exp4 & WORD_POS != 0 {
+            // The run and how far into it: `spe`+3 and `spe`+9 are different
+            // contexts, which is exactly what the two shipped word contexts cannot
+            // say (they key on the run alone and on the run plus the previous word).
+            self.h_wordpos = self
+                .word_hash
+                .wrapping_mul(0x2545_F491)
+                .wrapping_add(self.word_pos.wrapping_mul(0x85EB_CA6B) + 1);
+        }
         if self.exp2 & 0x4000 != 0 {
             // The slot recorded under the *previous* byte's word gets the byte that
             // followed it, then the current word's slot is looked up.
@@ -3988,6 +4223,23 @@ impl CmModel {
         if self.exp2 & 0x4000 != 0 {
             push(slot_idx(self.h_word_ind, c0, SALT_WORD_IND, mask), &mut n);
         }
+        // The long-context word's four shared-table inputs (`exp4`). The two
+        // dedicated-table ones are not here: they hash into `t_long`, and a prefetch of
+        // the same index in the counter table would be a line nothing reads.
+        if self.exp4 & LONG_SHARED != 0 {
+            for (bit, h, mul) in [
+                (LONG_ORDER8, self.h_long[0], 0x51ED_2701u32),
+                (LONG_ORDER12, self.h_long[1], 0x51ED_2701),
+                (WORD_POS, self.h_wordpos, 0xC2B2_AE35),
+                (SKIP_248, self.h_skipgram, 0x4F1B_BCD3),
+            ]
+            .into_iter()
+            {
+                if self.exp4 & bit != 0 {
+                    push((h ^ c0.wrapping_mul(mul)) as usize & mask, &mut n);
+                }
+            }
+        }
         n
     }
 
@@ -4156,6 +4408,44 @@ impl CmModel {
             let v = self.tb.stretch(R::read(self, i, base + 8));
             self.mixer.inputs[base + 8] = v;
         }
+        // The long-context window (`exp4`): four inputs through the model's own counter
+        // table, then two through the dedicated 2^22-slot one, each at a fixed slot so
+        // a sweep compares like with like whatever bits it sets.
+        if self.exp4 != 0 {
+            let base4 = base + if self.exp2 & (0x1f0 | 0x4000) != 0 { 10 } else { 0 };
+            if self.exp4 & LONG_ORDER8 != 0 {
+                let i = (self.h_long[0] ^ c0.wrapping_mul(0x51ED_2701)) as usize & self.mask;
+                let v = self.tb.stretch(R::read(self, i, base4 & (SM_GROUPS - 1)));
+                self.mixer.inputs[base4] = v;
+            }
+            if self.exp4 & LONG_ORDER12 != 0 {
+                let i = (self.h_long[1] ^ c0.wrapping_mul(0x51ED_2701)) as usize & self.mask;
+                let v = self.tb.stretch(R::read(self, i, (base4 + 1) & (SM_GROUPS - 1)));
+                self.mixer.inputs[base4 + 1] = v;
+            }
+            if self.exp4 & WORD_POS != 0 {
+                let i = (self.h_wordpos ^ c0.wrapping_mul(0xC2B2_AE35)) as usize & self.mask;
+                let v = self.tb.stretch(R::read(self, i, (base4 + 2) & (SM_GROUPS - 1)));
+                self.mixer.inputs[base4 + 2] = v;
+            }
+            if self.exp4 & SKIP_248 != 0 {
+                let i = (self.h_skipgram ^ c0.wrapping_mul(0x4F1B_BCD3)) as usize & self.mask;
+                let v = self.tb.stretch(R::read(self, i, (base4 + 3) & (SM_GROUPS - 1)));
+                self.mixer.inputs[base4 + 3] = v;
+            }
+            // The dedicated table keeps its own slot space, so these two touch no
+            // context group and `sm`/`w_isse` stay the size every lane has.
+            for (k, bit) in [LONG_DED8, LONG_DED12].into_iter().enumerate() {
+                if self.exp4 & bit != 0 {
+                    let mix = if k == 0 { 0x6B43_9E2D } else { 0x3C6E_F372 };
+                    let i = (self.h_long[k] ^ c0.wrapping_mul(mix)) as usize
+                        & (self.t_long.len() - 1);
+                    self.long_idx[k] = i;
+                    let v = self.tb.stretch(self.long_p(i));
+                    self.mixer.inputs[base4 + 4 + k] = v;
+                }
+            }
+        }
         let mp = self.match_prediction();
         self.mixer.inputs[idx_match] = if self.exp2 & 0x2000 != 0 {
             // Learned confidence: the same information the constant encodes, read out of a
@@ -4320,16 +4610,6 @@ impl CmModel {
             let w = self.sse_weights;
             let mut tot = w[0] + w[1] + w[2] + w[3];
             let mut sum = p * w[0] + a1 * w[1] + a2 * w[2] + a3 * w[3];
-            // Standalone match-length SSE (`exp3` bit 15): the same seven buckets the
-            // second layer's `apm5` uses, on the first layer's output, so it refines the
-            // average every payload uses instead of only a layered one.
-            if self.sse_len {
-                let al = self
-                    .apm_len
-                    .pp(self.tb, p, (len_bucket << 8) | (c0 & 0xFF) as usize);
-                sum += al;
-                tot += 1;
-            }
             // Whether the match-byte stage produced a live prediction this bit; the
             // second layer below uses it both as an input and as a gate.
             let mut a4_live = 0u32;
@@ -4493,12 +4773,6 @@ impl CmModel {
             self.apm1.update(bit);
             self.apm2.update(bit);
             self.apm3.update(bit);
-            // `apm3` is walked in both arms of `predict`, so it always trains; the
-            // match-length stage only exists inside the `has_match_sse` arm, and its
-            // update has to follow the same test or encoder and decoder part company.
-            if self.sse_len && self.model.has_match_sse() {
-                self.apm_len.update(bit);
-            }
         }
         if self.exp & 256 != 0 && self.model.has_match_sse() {
             self.apm_mb.update(bit);
@@ -4650,6 +4924,34 @@ impl CmModel {
             let i = (self.h_word_ind ^ self.c0.wrapping_mul(0x4C9F_1D33)) as usize & self.mask;
             W::write(self, i, bit, base + 8);
         }
+        // The long-context window, at the slots and hashes `feed` read (see there):
+        // `c0` has not moved since, so the indices are the same and the four shared
+        // inputs go through the same counter writer as every other group.
+        if self.exp4 != 0 {
+            let base4 = base + if self.exp2 & (0x1f0 | 0x4000) != 0 { 10 } else { 0 };
+            if self.exp4 & LONG_ORDER8 != 0 {
+                let i = (self.h_long[0] ^ self.c0.wrapping_mul(0x51ED_2701)) as usize & self.mask;
+                W::write(self, i, bit, base4 & (SM_GROUPS - 1));
+            }
+            if self.exp4 & LONG_ORDER12 != 0 {
+                let i = (self.h_long[1] ^ self.c0.wrapping_mul(0x51ED_2701)) as usize & self.mask;
+                W::write(self, i, bit, (base4 + 1) & (SM_GROUPS - 1));
+            }
+            if self.exp4 & WORD_POS != 0 {
+                let i = (self.h_wordpos ^ self.c0.wrapping_mul(0xC2B2_AE35)) as usize & self.mask;
+                W::write(self, i, bit, (base4 + 2) & (SM_GROUPS - 1));
+            }
+            if self.exp4 & SKIP_248 != 0 {
+                let i = (self.h_skipgram ^ self.c0.wrapping_mul(0x4F1B_BCD3)) as usize & self.mask;
+                W::write(self, i, bit, (base4 + 3) & (SM_GROUPS - 1));
+            }
+            for (k, b) in [LONG_DED8, LONG_DED12].into_iter().enumerate() {
+                if self.exp4 & b != 0 {
+                    let i = self.long_idx[k];
+                    self.bump_long(i, bit);
+                }
+            }
+        }
     }
 
     /// Every slot and context group `train` is about to write, in the order the shipped
@@ -4736,6 +5038,23 @@ impl CmModel {
         for (bit, h, mul, off) in probe_slots {
             if self.exp2 & bit != 0 {
                 push!(n, (h ^ c0.wrapping_mul(mul)) as usize & self.mask, base + off);
+            }
+        }
+        // The long-context word's four shared-table inputs, at the slots and salts
+        // `feed` reads them (the two dedicated-table bits are not in this list: they
+        // live in `t_long`, which no `W` writer touches).
+        if self.exp4 & EXP4_MASK != 0 {
+            let base4 = base + if self.exp2 & (0x1f0 | 0x4000) != 0 { 10 } else { 0 };
+            let long_slots: [(u16, u32, u32, usize); 4] = [
+                (LONG_ORDER8, self.h_long[0], 0x51ED_2701, 0),
+                (LONG_ORDER12, self.h_long[1], 0x51ED_2701, 1),
+                (WORD_POS, self.h_wordpos, 0xC2B2_AE35, 2),
+                (SKIP_248, self.h_skipgram, 0x4F1B_BCD3, 3),
+            ];
+            for (bit, h, mul, off) in long_slots {
+                if self.exp4 & bit != 0 {
+                    push!(n, (h ^ c0.wrapping_mul(mul)) as usize & self.mask, base4 + off);
+                }
             }
         }
         n
@@ -5283,6 +5602,16 @@ impl CmModel {
         }
     }
 
+    /// 12-bit P(1) held by a slot of the dedicated long-context table (`exp4` bits 4/5).
+    ///
+    /// The slot layout is the one `t` uses on a count-based lane - `(4096 - p) << 4`
+    /// with the visit count in the low nibble - so the read is the same expression the
+    /// plain-table reader uses and a settled slot means the same thing on both.
+    #[inline]
+    fn long_p(&self, idx: usize) -> u32 {
+        4096 - ((self.t_long[idx] >> 4) as u32)
+    }
+
     /// The two ISSE inputs in stretch units, or zero when the mode is off.
     #[inline]
     fn isse_stretch(&self, idx: usize, g: usize) -> (i32, i32) {
@@ -5512,6 +5841,20 @@ impl CmModel {
         let g: i32 = if bit == 0 { 65535 } else { 0 };
         self.t[idx] = (v + ((g - v) >> self.rate)) as u16;
         }
+    }
+
+    /// Count-based update of one slot of the dedicated long-context table:
+    /// exactly `bump_tab`'s adaptive arm, on a table that is not the model's.
+    #[inline]
+    fn bump_long(&mut self, idx: usize, bit: u32) {
+        let v = self.t_long[idx];
+        let p = (v >> 4) as i32;
+        let c = (v & 15) as usize;
+        // The slot holds `4096 - p`, so a zero bit is the move towards 4096.
+        let target = if bit == 0 { 4096 } else { 0 };
+        let np = (p + (((target - p) * ADAPT_RECIP[c]) >> 16)).clamp(1, 4095);
+        let nc = if c < 15 { c + 1 } else { 15 } as u16;
+        self.t_long[idx] = ((np as u16) << 4) | nc;
     }
 }
 
@@ -6019,6 +6362,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_LINE_TS_LANE => Model::V29,
         METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM | METHOD_CM_LINE_COL_MM_WIDE => Model::V29,
         METHOD_CM_LINE_COL_MM_WIDE_LR | METHOD_CM_LINE_COL_TS => Model::V29,
+        METHOD_CM_LINE_COL_MM_WIDE_LONG => Model::V29,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => Model::V29,
         METHOD_CM_LINE_COL_LAYER_BUCKET => Model::V29,
         METHOD_CM_SECOND_LAYER_BM_MM => Model::V11,
@@ -6102,6 +6446,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_COL_MM_WIDE
             | METHOD_CM_LINE_COL_MM_WIDE_LR
             | METHOD_CM_LINE_COL_LAYER_BUCKET
+            | METHOD_CM_LINE_COL_MM_WIDE_LONG
             | METHOD_CM_LINE_PAIR_BM_BUCKET
             | METHOD_CM_LINE_PAIR_BUCKET
             | METHOD_CM_EXPERIMENT
@@ -6160,6 +6505,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_COL_MM_WIDE
                 | METHOD_CM_LINE_COL_MM_WIDE_LR
                 | METHOD_CM_LINE_COL_LAYER_BUCKET
+                | METHOD_CM_LINE_COL_MM_WIDE_LONG
                 | METHOD_CM_LINE_PAIR_BM_BUCKET
                 | METHOD_CM_LINE_PAIR_BUCKET
                 | METHOD_CM_EXPERIMENT
@@ -6305,6 +6651,14 @@ fn decode_inner(
     } else {
         0
     };
+    // And a fourth when the long-context family needed its own word, marked by bit 15
+    // of `exp3` (which every earlier writer masked off, so an older three-word payload
+    // cannot be misread as carrying one).
+    let exp4 = if method == METHOD_CM_EXPERIMENT && exp3 & EXP3_HAS_EXP4 as u64 != 0 {
+        crate::varint::read_varint(payload, &mut hpos)?
+    } else {
+        0
+    };
     let declared_mem = crate::varint::read_varint(payload, &mut hpos)?;
     // The declared decoder memory *is* the counter-table size, so the payload is
     // self-describing: the decoder derives `mem_bits` from it instead of trusting
@@ -6322,7 +6676,12 @@ fn decode_inner(
         }
         declared_mem as u32
     } else {
-        mem_bits_from_declared(declared_mem, decoded_model, method_big_match(method))
+        mem_bits_from_declared(
+            declared_mem,
+            decoded_model,
+            method_big_match(method),
+            extra_table_bytes(method_exp4(method)),
+        )
     };
     // The record length is part of the model, so it sits in the payload ahead of
     // the stream: the decoder cannot detect what it has not decoded yet.
@@ -6391,6 +6750,7 @@ fn decode_inner(
     let mut params = CmParams {
         exp2: 0,
         exp3: 0,
+        exp4: 0,
         adaptive: p.adaptive,
         sse_weights: p.sse_weights,
         match_conf: p.match_conf,
@@ -6418,14 +6778,17 @@ fn decode_inner(
             return Err(Error::Corrupt("experimental switches out of range"));
         }
         params.exp2 = exp2 as u16;
-        // The third word is the one accepted whole: bit 15 is `SSE_LEN`, and no payload
-        // written while the ceiling was `0x7fff` can be carrying it, because it was
-        // refused. The first two keep their 15 bits.
-        if exp3 & !0xffff != 0 {
+        // Bit 15 is this build's "a fourth word follows" marker, not a switch, so the
+        // range check runs on the fifteen bits the model reads.
+        if exp3 & !(0x7fff | EXP3_HAS_EXP4 as u64) != 0 {
             return Err(Error::Corrupt("experimental switches out of range"));
         }
-        params.exp3 = exp3 as u16;
+        params.exp3 = (exp3 & 0x7fff) as u16;
         apply_lr_ctx_sched(&mut params, exp & LR_CTX as u64 != 0);
+        if exp4 & !(EXP4_MASK as u64) != 0 {
+            return Err(Error::Corrupt("experimental switches out of range"));
+        }
+        params.exp4 = exp4 as u16;
         if exp3 & MM_PROBE_V29 as u64 != 0 {
             params.model = Model::V29;
         } else if exp2 & 0x200 != 0 {
@@ -6454,6 +6817,7 @@ fn decode_inner(
         params.exp = exp;
         params.exp2 = exp2;
         params.exp3 = method_exp3(method);
+        params.exp4 = method_exp4(method);
         // The per-context rate schedule (method 88) travels with the method byte, not in
         // the payload, so the reader rebuilds it from the same one function the encoder's
         // builder calls.
@@ -6695,13 +7059,13 @@ pub fn decode_block_with_dicts<'a>(
         let mut t = adaptive_params(Model::V20, p);
         t.sharp_apm = true;
         t.big_match = false;
-        t.mem_bits = mem_bits_from_declared(mem, t.model, t.big_match);
+        t.mem_bits = mem_bits_from_declared(mem, t.model, t.big_match, 0);
         owned = t;
         &owned
     } else {
         let mut t = params_for_method(METHOD_CM_DICT).unwrap_or_else(CmParams::max);
         t.model = model_for_method(METHOD_CM_DICT).unwrap_or(Model::V1);
-        t.mem_bits = mem_bits_from_declared(mem, t.model, false);
+        t.mem_bits = mem_bits_from_declared(mem, t.model, false, 0);
         owned = t;
         &owned
     };
@@ -6933,20 +7297,21 @@ mod tests {
         decode_block(&enc3, &mut out3, data.len(), &p).expect("a payload with exp3 decodes");
         assert_eq!(out3, data);
 
-        // The two-word form *is* the three-word form with a zero third word. The first two
-        // words are masked to the 15 bits the decoder accepts; the third is not masked at
-        // all any more, because `SSE_LEN` took bit 15 and every bit of it is assigned - so
-        // 0x9abc and 0x1abc are two different switch words and not one.
+        // The two-word form *is* the three-word form with a zero third word. The third
+        // word is read on its fifteen switch bits - bit 15 is the fourth-word marker, which
+        // the encoder sets from the fourth word and never from the caller - so 0x9abc and
+        // 0x1abc are the same switch word, and neither carries a marker because no fourth
+        // word follows.
         assert_eq!(encode_experiment(&data, &p, 0, 0), encode_experiment3(&data, &p, 0, 0, 0));
-        assert_ne!(
-            encode_experiment3(&data, &p, 0, 0, 0x9abc),
-            encode_experiment3(&data, &p, 0, 0, 0x1abc),
-            "the third word is taken whole: bit 15 is `SSE_LEN`"
-        );
         assert_eq!(
-            encode_experiment3(&data, &p, 0, 0, 0x9abc),
-            encode_experiment3(&data, &p, 0, 0, SSE_LEN | 0x1abc),
-            "the two words differ by exactly the stage bit"
+            encode_experiment3(&data, &p, 0, 0, 0x1abc),
+            encode_experiment3(&data, &p, 0, 0, 0x1abc & 0x7fff),
+            "the third word is read on its fifteen switch bits"
+        );
+        assert_ne!(
+            encode_experiment4(&data, &p, 0, 0, 0x1abc, LONG_ORDER8),
+            encode_experiment3(&data, &p, 0, 0, 0x1abc),
+            "a fourth word makes a different payload"
         );
     }
 
@@ -6964,12 +7329,19 @@ mod tests {
         let mut out = Vec::new();
         let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
         assert!(format!("{err}").contains("experimental table size out of range"));
-        // exp3 = 0x10000 is above the mask the decoder accepts. The mask moved from
-        // `0x7fff` to `0xffff` when `SSE_LEN` took bit 15, so the ceiling the reader
-        // enforces moved with it (LEB128: 0x80 0x80 0x04) - and 0x8000, which used to be
-        // this half of the test, is a switch bit now.
+        // `exp3` bit 15 is the "a fourth word follows" marker, so the word itself is full:
+        // a value above bit 15 is what has to be refused now (LEB128 0x80 0x80 0x04 for
+        // 0x1_0000). This used to feed 0x8000, which is a legitimate marker.
         let payload = [
             METHOD_CM_EXPERIMENT, 0, 0, 0x80, 0x80, 0x04, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut out = Vec::new();
+        let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
+        assert!(format!("{err}").contains("experimental switches out of range"));
+        // A fourth word *above* its own mask is refused the same way: bit 6 is not a
+        // long context and a payload claiming it is not one this build wrote.
+        let payload = [
+            METHOD_CM_EXPERIMENT, 0, 0, 0x80, 0x80, 0x02, 0x40, 16, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         let mut out = Vec::new();
         let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
@@ -7037,7 +7409,7 @@ mod tests {
         lane.exp2 = 0x10;
         assert_eq!(lane.model.slot_bytes(), 4, "V29 reads the merged pair slot");
         assert_eq!(
-            mem_bits_from_declared(decoder_mem_bytes(&lane), Model::V29, false),
+            mem_bits_from_declared(decoder_mem_bytes(&lane), Model::V29, false, 0),
             27,
             "method 78 declares the pair slot, and the figure must recover 2^27"
         );
@@ -7193,7 +7565,7 @@ mod tests {
         let mut at = 1usize;
         let declared = crate::varint::read_varint(&on, &mut at).expect("declared bytes");
         assert_eq!(
-            mem_bits_from_declared(declared, Model::V11, true),
+            mem_bits_from_declared(declared, Model::V11, true, 0),
             18,
             "method 81's declared memory must recover the table size it was built at"
         );
@@ -7240,7 +7612,7 @@ mod tests {
             let mut at = 1usize;
             let declared = crate::varint::read_varint(&enc, &mut at).expect("declared bytes");
             assert_eq!(
-                mem_bits_from_declared(declared, Model::V29, big),
+                mem_bits_from_declared(declared, Model::V29, big, 0),
                 18,
                 "method {method}: the declared memory must recover the table size"
             );
@@ -7498,7 +7870,12 @@ mod tests {
         // match pair), so the byte names its own tables.
         let mut at = 1usize;
         let declared = crate::varint::read_varint(&enc, &mut at).expect("declared bytes");
-        assert_eq!(mem_bits_from_declared(declared, Model::V29, false), 18);
+        // Method 89 sets no `exp4` bit, so the constant term is zero: the fourth argument
+        // is the same `extra_table_bytes(method_exp4(..))` every caller passes.
+        assert_eq!(
+            mem_bits_from_declared(declared, Model::V29, false, 0),
+            18
+        );
         assert!(!method_big_match(METHOD_CM_LINE_COL_LAYER_BUCKET));
 
         // The byte reconstructs the whole parameter set the encoder used - the check that
@@ -7646,7 +8023,7 @@ mod tests {
             "the second first-layer mixer must be in the declared memory"
         );
         assert_eq!(
-            mem_bits_from_declared(decoder_mem_bytes(&lane), lane.model, false),
+            mem_bits_from_declared(decoder_mem_bytes(&lane), lane.model, false, extra_table_bytes(lane.exp4)),
             27,
             "method 82 declares the pair slot, and the figure must recover 2^27"
         );
@@ -7816,12 +8193,181 @@ mod tests {
             "the two-byte indirect history must be in the declared memory"
         );
         assert_eq!(
-            mem_bits_from_declared(decoder_mem_bytes(&lane), lane.model, false),
+            mem_bits_from_declared(decoder_mem_bytes(&lane), lane.model, false, extra_table_bytes(lane.exp4)),
             20
         );
         let mut out = Vec::new();
         decode_block(&enc, &mut out, data.len(), &p).expect("method 84 decodes");
         assert_eq!(out, data, "method 84 must round-trip exactly");
+    }
+
+    /// Method 91 must be the *probe configuration* the round-16 sweep measured, not a lane
+    /// that merely resembles it.
+    ///
+    /// The sweep reached the long-context family through the probe channel's fourth switch
+    /// word (`CM_EXP4` on `a measurement probe`), so the number that justifies the id -0.256 %
+    /// pooled over six 1 MiB middle slices at 2^27 - is the number for *those* bytes. The
+    /// two payloads have different headers (the probe carries four switch words and a table
+    /// size, the shipped byte carries the byte figure the reader prices its budget from), so
+    /// the coded body is what has to match.
+    #[test]
+    fn method_91_codes_the_probe_configuration_the_sweep_measured() {
+        let data = repeated_block();
+        let p = CmParams::clamped(&CmParams {
+            mem_bits: 20,
+            ..CmParams::max()
+        });
+        let mut probe_p = adaptive_params(Model::V29, &p);
+        probe_p.sharp_apm = true;
+        probe_p.exp = SELECTOR_EXP;
+        probe_p.exp2 = LINE_COL_MM_WIDE_EXP2;
+        // `MM_PROBE_V29` is the probe's model selector and is read by the encoder only: it
+        // is what makes the sweep's lane method 84's model rather than V11's.
+        probe_p.exp3 = MM_PROBE_V29 | MM_CONTINUE | MM_CONTINUE2;
+        let probe = encode_experiment4(
+            &data,
+            &probe_p,
+            probe_p.exp,
+            probe_p.exp2,
+            probe_p.exp3,
+            LINE_COL_MM_WIDE_LONG_EXP4,
+        );
+        let enc = encode_line_col_mm_wide_long_block(&data, &p);
+        assert_eq!(enc[0], METHOD_CM_LINE_COL_MM_WIDE_LONG);
+        // The probe header is `[41]`, four switch words and the table size; method 91's is
+        // `[88]` and the declared byte figure.
+        assert_eq!(
+            coded_body(&enc, 1),
+            coded_body(&probe, 5),
+            "method 91 must code the body the sweep priced (`exp4` {LINE_COL_MM_WIDE_LONG_EXP4:#06x})"
+        );
+        // It is not 84: the long contexts have to move bytes on a block with repeats.
+        let m84 = encode_line_col_mm_wide_block(&data, &p);
+        assert_ne!(m84, enc, "method 91 must differ from 84");
+        // And the byte is the whole switch set: decoding derives what the encoder set.
+        let enc_lane = {
+            let mut q = adaptive_params(Model::V29, &p);
+            q.sharp_apm = true;
+            q.exp = SELECTOR_EXP;
+            q.exp2 = LINE_COL_MM_WIDE_EXP2;
+            q.exp3 = MM_CONTINUE | MM_CONTINUE2;
+            q.exp4 = LINE_COL_MM_WIDE_LONG_EXP4;
+            q
+        };
+        let lane = payload_params(METHOD_CM_LINE_COL_MM_WIDE_LONG, decoder_mem_bytes(&enc_lane))
+            .expect("method 91 names a parameter record");
+        assert_eq!(lane.model, Model::V29);
+        assert_eq!(lane.exp, SELECTOR_EXP);
+        assert_eq!(lane.exp2, LINE_COL_MM_WIDE_EXP2);
+        assert_eq!(lane.exp3, MM_CONTINUE | MM_CONTINUE2);
+        assert_eq!(
+            lane.exp4, LINE_COL_MM_WIDE_LONG_EXP4,
+            "the fourth switch word is the method byte's, not the caller's"
+        );
+        assert!(lane.adaptive && lane.sharp_apm);
+        // The dedicated long-context table is in the declared memory, and the figure still
+        // recovers the counter size the encoder used.
+        let mut no_long = lane;
+        no_long.exp4 &= !LONG_DEDICATED;
+        assert!(
+            model_bytes(&lane) > model_bytes(&no_long),
+            "the dedicated 2^22-slot table must be in the declared memory"
+        );
+        assert_eq!(
+            decoder_mem_bytes(&lane) - decoder_mem_bytes(&no_long),
+            (LONG_SLOTS * 2) as u64,
+            "and it must be exactly the 8 MiB it allocates"
+        );
+        let mut out = Vec::new();
+        decode_block(&enc, &mut out, data.len(), &p).expect("method 91 decodes");
+        assert_eq!(out, data, "method 91 must round-trip exactly");
+    }
+
+    /// Method 91's dedicated table is a *constant* term in the memory figure, so it has to be
+    /// subtracted before the table size is recovered - at every geometry, including the 2^16
+    /// floor where 8 MiB is 128 times the counter table itself.
+    ///
+    /// `mem_bits_from_declared` divides what is left of the declared figure by the slot
+    /// width, and a term left in the dividend is read back as extra slots: without the
+    /// subtraction, a 2^16 payload declares `4 * 2^16 + 8 MiB` and the decoder rebuilds a
+    /// 2^21-slot table - a different model, the right number of wrong bytes, and `Ok`.
+    #[test]
+    fn method_91_recovers_its_counter_size_from_its_declared_memory_at_every_geometry() {
+        let data = repeated_block();
+        for bits in [16u32, 18, 20, 24, 27] {
+            let p = CmParams::clamped(&CmParams {
+                mem_bits: bits,
+                ..CmParams::max()
+            });
+            let lane = {
+                let mut q = adaptive_params(Model::V29, &p);
+                q.sharp_apm = true;
+                q.exp = SELECTOR_EXP;
+                q.exp2 = LINE_COL_MM_WIDE_EXP2;
+                q.exp3 = MM_CONTINUE | MM_CONTINUE2;
+                q.exp4 = LINE_COL_MM_WIDE_LONG_EXP4;
+                q
+            };
+            let declared = decoder_mem_bytes(&lane);
+            let back = payload_params(METHOD_CM_LINE_COL_MM_WIDE_LONG, declared)
+                .expect("method 91 names a parameter record");
+            assert_eq!(back.mem_bits, bits, "the declared figure must recover 2^{bits}");
+            // The whole loop: encode at this geometry, read the header back, decode.
+            let enc = encode_line_col_mm_wide_long_block(&data, &p);
+            let mut out = Vec::new();
+            decode_block(&enc, &mut out, data.len(), &p)
+                .unwrap_or_else(|e| panic!("method 91 at 2^{bits} does not decode: {e}"));
+            assert_eq!(out, data, "method 91 must round-trip at 2^{bits}");
+        }
+    }
+
+    /// A probe payload with no long-context bit set must stay the three-word payload it has
+    /// always been: no marker, no fourth word, byte for byte.
+    ///
+    /// That is what makes this round's `exp4 = 0` arm - the one every measurement in it calls
+    /// "method 84" - the bytes the round-139 sweep measured, and it is why the fourth word is
+    /// written behind a marker instead of unconditionally.
+    #[test]
+    fn a_probe_payload_without_a_long_context_is_the_three_word_payload_it_always_was() {
+        let data = repeated_block();
+        let p = CmParams::clamped(&CmParams {
+            mem_bits: 20,
+            ..CmParams::max()
+        });
+        let mut q = adaptive_params(Model::V29, &p);
+        q.sharp_apm = true;
+        q.exp = SELECTOR_EXP;
+        q.exp2 = LINE_COL_MM_WIDE_EXP2;
+        q.exp3 = MM_PROBE_V29 | MM_CONTINUE | MM_CONTINUE2;
+        let three = encode_experiment3(&data, &q, q.exp, q.exp2, q.exp3);
+        let four = encode_experiment4(&data, &q, q.exp, q.exp2, q.exp3, 0);
+        assert_eq!(three, four, "a zero fourth word must not be written");
+        // Its `exp3` word has no marker: bit 15 was masked off by every earlier writer.
+        let mut at = 1usize;
+        let _exp = crate::varint::read_varint(&three, &mut at).expect("exp");
+        let _exp2 = crate::varint::read_varint(&three, &mut at).expect("exp2");
+        let exp3 = crate::varint::read_varint(&three, &mut at).expect("exp3");
+        assert_eq!(
+            exp3 & EXP3_HAS_EXP4 as u64,
+            0,
+            "no marker without a fourth word"
+        );
+        // With a bit set it does carry one, which is what tells the decoder to read it.
+        let with = encode_experiment4(&data, &q, q.exp, q.exp2, q.exp3, LONG_DED8);
+        let mut at = 1usize;
+        let _exp = crate::varint::read_varint(&with, &mut at).expect("exp");
+        let _exp2 = crate::varint::read_varint(&with, &mut at).expect("exp2");
+        let exp3 = crate::varint::read_varint(&with, &mut at).expect("exp3");
+        let exp4 = crate::varint::read_varint(&with, &mut at).expect("exp4");
+        assert_eq!(exp3 & EXP3_HAS_EXP4 as u64, EXP3_HAS_EXP4 as u64);
+        assert_eq!(exp4 as u16, LONG_DED8);
+        // Both round-trip through the same decoder, which is what proves the marker is read
+        // on the side that writes it.
+        for payload in [&three, &with] {
+            let mut out = Vec::new();
+            decode_block(payload, &mut out, data.len(), &p).expect("probe payload decodes");
+            assert_eq!(out, data, "probe payload must round-trip");
+        }
     }
 
     /// The audit this round started from, as an assertion: the switch bits a *shipped*
@@ -7837,6 +8383,7 @@ mod tests {
         let mut exp = 0u16;
         let mut exp2 = 0u16;
         let mut exp3 = 0u16;
+        let mut exp4 = 0u16;
         for m in 0..=255u8 {
             if model_for_method(m).is_err() && params_for_method(m).is_none() {
                 continue;
@@ -7852,10 +8399,12 @@ mod tests {
             exp |= p.exp;
             exp2 |= p.exp2;
             exp3 |= method_exp3(m);
+            exp4 |= method_exp4(m);
         }
         // exp: bit 4 (state counters), 5 (sharpened mixer selector), 6 (pair counters),
         // 8 (the match-byte SSE stage), 14 (the per-context learning rate, which took the
-        // bit `SSE_LEN` used). Every other bit belongs to `METHOD_CM_EXPERIMENT` alone:
+        // bit a match-length SSE stage had been priced on). Every other bit belongs to
+        // `METHOD_CM_EXPERIMENT` alone:
         // 0/10/11/12 (match table sizes), 1 (2048-way mixer), 2 (ten SSE buckets),
         // 3 (mixer warm-up), 7 (the binary lane's V6 contexts), 9 (SSE weight knob).
         assert_eq!(exp, 0x0170 | LR_CTX, "the `exp` bits a shipped byte sets");
@@ -7896,10 +8445,9 @@ mod tests {
         // else: bits 0-2 are the rate experiments, 3-6 their offsets, 8-9
         // `MM_VERIFY_MASK` and 11 the probe's model selector, none of which any shipped
         // byte sets, and 14 is `MM_PROBE_BIG`, probe-only. That leaves the third word
-        // full, which is why the per-context learning rate lives in `exp` bit 14 - and
-        // why `SSE_LEN` took bit 15, the one bit above the ceiling the word used to be read
-        // at. No id sets that bit: the stage was priced and refused (`SSE_LEN`), so a
-        // shipped payload's third word still never exceeds `0x7fff`.
+        // full, which is why the per-context learning rate lives in `exp` bit 14 and the
+        // long contexts need a fourth word. Bit 15 is that word's marker, not a switch, so
+        // a shipped payload's third word never exceeds `0x7fff`.
         assert_eq!(
             exp3,
             MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET,
@@ -7909,6 +8457,26 @@ mod tests {
             MM_BUCKET2 & exp3,
             0,
             "the two-way bucket (bit 13) is still probe-only: no id sets it"
+        );
+        // exp4, the fourth word, exists because the first three are full. Method 91 is its
+        // only reader: 0 (order-8 through the shared table), 2 (the word prefix), 3 (the
+        // (2,4,8) skip-gram) and 4 (order-8 in the table of its own). The rest stay
+        // probe-only: 1 (order-12 through the shared table), 5 (order-12 in the dedicated
+        // table) - both measured and rejected in an earlier sweep (§119.5).
+        assert_eq!(
+            exp4,
+            LONG_ORDER8 | WORD_POS | SKIP_248 | LONG_DED8,
+            "the `exp4` bits a shipped byte sets"
+        );
+        assert_eq!(
+            exp4,
+            LINE_COL_MM_WIDE_LONG_EXP4,
+            "method 91 is the whole of what reaches the fourth word"
+        );
+        assert_eq!(
+            exp4 & (LONG_ORDER12 | LONG_DED12),
+            0,
+            "order-12 is probe-only: every set carrying it lost to the same set without it"
         );
     }
 
@@ -8551,7 +9119,7 @@ mod tests {
             };
             let declared = decoder_mem_bytes(&params);
             assert_eq!(
-                mem_bits_from_declared(declared, params.model, params.big_match),
+                mem_bits_from_declared(declared, params.model, params.big_match, extra_table_bytes(params.exp4)),
                 mem.mem_bits,
                 "{name} memory figure does not decode to its table size"
             );
@@ -8637,6 +9205,9 @@ mod tests {
             ("line ind", encode_line_ind_block(&data, &mem)),
             ("pair layer", encode_pair_layer_block(&data, &mem)),
             ("wide", encode_wide_best(&data, &mem, true)),
+            // Method 91 allocates a table of its own (`t_long`) on top of the counter
+            // table, so it is the case that would catch a term priced on one side only.
+            ("line col wide long", encode_line_col_mm_wide_long_block(&data, &mem)),
         ];
         for (name, payload) in cases {
             let method = payload[0];
@@ -8715,7 +9286,7 @@ mod tests {
                     declared <= u64::MAX / 2,
                     "{name}: unparseable payload must report the ceiling"
                 );
-                let bits = mem_bits_from_declared(expect, Model::V11, false);
+                let bits = mem_bits_from_declared(expect, Model::V11, false, 0);
                 assert!(
                     bits == mem_bits || name == "v16",
                     "{name} at 2^{mem_bits}: declared figure decodes to 2^{bits}"
@@ -9188,6 +9759,7 @@ mod tests {
             exp: 0,
             exp2: 0,
             exp3: 0,
+            exp4: 0,
             big_match: false,
         };
         let enc = encode_block(&data, &p);
@@ -9610,6 +10182,9 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
             p.big_match = true;
         }
         p.exp3 = method_exp3(method);
+        // The fourth word too: method 91's dedicated table is part of the figure its
+        // payload declares, and this helper is the header's second, independent copy.
+        p.exp4 = method_exp4(method);
         if is_record(method) {
             p.record = RECORD;
         }
@@ -9758,7 +10333,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         // or the payload is not self-describing and no decoder can read it.
         if method != METHOD_CM_EXPERIMENT {
             assert_eq!(
-                mem_bits_from_declared(decoder_mem_bytes(&p), p.model, p.big_match),
+                mem_bits_from_declared(decoder_mem_bytes(&p), p.model, p.big_match, extra_table_bytes(p.exp4)),
                 p.mem_bits,
                 "method {method}: the declared memory must recover the table size"
             );
@@ -9883,6 +10458,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (88, 194, 0xda5f9718208ed244),
         (89, 231, 0xc09407dde56315a5),
         (90, 392, 0xfba616360cf89372),
+        (91, 228, 0x3f7d1a58a76697a6),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
@@ -10098,7 +10674,12 @@ mod adversarial_round9 {
                     }
                     for &extra in EXP2_BITS {
                         let exp2 = probe_bits | extra;
-                        let p = params(model, exp, exp2, record);
+                        let mut p = params(model, exp, exp2, record);
+                        // The long-context word, which the loop above does not vary: the
+                        // shared bits add four slots to the prefetch list and the dedicated
+                        // ones add none, so both halves of the claim are exercised.
+                        for &exp4 in &[0u16, LINE_COL_MM_WIDE_LONG_EXP4] {
+                        p.exp4 = exp4;
                         let m = CmModel::new(&p);
                         let table_len = match m.ctr() {
                             Ctr::Pair => m.t_pair.len(),
@@ -10137,6 +10718,7 @@ mod adversarial_round9 {
                                 &out[..n]
                             );
                             checked += 1;
+                        }
                         }
                     }
                 }
