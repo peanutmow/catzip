@@ -6057,6 +6057,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
                 | METHOD_CM_SECOND_LAYER_BM_MM
                 | METHOD_CM_LINE_COL
                 | METHOD_CM_LINE_COL_MM
+                | METHOD_CM_LINE_COL_TS
                 | METHOD_CM_LINE_COL_MM_WIDE
                 | METHOD_CM_LINE_COL_MM_WIDE_LR
                 | METHOD_CM_LINE_COL_LAYER_BUCKET
@@ -9484,6 +9485,70 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
     /// method byte alone, so this header is a second, independent copy of the one
     /// `decode_inner` reads. A drift between the two is a failed decode, not a
     /// silently different payload.
+    /// A dated, delimited table of the shape `an earlier benchmark` has: a header row
+    /// with no date, then one ISO-8601 timestamp per line at a fixed offset, monotone,
+    /// with deltas under a thousand seconds.
+    fn dated_table(lines: usize) -> Vec<u8> {
+        let mut out = b"id,timestamp,name
+".to_vec();
+        let mut secs = 1_730_000_020u64;
+        for i in 0..lines {
+            let text = String::from_utf8(crate::recdate::text(secs).to_vec()).expect("ascii");
+            out.extend_from_slice(format!("{},{text},alpha
+", 100_000 + i).as_bytes());
+            secs += 3 + (i as u64 * 7) % 900;
+        }
+        out
+    }
+
+    /// Every line-column lane has to invert through the parameter set the **container**
+    /// builds, not through the one the caller happens to hold.
+    ///
+    /// `codec::decode` hands `cm::CmParams::wide()` in, and `decode_inner` takes the
+    /// fields no method byte names from it - `sharp_apm` among them. Method 87's builder
+    /// set `sharp_apm = true` while `params_for_method` did not list the id as one of the
+    /// sharpened-selector lanes, so the reader rebuilt the model with the plain first APM:
+    /// every `csv` archive this tree wrote (508,529 B at `ultra`) failed with "compressed
+    /// stream truncated", and nothing caught it - packing, `list`, `info` and the frozen
+    /// pin table all passed, because the pin decodes with a parameter set it built itself
+    /// and a 48-line fixture is small enough for the two models to agree on every bit.
+    #[test]
+    fn every_line_col_lane_inverts_through_the_containers_parameter_set() {
+        let data = dated_table(4_000);
+        let mut mem = CmParams::max();
+        mem.mem_bits = 20;
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("82 line col", encode_line_col_block(&data, &mem)),
+            ("83 line col mm", encode_line_col_mm_block(&data, &mem)),
+            ("84 line col wide", encode_line_col_mm_wide_block(&data, &mem)),
+            ("87 record date", encode_line_col_ts_block(&data, &mem)),
+            (
+                "88 line col per-context rate",
+                encode_line_col_mm_wide_lr_block(&data, &mem),
+            ),
+            ("89 layer bucket", encode_line_col_layer_block(&data, &mem)),
+        ];
+        for (name, payload) in cases {
+            let mut out = Vec::new();
+            decode_block_with_dicts(&payload, &mut out, data.len(), &CmParams::wide(), &|_| None)
+                .unwrap_or_else(|e| {
+                    panic!("{name} (method {}) must decode through the container's base: {e}", payload[0])
+                });
+            assert_eq!(out, data, "{name}: decoded bytes");
+        }
+        // And the specific mechanism, so a future encoder that stops sharpening this lane
+        // has to move the table with it instead of silently disagreeing again.
+        let lane = payload_params(METHOD_CM_LINE_COL_TS, decoder_mem_bytes(&{
+            let mut q = adaptive_params(Model::V29, &mem);
+            q.sharp_apm = true;
+            q.exp = SELECTOR_EXP;
+            q.exp2 = LINE_COL_EXP2;
+            q.clamped()
+        }))
+        .expect("method 87 names a parameter record");
+        assert!(lane.sharp_apm, "method 87 must be a sharpened-selector lane");
+    }
+
     fn build(method: u8, data: &[u8]) -> Vec<u8> {
         let p = params(method);
         assert_eq!(p.model, model_for_method(method).unwrap(), "method {method}");
@@ -9671,7 +9736,13 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (84, 226, 0xe0bffaa3858c8fd6),
         (85, 254, 0xe3e8d1dec3ec9a15),
         (86, 254, 0x0c1bd50b4001ccf9),
-        (87, 162, 0xfc4be68936146d7d),
+        // 87 was pinned at (162, 0xfc4b…), which is the payload the *test's* parameter
+        // set wrote before the id was added to `params_for_method`'s sharpened-selector
+        // list: the shipped builder sets `sharp_apm`, the pin's did not, so the pins were
+        // freezing a stream no archive ever contained. The digest below is what
+        // `encode_line_col_ts_block` writes, and the archives on disk are unchanged —
+        // this is a pin corrected to the lane, not a format change.
+        (87, 167, 0xe186e9ed6a714cd7),
         (88, 194, 0xda5f9718208ed244),
         (89, 231, 0xc09407dde56315a5),
         (90, 392, 0xfba616360cf89372),
