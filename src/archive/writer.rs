@@ -5470,8 +5470,6 @@ mod dup_probe_tests {
         assert_eq!(probe.cross_share_pm(), 0);
     }
     /// The series guard's statistic: an *edited, shifted* copy has to score as a copy,
-    /// The series guard's statistic: an *edited, shifted* copy has to score as a copy,
-    /// The series guard's statistic: an edited copy has to score as a copy, and two
     /// The series guard's statistic: an edited copy has to score as a copy, and two
     /// unrelated files of the same size as nothing.
     #[test]
@@ -5556,10 +5554,19 @@ mod header_patch_tests {
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
             .join(".tmp/tests");
         let _ = fs::create_dir_all(&base);
+        // A per-call nonce as well as the arguments: two tests in this module that
+        // patch the same shape in one process would otherwise share a filename, and
+        // each of them ends by removing it - so the second one reads NotFound from a
+        // file it had just written. The symptom was 5 failures in 20 parallel runs of
+        // this group and 0 in a single-threaded run.
+        static PATCH_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = PATCH_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = base.join(format!(
-            "cat-patch-{}-{}-{}-{}-{}-{}-{}.cat",
+            "cat-patch-{}-{}-{}-{}-{}-{}-{}-{}-{}.cat",
             std::process::id(),
+            nonce,
             declared,
+            declared_minor,
             history as u8,
             pq as u8,
             anchor as u8,
