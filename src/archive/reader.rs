@@ -3318,11 +3318,13 @@ impl Archive {
             let mut cur_chunk = chunk_at(0);
             let pool = &decode_pool;
             // The decode threads, created once for the whole walk. A history-chain
-            // archive keeps the old per-chunk path, because `decode_chain` and the anchor
-            // wave borrow the caller's handle and never reach the parallel branch with a
-            // width above one; every other archive decodes through the crew.
-            // `Arc` rather than a borrow because the pipeline hands a chunk's decode to a
-            // second scope thread, and that thread dispatches into the same crew.
+            // archive keeps the old per-chunk path: `decode_chain` and the anchor wave
+            // borrow the caller's handle, so that path has to keep renting handles out of
+            // the pool, and one of those two functions is what decodes a chained or anchored
+            // block regardless of the width. Every other archive decodes through the crew.
+            //
+            // `Arc` rather than a borrow because the pipeline also hands a chunk's decode to
+            // a second scope thread, and that thread dispatches into the same crew.
             let crew = if use_crew {
                 Some(std::sync::Arc::new(DecodeCrew::spawn(
                     scope,
