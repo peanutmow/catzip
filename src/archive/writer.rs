@@ -653,6 +653,28 @@ fn root_name(input: &Path) -> Result<String> {
         .ok_or(Error::InvalidInput("input path has no file name component"))
 }
 
+/// Whether the walk keeps the old "one thread per chunk, whatever the chunk is" policy.
+///
+/// `CAT_WALK=0` restores it; unset runs the shipped rule, which leaves a one-chunk level
+/// and a one-path chunk on the calling thread. The seam exists so the two policies can be
+/// measured against each other **in one binary in one window**: this box cannot resolve a
+/// 30 ms difference between two binaries (an earlier sweep measured the same 10 % encoder change as
+/// -38 % to +34 % of pack wall), and the whole claim here is that the threads cost more
+/// than the work. A seam also makes the control control exact - `CAT_WALK=0` on both arms is the
+/// same code path twice.
+fn walk_always_spawn() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("CAT_WALK").ok().as_deref() == Some("0");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
 /// Walk every input, spreading the `symlink_metadata` calls over `threads`
 /// workers.
 ///
@@ -677,24 +699,58 @@ fn walk_parallel(
         let chunk = level.len().div_ceil(workers).max(1);
         let err: Mutex<Option<Error>> = Mutex::new(None);
         let got: Mutex<Vec<(PathBuf, WalkNode)>> = Mutex::new(Vec::new());
+        // A thread is created only where it buys parallelism, and one `stat` is not work
+        // to share out. Two shapes therefore stay on the calling thread:
+        //
+        //   * a level that is **one chunk**, because there is nothing to run beside it.
+        //     This is every level at `-T 1`, which used to spawn one thread per level to
+        //     do all of that level's stats while the caller waited on it;
+        //   * a chunk that is **one path**, because one `stat` costs 45 us and a scoped
+        //     spawn costs the machine's contention - measured at 26.4 / 48.3 / 84.6 ms of
+        //     `walk` on `binaries` at `-T` 1 / 8 / 24 for **four members**, i.e. 180 us of
+        //     stat and 26-85 ms of thread.
+        //
+        // The work itself and the names it produces are unchanged: `got` is a set of
+        // `(path, node)` merged into a `HashMap` keyed by path, and the member order is
+        // `emit`'s name-sorted depth-first walk, so which thread did a `stat` was never
+        // observable in an archive. `walk_chunk` below is the body both arms run.
+        let walk_chunk = |part: &[PathBuf],
+                          err: &Mutex<Option<Error>>,
+                          got: &Mutex<Vec<(PathBuf, WalkNode)>>| {
+            let mut mine = Vec::with_capacity(part.len());
+            for path in part {
+                match walk_one(path, outputs) {
+                    Ok(node) => mine.push((path.clone(), node)),
+                    Err(e) => {
+                        *err.lock().unwrap() = Some(e);
+                        return;
+                    }
+                }
+            }
+            got.lock().unwrap().extend(mine);
+        };
+        let parts: Vec<&[PathBuf]> = level.chunks(chunk).collect();
+        // One chunk means no second pair of hands; a one-path chunk means no work.
+        let share_out = |part: &&[PathBuf]| {
+            walk_always_spawn() || (parts.len() > 1 && part.len() > 1)
+        };
         std::thread::scope(|s| {
-            for part in level.chunks(chunk) {
+            // Spawn first, so the chunks left on this thread run beside the threads
+            // rather than in front of them.
+            for part in &parts {
+                if !share_out(part) {
+                    continue;
+                }
                 let err = &err;
                 let got = &got;
+                let walk_chunk = &walk_chunk;
                 crate::archive::spawn_trace::note("walk");
-                s.spawn(move || {
-                    let mut mine = Vec::with_capacity(part.len());
-                    for path in part {
-                        match walk_one(path, outputs) {
-                            Ok(node) => mine.push((path.clone(), node)),
-                            Err(e) => {
-                                *err.lock().unwrap() = Some(e);
-                                return;
-                            }
-                        }
-                    }
-                    got.lock().unwrap().extend(mine);
-                });
+                s.spawn(move || walk_chunk(part, err, got));
+            }
+            for part in &parts {
+                if !share_out(part) {
+                    walk_chunk(part, &err, &got);
+                }
             }
         });
         if let Some(e) = err.into_inner().unwrap() {
@@ -1352,6 +1408,18 @@ static STAGE_FEED_NS: AtomicUsize = AtomicUsize::new(0);
 static STAGE_ENC_NS: AtomicUsize = AtomicUsize::new(0);
 static STAGE_EMIT_NS: AtomicUsize = AtomicUsize::new(0);
 static STAGE_SPAWN_NS: AtomicUsize = AtomicUsize::new(0);
+/// `enc` split in two, so a speed lane can name what it is paying.
+///
+/// `enc` is one worker's whole block: `codec::encode_with_history` and then
+/// [`block_digests`]' two XXH64 passes. They are different resources - a parse with a
+/// match copy against a linear memory walk - and an earlier sweep's "the encode is 5-12 % of a
+/// pack" was a statement about their sum. Pricing them apart is what lets the container's
+/// share be subtracted before a codec change is judged, and it is the pair of numbers a
+/// checksum change has to move.
+///
+/// Same switch as the rest of `stages:`: one diagnostic, four clocks.
+static STAGE_COMPUTE_NS: AtomicUsize = AtomicUsize::new(0);
+static STAGE_DIGEST_NS: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether `CAT_STAGE_TRACE` asked for the stage clocks, read once.
 fn stage_trace() -> bool {
@@ -1417,6 +1485,34 @@ fn block_digests(raw: &[u8], enc: &codec::Encoded) -> (u64, u64) {
     } else {
         (stored, crate::xxh64::xxh64(raw))
     }
+}
+
+/// One block's worker time: the encode, then the two digests, with the split traced.
+///
+/// The two halves are charged to `STAGE_COMPUTE_NS` and `STAGE_DIGEST_NS` so the `stages:`
+/// line can say how much of `enc` is the codec and how much is the container's own
+/// checksums. The clocks are read only when the trace asked for it, exactly like the
+/// pool's: this is the inner loop of the one profile whose only claim is throughput, and
+/// it does not pay two `Instant::now()` calls for a number nobody reads.
+fn encode_and_digest(
+    raw: &[u8],
+    profile: Profile,
+    history: Option<(u32, &[u8])>,
+    words: codec::WordMode,
+    knobs: codec::Knobs,
+) -> EncodedBlock {
+    let trace = stage_trace();
+    let t = trace.then(Instant::now);
+    let enc = codec::encode_with_history(raw, profile, history, words, knobs);
+    if let Some(t) = t {
+        STAGE_COMPUTE_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
+    }
+    let t = trace.then(Instant::now);
+    let (stored, raw_digest) = block_digests(raw, &enc);
+    if let Some(t) = t {
+        STAGE_DIGEST_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
+    }
+    (enc, stored, raw_digest)
 }
 
 /// Run one window's blocks through the pool, handing each encoded block to `sink` in
@@ -1511,9 +1607,8 @@ where
     };
     if threads <= 1 || n == 1 {
         for (i, (_, b)) in blocks.iter().enumerate() {
-            let enc = codec::encode_with_history(b, profile, history_for(i), words, knobs);
-            let (stored, raw_digest) = block_digests(b, &enc);
-            sink(i, (enc, stored, raw_digest))?;
+            let enc = encode_and_digest(b, profile, history_for(i), words, knobs);
+            sink(i, enc)?;
         }
         return Ok(());
     }
@@ -1536,9 +1631,13 @@ where
         == Some(1);
     let trace = pool_trace();
     let encode_one = |i: usize| {
-        let enc = codec::encode_with_history(&blocks[i].1, profile, history_for(i), words, knobs);
-        let (stored, raw_digest) = block_digests(&blocks[i].1, &enc);
-        (enc, stored, raw_digest)
+        encode_and_digest(
+            &blocks[i].1,
+            profile,
+            history_for(i),
+            words,
+            knobs,
+        )
     };
     let t_window = Instant::now();
     if stride {
@@ -4713,13 +4812,16 @@ fn write_archive(
     if std::env::var_os("CAT_STAGE_TRACE").is_some() {
         let ms = |a: &AtomicUsize| a.load(Ordering::Relaxed) as f64 / 1e6;
         eprintln!(
-            "stages: profile={} threads={} feed={:.1}ms enc={:.1}ms emit={:.1}ms spawn={:.1}ms",
+            "stages: profile={} threads={} feed={:.1}ms enc={:.1}ms emit={:.1}ms spawn={:.1}ms \
+             cmp={:.1}ms dig={:.1}ms",
             opts.profile.name(),
             threads,
             ms(&STAGE_FEED_NS),
             ms(&STAGE_ENC_NS),
             ms(&STAGE_EMIT_NS),
             ms(&STAGE_SPAWN_NS),
+            ms(&STAGE_COMPUTE_NS),
+            ms(&STAGE_DIGEST_NS),
         );
     }
     if crate::archive::spawn_trace::on() {
