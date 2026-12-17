@@ -1,4 +1,4 @@
-//! The dated-table columnar transform that CM method 93 codes a CSV through.
+//! The dated-table columnar transform that CM method 95 codes a CSV through.
 //!
 //! `csv` is a table, and a byte model that reads it row by row reads a value, a comma, then
 //! a value from a different column with a different alphabet and scale - eleven times per

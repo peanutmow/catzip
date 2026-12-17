@@ -1070,7 +1070,7 @@ const LINE_COL_MM_WIDE_LONG_AGREE_EXP4: u16 = LINE_COL_MM_WIDE_LONG_EXP4 | AGREE
 /// the line-column trial admits - `ultra`'s twentieth candidate.
 pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE: u8 = 92;
 
-/// Method 82's lane over the columnar body of a dated table (method 93).
+/// Method 82's lane over the columnar body of a dated table (method 95).
 ///
 /// The two transforms this tree already had each solve half of a CSV and neither meets the
 /// other. Method 71 transposes a table's columns so the line model reads a column at a time,
@@ -1104,9 +1104,9 @@ pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE: u8 = 92;
 ///
 /// Cost: one 5 MB pass per block that the trial admits, no table of its own beyond 82's, and
 /// the body itself - one block's worth of bytes, held for the length of the pass.
-pub const METHOD_CM_COL_TS: u8 = 93;
+pub const METHOD_CM_COL_TS: u8 = 95;
 
-/// The columnar form of a dated table (method 93). Declines - returns a stored payload -
+/// The columnar form of a dated table (method 95). Declines - returns a stored payload -
 /// when the block is not a comma table with a monotone date column.
 pub fn encode_column_ts_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     let stored = |d: &[u8]| {
@@ -6986,7 +6986,7 @@ fn decode_inner(
     } else {
         None
     };
-    // The columnar dated-table lane (93) carries the same shape of extra state - the body's
+    // The columnar dated-table lane (95) carries the same shape of extra state - the body's
     // length, and the two facts the body cannot state: which column is the date column and
     // what the block's first timestamp was. The column count, the row count and the leading
     // fragment are the body's own header, so nothing is carried twice.
@@ -10496,7 +10496,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
     fn input_for(method: u8) -> Vec<u8> {
         match method {
             METHOD_CM_LINE_TS | METHOD_CM_LINE_TS_LANE => log_fixture(),
-            // The two dated-table lanes want a dated table: 87's transform and 93's both
+            // The two dated-table lanes want a dated table: 87's transform and 95's both
             // decline a block without one, and a *stored* payload pins nothing.
             METHOD_CM_LINE_COL_TS | METHOD_CM_COL_TS => date_fixture(),
             _ => fixture(),
@@ -10598,7 +10598,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
             ("84 line col wide", encode_line_col_mm_wide_block(&data, &mem)),
             ("87 record date", encode_line_col_ts_block(&data, &mem)),
             (
-                "93 columnar dated table",
+                "95 columnar dated table",
                 encode_column_ts_block(&data, &mem),
             ),
             (
@@ -10835,7 +10835,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (90, 392, 0xfba616360cf89372),
         (91, 228, 0x3f7d1a58a76697a6),
         (92, 228, 0xfc19af028882aa59),
-        (93, 162, 0xffc6a0ffcd4c83f1),
+        (95, 162, 0x992c98b271e29010),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.

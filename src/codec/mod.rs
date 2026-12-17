@@ -1910,7 +1910,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 
 /// How many CM candidates the profile offers per block, and what they hold together.
 ///
-    // `ultra` runs the columnar dated-table lane (93) where a table's date column is
+    // `ultra` runs the columnar dated-table lane (95) where a table's date column is
     // monotone *and* a whole field, the line-column family (82, 83, 84, 88, 89 and 91)
     // wherever the line-column
     // trial asks, the line-pair lane (78) and its continuing-match twin (80) always, its
@@ -1937,7 +1937,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// 92, 91's lane plus the agreement stage (`exp4` bit 6) - also one pair lane, and the
 /// second id to allocate `t_long`, which is why the 8 MiB stays charged once and not per
 /// candidate: both lanes hold the same table and only one of them runs per block. An earlier sweep
-/// adds a twenty-first, method 93: the columnar body of a dated table, coded by 82's lane -
+/// adds a twenty-first, method 95: the columnar body of a dated table, coded by 82's lane -
 /// one pair lane, gated on the same kind of trial as 87's, and the only candidate whose body
 /// is neither the block nor a transform of it that any other id writes.
 fn cm_candidate_count(profile: Profile) -> usize {
@@ -1960,7 +1960,7 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
         // per-context learning-rate schedule (88), 83 with the bucket/layer/sparse/ind16
         // stack (89), the record-date lane (87), 84's lane with the long contexts (91), the
         // column lane (71) and the two timestamp lanes on the same gate - the delta field
-        // (79) and the delta lane (90), and the columnar dated-table lane (93), which is
+        // (79) and the delta lane (90), and the columnar dated-table lane (95), which is
         // 82's model and 82's switches over a different body. Eighteen hold the 32-bit pair
         // slot; the three
         // plain-table lanes are V11, line-indirect and the column lane, and the gated lanes
@@ -2473,7 +2473,7 @@ fn cm_dense_payload(
     // payload it shipped with.
     let rd_worth = effort >= 3 && crate::recdate::worth_it(filtered);
     let rd_job = || cm::encode_line_col_ts_block(filtered, cmp);
-    // The columnar dated-table lane (method 93): the *transposition* and the date delta in
+    // The columnar dated-table lane (method 95): the *transposition* and the date delta in
     // one body, which no shipped id offers - 71 transposes a table whose dates are still
     // twenty decimal digits, and 87 writes the delta in place so every row stays where it
     // was. `rectab::worth_it` is one pass that answers yes only when the block is a comma
@@ -2742,7 +2742,7 @@ fn cm_dense_payload(
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };
-    // Method 93 over the columnar dated table: 82's lane over the transposition with the
+    // Method 95 over the columnar dated table: 82's lane over the transposition with the
     // date column as its deltas. Last among the table lanes and by the same rule, so a
     // block 87 wins keeps 87's payload byte for byte.
     best = match ct {
