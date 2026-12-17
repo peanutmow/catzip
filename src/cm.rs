@@ -1075,7 +1075,7 @@ pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE: u8 = 92;
 /// The two transforms this tree already had each solve half of a CSV and neither meets the
 /// other. Method 71 transposes a table's columns so the line model reads a column at a time,
 /// but the dates in that column are still twenty decimal digits each. Method 87 replaces the
-/// dates with nine-digit second-deltas, but it does it **in place**, so every row stays where
+/// dates with nine-digit deltas, but it does it **in place**, so every row stays where
 /// it was and the delta is the head of a line rather than a column. [`crate::rectab`] is the
 /// composition: the columns transposed *and* the date column written as deltas, so the series
 /// is contiguous and the fields that carry it are nine digits wide.
@@ -1086,7 +1086,7 @@ pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE: u8 = 92;
 /// | form | lane | payload |
 /// |---|---:|---:|
 /// | untouched | 87 (the shipped lane) | **212,692** |
-/// | transposed, dates verbatim | 78 | 213,360 |
+/// | transposed, dates verbatim | 78 | 213,359 |
 /// | transposed, dates as deltas | 82 | **210,090** |
 ///
 /// So the transpose alone is *worse* than what ships (that is what method 71 measures on this
@@ -1094,7 +1094,7 @@ pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE: u8 = 92;
 /// -2,602 B (-1.22 %) against the block's shipped payload. On the whole 5,036,036 B `csv`
 /// block - one block at the geometry `ultra` keeps - the same comparison is 508,298 B
 /// shipped against **503,422 B**, -4,876 B (-0.96 %), and the lane is 82's rather than 78's
-/// there too. `the measurement log` §124 has the series.
+/// there too. `the measurement log` §128 has the series.
 ///
 /// The lane is method 82's exactly: same model, same three switch words, same absence of the
 /// match-model bits. On the transformed body 82 and its three nearest siblings are within
