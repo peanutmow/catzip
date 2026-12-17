@@ -100,13 +100,29 @@ pub struct Archive {
     logical: Vec<u64>,
 }
 
-/// The smallest chunk that is worth a thread of its own when there is one worker.
+/// The largest chunk that is *not* worth a thread of its own when there is one worker.
 ///
-/// One mebibyte, from the measurement in `extract_staged`: at `fastest`'s 256 KiB
-/// blocks the pipelined extraction lost to the calling-thread one on every corpus and
-/// in every rep (21/21 on four corpora, 13/13 on `random`, 11/11 on `binaries`), at
-/// 512 KiB blocks it was level with the control control, and at 1 MiB blocks the pipeline
-/// won by 16 %. `a measurement probe extract` reproduces all three.
+/// One mebibyte, and the comparison below is `<=`, which is the boundary this constant was
+/// measured at and the one place the shipped rule was wrong. An earlier sweep measured 256 KiB
+/// blocks losing to the calling-thread path on every corpus (21/21 on four, 13/13 on
+/// `random`, 11/11 on `binaries`), 512 KiB level with the control control, and 1 MiB winning
+/// by 16 % - so 1 MiB was deliberately left on the threaded side.
+///
+/// That 16 % does not reproduce. It was measured with `a measurement probe`'s arms in a fixed
+/// order, and the control control of the same run prices the last arm's advantage at 7.8 %
+/// (`t1probe floor` says the spawn itself is 74 us, so 8 spawns of a five-block corpus
+/// cannot be worth 16 %). With the order rotated by rep (`--rotate`) the same comparison
+/// on the same corpus and geometry reads 1.0891 in serial's favour with 3/15 wins against
+/// a control of 1.0556 - a wash, and inside the control. On the 64 MiB and 211 MB archives
+/// at 1 MiB blocks it is a wash on a quiet box (99.840 against 99.923 ms on one member of
+/// 64 MiB; 148.4 against 152.6 ms on 64 members of it) and a 1.4-1.8x **loss** on a busy
+/// one (serial 14/15 and 15/15 wins). A boundary whose pay is zero and whose cost is
+/// unbounded under load belongs on the serial side: this gate exists so that one worker
+/// does not pay for a pipeline it cannot use.
+///
+/// What it still keeps is the case this constant was really for: a chunk *bigger* than
+/// this - a `-b 4M` archive, or a ratio lane's block - still hands off at one worker,
+/// because there the overlap has four times the bytes to pay for two spawns.
 const PIPE_MIN_CHUNK: u64 = 1 << 20;
 
 /// Whether a chunk of `chunk_bytes` is big enough to hand to another thread.
@@ -120,7 +136,7 @@ const PIPE_MIN_CHUNK: u64 = 1 << 20;
 /// untouched: two workers or more always pipelined, because the shard threads there are
 /// the parallelism and not a handoff.
 fn handoff_pays(threads: usize, nshards: usize, chunk_bytes: u64) -> bool {
-    !(threads <= 1 && nshards == 1 && chunk_bytes < PIPE_MIN_CHUNK)
+    !(threads <= 1 && nshards == 1 && chunk_bytes <= PIPE_MIN_CHUNK)
 }
 
 impl Archive {
@@ -3303,9 +3319,33 @@ impl Archive {
             Some(v) => v & 1 != 0,
             None => handoff_is_worth_a_thread,
         };
+        // The write handoff is a *parallelism* decision, not an overlap one, and the two
+        // are not the same question: one shard cannot parallelise.
+        //
+        // `nshards` is `min(threads, files)`, so at one shard there is exactly one
+        // `write_shard` call per chunk and the thread that would make it is the only one
+        // there is. Spawning it moves the identical work, in the identical order, over the
+        // identical bytes onto a second thread while the calling thread blocks in `join`
+        // and does nothing - a creation-and-join that buys no overlap *unless* the calling
+        // thread had other work, and it never has: the decode of the next chunk, when the
+        // pipeline above is on, was already handed to its own thread before this point.
+        //
+        // Measured in-process (`a measurement probe extract --rotate`, one binary, the arms
+        // are `CAT_XPIPE`'s bits, 13 reps, paired per-rep ratio with the control control
+        // beside it), 64 MiB at 1 MiB blocks. `CAT_XPIPE=2` is this handoff alone - decode
+        // on the calling thread, one write thread per chunk, nothing else - against the
+        // shipped rule: one member of those bytes **1.2534 with 0/13 wins** (control
+        // 0.9861), 64 members of them 0.9571 (control 1.0334). The profile names the same
+        // cost: the write phase runs 135-172 ms with the handoff against 73-96 ms without
+        // it for byte-identical `write`/`create`/`seek` counters (`CAT_EXTRACT_PROF`,
+        // 64-member corpus, `-T 1`).
+        //
+        // So the rule is the shard count and not the chunk size. `handoff_pays` stays the
+        // gate for the *decode* handoff, which does overlap: the next chunk decodes on
+        // another thread while this one writes, one worker or not.
         let write_threads = match xpipe {
             Some(v) => v & 2 != 0,
-            None => handoff_is_worth_a_thread,
+            None => handoff_is_worth_a_thread && nshards > 1,
         };
         std::thread::scope(|scope| -> Result<()> {
             // Chunk 0 is decoded before the loop; inside it the decode of chunk N+1 is
@@ -3345,6 +3385,8 @@ impl Archive {
             // comes from; the pipeline below is what moves a chunk's buffers from
             // `cur_raw` into `spare` and then into the next-but-one decode.
             let mut spare: Vec<Block> = Vec::with_capacity(window);
+            let prof_d = crate::archive::extract_prof::on();
+            let t_dec0 = std::time::Instant::now();
             let mut cur_raw =
                 self.read_blocks_parallel(
                     &cur_chunk,
@@ -3354,6 +3396,12 @@ impl Archive {
                     crew_ref,
                     &mut spare,
                 )?;
+            if prof_d {
+                crate::archive::extract_prof::span(
+                    &crate::archive::extract_prof::DECODE_NS,
+                    t_dec0.elapsed(),
+                );
+            }
             loop {
                 for &k in &cur_chunk {
                     let desc = &self.index.blocks[k];
@@ -3377,6 +3425,8 @@ impl Archive {
                     Some((next, scope.spawn(move || {
                         let crew_ref = crew.as_deref();
                         let mut lend = lend;
+                        let prof = crate::archive::extract_prof::on();
+                        let t_prof = std::time::Instant::now();
                         let got =
                             self.read_blocks_parallel(
                                 &mine,
@@ -3386,6 +3436,12 @@ impl Archive {
                                 crew_ref,
                                 &mut lend,
                             );
+                        if prof {
+                            crate::archive::extract_prof::span(
+                                &crate::archive::extract_prof::DECODE_NS,
+                                t_prof.elapsed(),
+                            );
+                        }
                         (got, lend)
                     })))
                 } else {
@@ -3397,6 +3453,7 @@ impl Archive {
                 let shard_chunk = &cur_chunk;
                 let shard_raw = &cur_raw;
                 let shard_slices = &per_block;
+                let prof_w = crate::archive::extract_prof::on();
                 let write_shard = |w: usize, shard: &mut Shard| -> Result<()> {
                     for (k, block) in shard_chunk.iter().copied().zip(shard_raw.iter()) {
                         let slices = match shard_slices.get(&k) {
@@ -3439,15 +3496,52 @@ impl Archive {
                                     // resolved before the first chunk was
                                     // decoded, so this worker has nothing left to
                                     // build and nothing to ask the filesystem.
-                                    staged.open_write(sl.entry, dest, fresh)?
+                                    let t_prof = std::time::Instant::now();
+                                    let f = staged.open_write(sl.entry, dest, fresh)?;
+                                    if prof_w {
+                                        let d = t_prof.elapsed();
+                                        crate::archive::extract_prof::add(
+                                            &crate::archive::extract_prof::OPEN_NS,
+                                            &crate::archive::extract_prof::OPEN_N,
+                                            d,
+                                        );
+                                        if fresh {
+                                            crate::archive::extract_prof::add(
+                                                &crate::archive::extract_prof::CREATE_NS,
+                                                &crate::archive::extract_prof::CREATE_N,
+                                                d,
+                                            );
+                                        }
+                                    }
+                                    f
                                 }
                             };
                             if sl.file_off != 0 {
+                                let t_prof = std::time::Instant::now();
                                 f.seek(SeekFrom::Start(sl.file_off))
                                     .map_err(|err| Error::io_text(format!("seek: {err}")))?;
+                                if prof_w {
+                                    crate::archive::extract_prof::add(
+                                        &crate::archive::extract_prof::SEEK_NS,
+                                        &crate::archive::extract_prof::SEEK_N,
+                                        t_prof.elapsed(),
+                                    );
+                                }
                             }
+                            let t_prof = std::time::Instant::now();
                             f.write_all(&block.bytes()[a..z])
                                 .map_err(|err| Error::io_text(format!("write: {err}")))?;
+                            if prof_w {
+                                crate::archive::extract_prof::add(
+                                    &crate::archive::extract_prof::IO_NS,
+                                    &crate::archive::extract_prof::IO_N,
+                                    t_prof.elapsed(),
+                                );
+                                crate::archive::extract_prof::BYTES.fetch_add(
+                                    (z - a) as u64,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                            }
                             // The member's stored time goes on here, while the
                             // handle is open and the file is still at its staging
                             // path (or, in the direct mode, at its destination and
@@ -3457,7 +3551,15 @@ impl Archive {
                             // which was 315-570 ms of a 2.0-3.9 s extraction of the
                             // 1.5k- and 2.9k-member corpora.
                             if sl.file_off + sl.len == self.entries[sl.entry].size {
+                                let t_prof = std::time::Instant::now();
                                 staged.stamp(sl.entry, &f, self.entries[sl.entry].mtime);
+                                if prof_w {
+                                    crate::archive::extract_prof::add(
+                                        &crate::archive::extract_prof::STAMP_NS,
+                                        &crate::archive::extract_prof::STAMP_N,
+                                        t_prof.elapsed(),
+                                    );
+                                }
                                 // Whole, and nothing writes to it again: in the
                                 // direct mode this keeps it on disk if a later block
                                 // is refused (the format specification §9).
@@ -3494,6 +3596,7 @@ impl Archive {
                     Ok(())
                 };
                 let mut err: Option<Error> = None;
+                let t_write = std::time::Instant::now();
                 if write_threads {
                     std::thread::scope(|s| {
                         let mut hs = Vec::new();
@@ -3518,11 +3621,24 @@ impl Archive {
                 if let Some(e) = err {
                     return Err(e);
                 }
+                if prof_w {
+                    crate::archive::extract_prof::span(
+                        &crate::archive::extract_prof::WRITE_NS,
+                        t_write.elapsed(),
+                    );
+                }
                 match inflight {
                     Some((chunk, handle)) => {
+                        let t_prof = std::time::Instant::now();
                         let (got, lend) = handle
                             .join()
                             .map_err(|_| Error::io_text("decode worker panicked"))?;
+                        if prof_w {
+                            crate::archive::extract_prof::span(
+                                &crate::archive::extract_prof::JOIN_NS,
+                                t_prof.elapsed(),
+                            );
+                        }
                         let next_raw = got?;
                         // The chunk just written is finished with, so its buffers are
                         // what the chunk after next will decode into. `cur_raw` is still
@@ -3542,6 +3658,7 @@ impl Archive {
                         // buffers, same order.
                         let next = chunk_at(idx);
                         let mut lend = std::mem::take(&mut spare);
+                        let t_prof = std::time::Instant::now();
                         let got = self.read_blocks_parallel(
                             &next,
                             threads,
@@ -3550,6 +3667,12 @@ impl Archive {
                             crew_ref,
                             &mut lend,
                         )?;
+                        if prof_w {
+                            crate::archive::extract_prof::span(
+                                &crate::archive::extract_prof::DECODE_NS,
+                                t_prof.elapsed(),
+                            );
+                        }
                         spare = lend;
                         spare.append(&mut cur_raw);
                         cur_raw = got;
@@ -3624,6 +3747,16 @@ impl Archive {
                 write_threads,
                 xpipe,
                 crate::archive::spawn_trace::total(),
+            );
+        }
+        if crate::archive::extract_prof::on() {
+            eprintln!(
+                "{}",
+                crate::archive::extract_prof::line(
+                    t0.elapsed().as_secs_f64(),
+                    threads,
+                    files.len()
+                )
             );
         }
         report.verified = true;
@@ -4219,9 +4352,14 @@ mod tests {
         // `fastest`'s 256 KiB block at -T 1: the case the round measured.
         assert!(!handoff_pays(1, 1, 256 << 10));
         assert!(!handoff_pays(1, 1, (1 << 20) - 1));
-        // `fast`'s 1 MiB block at -T 1: the boundary the measurement puts on the
-        // threaded side, so `>=` and not `>`.
-        assert!(handoff_pays(1, 1, 1 << 20));
+        // `fast`'s 1 MiB block at -T 1: the boundary that used to be on the threaded
+        // side, and the geometry the `-T 1` anomaly lived in (`CAT_XPIPE=0` 1.4-1.8x
+        // faster on a busy box, a wash on a quiet one). It is on the serial side now.
+        assert!(!handoff_pays(1, 1, 1 << 20));
+        // One byte above it still hands off: a 4 MiB chunk has four times the bytes to
+        // pay for the thread.
+        assert!(handoff_pays(1, 1, (1 << 20) + 1));
+        assert!(handoff_pays(1, 1, 4 << 20));
         // More than one worker: the shard threads are the parallelism.
         assert!(handoff_pays(8, 8, 256 << 10));
         // One worker but several shards cannot happen (nshards is capped by `threads`),

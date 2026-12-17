@@ -67,6 +67,99 @@ pub(crate) mod spawn_trace {
     }
 }
 
+/// `CAT_EXTRACT_PROF=1`: where an extraction's wall clock went, split by the phase that
+/// spent it, with the per-member filesystem calls counted separately.
+///
+/// `CAT_PHASE_TRACE` does this for a pack. Extraction had no equivalent, and the question
+/// it answers is not answerable from outside the process: `-T 1` is two threads doing work
+/// that used to be one thread's, so a process wall clock cannot say whether a second of
+/// difference was paid in the decode, in the write, or in waiting for either. The counters
+/// are nanoseconds summed across the threads that spend them, so `decode` and `write` can
+/// overlap and their sum can exceed the wall clock - which is exactly what makes the
+/// overlap visible.
+///
+/// Diagnostic only, and off by default: every site is one relaxed load of `on()` in front
+/// of a pair of `Instant::now` calls. Nothing here is read by the decoder, so no archive
+/// byte and no member byte depends on it.
+pub(crate) mod extract_prof {
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
+    pub(crate) static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static WRITE_NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static JOIN_NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static OPEN_NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static OPEN_N: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static CREATE_NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static CREATE_N: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static IO_NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static IO_N: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static SEEK_NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static SEEK_N: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static STAMP_NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static STAMP_N: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static BYTES: AtomicU64 = AtomicU64::new(0);
+    static ON: AtomicU8 = AtomicU8::new(0);
+
+    /// Whether `CAT_EXTRACT_PROF` asked for the split, read once.
+    pub(crate) fn on() -> bool {
+        match ON.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let v = std::env::var_os("CAT_EXTRACT_PROF").is_some();
+                ON.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+                v
+            }
+        }
+    }
+
+    /// Add one elapsed span to a counter, and one to its call count.
+    pub(crate) fn add(ns: &AtomicU64, n: &AtomicU64, d: std::time::Duration) {
+        ns.fetch_add(d.as_nanos() as u64, Ordering::Relaxed);
+        n.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Add one elapsed span to a counter with no call count.
+    pub(crate) fn span(ns: &AtomicU64, d: std::time::Duration) {
+        ns.fetch_add(d.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// Milliseconds in a counter, for the line below.
+    fn ms(x: &AtomicU64) -> f64 {
+        x.load(Ordering::Relaxed) as f64 / 1e6
+    }
+
+    /// The whole split as one line, and the per-member price of the filesystem calls.
+    pub(crate) fn line(wall_s: f64, threads: usize, members: usize) -> String {
+        let n = members.max(1) as f64;
+        format!(
+            "extract prof: wall={:.1}ms threads={} members={} | decode={:.1} write={:.1} \
+join={:.1} | open={:.1}/{:.0} create={:.1}/{:.0} io={:.1}/{:.0} seek={:.1}/{:.0} \
+stamp={:.1}/{:.0} | bytes={} | per member: open={:.3}ms create={:.3}ms io={:.3}ms",
+            wall_s * 1e3,
+            threads,
+            members,
+            ms(&DECODE_NS),
+            ms(&WRITE_NS),
+            ms(&JOIN_NS),
+            ms(&OPEN_NS),
+            OPEN_N.load(Ordering::Relaxed) as f64,
+            ms(&CREATE_NS),
+            CREATE_N.load(Ordering::Relaxed) as f64,
+            ms(&IO_NS),
+            IO_N.load(Ordering::Relaxed) as f64,
+            ms(&SEEK_NS),
+            SEEK_N.load(Ordering::Relaxed) as f64,
+            ms(&STAMP_NS),
+            STAMP_N.load(Ordering::Relaxed) as f64,
+            BYTES.load(Ordering::Relaxed),
+            ms(&OPEN_NS) / n,
+            ms(&CREATE_NS) / n,
+            ms(&IO_NS) / n,
+        )
+    }
+}
+
 /// `FILE_SHARE_READ`, the value `winnt.h` gives it. Spelled out because this crate takes
 /// no dependencies, and used by [`take_staging`].
 #[cfg(windows)]
