@@ -735,8 +735,11 @@ const PREP_MAX_WORKERS: usize = 8;
 /// `CAT_PREP` is the measurement seam, in the style of `CAT_INBLOCK` and `CAT_PIPE`: `0`
 /// restores the old policy (as wide as `-T` and no wider), `n >= 1` forces exactly `n`
 /// workers, and an unset or unparseable value is the shipped rule.
+/// Test-only shorthand for the shipped policy; the writer calls [`prep_workers_with`]
+/// through [`prep_chunks`] so the seam is read once per pack.
+#[cfg(test)]
 fn prep_workers(threads: usize) -> usize {
-    prep_workers_with(threads, prep_seam())
+    prep_workers_with(threads, None)
 }
 
 /// The `CAT_PREP` seam, parsed once per call: `None` is the shipped policy.

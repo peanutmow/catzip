@@ -1910,8 +1910,8 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 
 /// How many CM candidates the profile offers per block, and what they hold together.
 ///
-    // `ultra` runs the line-column family (82, 83, 84, 88, 89 and 91) wherever the line-column
-    // trial asks, the line-pair lane (78) and its continuing-match twin (80) always, its
+    // `ultra` runs the line-column family (82, 83, 84, 88, 89, 91, 92 and 94) wherever the
+    // line-column trial asks, the line-pair lane (78) and its continuing-match twin (80) always, its
     // second-layer twin (81) on big blocks, the bucketed pair (85 on blocks of 8 MiB and
     // up, 86 below - one of the two, never both), the timestamp delta lanes (79 and its
     // digit-plane sibling 90, on the same gate) where every line of the block is stamped,
@@ -1925,19 +1925,23 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// which is a `t_pair` lane; an earlier sweep took it to 11, an earlier sweep to 12 with the bucketed
 /// match model (85/86), an earlier sweep to 13 with method 89 (83 plus the bucket, the second
 /// mixer layer, the sparse pair and the 16-bit indirect history), rounds 15-16 to 16 with
-/// methods 84, 88 and 87, and an earlier sweep to 19 with the digit-plane timestamp lane (90), 84's
-/// lane plus the long contexts (91) and the record-date lane (87) they sit beside. Method
-/// 91 is the only candidate that allocates a table of its own on top of the counter table
-/// (`t_long`, 8 MiB), priced in its arm below. The number returned is one larger than the
-/// lanes, because 85 and 86 are the two arms of a single slot and the charge counts both.
+/// methods 84, 88 and 87, an earlier sweep to 19 with the digit-plane timestamp lane (90), 84's
+/// lane plus the long contexts (91) and the record-date lane (87) they sit beside, an earlier sweep
+/// to 20 with the agreement stage (92), and an earlier sweep to 22 with the log-template lane (93)
+/// and 91's lane under a finer slot (94). The number returned is one larger than the lanes,
+/// because 85 and 86 are the two arms of a single slot and the charge counts both.
 /// An earlier sweep priced a twentieth (88 plus a match-length SSE stage) and did not keep it: it
 /// moved no corpus, and the switch bit is retired. The twentieth that did ship is method
 /// 92, 91's lane plus the agreement stage (`exp4` bit 6) - also one pair lane, and the
-/// second id to allocate `t_long`, which is why the 8 MiB stays charged once and not per
-/// candidate: both lanes hold the same table and only one of them runs per block.
+/// *second* id to allocate `t_long`. An earlier sweep ships two more: method 93, a log-template
+/// body transform that allocates nothing, and method 94, 91's lane with that table's slot
+/// grown from two bytes to four so its visit count keeps counting to 255 instead of
+/// freezing at fifteen. All three long-context ids hold the same table and only one of
+/// them runs per block, so the charge below prices it **once**, at the wider 16 MiB - not
+/// twice, and not once per id.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 21,
+        Profile::Ultra => 22,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1947,7 +1951,7 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
-        // The nineteen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
+        // The twenty-two: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
         // (78), line-pair with the continuing match model (80), second layer with the same
         // model (81, big blocks only), the bucketed line-pair lane (85 or 86, exactly one
         // of the two per block), line-column (82), line-column with the continuing match
@@ -1955,18 +1959,23 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
         // per-context learning-rate schedule (88), 83 with the bucket/layer/sparse/ind16
         // stack (89), the record-date lane (87), 84's lane with the long contexts (91), the
         // column lane (71) and the three timestamp lanes on the same gate - the delta field
-        // (79), the delta lane (90) and 90's lane over a template model of its body (93).
-        // Seventeen hold the 32-bit pair slot; the three plain-table lanes are V11,
+        // (79), the delta lane (90) and 90's lane over a template model of its body (93),
+        // the same line-column lane with the agreement stage (92) and again under a finer
+        // slot in the table its dedicated context reads (94).
+        // Eighteen hold the 32-bit pair slot; the three plain-table lanes are V11,
         // line-indirect and the column lane, and the gated lanes run only where their trial
         // fires - charged here as if they always did, which is the conservative side of a
         // memory bound. 79, 90 and 93 share `logts::worth_it`, so a block that reaches one
-        // reaches all three. Method 91 is the only pair lane that allocates a table of its
-        // own on top of the counter table: `t_long`, 8 MiB, priced here so the plan is not
-        // optimistic by that much for every block that runs it.
-        21 => {
-            18 * cm::candidate_bytes(bits, big, true)
+        // reaches all three. Methods 91, 92 and 94 are the three pair lanes that allocate a
+        // table of their own on top of the counter table: `t_long`, which 94's finer slot
+        // doubles from 8 MiB to 16. Exactly one of the three runs per block, so the table is
+        // charged once and at the wider 16 MiB: a block that ends up on 91 or 92 is priced
+        // as if it held 94's table, which is the conservative side, and 94 is priced at what
+        // it really allocates.
+        22 => {
+            19 * cm::candidate_bytes(bits, big, true)
                 + 3 * cm::candidate_bytes(bits, big, false)
-                + cm::LONG_TABLE_BYTES
+                + cm::LONG_TABLE_BYTES_FINE
         }
         20 => {
             17 * cm::candidate_bytes(bits, big, true)
@@ -2531,7 +2540,14 @@ fn cm_dense_payload(
     // 64 KiB sample that gates the other lanes mis-reads this family on `binaries`, and
     // the ladder's compare-by-size keeps every block where it does not win.
     let lc_mm_long_agree_job = || cm::encode_line_col_mm_wide_long_agree_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(21);
+
+    // Method 94: 91's lane with a finer state in the table its dedicated context reads.
+    // Offered immediately after 91 and 92 and compared by size like every other candidate,
+    // so the extra 8 MiB it holds is only paid by a block where it wins - and a block it
+    // does not win keeps the earlier payload byte for byte. Ungated for the same reason 91
+    // is: the 64 KiB sample is not a predictor for this family.
+    let lc_mm_long_fine_job = || cm::encode_line_col_mm_wide_long_fine_block(filtered, cmp);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(22);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2556,6 +2572,7 @@ fn cm_dense_payload(
             jobs.push(&lc_layer_job);
             jobs.push(&lc_mm_long_job);
             jobs.push(&lc_mm_long_agree_job);
+            jobs.push(&lc_mm_long_fine_job);
         }
     }
     if column_worth {
@@ -2593,6 +2610,8 @@ fn cm_dense_payload(
     let lc_mm_long = lcol_worth.then(|| results.next().expect("line col, wider, long contexts"));
     let lc_mm_long_agree =
         lcol_worth.then(|| results.next().expect("line col, wider, long contexts, agreement"));
+    let lc_mm_long_fine =
+        lcol_worth.then(|| results.next().expect("line col, wider, long contexts, finer state"));
     let col = column_worth.then(|| results.next().expect("column lane"));
     let ts = ts_worth.then(|| results.next().expect("line timestamp"));
     let ts_lane = ts_worth.then(|| results.next().expect("line timestamp lane"));
@@ -2704,6 +2723,14 @@ fn cm_dense_payload(
     // rule - so a block where 91 still wins keeps 91's payload byte for byte, and a block
     // where neither wins keeps whatever 83/84/88/89 wrote.
     best = match lc_mm_long_agree {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    // Method 94: 91's lane with the dedicated table's slot grown to four bytes. Same rule
+    // and immediately after both of its parents, so a block where the 4-bit count is
+    // already enough keeps 91's payload and a block the agreement stage still wins keeps
+    // 92's - the finer state is only ever *offered*, never imposed.
+    best = match lc_mm_long_fine {
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };
@@ -3730,6 +3757,40 @@ mod tests {
             BLOCK_FIXED_BYTES
                 + (192 << 20)
                 + 5 * cm_one_bytes(Profile::Ultra, 64 << 20)
+        );
+    }
+
+    /// Methods 91, 92 and 94 hold the *same* `t_long` at two different widths, and exactly
+    /// one of them runs on a block. The plan has to charge that table once and at the wider
+    /// width - not once per id (24 MiB for a block that allocates 16) and not the narrow one
+    /// (which would under-state the widest candidate the ladder can win with).
+    ///
+    /// This is the assertion that would have caught the rebase's own bug: 93 was priced on
+    /// its own branch as `LONG_TABLE_BYTES + LONG_TABLE_BYTES_FINE`, which is the sum, and
+    /// the sum is memory no block ever holds.
+    #[test]
+    fn the_pool_charges_the_shared_long_table_once_at_the_finer_width() {
+        let block = 1usize << 20;
+        let bits = cm_mem_bits(Profile::Ultra, block);
+        let pair = cm::candidate_bytes(bits, false, true);
+        let single = cm::candidate_bytes(bits, false, false);
+        assert_eq!(cm_candidate_count(Profile::Ultra), 22, "ultra's candidate set");
+        assert_eq!(
+            cm_wave_bytes(Profile::Ultra, block),
+            19 * pair + 3 * single + cm::LONG_TABLE_BYTES_FINE,
+            "nineteen pair lanes, three plain ones, and the long table once at 16 MiB"
+        );
+        assert_eq!(
+            cm::LONG_TABLE_BYTES_FINE,
+            2 * cm::LONG_TABLE_BYTES,
+            "the finer slot is twice the two-byte one, so the charge is 8 -> 16 and not 8 + 16"
+        );
+        // ... and the charge is not the sum of the three long lanes' tables, which is what
+        // `LONG_TABLE_BYTES + LONG_TABLE_BYTES_FINE` would have cost.
+        assert!(
+            cm_wave_bytes(Profile::Ultra, block)
+                < 19 * pair + 3 * single + cm::LONG_TABLE_BYTES + cm::LONG_TABLE_BYTES_FINE,
+            "the shared table is charged at its width, not once per id that holds it"
         );
     }
 
