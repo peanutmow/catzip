@@ -2448,6 +2448,8 @@ struct DataWriter<'a> {
     used_anchor: bool,
     /// At least one block went out with filter 9, so the header must name `BCJ2` (1.10).
     used_bcj2: bool,
+    /// At least one block went out with filter 10, so the header must name `BCJ3` (1.11).
+    used_bcj3: bool,
     /// At least one payload is codec 1's method 15, so the header must name `FAST_LZ4`.
     used_fast_lz4: bool,
     /// At least one payload - a block's or the packed metadata region's - took codec 1's
@@ -2482,6 +2484,7 @@ impl<'a> DataWriter<'a> {
             && !self.used_anchor
             && !self.used_coded_model
             && !self.used_bcj2
+            && !self.used_bcj3
             && !self.used_fast_lz4
         {
             return Ok(());
@@ -2510,6 +2513,10 @@ impl<'a> DataWriter<'a> {
             required |= features::BCJ2;
             minor = minor.max(format::VERSION_MINOR_BCJ2);
         }
+        if self.used_bcj3 {
+            required |= features::BCJ3;
+            minor = minor.max(format::VERSION_MINOR_BCJ3);
+        }
         if self.used_coded_model {
             // A capability, not a version: the minor stays where it is, because a 1.7
             // reader that meets the bit refuses at the header either way, and an archive
@@ -2525,7 +2532,7 @@ impl<'a> DataWriter<'a> {
         self.out.flush().map_err(io)?;
         let header = format::Header {
             major: format::VERSION_MAJOR,
-            minor: minor.max(format::VERSION_MINOR_BCJ2),
+            minor: minor.max(format::VERSION_MINOR_BCJ3),
             required_features: required
                 | features::BLOCK_DIGESTS
                 | features::DEDUP_BY_INDEX
@@ -2796,6 +2803,9 @@ impl<'a> DataWriter<'a> {
             }
             if enc.anchor {
                 self.used_anchor = true;
+            }
+            if enc.filter == crate::codec::FILTER_BCJ3 {
+                self.used_bcj3 = true;
             }
             if enc.filter == crate::codec::FILTER_BCJ2 {
                 self.used_bcj2 = true;
@@ -4189,16 +4199,20 @@ fn write_archive(
             // block instead of being discovered by one.
             feats |= features::BCJ2;
             minor = minor.max(format::VERSION_MINOR_BCJ2);
+            // Same argument one id further: `ultra` may put filter 10 on a block, so the
+            // capability is declared before the first block.
+            feats |= features::BCJ3;
+            minor = minor.max(format::VERSION_MINOR_BCJ3);
             // `fastest` is the config that emits method 15, and a stream cannot patch its
             // header, so the capability is declared before the first block.
             feats |= features::FAST_LZ4;
             // A stream cannot patch its header, so it declares the anchor flag up front.
             minor = minor.max(format::VERSION_MINOR_ANCHOR);
         }
-        (minor.max(format::VERSION_MINOR_BCJ2), feats)
+        (minor.max(format::VERSION_MINOR_BCJ3), feats)
     } else {
         (
-            format::VERSION_MINOR_BCJ2,
+            format::VERSION_MINOR_BCJ3,
             features::BLOCK_DIGESTS
                 | features::DEDUP_BY_INDEX
                 | features::LEAN_BLOCKS
@@ -4316,7 +4330,7 @@ fn write_archive(
         | features::DEDUP_BY_INDEX
         | features::LEAN_BLOCKS
         | features::SPAN_CONTINUATION;
-    head_minor = head_minor.max(format::VERSION_MINOR_BCJ2);
+    head_minor = head_minor.max(format::VERSION_MINOR_BCJ3);
     let header = format::Header {
         major: format::VERSION_MAJOR,
         minor: head_minor,
@@ -4398,6 +4412,7 @@ fn write_archive(
         used_anchor: false,
         used_coded_model: false,
         used_bcj2: false,
+        used_bcj3: false,
         used_fast_lz4: false,
         declared_features: head_features,
         declared_minor: head_minor,
@@ -5421,6 +5436,18 @@ mod header_patch_tests {
         anchor: bool,
         bcj2: bool,
     ) -> Header {
+        patched_full3(declared, declared_minor, history, pq, anchor, bcj2, false)
+    }
+
+    fn patched_full3(
+        declared: u32,
+        declared_minor: u16,
+        history: bool,
+        pq: bool,
+        anchor: bool,
+        bcj2: bool,
+        bcj3: bool,
+    ) -> Header {
         // The same writable scratch the integration tests use (`.tmp/tests`); the system
         // temp dir is not reliably writable in every sandbox this runs in.
         let base = std::env::current_dir()
@@ -5428,12 +5455,14 @@ mod header_patch_tests {
             .join(".tmp/tests");
         let _ = fs::create_dir_all(&base);
         let path = base.join(format!(
-            "cat-patch-{}-{}-{}-{}-{}.cat",
+            "cat-patch-{}-{}-{}-{}-{}-{}-{}.cat",
             std::process::id(),
             declared,
             history as u8,
             pq as u8,
-            anchor as u8
+            anchor as u8,
+            bcj2 as u8,
+            bcj3 as u8
         ));
         let mut f = File::create(&path).unwrap();
         // What `create` writes first: the metadata region's decisions, before any block.
@@ -5458,6 +5487,7 @@ mod header_patch_tests {
                 used_anchor: anchor,
                 used_coded_model: false,
                 used_bcj2: bcj2,
+                used_bcj3: bcj3,
                 used_fast_lz4: false,
                 declared_features: declared,
                 declared_minor,
@@ -5493,7 +5523,9 @@ mod header_patch_tests {
             true,
         );
         assert_ne!(h.required_features & features::BCJ2, 0, "BCJ2 missing");
-        assert_eq!(h.minor, format::VERSION_MINOR_BCJ2);
+        // The patch never writes an older version than the one this build emits, so a
+        // filter-9-only archive carries the 1.11 minor with the `BCJ2` bit and no `BCJ3`.
+        assert_eq!(h.minor, format::VERSION_MINOR_BCJ3);
         assert_ne!(features::KNOWN & features::BCJ2, 0, "KNOWN must accept the bit");
         // And an archive with no filter-9 block keeps the word and the version it had.
         let plain = patched_full(
@@ -5506,6 +5538,37 @@ mod header_patch_tests {
         );
         assert_eq!(plain.required_features & features::BCJ2, 0);
         assert_eq!(plain.minor, format::VERSION_MINOR_BLOCK_DIGESTS);
+    }
+
+    /// Filter 10 is the same kind of block-time discovery, one id further: the bit has to
+    /// be patched in and the minor has to rise to 11, or a 1.10 reader meets an id above
+    /// its own `FILTER_MAX` and calls a sound archive corrupt.
+    #[test]
+    fn a_filter_ten_block_is_declared_and_raises_the_minor() {
+        let h = patched_full3(
+            features::BLOCK_DIGESTS,
+            format::VERSION_MINOR_BLOCK_DIGESTS,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_ne!(h.required_features & features::BCJ3, 0, "BCJ3 missing");
+        assert_eq!(h.minor, format::VERSION_MINOR_BCJ3);
+        assert_ne!(features::KNOWN & features::BCJ3, 0, "KNOWN must accept the bit");
+        // And a block that took id 9 does not declare id 10.
+        let nine = patched_full3(
+            features::BLOCK_DIGESTS,
+            format::VERSION_MINOR_BLOCK_DIGESTS,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(nine.required_features & features::BCJ3, 0);
+        assert_eq!(nine.minor, format::VERSION_MINOR_BCJ3);
     }
 
     #[test]
@@ -5572,7 +5635,7 @@ mod header_patch_tests {
                 | features::LEAN_BLOCKS
                 | features::SPAN_CONTINUATION;
             let mut want_minor =
-                format::VERSION_MINOR_META.max(format::VERSION_MINOR_BCJ2);
+                format::VERSION_MINOR_META.max(format::VERSION_MINOR_BCJ3);
             if history {
                 want |= features::HISTORY;
                 want_minor = want_minor.max(format::VERSION_MINOR_HISTORY);

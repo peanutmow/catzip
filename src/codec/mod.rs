@@ -93,6 +93,15 @@ pub const FILTER_COLUMN: u8 = filters::FILTER_COLUMN;
 /// mis-decoding it.
 pub const FILTER_BCJ2: u8 = filters::FILTER_BCJ2;
 
+/// BCJ2 plus the `0F`-prefixed RIP-relative class (`filters::x86_bcj3`): the two-byte
+/// opcodes - `movss`/`movupd`/`movdqa`/`movzx`/`cmovcc` and the SSE block - address a
+/// global through `rip` exactly as `mov`/`lea` do, and id 9's one-byte opcode table cannot
+/// see them. Offered at `ultra` as a *third* candidate beside ids 1 and 9 and compared on
+/// the payload each one produces, so a block where the extra class is a cost keeps id 9 or
+/// id 1. New in this revision: a reader that predates it refuses the block at this id
+/// (the format specification §5.2) rather than mis-decoding it.
+pub const FILTER_BCJ3: u8 = filters::FILTER_BCJ3;
+
 /// The same transform plus a per-column decimal delta (`filters::FILTER_COLUMN_DELTA`).
 /// Its payload is `raw_len + COLUMN_DELTA_HEADER`, fixed for the same reason id 7's is:
 /// the block header only carries `raw_len`, so the filter layer must be able to derive
@@ -104,7 +113,7 @@ pub const FILTER_COLUMN_DELTA: u8 = filters::FILTER_COLUMN_DELTA;
 /// is the bound a header is *checked* against, not the set this build inverts: ids 3, 4
 /// and 5 are inside it, are never emitted, and `decode_with_dict` refuses them as
 /// unsupported, which is what §5.2 asks of a filter this build cannot reproduce.
-pub const FILTER_MAX: u8 = FILTER_BCJ2;
+pub const FILTER_MAX: u8 = FILTER_BCJ3;
 
 /// Per mille of sampled 24-byte runs a block must share with the previous block
 /// before the (expensive) sample encode is even tried. Measured long-match
@@ -786,6 +795,20 @@ pub fn apply_filter(filter: u8, data: &[u8]) -> Option<Vec<u8>> {
             }
             Some(v)
         }
+        FILTER_BCJ3 => {
+            // The same shape as id 9, against the same baseline (`data`, not id 9's
+            // output): the three ids are candidates that `ultra` prices on the CM payload
+            // itself, and this gate only says whether the transform is worth a model pass
+            // at all.
+            let v = bcj3_transform(data)?;
+            let n = data.len().min(256 * 1024);
+            let a = fast::encode_block(&data[..n], &fast::FastParams::fast());
+            let b = fast::encode_block(&v[..n], &fast::FastParams::fast());
+            if b.len() >= a.len() {
+                return None;
+            }
+            Some(v)
+        }
         FILTER_RECORDS => {
             let shape = records::detect(data)?;
             let t = records::encode(data, &shape)?;
@@ -830,6 +853,22 @@ pub fn bcj2_transform(data: &[u8]) -> Option<Vec<u8>> {
     Some(v)
 }
 
+/// Apply filter 10 to a block: the BCJ3 transform, self-verified.
+///
+/// The same contract as [`bcj2_transform`]: the inverse is run once and compared, so a
+/// transform that cannot reproduce the block is refused at *encode* time and never
+/// discovered at extraction (the format specification §5.2).
+pub fn bcj3_transform(data: &[u8]) -> Option<Vec<u8>> {
+    let mut v = data.to_vec();
+    filters::x86_bcj3(&mut v, false);
+    let mut back = v.clone();
+    filters::x86_bcj3(&mut back, true);
+    if back != data {
+        return None;
+    }
+    Some(v)
+}
+
 /// Invert the one filter whose inverse is a whole-buffer transform, in place.
 ///
 /// BCJ only, by contract: every other id is inverted by a different mechanism inside
@@ -838,12 +877,13 @@ pub fn bcj2_transform(data: &[u8]) -> Option<Vec<u8>> {
 /// call this with an id other than [`FILTER_BCJ`].
 pub fn undo_filter(filter: u8, data: &mut [u8]) {
     debug_assert!(
-        filter == FILTER_BCJ || filter == FILTER_BCJ2,
-        "undo_filter only knows the two branch converters"
+        filter == FILTER_BCJ || filter == FILTER_BCJ2 || filter == FILTER_BCJ3,
+        "undo_filter only knows the three branch converters"
     );
     match filter {
         FILTER_BCJ => filters::x86_bcj(data, true),
         FILTER_BCJ2 => filters::x86_bcj2(data, true),
+        FILTER_BCJ3 => filters::x86_bcj3(data, true),
         _ => {}
     }
 }
@@ -1115,22 +1155,35 @@ pub fn encode_with_history(
             None => (FILTER_NONE, std::borrow::Cow::Borrowed(data), None),
         },
     };
-    // `ultra` prices filter 9 against the filter the sniff picked, because the two branch
-    // converters are *candidates* and the existing choice between them is a detector, not a
-    // measurement. Only a block that already ships BCJ reaches this, so nothing that is
-    // stored or plain today starts paying a model pass for a filter it does not use.
+    // `ultra` prices the branch converters against the filter the sniff picked, because
+    // the three of them are *candidates* and the existing choice between them is a
+    // detector, not a measurement. Only a block that already ships BCJ reaches this, so
+    // nothing that is stored or plain today starts paying a model pass for a filter it
+    // does not use.
     //
     // The vote is one CM pass over each form with the lane the block would ship as
     // (`cm_primary_price`, the same choice `cm_dense_payload` makes for its first
     // candidate). One pass rather than the whole ladder: on a 2 MiB slice of `cargo.exe`
-    // the V20-pair lane reads 562,646 B with BCJ and 508,627 B with BCJ2, so the two forms
-    // are 9.6 % apart and no lane ordering can leave them within a pass of each other. The
-    // step can only move an executable block *towards* the smaller payload: BCJ stays
-    // whenever its price is not strictly larger.
+    // the V20-pair lane reads 562,646 B with BCJ and 508,627 B with BCJ2, so those two
+    // forms are 9.6 % apart and no lane ordering can leave them within a pass of each
+    // other. Filter 10 is a smaller step - 0.25 % to 0.50 % of the payload on the two
+    // `cargo.exe` slices where its extra class finds operands, and +0.18 % on the
+    // `bash.exe` slice where the same bytes are data - so it is compared and not assumed:
+    // a block keeps id 9 or id 1 unless id 10's payload is strictly smaller.
+    //
+    // The step can only move an executable block *towards* the smaller payload: a filter
+    // stays whenever its price is not strictly larger.
     if profile == Profile::Ultra && filter == FILTER_BCJ && data.len() >= (1 << 20) {
-        if let Some(v) = bcj2_transform(data) {
-            if cm_primary_price(profile, data, &v) < cm_primary_price(profile, data, &filtered) {
-                filter = FILTER_BCJ2;
+        let mut best = cm_primary_price(profile, data, &filtered);
+        for (id, cand) in [
+            (FILTER_BCJ2, bcj2_transform(data)),
+            (FILTER_BCJ3, bcj3_transform(data)),
+        ] {
+            let Some(v) = cand else { continue };
+            let price = cm_primary_price(profile, data, &v);
+            if price < best {
+                best = price;
+                filter = id;
                 filtered = std::borrow::Cow::Owned(v);
             }
         }
@@ -3293,8 +3346,8 @@ pub fn cm_candidate(data: &[u8]) -> bool {
 
 /// Refuse a container filter this build cannot invert, before any payload is decoded.
 ///
-/// `the format specification` §5.2 freezes eight ids. Six are inverted by [`decode_with_dict`]: NONE,
-/// BCJ, RECORDS, DELTA_PREV, COLUMN and COLUMN_DELTA. DELTA2, DELTA4 and `UP` are
+/// `the format specification` §5.2 freezes eleven ids. Seven are inverted by [`decode_with_dict`]: NONE,
+/// BCJ, BCJ2, BCJ3, DELTA_PREV, COLUMN and COLUMN_DELTA. DELTA2, DELTA4 and `UP` are
 /// reserved: no conforming writer emits them, so an archive that declares itself
 /// readable and then carries one is damaged, and the three are `Corrupt` - the same
 /// verdict as an id above [`FILTER_MAX`], and the rule `a regression test` pins end
@@ -3315,6 +3368,7 @@ fn check_filter(filter: u8) -> Result<()> {
         FILTER_NONE
         | FILTER_BCJ
         | FILTER_BCJ2
+        | FILTER_BCJ3
         | filters::FILTER_PREV
         | FILTER_COLUMN
         | FILTER_COLUMN_DELTA => Ok(()),
@@ -3450,7 +3504,7 @@ pub fn decode_with_dict(
     }
     match filter {
         FILTER_NONE => {}
-        FILTER_BCJ | FILTER_BCJ2 => undo_filter(filter, &mut out[start..]),
+        FILTER_BCJ | FILTER_BCJ2 | FILTER_BCJ3 => undo_filter(filter, &mut out[start..]),
         filters::FILTER_PREV => {
             let reference = dict.ok_or(Error::Corrupt("prev filter without history"))?;
             if reference.len() < expected_len {
@@ -3993,11 +4047,12 @@ mod tests {
         assert_eq!(out, data, "filter 9's inverse must reproduce the block");
 
         // An id above FILTER_MAX is corruption and leaves nothing behind - the rule
-        // `a regression test` pins end to end at the index.
+        // `a regression test` pins end to end at the index. `FILTER_MAX` is filter 10
+        // since 1.11, so the smallest id the gate must refuse is 11.
         let mut out = Vec::new();
-        let err = decode(CODEC_FAST, FILTER_BCJ2 + 1, &payload, &mut out, data.len());
-        assert!(err.is_err(), "filter 10 must not decode");
-        assert!(out.is_empty(), "filter 10 left bytes behind");
+        let err = decode(CODEC_FAST, FILTER_MAX + 1, &payload, &mut out, data.len());
+        assert!(err.is_err(), "filter {} must not decode", FILTER_MAX + 1);
+        assert!(out.is_empty(), "filter {} left bytes behind", FILTER_MAX + 1);
 
         // And `apply_filter` refuses a block whose inverse does not reproduce it: that is
         // what keeps a bad transform from ever reaching an archive.

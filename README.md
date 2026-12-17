@@ -76,6 +76,7 @@ there still resolves nothing.
 | Container | 24-byte header, metadata before data, 32-byte block headers, footer index (72 bytes), the notes |
 | Integrity | XXH64 of every block's **stored** bytes, checked before decode; XXH64 per entry; CRC32C on every header/footer; XXH64 over metadata and index |
 | Codecs | 0 store, 1 fast token stream, 2 LZ77 + optimal parse + range coder, 3 context mixing (`mid`, `max` and `ultra`), 4 PAQ-class model (`ultra` on every block of 4 MiB or more, and `max` on a line-dense text trial) |
+| Filters | x86 BCJ (self-verified, sample-gated), `BCJ2` (id 9) and `BCJ3` (id 10) — the x86-64 displacement converters, which `ultra` prices against each other on executable blocks — plus the snapshot XOR (id 6) on near-copy blocks at every ratio profile and the CSV columnar transform (id 7) on tabular blocks at `fast`/`balanced`; delta-2/4 and `up` are implemented and gated but no probe selects them |
 | Filters | x86 BCJ (self-verified, sample-gated) and the snapshot XOR (id 6) on near-copy blocks at every ratio profile; the CSV columnar transform (id 7) on tabular blocks at `fast`/`balanced`; delta-2/4 and `up` are implemented and gated but no probe selects them |
 | Dedupe | whole-file, by size + XXH64; content-defined chunk dedupe (`--dedupe-chunks`, format 1.5) stores each repeated stretch once and is **on by default at `balanced` and at `ultra`** (`--no-dedupe-chunks` turns it off, `--dedupe-chunks` forces it on in every profile) — re-measured against the coders that ship now: an eight-version series the coder cannot compress itself is −50.96 % at `balanced` and −50.97 % at `ultra`; a *compressible* eight-version text series is +165 B at `balanced` (LZ was already coding the repeats) but **−24.46 %** at `ultra`, where the CM lane does not reach long-range repeats, which is why round 22 put `ultra` on the same gate; on the bench corpora it removes 0.00–1.10 % of the stream and is declined, so every one of them packs byte-identically with and without it (GOAL_LOG round 22) |
 | History | ratio profiles (`mid`, `max`, `ultra`): a block may decode against its predecessor as a dictionary (format 1.1, `HISTORY` feature); blocks that do not pay stay independent |
@@ -125,13 +126,15 @@ measured.
 
 ## Status, honestly
 
-This is a research-grade format, not a product. The container is at **1.10**: 1.0 plus
+This is a research-grade format, not a product. The container is at **1.11**: 1.0 plus
 cross-block history (1.1), the PAQ lane (1.2), front-coded metadata (1.3), a packed
 metadata region (1.4), the chunk map (1.5), anchor history (1.6), Windows device names
 (1.7), one digest per file member (1.8) and, at 1.9, one XXH64 per block over its
 decoded bytes, a 12-byte block header (`LEAN_BLOCKS`) and a `dedup` entry that names
-the entry it reuses; 1.10 adds filter 9 (`BCJ2`), the x86-64 displacement converter
-that an `ultra` archive declares with the `BCJ2` feature bit. Each of those is declared in `required_features` or by a required
+the entry it reuses; 1.10 adds filter 9 (`BCJ2`), the x86-64 displacement converter,
+and 1.11 filter 10 (`BCJ3`), the same converter widened to the `0F`-prefixed opcode
+class; an `ultra` archive declares whichever of the two a block took with the `BCJ2`
+or `BCJ3` feature bit. Each of those is declared in `required_features` or by a required
 record kind, so a reader that predates it refuses such an archive instead of misreading
 it — the cross-block history of 1.1 alone took the snapshot corpus from 27.554 to
 48.814. There is no encryption and no in-place update.

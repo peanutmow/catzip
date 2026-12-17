@@ -1,4 +1,4 @@
-//! CAT format 1.10: header, footer, records, block headers.
+//! CAT format 1.11: header, footer, records, block headers.
 //!
 //! The layout is in `the format specification`; this module is the single place where its byte
 //! offsets live. Nothing here trusts a length or an offset it read: every field
@@ -59,6 +59,13 @@ pub const VERSION_MINOR_BLOCK_DIGESTS: u16 = 9;
 /// the one thing the feature word exists to prevent. An archive that uses no filter-9
 /// block stays at 1.9 and is byte-identical to what this writer produced before.
 pub const VERSION_MINOR_BCJ2: u16 = 10;
+/// 1.11: a block may carry filter 10 (`BCJ3`), `BCJ2` plus the `0F`-prefixed
+/// RIP-relative class. Same argument as 1.10 one id further: the filter id lives in the
+/// index, so without a declaration a 1.10 reader meets id 10 and reports *corruption* on
+/// an archive that is not corrupt. The bit is set only when a block actually takes the
+/// filter; an archive that uses none is the same size as the 1.10 writer's and differs
+/// from it only in the header's minor byte, which this writer stamps on every archive.
+pub const VERSION_MINOR_BCJ3: u16 = 11;
 
 /// 1.4: the metadata region may be a single `META_PACK` record whose body is one
 /// codec payload. A reader that does not know kind 6 stops (it is a *required*
@@ -164,6 +171,13 @@ pub mod features {
     /// missing. Set only when a block actually chose the filter, so an archive that does
     /// not use it keeps the feature word (and the bytes) it has today.
     pub const BCJ2: u32 = 1 << 11;
+    /// At least one block carries filter 10, the `0F`-prefixed extension of the x86-64
+    /// displacement converter (minor 11). Declared for the same reason as `BCJ2`: an id a
+    /// reader cannot invert is otherwise indistinguishable from a corrupt index, and the
+    /// reader must refuse at the header and name the capability instead. Set only when a
+    /// block actually chose the filter, so an archive that does not use it keeps the
+    /// feature word (and the bytes) it has today.
+    pub const BCJ3: u32 = 1 << 12;
     pub const KNOWN: u32 = CDC
         | HISTORY
         | PQ
@@ -175,7 +189,8 @@ pub mod features {
         | LEAN_BLOCKS
         | SPAN_CONTINUATION
         | FAST_LZ4
-        | BCJ2;
+        | BCJ2
+        | BCJ3;
 }
 
 /// Record kinds. 0x00..0x7f are required: a reader that does not know one must
@@ -542,6 +557,65 @@ mod tests {
         let mut bad = b.clone();
         bad[16] ^= 1;
         assert!(Header::parse(&bad).is_err());
+    }
+
+    /// A 1.10 reader refuses a 1.11 archive **at the header**, and a 1.11 reader reads
+    /// both. This is the migration rule of §5.2/§7 written as an executable claim rather
+    /// than as prose.
+    ///
+    /// "A 1.10 reader" is the feature word that build shipped - every bit `features::KNOWN`
+    /// has today except the one that arrived with minor 11 - because the minor byte is not
+    /// what a reader refuses on (it never compares minors): `Header::parse` refuses
+    /// `required_features & !features::KNOWN`, so an older reader's `KNOWN` is the whole
+    /// mechanism. The test runs that exact predicate, which is why it is written against
+    /// `required_features` and not against a hand-rolled `minor > 10` check - the latter
+    /// would pass whatever the writer did with the bits, and the bits are the rule.
+    #[test]
+    fn a_1_10_reader_refuses_a_1_11_header_while_a_1_11_reader_reads_both() {
+        /// The feature word a 1.10 build knows: `KNOWN` without the 1.11 arrival.
+        const KNOWN_1_10: u32 = features::KNOWN & !features::BCJ3;
+        assert_eq!(
+            KNOWN_1_10 | features::BCJ3,
+            features::KNOWN,
+            "the only bit added after 1.10 is BCJ3; if that changes, this test's \
+             'the older reader' has to be rebuilt from the new bit"
+        );
+
+        // A 1.10 archive: nothing from 1.11 in it.
+        let old = Header {
+            major: VERSION_MAJOR,
+            minor: VERSION_MINOR_BCJ2,
+            required_features: features::BLOCK_DIGESTS
+                | features::DEDUP_BY_INDEX
+                | features::LEAN_BLOCKS
+                | features::SPAN_CONTINUATION
+                | features::BCJ2,
+            header_bytes: HEADER_BYTES as u32,
+        };
+        // A 1.11 archive: the same archive whose block took filter 10.
+        let new = Header {
+            minor: VERSION_MINOR_BCJ3,
+            required_features: old.required_features | features::BCJ3,
+            ..old
+        };
+
+        // 1.11 reads both - through the shipped parser, not the predicate.
+        assert_eq!(Header::parse(&old.encode()).unwrap().minor, 10);
+        let read = Header::parse(&new.encode()).unwrap();
+        assert_eq!(read.minor, 11);
+        assert_ne!(read.required_features & features::BCJ3, 0);
+
+        // A 1.10 reader reads the 1.10 archive and refuses the 1.11 one at the header,
+        // with the same classification `Header::parse` gives an unknown feature: a refusal
+        // (`Unsupported`), never `Corrupt` - the archive is sound, the reader is older.
+        assert_eq!(old.required_features & !KNOWN_1_10, 0, "1.10 must read 1.10");
+        assert_ne!(
+            new.required_features & !KNOWN_1_10,
+            0,
+            "a 1.10 reader must refuse a BCJ3 archive at the header"
+        );
+        // And the shipped reader's own gate is that same expression with today's word.
+        assert_eq!(new.required_features & !features::KNOWN, 0);
     }
 
     #[test]
