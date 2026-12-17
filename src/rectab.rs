@@ -11,13 +11,13 @@
 //!
 //! # Why that is worth a candidate
 //!
-//! Every number is `an earlier benchmark` in the branch's log. On the 2 MiB middle slice of
-//! `an earlier benchmark` the three forms code as: the block untouched, its shipped lane
-//! (method 87) **212,692 B**; the block transposed, its best lane (78) 213,360 B - the
-//! transpose alone *loses* 668 B, which is what method 71 measures on this corpus; the block
-//! transposed **with** the date column replaced by its delta, its best lane (82) **210,090
-//! B**, -2,602 B (-1.22 %). On the whole 5,036,036 B `csv` block, one block at the geometry
-//! `ultra` keeps, the same comparison is 508,298 B shipped against 503,8xx.
+//! Every number is `the measurement log` §128's. On the 2 MiB slice of `an earlier benchmark`
+//! the three forms code as: the block untouched, its shipped lane (method 87) **212,692 B**;
+//! the block transposed, its best lane (78) 213,359 B - the transpose alone *loses* 667 B,
+//! which is what method 71 measures on this corpus; the block transposed **with** the date
+//! column replaced by its delta, its best lane (82) **210,090 B**, -2,602 B (-1.22 %). On the
+//! whole 5,036,036 B `csv` block - one block at the geometry `ultra` keeps - the same
+//! comparison is 508,298 B shipped against **503,422 B**.
 //!
 //! So the transform is not "column-major" - method 71 already is - and not "the date delta" -
 //! method 87 already is. It is the two together, which no id offered: 71 codes the transpose
@@ -36,7 +36,7 @@
 //! tail                         everything after the uniform run, verbatim
 //! ```
 //!
-//! Field `(ts_col, i)` is nine ASCII digits holding the second-delta from the dated row above
+//! Field `(ts_col, i)` is nine ASCII digits holding the difference from the dated row above
 //! when row `i` carries a date, and the field itself when it does not (an export's second
 //! header row, which is why the transform survives a solid block holding two files). The
 //! first dated row's delta is zero and the payload carries its timestamp separately, so the
@@ -50,8 +50,11 @@
 //! Reversal is by construction: a field can hold neither a comma (the uniform comma count is
 //! what defines a row) nor a newline (the input is split on them), the header carries every
 //! length the decoder cannot derive, and the date is re-rendered with
-//! [`crate::recdate::text`], the same function the parser behind [`layout`] accepts. A block
-//! whose inverse does not reproduce it is never written: the writer self-verifies.
+//! [`crate::recdate::text`], the same function the parser behind [`layout`] accepts - so the
+//! parse and the render are exact inverses and a column the parser accepts is a column the
+//! decoder reproduces. Unlike the two column *filters*, a method payload is not self-verified
+//! at pack time (there is no second decode in the writer's block path), so the tests below
+//! are the check: a round trip, every prefix of a block, and the container's parameter set.
 
 use crate::recdate::{DELTA_MAX, SECS_LEN, SECS_MAX, TS_LEN};
 
