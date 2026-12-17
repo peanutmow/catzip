@@ -2540,6 +2540,65 @@ mod tests {
         v
     }
 
+    /// **Every byte value at every offset, both directions.** These passes accept a site
+    /// by byte *class*, so what breaks a transform of this kind is not a random buffer but
+    /// one value at one offset: an `E8` landing inside a displacement, a REX byte where an
+    /// opcode belongs, the ModRM byte that turns `0F 10` into a site - or the byte a pass
+    /// itself writes, read back as a site by the next pass. This sweeps all 256 values over
+    /// every offset of frames that already carry the shapes at their own alignments, and it
+    /// asserts the two directions separately: `decode(encode(x)) == x` is what the writer's
+    /// self-verification asserts, `encode(decode(y)) == y` is what makes the map a bijection
+    /// rather than an injection on its image.
+    ///
+    /// A quarter of a second in release, and it fails on the first value at the first
+    /// offset where any pass stops being its own exact inverse - including the constant
+    /// fills (all `E8`, all `0F`, all REX) that make one pass rewrite another's next site.
+    #[test]
+    fn bcj3_inverts_every_byte_value_at_every_offset() {
+        let frames: [&[u8]; 5] = [
+            &[0x48, 0x0F, 0x10, 0x05, 0x11, 0x22, 0x33, 0x44, 0x90],
+            &[0x0F, 0x28, 0x05, 0xFF, 0xFF, 0xFF, 0xFF, 0x90],
+            &[0x4C, 0x8D, 0x05, 0x05, 0x00, 0x00, 0x00, 0x0F, 0x8B, 0x05, 0x77, 0x11],
+            &[0xE8, 0x01, 0x02, 0x03, 0x00, 0xE9, 0xFE, 0xFF, 0xFF, 0xFF, 0x90, 0x90],
+            &[0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x0F, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00],
+        ];
+        for (f, frame) in frames.iter().enumerate() {
+            for n in 0..=frame.len() {
+                for pos in 0..n {
+                    for v in 0..=255u8 {
+                        let orig = {
+                            let mut b = frame[..n].to_vec();
+                            b[pos] = v;
+                            b
+                        };
+                        let mut forward = orig.clone();
+                        x86_bcj3(&mut forward, false);
+                        x86_bcj3(&mut forward, true);
+                        assert_eq!(
+                            forward, orig,
+                            "frame {f} len {n}: byte {pos} = {v:#04x} does not invert"
+                        );
+                        let mut backward = orig.clone();
+                        x86_bcj3(&mut backward, true);
+                        x86_bcj3(&mut backward, false);
+                        assert_eq!(
+                            backward, orig,
+                            "frame {f} len {n}: byte {pos} = {v:#04x} inverts one way only"
+                        );
+                    }
+                }
+            }
+        }
+        for v in 0..=255u8 {
+            for n in 0..=20 {
+                let mut b = vec![v; n];
+                x86_bcj3(&mut b, false);
+                x86_bcj3(&mut b, true);
+                assert_eq!(b, vec![v; n], "a fill of {n} x {v:#04x} does not invert");
+            }
+        }
+    }
+
     /// **BCJ3 over every prefix**: the walk's sites depend on absolute positions, so a
     /// transform that inverts a whole buffer can still fail on the buffer's prefixes (the
     /// last site of a prefix is truncated, and a reader hands the filter whatever length
