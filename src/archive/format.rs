@@ -1,4 +1,4 @@
-//! CAT format 1.10: header, footer, records, block headers.
+//! CAT format 1.11: header, footer, records, block headers.
 //!
 //! The layout is in `the format specification`; this module is the single place where its byte
 //! offsets live. Nothing here trusts a length or an offset it read: every field
@@ -59,6 +59,13 @@ pub const VERSION_MINOR_BLOCK_DIGESTS: u16 = 9;
 /// the one thing the feature word exists to prevent. An archive that uses no filter-9
 /// block stays at 1.9 and is byte-identical to what this writer produced before.
 pub const VERSION_MINOR_BCJ2: u16 = 10;
+/// 1.11: a block may carry filter 10 (`BCJ3`), `BCJ2` plus the `0F`-prefixed
+/// RIP-relative class. Same argument as 1.10 one id further: the filter id lives in the
+/// index, so without a declaration a 1.10 reader meets id 10 and reports *corruption* on
+/// an archive that is not corrupt. The bit is set only when a block actually takes the
+/// filter; an archive that uses none is the same size as the 1.10 writer's and differs
+/// from it only in the header's minor byte, which this writer stamps on every archive.
+pub const VERSION_MINOR_BCJ3: u16 = 11;
 
 /// 1.4: the metadata region may be a single `META_PACK` record whose body is one
 /// codec payload. A reader that does not know kind 6 stops (it is a *required*
@@ -164,6 +171,13 @@ pub mod features {
     /// missing. Set only when a block actually chose the filter, so an archive that does
     /// not use it keeps the feature word (and the bytes) it has today.
     pub const BCJ2: u32 = 1 << 11;
+    /// At least one block carries filter 10, the `0F`-prefixed extension of the x86-64
+    /// displacement converter (minor 11). Declared for the same reason as `BCJ2`: an id a
+    /// reader cannot invert is otherwise indistinguishable from a corrupt index, and the
+    /// reader must refuse at the header and name the capability instead. Set only when a
+    /// block actually chose the filter, so an archive that does not use it keeps the
+    /// feature word (and the bytes) it has today.
+    pub const BCJ3: u32 = 1 << 12;
     pub const KNOWN: u32 = CDC
         | HISTORY
         | PQ
@@ -175,7 +189,8 @@ pub mod features {
         | LEAN_BLOCKS
         | SPAN_CONTINUATION
         | FAST_LZ4
-        | BCJ2;
+        | BCJ2
+        | BCJ3;
 }
 
 /// Record kinds. 0x00..0x7f are required: a reader that does not know one must

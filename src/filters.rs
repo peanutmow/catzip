@@ -114,6 +114,26 @@ pub const FILTER_COLUMN_DELTA: u8 = 8;
 /// codec's output length from the block header exactly as it does for [`FILTER_X86`].
 pub const FILTER_BCJ2: u8 = 9;
 
+/// **BCJ3**: [`FILTER_BCJ2`] plus the `0F`-prefixed RIP-relative class.
+///
+/// [`x86_bcj2`]'s third class recognises a RIP-relative memory operand only when the opcode
+/// is one byte (`mov`, `lea`, `cmp`, `test`, ...). On x86-64 an enormous share of the
+/// loads and stores are *two-byte* opcodes - `movss`/`movsd`/`movups` (`0F 10..17`),
+/// `movaps`/`ucomiss` (`0F 28..2F`), `movdqa`/`movq` (`0F 6F`, `0F 7E`, `0F 7F`),
+/// `movzx`/`movsx` (`0F B6/B7/BE/BF`), `cmovcc` (`0F 40..4F`), `setcc` and the SSE
+/// arithmetic block - and the shape `[REX] 0F op ModRM(00.101) disp32` is exactly as
+/// mechanical as the one-byte form: the four bytes are an address, and it is the same
+/// address at every site that reads the same constant or global.
+///
+/// It is a **new id**, not a wider [`FILTER_BCJ2`]: a reader that implements id 9 must
+/// derive id 9's site list from the filtered bytes, and a writer that silently converted
+/// more sites under the same id would produce an archive that decodes to the wrong bytes
+/// on a conforming 1.10 reader. Id 10 is refused at the header by such a reader through
+/// `features::BCJ3`, which is the rule the format specification §5.2 states.
+///
+/// Length-preserving and payload-free, like ids 1 and 9: only operand bytes change.
+pub const FILTER_BCJ3: u8 = 10;
+
 /// `COLUMN_HEADER` plus the eight-byte `u64` column mask of [`FILTER_COLUMN_DELTA`].
 pub const COLUMN_DELTA_HEADER: usize = COLUMN_HEADER + 8;
 
@@ -138,12 +158,13 @@ pub fn is_known(id: u8) -> bool {
             | FILTER_COLUMN
             | FILTER_COLUMN_DELTA
             | FILTER_BCJ2
+            | FILTER_BCJ3
     )
 }
 
 /// Whether [`apply_in_place`] can invert this id with nothing but the bytes.
 ///
-/// Four of the eight ids cannot be undone by a bare in-place pass: `WORDS` and
+/// Five of the eleven ids cannot be undone by a bare in-place pass: `WORDS` and
 /// `COLUMN` change the length, `UP` needs its stride and `PREV` needs the
 /// predecessor's bytes. A *payload-internal* filter byte can only name one of these
 /// five, so this - not [`is_known`] - is the right check for the CM/LZ/FAST method
@@ -153,7 +174,7 @@ pub fn is_known(id: u8) -> bool {
 pub fn is_in_place(id: u8) -> bool {
     matches!(
         id,
-        FILTER_NONE | FILTER_X86 | FILTER_DELTA2 | FILTER_DELTA4 | FILTER_BCJ2
+        FILTER_NONE | FILTER_X86 | FILTER_DELTA2 | FILTER_DELTA4 | FILTER_BCJ2 | FILTER_BCJ3
     )
 }
 
@@ -162,7 +183,7 @@ mod hostile_filter_tests {
     use super::*;
 
     /// A payload-internal filter byte may only name an in-place invertible id. Four
-    /// of the eight ids cannot be undone without more than the bytes, and `decode`
+    /// of the eleven ids cannot be undone without more than the bytes, and `decode`
     /// used to do *nothing* for them: the block came back as filtered bytes with the
     /// right length and no error.
     #[test]
@@ -171,7 +192,7 @@ mod hostile_filter_tests {
             assert!(is_known(id), "id {id} is a known filter");
             assert!(!is_in_place(id), "id {id} cannot be inverted in place");
         }
-        for id in [FILTER_NONE, FILTER_X86, FILTER_DELTA2, FILTER_DELTA4, FILTER_BCJ2] {
+        for id in [FILTER_NONE, FILTER_X86, FILTER_DELTA2, FILTER_DELTA4, FILTER_BCJ2, FILTER_BCJ3] {
             assert!(is_in_place(id), "id {id} must stay accepted");
         }
     }
@@ -1359,6 +1380,94 @@ pub fn x86_bcj2_classes(data: &mut [u8], decode: bool, classes: u8) {
     }
 }
 
+/// `0F`-prefixed opcodes that take a ModRM byte and are legitimate memory operands, so
+/// `mod = 00, rm = 101` in that ModRM means a **RIP-relative displacement**.
+///
+/// Excluded on purpose: `0F 80..8F` (`Jcc rel32` - no ModRM byte at all, so the pattern
+/// would be a coincidence), `0F 00..03` and `0F 05` (system instructions), `0F 1F` (`nop`),
+/// `0F 38`/`0F 3A` (three-byte opcodes, whose operand sits one byte further along) and the
+/// register-only forms (`0F 50` `movmskps`, `0F D7` `pmovmskb`, `0F BC/BD` `bsf/bsr`).
+/// A wrong entry cannot break reversibility - the conversion is injective whatever the
+/// bytes mean - but it converts bytes that were not addresses, which is how a class makes
+/// a payload *larger* (`bash.exe` at 1.2 MB: +0.18 % against id 9, where the region is
+/// data rather than code). That is why id 10 is a candidate compared by size and not a
+/// replacement for id 9.
+const RIP_0F: &[u8] = &[
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, // movups/movss/movupd/movsd/unpck
+    0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, // movaps/movapd/cvtpi2ps/ucomiss
+    0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D,
+    0x4E, 0x4F, // cmovcc r, r/m
+    0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E,
+    0x5F, // sqrtps .. divpd, and/andn/or/xor/add/mul/cvt/sub/min/max
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D,
+    0x6E, 0x6F, // punpck/pack/pcmp/movd/movq/movdqa
+    0x74, 0x75, 0x76, // pcmpeq
+    0x7E, 0x7F, // movd/movq/movdqu stores
+    0xAF, // imul r, r/m
+    0xB6, 0xB7, 0xBE, 0xBF, // movzx/movsx
+];
+
+/// The `0F`-prefixed RIP-relative pass of [`FILTER_BCJ3`]. `decode = true` undoes it.
+///
+/// The instruction is `[REX] 0F op ModRM(00.101) disp32`, and every byte the walk reads -
+/// the optional REX prefix, the `0F`, the opcode and the ModRM - is left untouched, so
+/// encode and decode visit exactly the same sites on the same bytes. There is no value
+/// test on the displacement (see [`x86_rip_jcc`] for why: a test on a byte the pass writes
+/// would have to invert itself).
+///
+/// It runs as its own pass rather than inside [`x86_rip_jcc`]'s walk for the reason that
+/// function's doc states - two classes that can rewrite each other's *detection* bytes do
+/// not round-trip when merged - and it is composed the same way: encode runs it last,
+/// decode runs it first.
+pub fn x86_rip_0f(data: &mut [u8], decode: bool) {
+    let size = data.len();
+    let mut p = 0usize;
+    while p < size {
+        if p + 7 <= size {
+            let mut q = p;
+            if (0x40..=0x4F).contains(&data[q]) {
+                q += 1;
+            }
+            if q + 7 <= size
+                && data[q] == 0x0F
+                && RIP_0F.contains(&data[q + 1])
+                && (data[q + 2] & 0xC7) == 0x05
+            {
+                let at = q + 3;
+                let mut v =
+                    u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+                let end = (at as u32).wrapping_add(4);
+                v = if decode {
+                    v.wrapping_sub(end)
+                } else {
+                    v.wrapping_add(end)
+                };
+                data[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                p = at + 4;
+                continue;
+            }
+        }
+        p += 1;
+    }
+}
+
+/// **BCJ3**: [`x86_bcj2`] followed by the `0F`-prefixed RIP-relative pass.
+///
+/// Three passes, composed so that each one only writes bytes the others cannot *see*:
+/// encode runs [`x86_bcj`], then [`x86_rip_jcc`]'s RIP half, then [`x86_rip_0f`]; decode
+/// undoes them in reverse. The first two are byte-for-byte id 9 (`x86_bcj2`), so an id-10
+/// stream on data with no `0F`-prefixed RIP sites is identical to the id-9 stream and the
+/// two classes cannot drift apart.
+pub fn x86_bcj3(data: &mut [u8], decode: bool) {
+    if decode {
+        x86_rip_0f(data, true);
+        x86_bcj2(data, true);
+    } else {
+        x86_bcj2(data, false);
+        x86_rip_0f(data, false);
+    }
+}
+
 /// A table split into rows, or `None` when the block is not a table.
 ///
 /// Shared by [`column_encode`] and [`column_delta_encode`], so the two ids cannot drift
@@ -1787,6 +1896,7 @@ fn apply_in_place(id: u8, data: &mut [u8], decode: bool) {
         FILTER_COLUMN_DELTA => {}
         FILTER_X86 => x86_bcj(data, decode),
         FILTER_BCJ2 => x86_bcj2(data, decode),
+        FILTER_BCJ3 => x86_bcj3(data, decode),
         other => {
             if let Some(stride) = delta_stride(other) {
                 if decode {
@@ -2382,6 +2492,153 @@ mod tests {
             x86_bcj2_classes(&mut b, true, classes);
             assert_eq!(b, bytes, "{name} must invert");
         }
+    }
+
+    /// A byte soup carrying every shape BCJ3 recognises: `E8`/`E9` with in-window
+    /// displacements, one-byte-opcode RIP sites, and `0F`-prefixed RIP sites (with and
+    /// without a REX prefix), plus the near-misses the walk must leave alone (`0F 8x` Jcc,
+    /// a ModRM whose `rm` is not `101`, an opcode outside the table).
+    fn bcj3_soup(n: usize, seed: u32) -> Vec<u8> {
+        let mut v = Vec::with_capacity(n);
+        let mut x = seed | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        while v.len() < n {
+            let r = next();
+            match r % 13 {
+                0 | 1 => {
+                    v.push(if r & 2 == 0 { 0xE8 } else { 0xE9 });
+                    let d: u32 =
+                        (r >> 8) % 8192 + if r & 4 == 0 { 0 } else { 0xFFFF_E000 };
+                    v.extend_from_slice(&d.to_le_bytes());
+                }
+                2 | 3 => {
+                    v.push(0x48);
+                    v.push(*RIP_OPCODES.get((r >> 5) as usize % RIP_OPCODES.len()).unwrap());
+                    v.push(0x05);
+                    v.extend_from_slice(&((r >> 3) % 65_536).to_le_bytes());
+                }
+                4 | 5 | 6 => {
+                    if r & 8 != 0 {
+                        v.push(0x40 | (r as u8 & 0x0F));
+                    }
+                    v.push(0x0F);
+                    v.push(*RIP_0F.get((r >> 9) as usize % RIP_0F.len()).unwrap());
+                    v.push(0x05);
+                    v.extend_from_slice(&((r >> 11) % 65_536).to_le_bytes());
+                }
+                7 => v.extend_from_slice(&[0x0F, 0x80 | (r as u8 & 0x0F), r as u8, 0, 0, 0]),
+                8 => v.extend_from_slice(&[0x0F, 0x84, (r >> 8) as u8, 0x05, 1, 2, 3, 4]),
+                _ => v.push((r >> 3) as u8),
+            }
+        }
+        v.truncate(n);
+        v
+    }
+
+    /// **BCJ3 over every prefix**: the walk's sites depend on absolute positions, so a
+    /// transform that inverts a whole buffer can still fail on the buffer's prefixes (the
+    /// last site of a prefix is truncated, and a reader hands the filter whatever length
+    /// the codec produced). Every prefix of two soups, both directions.
+    #[test]
+    fn bcj3_round_trips_over_every_prefix() {
+        for (name, full) in [
+            ("soup", bcj3_soup(4096, 0x9E37_79B9)),
+            ("soup2", bcj3_soup(2048, 0x85EB_CA6B)),
+            ("pe", pseudo_executable(3000)),
+        ] {
+            for n in 0..=full.len() {
+                let orig = &full[..n];
+                let mut enc = orig.to_vec();
+                x86_bcj3(&mut enc, false);
+                let mut back = enc.clone();
+                x86_bcj3(&mut back, true);
+                assert_eq!(back, orig, "{name}: prefix {n} must round-trip");
+                // Inverting the *raw* bytes must not panic either: a filter is asked to
+                // invert whatever the codec produced, and a corrupt payload is refused by
+                // the length and the digest, not by an index panic here.
+                let mut junk = orig.to_vec();
+                x86_bcj3(&mut junk, true);
+            }
+        }
+    }
+
+    /// **BCJ3 under mutation**: one byte changed anywhere in the encoded stream must still
+    /// decode to something of the same length (no panic, no short output), and the
+    /// transform re-applied to the mutated bytes must still be exactly invertible. This is
+    /// the property a decoder relies on when it is handed a damaged payload: the filter
+    /// cannot be the thing that turns corruption into a wrong-length buffer.
+    #[test]
+    fn bcj3_survives_a_mutation() {
+        let orig = bcj3_soup(3000, 0x1234_5678);
+        let mut enc = orig.clone();
+        x86_bcj3(&mut enc, false);
+        let mut x = 0xC0FF_EE01u32;
+        for _ in 0..200 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let at = (x as usize) % enc.len();
+            let mut damaged = enc.clone();
+            damaged[at] ^= 0x5A;
+            let mut back = damaged.clone();
+            x86_bcj3(&mut back, true);
+            assert_eq!(back.len(), damaged.len(), "the filter is length-preserving");
+            // And whatever it produced, re-applying the forward pass is invertible again.
+            let mut again = back.clone();
+            x86_bcj3(&mut again, false);
+            let mut twice = again.clone();
+            x86_bcj3(&mut twice, true);
+            assert_eq!(twice, back, "a damaged stream must still be a bijection");
+        }
+    }
+
+    /// Id 10 must be id 9 plus exactly one extra pass: on bytes with no `0F`-prefixed
+    /// RIP-relative site the two ids have to produce the *same* stream (so the classes
+    /// cannot drift), and where they differ the difference must be that pass and nothing
+    /// else.
+    #[test]
+    fn bcj3_is_bcj2_plus_the_0f_class() {
+        let mut cases: Vec<(&str, Vec<u8>)> = vec![
+            ("pe", pseudo_executable(20_000)),
+            ("rip-only", bcj3_soup(8_000, 0xDEAD_BEEF).iter().map(|b| b & 0xF0).collect()),
+        ];
+        // A stream with no `0F` byte at all: the two ids must agree byte for byte.
+        let mut no0f = Vec::new();
+        while no0f.len() < 20_000 {
+            no0f.push(0x90u8);
+        }
+        cases.push(("no-0f", no0f));
+        for (name, data) in cases {
+            let mut a = data.clone();
+            x86_bcj2(&mut a, false);
+            let mut b = data.clone();
+            x86_bcj3(&mut b, false);
+            if name == "no-0f" {
+                assert_eq!(a, b, "{name}: with no 0F byte the two ids must be identical");
+            }
+            // The composition is pinned: BCJ2's output with the 0F pass on top.
+            let mut c = a.clone();
+            x86_rip_0f(&mut c, false);
+            assert_eq!(b, c, "{name}: BCJ3 is BCJ2 then the 0F pass");
+            let mut back = b.clone();
+            x86_bcj3(&mut back, true);
+            assert_eq!(back, data, "{name}: BCJ3 must invert");
+        }
+        // And the class does fire on a real `0F`-prefixed RIP-relative instruction.
+        let mut v = vec![0u8; 12];
+        v[0..8].copy_from_slice(&[0x48, 0x0F, 0x10, 0x05, 0x10, 0x20, 0x30, 0x00]);
+        let raw = v.clone();
+        x86_bcj2(&mut v, false);
+        assert_eq!(v, raw, "id 9 must not touch a 0F-prefixed operand");
+        x86_bcj3(&mut v, false);
+        assert_ne!(v, raw, "id 10 must convert it");
+        x86_bcj3(&mut v, true);
+        assert_eq!(v, raw);
     }
 
     /// The window skip is only sound if the output is byte-for-byte what the
