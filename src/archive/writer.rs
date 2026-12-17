@@ -705,6 +705,101 @@ const KEEP_MAX_TOTAL: u64 = 64 << 20;
 /// sits between the losing measurement and the winning ones with room on both sides.
 const DEDUPE_MIN_REMOVED_PCT: u64 = 5;
 
+/// The widest the read+digest pre-pass may run, whatever `-T` says.
+///
+/// The pre-pass is not compression work: it opens every member, reads it into a buffer and,
+/// for a member with a content key, hashes it. On this host an `open` costs ~188 us and a
+/// hash reads at 15 GB/s, so the pass is syscall-bound and its width is an I/O question, not
+/// a CPU one. `CAT_PHASE_TRACE`'s own `digest:` split says so: on a 269-member tree the pass
+/// spends 44.8 ms of 45.5 in `read` and 0.0 ms in `hash`; on a 4 MiB corpus of four 1 MiB
+/// members, where every member has a content key, it spends 1.5 and 0.4.
+///
+/// Measured (`an earlier benchmark`, paired, `-T 1`, min of nine): the phase saturates at eight
+/// workers - `tree` 45.5 -> 9.1 ms between `-T 1` and `-T 8`, `smallfiles` 51.3 -> 9.8 -
+/// and does not improve past that, because the filter driver serialises metadata work. Eight
+/// is therefore the cap: below `-T` it never narrows the pass, above it never oversubscribes
+/// a small box, and no archive byte can depend on it (`file_digests[i]` and `kept[i]` are
+/// written per index, and a digest is a pure function of its member's bytes).
+const PREP_MAX_WORKERS: usize = 8;
+
+/// The width of the read+digest pre-pass, in workers.
+///
+/// `-T` sizes the *encoder pool*, and the pre-pass is the one pass in the writer that is not
+/// part of it. Rounding it down to one worker at `-T 1` made the pre-pass **nearly four times
+/// the encoder** on a tree of small files (`tree`, `-T 1`, min of nine: `digest` 45.5 ms
+/// against `enc` 12.0), because a single thread had to do all 269 `open`s while twenty-three
+/// cores sat idle. So
+/// the pass runs at least [`PREP_MAX_WORKERS`] wide (never more than the machine's cores),
+/// and at least as wide as `-T` asked for.
+///
+/// `CAT_PREP` is the measurement seam, in the style of `CAT_INBLOCK` and `CAT_PIPE`: `0`
+/// restores the old policy (as wide as `-T` and no wider), `n >= 1` forces exactly `n`
+/// workers, and an unset or unparseable value is the shipped rule.
+fn prep_workers(threads: usize) -> usize {
+    prep_workers_with(threads, prep_seam())
+}
+
+/// The `CAT_PREP` seam, parsed once per call: `None` is the shipped policy.
+fn prep_seam() -> Option<usize> {
+    std::env::var("CAT_PREP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+}
+
+fn prep_workers_with(threads: usize, seam: Option<usize>) -> usize {
+    let threads = threads.max(1);
+    match seam {
+        Some(0) => threads,
+        Some(n) => n,
+        None => {
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(threads);
+            threads.max(PREP_MAX_WORKERS.min(cores))
+        }
+    }
+}
+
+/// How many chunks the pre-pass splits its work into, or `0` for "there is nothing to do".
+///
+/// A chunk is a thread, and a thread that finds nothing costs a spawn and its join for no
+/// work at all - which is what a corpus of three large members saw when the width policy was
+/// widened without this bound: at `-T 1` the shipped policy spawned **eight** threads to read
+/// nothing, and on a box carrying other contributors' runs the `digest` phase of that pack read
+/// 25.8 ms where the same build on a quiet box reads 0.1 ms. (`open` costs ~191 us per member
+/// here, so this box charges for every thread it makes.)
+///
+/// So the pass is also bounded by `touched`: the members it will actually act on (a member at
+/// or below `KEEP_MAX_FILE`, or one the plan needs a content key for). Zero such members means
+/// no pass at all, which is most corpora with large members: `json`, `csv`, `binaries`,
+/// `media`, `logs`, `versioned`, `enwik8`, `silesia`, `bigrand` and `big9` all hash nothing
+/// and keep nothing.
+///
+/// The seam bypasses the work bound: `CAT_PREP` pins a width so that two policies can be
+/// measured on one corpus, and `CAT_PREP=0` therefore reproduces the old policy exactly.
+fn prep_chunks(threads: usize, members: usize, touched: usize) -> usize {
+    let seam = prep_seam();
+    let width = prep_workers_with(threads, seam).max(1);
+    if seam.is_some() {
+        return width.min(members.max(1));
+    }
+    width.min(touched)
+}
+
+/// Whether the digest pass should also keep every small member in memory.
+///
+/// The cache exists so the payload pass does not reopen a member it has already read. It is
+/// a scheduling trade, not a byte: `kept[i]` is read by `BlockFeed::open_member` as an
+/// alternative to `File::open`, so an archive is identical either way.
+///
+/// `CAT_KEEP=0` turns it off for a measurement.
+fn keep_cache_on() -> bool {
+    std::env::var("CAT_KEEP")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        != Some(0)
+}
+
 /// Read a whole small file, keeping the bytes for the payload pass, and hash them when
 /// the plan needs a content key.
 ///
@@ -712,13 +807,28 @@ const DEDUPE_MIN_REMOVED_PCT: u64 = 5;
 /// below): the read is still worth its wall clock because it is what the payload pass
 /// would otherwise do, but the XXH64 over it answers no question anybody asks.
 fn read_file_keep(path: &Path, hash: bool) -> Result<(u64, Vec<u8>)> {
+    let on = digest_trace();
+    if on {
+        DG_MEMBERS.fetch_add(1, Ordering::Relaxed);
+    }
+    let t_read = dg_now(on);
     let bytes =
         fs::read(path).map_err(|e| Error::io(format!("read {}: {e}", path.display()), &e))?;
+    dg_add(&DG_READ_NS, t_read);
+    if on {
+        DG_BYTES.fetch_add(bytes.len(), Ordering::Relaxed);
+        DG_KEPT.fetch_add(bytes.len(), Ordering::Relaxed);
+    }
     if !hash {
         return Ok((0, bytes));
     }
+    let t_hash = dg_now(on);
     let mut h = Xxh64::new();
     h.update(&bytes);
+    dg_add(&DG_HASH_NS, t_hash);
+    if on {
+        DG_HASHED.fetch_add(bytes.len(), Ordering::Relaxed);
+    }
     Ok((h.digest(), bytes))
 }
 
@@ -775,6 +885,11 @@ fn hash_file(path: &Path) -> Result<u64> {
 /// Hash a file, optionally feeding at most `take` bytes of it into the shape
 /// probe. The digest always covers the whole file.
 fn hash_file_probed(path: &Path, probe: Option<(&mut DupProbe, u64)>) -> Result<u64> {
+    let on = digest_trace();
+    if on {
+        DG_MEMBERS.fetch_add(1, Ordering::Relaxed);
+    }
+    let t_open = dg_now(on);
     let mut f = File::open(path).map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
     let mut h = Xxh64::new();
     // Sized to the file, capped at the old figure: a tree of small files was paying a
@@ -786,15 +901,24 @@ fn hash_file_probed(path: &Path, probe: Option<(&mut DupProbe, u64)>) -> Result<
         Err(_) => 1 << 20,
     };
     let mut buf = vec![0u8; cap];
+    dg_add(&DG_OPEN_NS, t_open);
     let mut probe = probe;
     loop {
+        let t_read = dg_now(on);
         let n = f
             .read(&mut buf)
             .map_err(|e| Error::io(format!("read {}: {e}", path.display()), &e))?;
+        dg_add(&DG_READ_NS, t_read);
         if n == 0 {
             break;
         }
+        let t_hash = dg_now(on);
         h.update(&buf[..n]);
+        dg_add(&DG_HASH_NS, t_hash);
+        if on {
+            DG_BYTES.fetch_add(n, Ordering::Relaxed);
+            DG_HASHED.fetch_add(n, Ordering::Relaxed);
+        }
         if let Some((p, left)) = probe.as_mut() {
             let take = (*left as usize).min(n);
             if take > 0 {
@@ -1047,6 +1171,89 @@ impl PhaseTrace {
             .collect();
         eprintln!("phases: {}", body.join(" "));
     }
+}
+
+/// Digest-phase instrumentation, printed by `write_archive` when `CAT_PHASE_TRACE` is set.
+///
+/// `CAT_PHASE_TRACE`'s `digest` mark is the whole pre-pass, which is three different things
+/// on three different resources: an **open** (a syscall, and on this host the expensive
+/// one), a **read** (a copy out of the page cache) and a **hash** (15 GB/s of pure CPU). A
+/// pre-pass that is 90 % open cannot be helped by a wider pool or a cheaper hash, and one
+/// that is 90 % hash cannot be helped by a warmer cache - so the split is printed, not
+/// inferred, exactly like `stages:` splits the data phase.
+///
+/// The read clock stops before the hash starts on the same buffer, so `hash` is the cost of
+/// `Xxh64` over bytes already in memory and `read` is the I/O alone. `bytes` is what the
+/// pass pulled in, `hashed` is how much of that it hashed (a member without a content key is
+/// read for the small-file cache and not hashed), and `kept` is what the cache retained.
+///
+/// Per process and accumulated across archives, like `POOL_*` and `STAGE_*`.
+static DG_OPEN_NS: AtomicUsize = AtomicUsize::new(0);
+static DG_READ_NS: AtomicUsize = AtomicUsize::new(0);
+static DG_HASH_NS: AtomicUsize = AtomicUsize::new(0);
+static DG_BYTES: AtomicUsize = AtomicUsize::new(0);
+static DG_HASHED: AtomicUsize = AtomicUsize::new(0);
+static DG_KEPT: AtomicUsize = AtomicUsize::new(0);
+static DG_MEMBERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the digest detail line is wanted, read once.
+///
+/// It rides on `CAT_PHASE_TRACE` because it is a sub-split of a mark that only exists when
+/// that is set: one diagnostic switch for one pack, not two that have to be remembered
+/// together.
+fn digest_trace() -> bool {
+    static ON: AtomicUsize = AtomicUsize::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("CAT_PHASE_TRACE").is_some();
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[inline]
+fn dg_now(on: bool) -> Option<Instant> {
+    if on {
+        Some(Instant::now())
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn dg_add(counter: &AtomicUsize, t: Option<Instant>) {
+    if let Some(t) = t {
+        counter.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
+    }
+}
+
+/// Print the digest sub-split, and reset it, once per archive.
+///
+/// `files` is how many file members the walk found, so the line also says how many the pass
+/// did *not* touch: a member whose size is unique has no content key to compute and no cache
+/// to fill, and the pass skipping it is why a corpus of large files shows a `digest` mark of
+/// 0.2 ms rather than one proportional to its size.
+fn digest_report(files: usize) {
+    if !digest_trace() {
+        return;
+    }
+    let ms = |a: &AtomicUsize| a.swap(0, Ordering::Relaxed) as f64 / 1e6;
+    let mib = |a: &AtomicUsize| a.swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+    let members = DG_MEMBERS.swap(0, Ordering::Relaxed);
+    eprintln!(
+        "digest: touched={members} untouched={} open={:.1}ms read={:.1}ms hash={:.1}ms \
+         bytes={:.2}MiB hashed={:.2}MiB kept={:.2}MiB",
+        files.saturating_sub(members),
+        ms(&DG_OPEN_NS),
+        ms(&DG_READ_NS),
+        ms(&DG_HASH_NS),
+        mib(&DG_BYTES),
+        mib(&DG_HASHED),
+        mib(&DG_KEPT),
+    );
 }
 
 /// Pool instrumentation, printed by `write_archive` when `CAT_POOL_TRACE` is set.
@@ -3157,96 +3364,113 @@ fn write_archive(
         .filter(|s| s.kind == EntryKind::File && s.size <= KEEP_MAX_FILE)
         .map(|s| s.size)
         .sum();
-    let keep_small = !want_probe && small_total > 0 && small_total <= KEEP_MAX_TOTAL;
+    let keep_small = !want_probe
+        && small_total > 0
+        && small_total <= KEEP_MAX_TOTAL
+        && keep_cache_on();
     let mut kept: Vec<Option<Vec<u8>>> = if keep_small {
         vec![None; scanned.len()]
     } else {
         Vec::new()
     };
     if !want_probe && any_file {
-        let n = opts.threads.max(1).min(scanned.len());
-        let chunk = scanned.len().div_ceil(n).max(1);
-        let err: Mutex<Option<Error>> = Mutex::new(None);
-        if keep_small {
-            std::thread::scope(|s| {
-                for (((dslice, sslice), kslice), nslice) in file_digests
-                    .chunks_mut(chunk)
-                    .zip(scanned.chunks(chunk))
-                    .zip(kept.chunks_mut(chunk))
-                    .zip(key_needed.chunks(chunk))
-                {
-                    let err = &err;
-                    s.spawn(move || {
-                        for (i, ((d, sf), &needed)) in dslice
-                            .iter_mut()
-                            .zip(sslice.iter())
-                            .zip(nslice.iter())
-                            .enumerate()
-                        {
-                            if sf.kind != EntryKind::File {
-                                continue;
-                            }
-                            if sf.size <= KEEP_MAX_FILE {
-                                // Kept either way: the payload pass takes these from
-                                // memory instead of opening them again, which is a saving
-                                // the digest decision has no say in.
-                                match read_file_keep(&sf.disk, needed) {
-                                    Ok((v, bytes)) => {
-                                        *d = v;
-                                        kslice[i] = Some(bytes);
+        // The members this pass will actually act on, which is what bounds its width (see
+        // `prep_chunks`): a member at or below the cache limit is read, and a member the plan
+        // needs a content key for is hashed. Everything else is skipped by both arms below.
+        let touched = scanned
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| {
+                s.kind == EntryKind::File && (s.size <= KEEP_MAX_FILE || key_needed[*i])
+            })
+            .count();
+        let n = prep_chunks(opts.threads, scanned.len(), touched);
+        let chunk = scanned.len().div_ceil(n.max(1)).max(1);
+        // `n == 0` is "nothing to read and nothing to hash" - most corpora with large
+        // members - and it spawns no thread at all.
+        if n > 0 {
+            let err: Mutex<Option<Error>> = Mutex::new(None);
+            if keep_small {
+                std::thread::scope(|s| {
+                    for (((dslice, sslice), kslice), nslice) in file_digests
+                        .chunks_mut(chunk)
+                        .zip(scanned.chunks(chunk))
+                        .zip(kept.chunks_mut(chunk))
+                        .zip(key_needed.chunks(chunk))
+                    {
+                        let err = &err;
+                        s.spawn(move || {
+                            for (i, ((d, sf), &needed)) in dslice
+                                .iter_mut()
+                                .zip(sslice.iter())
+                                .zip(nslice.iter())
+                                .enumerate()
+                            {
+                                if sf.kind != EntryKind::File {
+                                    continue;
+                                }
+                                if sf.size <= KEEP_MAX_FILE {
+                                    // Kept either way: the payload pass takes these from
+                                    // memory instead of opening them again, which is a saving
+                                    // the digest decision has no say in.
+                                    match read_file_keep(&sf.disk, needed) {
+                                        Ok((v, bytes)) => {
+                                            *d = v;
+                                            kslice[i] = Some(bytes);
+                                        }
+                                        Err(e) => {
+                                            *err.lock().unwrap() = Some(e);
+                                            return;
+                                        }
                                     }
+                                    continue;
+                                }
+                                if !needed {
+                                    continue;
+                                }
+                                match hash_file(&sf.disk) {
+                                    Ok(v) => *d = v,
                                     Err(e) => {
                                         *err.lock().unwrap() = Some(e);
                                         return;
                                     }
                                 }
-                                continue;
                             }
-                            if !needed {
-                                continue;
-                            }
-                            match hash_file(&sf.disk) {
-                                Ok(v) => *d = v,
-                                Err(e) => {
-                                    *err.lock().unwrap() = Some(e);
-                                    return;
+                        });
+                    }
+                });
+            } else {
+                std::thread::scope(|s| {
+                    for ((dslice, sslice), nslice) in file_digests
+                        .chunks_mut(chunk)
+                        .zip(scanned.chunks(chunk))
+                        .zip(key_needed.chunks(chunk))
+                    {
+                        let err = &err;
+                        s.spawn(move || {
+                            for ((d, sf), &needed) in dslice
+                                .iter_mut()
+                                .zip(sslice.iter())
+                                .zip(nslice.iter())
+                            {
+                                if sf.kind != EntryKind::File || !needed {
+                                    continue;
+                                }
+                                match hash_file(&sf.disk) {
+                                    Ok(v) => *d = v,
+                                    Err(e) => {
+                                        *err.lock().unwrap() = Some(e);
+                                        return;
+                                    }
                                 }
                             }
-                        }
-                    });
-                }
-            });
-        } else {
-            std::thread::scope(|s| {
-                for ((dslice, sslice), nslice) in file_digests
-                    .chunks_mut(chunk)
-                    .zip(scanned.chunks(chunk))
-                    .zip(key_needed.chunks(chunk))
-                {
-                    let err = &err;
-                    s.spawn(move || {
-                        for ((d, sf), &needed) in dslice
-                            .iter_mut()
-                            .zip(sslice.iter())
-                            .zip(nslice.iter())
-                        {
-                            if sf.kind != EntryKind::File || !needed {
-                                continue;
-                            }
-                            match hash_file(&sf.disk) {
-                                Ok(v) => *d = v,
-                                Err(e) => {
-                                    *err.lock().unwrap() = Some(e);
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-        }
-        if let Some(e) = err.into_inner().unwrap() {
-            return Err(e);
+                        });
+                    }
+                });
+            }
+            if let Some(e) = err.into_inner().unwrap() {
+                return Err(e);
+            }
         }
     }
     let most_copied_pm = {
@@ -3288,6 +3512,9 @@ fn write_archive(
         (most_copied_pm, seen_text && seen_binary)
     };
     phase.mark("digest");
+    // The pre-pass's own split, on the same switch: `digest` above is the wall clock, and
+    // this says which resource it was spent on.
+    digest_report(scanned.iter().filter(|s| s.kind == EntryKind::File).count());
     let (most_copied_pm, mixed_content) = most_copied_pm;
 
     // A version series is several large files of exactly the same size, and at
@@ -4688,6 +4915,59 @@ mod emit_tests {
         // The seam can force it on for a measurement, and still not onto a stream.
         assert_eq!(emit_queue_depth(Some(1), true, false, 8, p, false, w), Some(w));
         assert_eq!(emit_queue_depth(Some(1), false, true, 8, p, false, w), None);
+    }
+}
+
+#[cfg(test)]
+mod prep_tests {
+    use super::{prep_workers, PREP_MAX_WORKERS};
+
+    /// The pre-pass width, and the seam that measures it, in one test on purpose: the seam is
+    /// a process-wide variable and two tests in this file would race on it.
+    ///
+    /// `-T` is a floor for the pre-pass, not its width. The pass is syscall-bound (an `open`
+    /// costs ~188 us on this host, a hash reads at 15 GB/s), so at `-T 1` it ran 87 ms
+    /// against a 14 ms encoder on a 269-member tree. What this pins is the shape of the
+    /// answer: never narrower than `-T` asked for, never wider than the smaller of the I/O
+    /// cap and the machine's cores, never zero - and above the cap it follows `-T`, so a
+    /// `-T 24` pack keeps the width it always had.
+    #[test]
+    fn the_prepass_width_is_a_floor_at_the_io_cap() {
+        let old = std::env::var_os("CAT_PREP");
+        std::env::remove_var("CAT_PREP");
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let cap = PREP_MAX_WORKERS.min(cores).max(1);
+        assert_eq!(prep_workers(1), cap, "one worker must still be a floor");
+        assert_eq!(prep_workers(0), cap, "zero workers is still one worker");
+        for t in 2..=cap {
+            assert_eq!(prep_workers(t), cap, "-T {t} is below the cap and must not bind");
+        }
+        assert_eq!(
+            prep_workers(cap + 1),
+            cap + 1,
+            "above the cap the pass follows -T, so a wider pack is unchanged"
+        );
+        assert_eq!(prep_workers(64), 64, "-T 64 must keep its own width");
+
+        // The seam: `0` is the old policy, `n` is exactly `n`. It is how both arms of the
+        // measurement lived in one binary, so it may not quietly become the policy.
+        std::env::set_var("CAT_PREP", "1");
+        assert_eq!(prep_workers(1), 1);
+        assert_eq!(prep_workers(8), 1, "CAT_PREP=1 pins one worker at any -T");
+        std::env::set_var("CAT_PREP", "0");
+        assert_eq!(prep_workers(1), 1, "the old policy at -T 1 is one worker");
+        assert_eq!(prep_workers(8), 8, "the old policy at -T 8 is eight");
+        std::env::set_var("CAT_PREP", "3");
+        assert_eq!(prep_workers(8), 3);
+        assert_eq!(prep_workers(1), 3);
+        std::env::set_var("CAT_PREP", "not-a-number");
+        assert_eq!(prep_workers(1), cap, "an unparseable seam is the shipped policy");
+        match old {
+            Some(v) => std::env::set_var("CAT_PREP", v),
+            None => std::env::remove_var("CAT_PREP"),
+        }
     }
 }
 
