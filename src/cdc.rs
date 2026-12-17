@@ -41,9 +41,21 @@
 use crate::error::{Error, Result};
 use crate::varint::{read_varint, write_varint};
 
-/// Default average chunk size. 8 KiB is the point where the per-chunk map overhead
-/// (single-digit bytes) stays far below the duplication it removes on this project's
-/// corpora; smaller chunks find more duplication and cost more table.
+/// Default average chunk size: 8 KiB.
+///
+/// It was chosen because the per-chunk map overhead (single-digit bytes) stayed far below
+/// the duplication it removed, and that is still the right shape of trade: on a version
+/// series that really repeats itself the stage removes 34.4 % of the stream for a 2,982 B
+/// map on 8,063,578 B (a synthesised eight-version text series, `a measurement probe`) and
+/// 51.0 % for 3,160 B on an incompressible one.
+///
+/// What the knob is **not** free of, measured (GOAL_LOG an earlier sweep): the gear mask decides on
+/// the low `bits` of a shift-and-add hash, so the cut rate follows the *local* byte
+/// diversity rather than the target. On the `versioned` corpus this geometry cuts 322
+/// chunks over 6,934,716 B - a mean of 21.0 KiB at a documented 8 KiB target - and at mask
+/// widths 14 and 16 more than half the chunks run into the 32 KiB ceiling. A "2 KiB
+/// target" is therefore worth 5.1 KiB of observed mean chunk, not 2. Do not pick this
+/// constant by reading the mask; measure the cuts (`a measurement probe`).
 pub const DEFAULT_AVG: usize = 8 << 10;
 
 /// No chunk is smaller than this, so a stream of cut points cannot produce slivers.
@@ -80,6 +92,25 @@ impl Chunker {
             gear: gear_table(),
             min: MIN_CHUNK.min(avg),
             max: (avg * 4).min(MAX_CHUNK),
+        }
+    }
+
+    /// A chunker with the three knobs set independently: the floor, the ceiling and
+    /// the width of the cut mask.
+    ///
+    /// [`Chunker::with_avg`] derives all three from one target, which is what the
+    /// shipping writer asks for. This one exists so the three can be priced apart -
+    /// `a measurement probe` sweeps them - and so a caller that has measured a geometry
+    /// can name it. It is additive: nothing in the shipping path calls it.
+    pub fn with_params(min: usize, max: usize, mask_bits: u32) -> Self {
+        let min = min.clamp(1, MAX_CHUNK);
+        let max = max.clamp(min, MAX_CHUNK);
+        let mask_bits = mask_bits.clamp(1, 63);
+        Self {
+            mask: (1u64 << mask_bits) - 1,
+            gear: gear_table(),
+            min,
+            max,
         }
     }
 
@@ -282,6 +313,25 @@ impl Builder {
         };
         self.out.ids.push(id);
         Ok(())
+    }
+
+    /// Close the last chunk and report the result *without* the container's two gates.
+    ///
+    /// [`Builder::finish`] applies them - "every chunk is unique" and [`Chunked::pays`] -
+    /// because the container must not store a map that costs more than it saves. That
+    /// makes the interesting negatives invisible: a caller cannot tell "the stream had no
+    /// repetition at all" from "it had some and the map was a byte too expensive". This
+    /// returns the counts either way, so `a measurement probe` (and a future decline note)
+    /// can say which. Nothing in the shipping writer calls it.
+    pub fn finish_any(mut self) -> Result<Chunked> {
+        if !self.pending.is_empty() {
+            self.close_chunk()?;
+        }
+        self.out.saved = self
+            .out
+            .logical_len
+            .saturating_sub(self.out.unique.len() as u64);
+        Ok(self.out)
     }
 
     /// Close the last chunk and report the result, or `None` when there is nothing to
@@ -682,6 +732,63 @@ mod tests {
         );
         assert_eq!(once.unique, fed.unique);
         assert_eq!(once.ids, fed.ids);
+    }
+
+    #[test]
+    fn with_params_and_with_avg_name_the_same_geometry() {
+        // Two ways to say the shipping geometry: `with_avg` derives the mask from the
+        // target, `with_params` is handed it. If one of them moves, every archive the
+        // stage fires on moves with it, so they are held to the same cuts.
+        let avg = Chunker::with_avg(DEFAULT_AVG);
+        let params = Chunker::with_params(1024, 32 << 10, 13);
+        assert_eq!(avg.mask, params.mask, "13 bits is the 8 KiB target");
+        assert_eq!(avg.min, params.min);
+        assert_eq!(avg.max, params.max);
+        let data = near_duplicate_pair(120 << 10);
+        assert_eq!(
+            avg.ranges(&data),
+            params.ranges(&data),
+            "the same geometry must cut the same stream identically"
+        );
+        // The mask is a count of bits: 10 cuts more often than 13, never less.
+        let fine = Chunker::with_params(1024, 32 << 10, 10);
+        assert!(
+            fine.ranges(&data).len() > avg.ranges(&data).len(),
+            "a narrower mask has to produce more chunks"
+        );
+    }
+
+    #[test]
+    fn finish_any_reports_what_finish_declines() {
+        // Every chunk unique, so `finish` hands back nothing - the right answer for the
+        // container and a useless one for a report. `finish_any` has to say how many
+        // chunks there were and that none of them repeated, which is what
+        // `a measurement probe` prints for a corpus with no duplication in it.
+        let data = pseudo(200 << 10, 99);
+        let c = Chunker::default();
+        assert!(
+            build(&data, &c).expect("build").is_none(),
+            "a stream of unique chunks must be declined"
+        );
+        let mut b = Builder::new(c.clone());
+        b.feed(&data).expect("feed");
+        let all = b.finish_any().expect("finish_any");
+        assert!(all.table.len() > 1, "the stream must cut into chunks");
+        assert_eq!(all.table.len(), all.ids.len(), "nothing was repeated");
+        assert_eq!(all.unique.len(), data.len(), "the unique stream is the input");
+        assert_eq!(all.saved, 0);
+        assert!(!all.pays(), "a map that saves nothing may not pay");
+        // And on a stream that *does* pay, it agrees with `finish`.
+        let data = near_duplicate_pair(120 << 10);
+        let ship = build(&data, &c).expect("build").expect("a pair maps");
+        let mut b = Builder::new(c.clone());
+        b.feed(&data).expect("feed");
+        let any = b.finish_any().expect("finish_any");
+        assert_eq!(any.logical_len, ship.logical_len);
+        assert_eq!(any.table, ship.table);
+        assert_eq!(any.ids, ship.ids);
+        assert_eq!(any.unique, ship.unique);
+        assert_eq!(any.saved, ship.saved);
     }
 
     #[test]

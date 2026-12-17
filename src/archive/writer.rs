@@ -698,11 +698,27 @@ const KEEP_MAX_TOTAL: u64 = 64 << 20;
 /// writer keeps it. Below this the map is declined and the archive is byte-identical
 /// to one packed without `--dedupe-chunks`.
 ///
-/// The threshold is measured, not assumed (the measurement log §2.32): 0.52 % removed costs
-/// 0.83 % of archive size because the coder loses the input's own block boundaries
-/// while LZ was already coding those repeats for a few bytes each, 12.6 % removed
-/// buys 3.01 % on `media` and 39.2 % buys 38.87 % on a version series. Five percent
-/// sits between the losing measurement and the winning ones with room on both sides.
+/// The threshold is measured, not assumed. The rows it was chosen from (the measurement log
+/// §2.32: 0.52 % removed costs 0.83 % of archive size, 12.6 % buys 3.01 % on `media`,
+/// 39.2 % buys 38.87 % on a version series) were taken on a corpus generation that is no
+/// longer on this box, and an earlier sweep re-measured every one of them:
+///
+/// * at the shipping 8 KiB geometry the stage removes **0.00 %** on `versioned` (322
+///   chunks, all 322 unique), `media` (1,014 / 1,014) and `random` (415 / 415), 0.02 % on
+///   `binaries`, 0.71 % on `tree`, 1.10 % on `smallfiles` and 0.00 % on the other ten
+///   corpora - so the floor declines the map on all seventeen, and every archive is
+///   byte-identical with and without the stage;
+/// * where the floor *is* cleared it still loses: a 2 KiB target removes 5.49 % on `tree`
+///   and 7.23 % on `smallfiles` and grows those archives **+1.257 %** and **+0.878 %** at
+///   `balanced`, because LZ was coding the repeats for less than the map's per-chunk
+///   bytes;
+/// * and on a genuine eight-version text series the stage removes 34.4 % and still grows
+///   the `balanced` archive by **+165 B** (295,087 -> 295,252).
+///
+/// What is left is the case the floor was never protecting against: a version series whose
+/// bytes the coder *cannot* compress, where the same stage is worth -50.96 % at `balanced`
+/// and -50.97 % at `ultra`. Five percent sits above the losing measurements and below that
+/// winning one, which is still the right place for it; the rows above are why.
 const DEDUPE_MIN_REMOVED_PCT: u64 = 5;
 
 /// The widest the read+digest pre-pass may run, whatever `-T` says.
@@ -3878,17 +3894,27 @@ fn write_archive(
     // as before.
     let mut cdc_unique: Option<Vec<u8>> = None;
     let mut cdc_map: Option<Vec<u8>> = None;
-    // The chunk stage is on by default at `balanced`, the profile backups are packed
-    // with. Measured on the versioned corpus at `balanced`: 8,009,783 -> 4,896,383 B
-    // (**-38.9 %**) at the same wall clock (1.98 s -> 1.84 s), because the map replaces
-    // bytes that the 4 MiB window could not reach. The profile gate is what keeps the
-    // trade honest: the same flag at `max` *grows* that archive 769,253 -> 1,001,576 B
-    // (+30.2 %), since the CM lane reaches the duplication itself and the re-cut blocks
-    // cost more than the map saves; at `fast` it costs 36 % of pack speed and buys
-    // 3.088 -> 3.256 pooled ratio, almost all of it on the versioned corpus
-    // (4.086 -> 6.697), and `cat test` decodes it no slower than without. The size
-    // gate keeps the unique stream - which is held in memory - inside a quarter of
-    // the budget.
+    // The chunk stage is on by default at `balanced` (the profile backups are packed
+    // with) and at `ultra` (since an earlier sweep). The numbers it was chosen from (**-38.9 %** on a 8,009,783 B versioned
+    // corpus, and +30.2 % for the same flag at `max`) are from a corpus generation that
+    // no longer exists, and an earlier sweep re-measured the whole trade on the corpora that do:
+    //
+    // * at the shipping geometry the stage is **declined on all seventeen corpora** - the
+    //   current `versioned` corpus is 6,934,716 B of 119,977 rows with no repeated row and
+    //   no repeated chunk, so it removes 0.00 % there, 0.00 % on `media`, 0.00 % on
+    //   `random`, 0.02 % on `binaries`, 0.71 % on `tree` and 1.10 % on `smallfiles`, all
+    //   under the 5 % floor - and the archive is byte-identical to `--no-dedupe-chunks`;
+    // * the gate is what keeps that honest, not the profile: forcing the stage at `ultra`
+    //   on `versioned`, `media` and `tree` gives 555,482 / 10,150,592 / 452,165 B, the
+    //   same three numbers the packs produce without it (sha256-identical), and the CLI
+    //   note says "declined: chunk dedupe";
+    // * the door is still worth having for the one input class it wins: an eight-version
+    //   series of incompressible bytes is 8,405,553 -> 4,121,492 B (**-50.96 %**) at
+    //   `balanced`, and 8,405,381 -> 4,121,440 B (**-50.97 %**) at `ultra` with
+    //   `--dedupe-chunks`.
+    //
+    // The size gate keeps the unique stream - which is held in memory - inside a quarter
+    // of the budget.
     let input_bytes: u64 = scanned
         .iter()
         .filter(|s| s.kind == EntryKind::File && s.size > 0)
@@ -3901,8 +3927,23 @@ fn write_archive(
     // forbids. Gating it on `version_series` does not rescue it either: that
     // heuristic fires on copied-file trees, not on a version series (it left
     // `versioned` at 4.086 while costing `tree` 35 % of pack). the work log has the
-    // table; `--dedupe-chunks` remains the way to ask for it by hand.
-    let cdc_default = matches!(opts.profile, Profile::Balanced)
+    // table; `--dedupe-chunks` remains the way to ask for it by hand in the lanes that
+    // still leave it out.
+    // `ultra` joined this gate in an earlier sweep, which is the first round that priced the
+    // stage against the CM lanes that ship now. The interaction the gate was hiding:
+    // the CM lane is *not* a substitute for a chunk map over long-range duplication.
+    // On an eight-version text series (8,063,578 B, 34.4 % of the stream repeated in
+    // 8 KiB chunks) `ultra` codes the raw stream to 310,928 B and the unique stream to
+    // 234,863 B - **-24.46 %** - while `balanced`'s LZ lane already finds those repeats
+    // and grows 165 B when the map is added. On an incompressible series the same gate
+    // is worth -50.97 %. What it costs: a tree whose duplication clears the 5 % floor
+    // loses the map's per-chunk bytes against a match model that was already finding
+    // short repeats - measured at the payload level as +0.44 % on `tree`'s 0.71 %, and
+    // +1.86 % on that same content at a 2 KiB target's 5.49 %. Every corpus on this
+    // bench declines the stage at the shipping geometry (0.00-1.10 % removed), so the
+    // gate is free there: `versioned`, `media` and `tree` pack to 555,482 / 10,150,592 /
+    // 452,165 B with the stage on or off, sha256-identical.
+    let cdc_default = matches!(opts.profile, Profile::Balanced | Profile::Ultra)
         && input_bytes > 0
         && input_bytes <= opts.memory / 4;
     // `--dedupe-chunks` used to override the gate above outright, and the stage holds
@@ -3927,7 +3968,7 @@ fn write_archive(
         && !opts.no_dedupe_chunks
         && !opts.dedupe_chunks
         && !streaming
-        && matches!(opts.profile, Profile::Balanced)
+        && matches!(opts.profile, Profile::Balanced | Profile::Ultra)
         && input_bytes > 0
     {
         declined.push((
@@ -3986,14 +4027,24 @@ fn write_archive(
             // then sees a slightly denser stream whose blocks were re-cut on chunk
             // boundaries instead of the input's own, while LZ was already coding those
             // repeats for a handful of bytes each. Measured at `balanced` on the
-            // single-framing corpora, removed fraction against archive size:
+            // single-framing corpora, removed fraction against archive size - the first
+            // block of rows is the corpus generation of the measurement log §2.32, the second is
+            // an earlier sweep re-measuring the same corpora as they are today:
             //
             // | corpus    | bytes removed | archive vs no map |
             // |-----------|--------------:|------------------:|
-            // | versioned |        39.2 % |         **-38.87 %** |
-            // | media     |        12.6 % |          **-3.01 %** |
-            // | tree      |         0.52 % |            **+0.83 %** |
-            // | logs      |         0.0 %  |              0 (declined) |
+            // | versioned |        39.2 % |         **-38.87 %** |  (older corpus)
+            // | media     |        12.6 % |          **-3.01 %** |  (older corpus)
+            //
+            // | corpus    | bytes removed | archive vs no map |
+            // |-----------|--------------:|------------------:|
+            // | versioned |         0.00 % | 0 (declined) |
+            // | media     |         0.00 % | 0 (declined) |
+            // | tree      |         0.71 % | 0 (declined by the floor below) |
+            // | smallfiles|         1.10 % | 0 (declined by the floor below) |
+            // | logs      |         0.00 % | 0 (declined) |
+            // | tree, at a 2 KiB target | 5.49 % | **+1.257 %** |
+            // | smallfiles, same        | 7.23 % | **+0.878 %** |
             //
             // So the map has to buy at least `DEDUPE_MIN_REMOVED_PCT` of the stream to
             // be worth its layout change; below that it is declined and the archive is
