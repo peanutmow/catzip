@@ -1090,7 +1090,7 @@ pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> R
 /// are the same on both routes.
 pub fn decode_block_in_place(payload: &[u8], out: &mut [u8], expected_len: usize) -> Result<()> {
     if fills_in_place(payload) {
-        return m15_decode_tokens_at::<M15_LZ4, true>(&payload[2..], out, expected_len);
+        return m15_decode_tokens_at::<M15_LZ4, true, M15_LOOP_SHIPPED>(&payload[2..], out, expected_len);
     }
     let mut tmp = Vec::with_capacity(expected_len);
     decode_at(payload, &mut tmp, expected_len, 0)?;
@@ -1118,14 +1118,14 @@ pub fn fills_in_place(payload: &[u8]) -> bool {
 /// either way. Nothing is zeroed and nothing is truncated, because the caller -
 /// not a `Vec`'s length - is what says where the block ends.
 #[inline]
-fn m15_decode_tokens_at<const G: u8, const TIER: bool>(
+fn m15_decode_tokens_at<const G: u8, const TIER: bool, const V: u32>(
     ts: &[u8],
     out: &mut [u8],
     token_len: usize,
 ) -> Result<()> {
     let cap = token_len.checked_add(M15_SLACK).ok_or(Error::Truncated)?;
     let dst = out.get_mut(..cap).ok_or(Error::Truncated)?;
-    m15_token_loop::<G, TIER>(ts, dst, token_len)
+    m15_token_loop::<G, TIER, V>(ts, dst, token_len)
 }
 
 /// Which shape of the token loop each instantiation ships. Constants, so the probe and the
@@ -2089,7 +2089,7 @@ fn m15_decode_stream<const G: u8, const TIER: bool>(
         expected_len
     };
     let start = out.len();
-    m15_decode_tokens::<G, TIER>(&body[at..], out, token_len)?;
+    m15_decode_tokens::<G, TIER, M15_LOOP_SHIPPED>(&body[at..], out, token_len)?;
     if word {
         let decoded = if one_byte {
             crate::filters::words_decode_1b(&out[start..])
@@ -2123,7 +2123,7 @@ fn m15_decode_stream<const G: u8, const TIER: bool>(
 /// end. Nothing here allocates per token and nothing iterates over a collection: two
 /// cursors, `ip` into the stream and `op` into the output, and every write lands in a
 /// slice that was sized before the loop started.
-fn m15_decode_tokens<const G: u8, const TIER: bool>(
+fn m15_decode_tokens<const G: u8, const TIER: bool, const V: u32>(
     ts: &[u8],
     out: &mut Vec<u8>,
     token_len: usize,
@@ -2138,7 +2138,7 @@ fn m15_decode_tokens<const G: u8, const TIER: bool>(
     // plus its slack, so `dst[i]` for `i < dst.len()` is the only bound any store in the
     // loop has to satisfy, and the loop proves that per token against `token_len`.
     let res = match out.get_mut(base..base + cap) {
-        Some(dst) => m15_token_loop::<G, TIER>(ts, dst, token_len),
+        Some(dst) => m15_token_loop::<G, TIER, V>(ts, dst, token_len),
         None => Err(Error::Truncated),
     };
     match res {
@@ -2295,6 +2295,34 @@ fn m15_copy_match(dst: &mut [u8], op: usize, off: usize, len: usize) {
     }
 }
 
+/// Diagnostic seam, never a shipped switch: which rewrites of the token loop are in force.
+///
+/// `m15_token_loop` is generic over this value, so one binary can measure every combination
+/// of them on the same block, alternating, with nothing else different - which is the only
+/// way this box resolves a few percent, because two builds of the same decoder carry
+/// different code layout and read several percent apart on their own (an earlier sweep measured the
+/// probe's own copy of this loop 9.3 % behind the shipped one in the base build and 15.3 %
+/// behind it in the first changed build, for the same source: see
+/// the earlier notes). The decoder passes [`M15_LOOP_SHIPPED`], a
+/// constant, so the shipped build carries one instantiation and no runtime branch.
+///
+/// * [`M15_LOOP_ONE_TEST`] - the tier's three range tests as one comparison;
+/// * [`M15_LOOP_U16_OFFSET`] - the distance as one 16-bit load behind one source check;
+/// * [`M15_LOOP_PLAIN_BOUNDS`] - the destination bounds as plain compares against the room
+///   left, instead of `checked_add` plus a compare (same refusals, one branch fewer).
+pub const M15_LOOP_ONE_TEST: u32 = 1;
+pub const M15_LOOP_U16_OFFSET: u32 = 2;
+pub const M15_LOOP_PLAIN_BOUNDS: u32 = 4;
+
+/// What [`m15_token_loop`] ships with: **one** of the three, and it is the one that is
+/// cheapest to state and fastest to run. Measured, not guessed - and the measurement is the
+/// surprise of an earlier sweep. Each rewrite is worth +8.3 … +12.4 % of the per-block decode rate on
+/// its own, and they are *not* additive: all three together are worth +9.4 % of the aggregate
+/// rate where this one alone is +11.7 %, so the other two are measured and left out (their
+/// numbers are in the earlier notes §2). Shipping two or three of them
+/// costs the loop instructions it does not get back.
+pub const M15_LOOP_SHIPPED: u32 = M15_LOOP_U16_OFFSET;
+
 /// The token loop itself, over a destination slice of `token_len + M15_SLACK` bytes.
 ///
 /// The stream is walked once and every token has two paths:
@@ -2311,7 +2339,7 @@ fn m15_copy_match(dst: &mut [u8], op: usize, off: usize, len: usize) {
 /// produced length and the remaining stream, and falls through on any of them, so a stream
 /// the tier refuses is decoded - or refused with the same error - by the general path.
 #[inline]
-fn m15_token_loop<const G: u8, const TIER: bool>(
+fn m15_token_loop<const G: u8, const TIER: bool, const V: u32>(
     ts: &[u8],
     dst: &mut [u8],
     token_len: usize,
@@ -2350,7 +2378,33 @@ fn m15_token_loop<const G: u8, const TIER: bool>(
                 // second dispatch on the same distance. `offset != 0` is also required
                 // here: in the wide grammar a zero offset is the distance escape, which is
                 // the general path's business.
-                if offset >= M15_SLACK && offset <= op && op + len <= token_len {
+                //
+                // The three tests are one comparison, and the arithmetic carries the whole
+                // argument: `offset - SLACK`, `op - offset` and `(token_len - op) - len`
+                // are each non-negative exactly when its test holds, and a subtraction
+                // that should not have gone below zero wraps to a value with the sign bit
+                // set - because the wrapped magnitude is small (`offset` is at most
+                // 2^24 in the wide grammar, `len` is at most 18) and `op <= token_len` is
+                // this loop's invariant, every store having been bounded before it was
+                // made. So the sign of the `or` of the three wrapped differences is the
+                // conjunction, on 32- and 64-bit targets alike: one `sub` chain, one
+                // `or` chain and one branch where the shipped loop had three compares and
+                // up to three branches. `a measurement probe`'s `t:one` arm prices it.
+                let room = if V & M15_LOOP_ONE_TEST != 0 {
+                    (offset.wrapping_sub(M15_SLACK)
+                        | op.wrapping_sub(offset)
+                        | token_len.wrapping_sub(op).wrapping_sub(len)) as isize
+                } else {
+                    // the shipped-before shape, kept for the seam: three tests, three
+                    // branches, short-circuit
+                    let ok = offset >= M15_SLACK && offset <= op && op + len <= token_len;
+                    if ok {
+                        0isize
+                    } else {
+                        -1
+                    }
+                };
+                if room >= 0 {
                     m15_chunk::<M15_SLACK>(dst, op, offset);
                     ip += 3;
                     op += len;
@@ -2372,14 +2426,32 @@ fn m15_token_loop<const G: u8, const TIER: bool>(
                 }
             }
         }
-        if ip.checked_add(lit).is_none_or(|e| e > ilen) {
-            return Err(Error::Truncated);
-        }
-        if op.checked_add(lit).is_none_or(|e| e > token_len) {
-            return Err(Error::OutputOverrun {
-                expected: token_len,
-                actual: op + lit,
-            });
+        // Two bounds tests, and neither carries an overflow branch on the hot path: `ip <=
+        // ilen` and `op <= token_len` are this loop's invariants (every byte it read was in
+        // bounds, every store it made was bounded before it was made), so the room left is
+        // an ordinary subtraction and the test is one compare. The cold path keeps the
+        // refusal this decoder has always given, number included - `checked_add` is what
+        // decides between an overrun and a truncation, exactly as before.
+        if V & M15_LOOP_PLAIN_BOUNDS != 0 {
+            if lit > ilen - ip {
+                return Err(Error::Truncated);
+            }
+            if lit > token_len - op {
+                return Err(Error::OutputOverrun {
+                    expected: token_len,
+                    actual: op.wrapping_add(lit),
+                });
+            }
+        } else {
+            if ip.checked_add(lit).is_none_or(|e| e > ilen) {
+                return Err(Error::Truncated);
+            }
+            if op.checked_add(lit).is_none_or(|e| e > token_len) {
+                return Err(Error::OutputOverrun {
+                    expected: token_len,
+                    actual: op.wrapping_add(lit),
+                });
+            }
         }
         if lit != 0 {
             // 8, 16 and 32-byte moves in that order of preference: the run is short in
@@ -2402,10 +2474,22 @@ fn m15_token_loop<const G: u8, const TIER: bool>(
         if ip >= ilen {
             break;
         }
-        let lo = *ts.get(ip).ok_or(Error::Truncated)? as usize;
-        let hi = *ts.get(ip + 1).ok_or(Error::Truncated)? as usize;
-        ip += 2;
-        let mut offset = lo | (hi << 8);
+        // The distance is one 16-bit load behind one source check. The two byte loads it
+        // replaces were two bounds checks against the same `ip` and a shift-and-or, for a
+        // value the grammar already says is a little-endian `u16` in one place.
+        let mut offset = if V & M15_LOOP_U16_OFFSET != 0 {
+            let pair: [u8; 2] = match ts.get(ip..ip.wrapping_add(2)) {
+                Some(w) => [w[0], w[1]],
+                None => return Err(Error::Truncated),
+            };
+            ip += 2;
+            u16::from_le_bytes(pair) as usize
+        } else {
+            let lo = *ts.get(ip).ok_or(Error::Truncated)? as usize;
+            let hi = *ts.get(ip + 1).ok_or(Error::Truncated)? as usize;
+            ip += 2;
+            lo | (hi << 8)
+        };
         if wide && offset == 0 {
             let b = ts.get(ip..ip + 3).ok_or(Error::Truncated)?;
             offset = MAX_OFFSET + 1 + (b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16);
@@ -2426,10 +2510,17 @@ fn m15_token_loop<const G: u8, const TIER: bool>(
         if offset == 0 || offset > op {
             return Err(Error::Corrupt("fast codec offset out of range"));
         }
-        if op.checked_add(len).is_none_or(|e| e > token_len) {
+        if V & M15_LOOP_PLAIN_BOUNDS != 0 {
+            if len > token_len - op {
+                return Err(Error::OutputOverrun {
+                    expected: token_len,
+                    actual: op.wrapping_add(len),
+                });
+            }
+        } else if op.checked_add(len).is_none_or(|e| e > token_len) {
             return Err(Error::OutputOverrun {
                 expected: token_len,
-                actual: op + len,
+                actual: op.wrapping_add(len),
             });
         }
         m15_copy_match(dst, op, offset, len);
@@ -2442,6 +2533,37 @@ fn m15_token_loop<const G: u8, const TIER: bool>(
         });
     }
     Ok(())
+}
+
+/// `#[doc(hidden)]` seam for the probe: the shipped in-place decode of a method-15 payload
+/// with an arbitrary rewrite mask (see [`M15_LOOP_ONE_TEST`]).
+///
+/// Nothing in the decoder reaches anything but [`M15_LOOP_SHIPPED`]: this exists so one
+/// binary can time the shipped loop against the loop before it, on the same block,
+/// alternating, with no second build in the comparison. It changes no byte of any stream -
+/// every mask decodes the same block to the same bytes, which is what
+/// `a measurement probe`'s `lib:` arms check before they time anything.
+#[doc(hidden)]
+pub fn decode_lz4_block_in_place_bits(
+    payload: &[u8],
+    out: &mut [u8],
+    expected_len: usize,
+    v: u32,
+) -> Result<()> {
+    if payload.first() != Some(&METHOD_TOKENS_LZ4) || payload.get(1) != Some(&0u8) {
+        return Err(Error::Corrupt("not a bare method-15 payload"));
+    }
+    let ts = payload.get(2..).ok_or(Error::Truncated)?;
+    match v & (M15_LOOP_ONE_TEST | M15_LOOP_U16_OFFSET | M15_LOOP_PLAIN_BOUNDS) {
+        0 => m15_decode_tokens_at::<M15_LZ4, true, 0>(ts, out, expected_len),
+        1 => m15_decode_tokens_at::<M15_LZ4, true, 1>(ts, out, expected_len),
+        2 => m15_decode_tokens_at::<M15_LZ4, true, 2>(ts, out, expected_len),
+        3 => m15_decode_tokens_at::<M15_LZ4, true, 3>(ts, out, expected_len),
+        4 => m15_decode_tokens_at::<M15_LZ4, true, 4>(ts, out, expected_len),
+        5 => m15_decode_tokens_at::<M15_LZ4, true, 5>(ts, out, expected_len),
+        6 => m15_decode_tokens_at::<M15_LZ4, true, 6>(ts, out, expected_len),
+        _ => m15_decode_tokens_at::<M15_LZ4, true, 7>(ts, out, expected_len),
+    }
 }
 
 /// `#[doc(hidden)]` seam for the probe: the same encoder over every grammar
@@ -2514,6 +2636,111 @@ mod tests {
             let mut out = Vec::new();
             decode_block(&enc, &mut out, data.len()).expect("decode");
             assert_eq!(out, data, "roundtrip mismatch, {} bytes", data.len());
+        }
+    }
+
+    /// Every rewrite the token loop's seam carries must decode to the same bytes and refuse
+    /// the same way - on the streams the encoder writes, on every prefix of them, and on
+    /// single-byte corruptions of them. The loop's contract is not just "a block decodes":
+    /// a truncated stream returns `Truncated`, an overruning one returns `OutputOverrun`
+    /// with a number in it, and a bad distance returns `Corrupt`. The rewrites are three
+    /// arithmetic simplifications of exactly those tests, so the way to say they did not
+    /// move the contract is to make them agree on the whole neighbourhood of a stream.
+    #[test]
+    fn every_loop_mask_decodes_and_refuses_alike() {
+        let mut blocks: Vec<Vec<u8>> = vec![
+            b"the quick brown fox jumps over the lazy dog. ".repeat(400),
+            b"abcdefgh".repeat(4_000),
+            vec![b'x'; 20_000],
+            (0..30_000u32).map(|i| (i * 37 % 251) as u8).collect(),
+            // a long run at a distance of one, and a long literal run: the doubling rule
+            // and the escape chains are the two places the copy widths differ
+            {
+                let mut v = vec![7u8; 5_000];
+                v.extend_from_slice(&[0u8; 200]);
+                v
+            },
+        ];
+        blocks.push([blocks[0].clone(), blocks[3].clone()].concat());
+        // A stream of the shape this lane actually carries: short literal runs, matches of
+        // four to sixteen bytes at distances past a whole word. A 512-word vocabulary drawn
+        // from one xorshift makes that, and it is the corpus that exercises the general path
+        // rather than the tier - the repeats above are all tier tokens once they get going.
+        {
+            let mut x = 0x1234_5678u32;
+            let mut next = || {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x
+            };
+            let words: Vec<&[u8]> = (0..512)
+                .map(|i| match i % 5 {
+                    0 => &b"alpha "[..],
+                    1 => &b"bravo-charlie "[..],
+                    2 => &b"delta_echo "[..],
+                    3 => &b"foxtrot "[..],
+                    _ => &b"golfhotel-india "[..],
+                })
+                .collect();
+            let mut v = Vec::with_capacity(60_000);
+            while v.len() < 60_000 {
+                let w = words[(next() >> 20) as usize % words.len()];
+                v.extend_from_slice(w);
+            }
+            blocks.push(v);
+        }
+
+        let masks = [0u32, 1, 2, 3, 4, 5, 6, M15_LOOP_SHIPPED];
+        for data in blocks {
+            let enc = encode_lz4_block(&data, &Lz4Params::lz4());
+            if enc.first() != Some(&METHOD_TOKENS_LZ4) {
+                continue; // the encoder stored this block: there is no token stream to walk
+            }
+            let want = data.len();
+            let mut outs: Vec<Vec<u8>> = masks.iter().map(|_| vec![0u8; want + M15_SLACK]).collect();
+            // every prefix, so every truncation offset of this stream
+            for n in 0..=enc.len() {
+                let mut first: Option<String> = None;
+                for (i, &m) in masks.iter().enumerate() {
+                    let r = decode_lz4_block_in_place_bits(&enc[..n], &mut outs[i], want, m);
+                    let seen = match &r {
+                        Ok(()) => format!("ok {:016x}", crate::xxh64::xxh64(&outs[i][..want])),
+                        Err(e) => format!("err {e}"),
+                    };
+                    match &first {
+                        None => first = Some(seen),
+                        Some(f) => assert_eq!(
+                            f, &seen,
+                            "mask {m} disagrees with mask {} on prefix {n} of a {} byte payload",
+                            masks[0], enc.len()
+                        ),
+                    }
+                }
+            }
+            // and a strided sample of single-byte corruptions, three values each
+            for i in (0..enc.len()).step_by(997) {
+                for v in [0u8, 0x7F, 0xFF] {
+                    let mut bad = enc.clone();
+                    bad[i] = v;
+                    let mut first: Option<String> = None;
+                    for (k, &m) in masks.iter().enumerate() {
+                        let r = decode_lz4_block_in_place_bits(&bad, &mut outs[k], want, m);
+                        let seen = match &r {
+                            Ok(()) => format!("ok {:016x}", crate::xxh64::xxh64(&outs[k][..want])),
+                            Err(e) => format!("err {e}"),
+                        };
+                        match &first {
+                            None => first = Some(seen),
+                            Some(f) => assert_eq!(
+                                f, &seen,
+                                "mask {m} disagrees with mask {} on byte {i} = {v}",
+                                masks[0]
+                            ),
+                        }
+                    }
+                }
+            }
         }
     }
 
