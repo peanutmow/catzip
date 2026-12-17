@@ -21,6 +21,7 @@ pub mod varint;
 pub mod cm;
 pub mod fast;
 pub mod filters;
+pub mod jsonkeys;
 pub mod logts;
 pub mod ltpl;
 pub mod lz;
