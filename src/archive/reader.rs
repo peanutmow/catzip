@@ -2005,7 +2005,15 @@ impl Archive {
         scratch: &mut PayloadScratch,
         dst: &mut Block,
     ) -> Result<()> {
+        let read_on = crate::archive::extract_prof::on();
+        let t_read = read_on.then(std::time::Instant::now);
         let payload = scratch.fill(f, h.stored_len as usize)?;
+        if let Some(t) = t_read {
+            crate::archive::extract_prof::span(
+                &crate::archive::extract_prof::READ_NS,
+                t.elapsed(),
+            );
+        }
         if codec::stored_digest(payload) != h.stored_digest {
             return Err(Error::Corrupt("block payload checksum mismatch"));
         }

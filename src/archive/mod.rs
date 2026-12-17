@@ -85,6 +85,19 @@ pub(crate) mod extract_prof {
     use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
     pub(crate) static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+    /// The part of `decode` that is the archive read rather than the codec.
+    ///
+    /// `DECODE_NS` spans `read_blocks_parallel`, which is two different resources on two
+    /// different parts of the machine: pulling `stored_len` bytes off the archive (a
+    /// `read` from the page cache, or from a disk) and running the codec over them. A
+    /// decode change and a read change look identical from `decode` alone, so the read is
+    /// clocked where the bytes actually arrive - `decode_payload_into`'s fill - and printed
+    /// beside it. A **subset** of `DECODE_NS`, not a sibling: both are nanoseconds summed
+    /// across the threads that spend them. At `-T 1` the two are nested on one thread, so
+    /// the codec is the difference; at `-T > 1` the workers' summed fills can exceed the
+    /// caller's wall span, so the read is reported as "of which" and `decode` whole. It is
+    /// never right to subtract them at a width.
+    pub(crate) static READ_NS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static WRITE_NS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static JOIN_NS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static OPEN_NS: AtomicU64 = AtomicU64::new(0);
@@ -133,13 +146,15 @@ pub(crate) mod extract_prof {
     pub(crate) fn line(wall_s: f64, threads: usize, members: usize) -> String {
         let n = members.max(1) as f64;
         format!(
-            "extract prof: wall={:.1}ms threads={} members={} | decode={:.1} write={:.1} \
-join={:.1} | open={:.1}/{:.0} create={:.1}/{:.0} io={:.1}/{:.0} seek={:.1}/{:.0} \
-stamp={:.1}/{:.0} | bytes={} | per member: open={:.3}ms create={:.3}ms io={:.3}ms",
+            "extract prof: wall={:.1}ms threads={} members={} | decode={:.1} (read={:.1}) \
+write={:.1} join={:.1} | open={:.1}/{:.0} create={:.1}/{:.0} io={:.1}/{:.0} \
+seek={:.1}/{:.0} stamp={:.1}/{:.0} | bytes={} | per member: open={:.3}ms create={:.3}ms \
+io={:.3}ms",
             wall_s * 1e3,
             threads,
             members,
             ms(&DECODE_NS),
+            ms(&READ_NS),
             ms(&WRITE_NS),
             ms(&JOIN_NS),
             ms(&OPEN_NS),
