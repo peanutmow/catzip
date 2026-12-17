@@ -559,6 +559,65 @@ mod tests {
         assert!(Header::parse(&bad).is_err());
     }
 
+    /// A 1.10 reader refuses a 1.11 archive **at the header**, and a 1.11 reader reads
+    /// both. This is the migration rule of §5.2/§7 written as an executable claim rather
+    /// than as prose.
+    ///
+    /// "A 1.10 reader" is the feature word that build shipped - every bit `features::KNOWN`
+    /// has today except the one that arrived with minor 11 - because the minor byte is not
+    /// what a reader refuses on (it never compares minors): `Header::parse` refuses
+    /// `required_features & !features::KNOWN`, so an older reader's `KNOWN` is the whole
+    /// mechanism. The test runs that exact predicate, which is why it is written against
+    /// `required_features` and not against a hand-rolled `minor > 10` check - the latter
+    /// would pass whatever the writer did with the bits, and the bits are the rule.
+    #[test]
+    fn a_1_10_reader_refuses_a_1_11_header_while_a_1_11_reader_reads_both() {
+        /// The feature word a 1.10 build knows: `KNOWN` without the 1.11 arrival.
+        const KNOWN_1_10: u32 = features::KNOWN & !features::BCJ3;
+        assert_eq!(
+            KNOWN_1_10 | features::BCJ3,
+            features::KNOWN,
+            "the only bit added after 1.10 is BCJ3; if that changes, this test's \
+             'the older reader' has to be rebuilt from the new bit"
+        );
+
+        // A 1.10 archive: nothing from 1.11 in it.
+        let old = Header {
+            major: VERSION_MAJOR,
+            minor: VERSION_MINOR_BCJ2,
+            required_features: features::BLOCK_DIGESTS
+                | features::DEDUP_BY_INDEX
+                | features::LEAN_BLOCKS
+                | features::SPAN_CONTINUATION
+                | features::BCJ2,
+            header_bytes: HEADER_BYTES as u32,
+        };
+        // A 1.11 archive: the same archive whose block took filter 10.
+        let new = Header {
+            minor: VERSION_MINOR_BCJ3,
+            required_features: old.required_features | features::BCJ3,
+            ..old
+        };
+
+        // 1.11 reads both - through the shipped parser, not the predicate.
+        assert_eq!(Header::parse(&old.encode()).unwrap().minor, 10);
+        let read = Header::parse(&new.encode()).unwrap();
+        assert_eq!(read.minor, 11);
+        assert_ne!(read.required_features & features::BCJ3, 0);
+
+        // A 1.10 reader reads the 1.10 archive and refuses the 1.11 one at the header,
+        // with the same classification `Header::parse` gives an unknown feature: a refusal
+        // (`Unsupported`), never `Corrupt` - the archive is sound, the reader is older.
+        assert_eq!(old.required_features & !KNOWN_1_10, 0, "1.10 must read 1.10");
+        assert_ne!(
+            new.required_features & !KNOWN_1_10,
+            0,
+            "a 1.10 reader must refuse a BCJ3 archive at the header"
+        );
+        // And the shipped reader's own gate is that same expression with today's word.
+        assert_eq!(new.required_features & !features::KNOWN, 0);
+    }
+
     #[test]
     fn block_header_rejects_nonzero_reserved_bytes() {
         let h = BlockHeader {
