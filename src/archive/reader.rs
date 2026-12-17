@@ -813,6 +813,8 @@ const PAYLOAD_SCRATCH_MAX: usize = 8 << 20;
 /// mutex the chunks already serialise on, and never exists twice.
 struct DecodePool {
     head: File,
+    /// Rented to the per-chunk scope on the archives that have no crew. Empty when a
+    /// crew owns the handles instead, so no extraction opens the same set twice.
     slots: Vec<(File, PayloadScratch)>,
 }
 
@@ -822,12 +824,185 @@ impl DecodePool {
             File::open(path).map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))
         };
         let head = open()?;
-        let n = n.max(1);
         let mut slots = Vec::with_capacity(n);
         for _ in 0..n {
             slots.push((open()?, PayloadScratch::new()));
         }
         Ok(DecodePool { head, slots })
+    }
+}
+
+/// One chunk's worth of work for the decode crew: the blocks to decode and the
+/// destinations they decode into.
+///
+/// Exactly what the nested `thread::scope` in `read_blocks_parallel` used to capture by
+/// reference, made owned so it can cross a channel instead of a thread's start. The claim
+/// order and the slot protocol are unchanged: a worker takes the next index off `next`,
+/// takes that block's buffer *out* of `slots` to decode into it and puts it back, so the
+/// two lock acquisitions per block are the same two the scoped version already took.
+struct ChunkWork {
+    headers: Vec<(u64, format::BlockHeader)>,
+    slots: Mutex<Vec<Option<Block>>>,
+    next: AtomicUsize,
+    /// `true` once any worker has failed, so the others stop claiming without taking the
+    /// error mutex to ask - one relaxed load per block instead of one lock per block,
+    /// which is what keeps a 64 KiB-block chunk from paying 24 lock acquisitions on the
+    /// same word.
+    failed: AtomicBool,
+    err: Mutex<Option<Error>>,
+}
+
+impl ChunkWork {
+    /// Decode every block this worker can claim, into the buffers the caller lent.
+    fn run(&self, archive: &Archive, f: &mut File, scratch: &mut PayloadScratch, header_len: u64) {
+        loop {
+            if self.failed.load(Ordering::Relaxed) {
+                return;
+            }
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= self.headers.len() {
+                return;
+            }
+            let (off, h) = &self.headers[i];
+            let mut dst = match self.slots.lock().unwrap()[i].take() {
+                Some(b) => b,
+                None => continue,
+            };
+            let res = f
+                .seek(SeekFrom::Start(*off + header_len))
+                .map_err(|e| Error::io(format!("seek: {e}"), &e))
+                .and_then(|_| {
+                    archive
+                        .decode_payload_into(f, h, None, scratch, &mut dst)
+                        .map_err(|e| about_block(h.block_index as usize, e))
+                });
+            match res {
+                Ok(()) => self.slots.lock().unwrap()[i] = Some(dst),
+                Err(e) => {
+                    *self.err.lock().unwrap() = Some(e);
+                    self.failed.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The dispatcher's half of the crew: one job queue per worker and one completion queue.
+struct CrewLink {
+    jobs: Vec<std::sync::mpsc::Sender<std::sync::Arc<ChunkWork>>>,
+    done: std::sync::mpsc::Receiver<usize>,
+}
+
+/// The block-decode workers, created **once** for the whole extraction and reused by
+/// every chunk.
+///
+/// What this replaces is a nested `std::thread::scope` *per chunk*: `-T` threads created
+/// and joined for every chunk of the walk, so a 200 MB member at 1 MiB blocks spawned
+/// 191 OS threads at `-T 8` (24 chunks x 8) to decode 191 blocks. Creating a thread is
+/// not free and the creations are serial in the coordinator, which is also one of the
+/// workers, so the price sat on the critical path of every chunk. The crew is `-T`
+/// threads for the whole run: the same 200 MB member at `-T 8` creates 8.
+///
+/// The rest of the shape is deliberately identical. The claim order is still one atomic
+/// counter, the buffer protocol is still take-decode-put, and a chunk is still decoded in
+/// full before the walk moves on - the only thing that changed is *who* runs the loop and
+/// how many times the threads are made.
+///
+/// The archives that decode through a history chain keep the old path: they need the
+/// `file-and-scratch` set lent under a mutex because `decode_chain` and the anchor wave
+/// borrow the caller's handle, and their block counts are one or two at the ratio lanes
+/// where a chunk is the whole file. `ChunkWork` is the same set of buffers either way, so
+/// no archive and no thread count produces different bytes - only a different number of
+/// thread creations.
+struct DecodeCrew {
+    link: Mutex<CrewLink>,
+    workers: usize,
+}
+
+impl DecodeCrew {
+    /// Create the crew: `n` threads, each owning its archive handle and payload buffer.
+    fn spawn<'s>(
+        scope: &'s std::thread::Scope<'s, '_>,
+        archive: &'s Archive,
+        path: &Path,
+        n: usize,
+        header_len: u64,
+    ) -> Result<Self> {
+        let n = n.max(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+        let mut jobs = Vec::with_capacity(n);
+        for _ in 0..n {
+            let f = File::open(path)
+                .map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
+            let (job_tx, job_rx) = std::sync::mpsc::channel::<std::sync::Arc<ChunkWork>>();
+            let ack = done_tx.clone();
+            jobs.push(job_tx);
+            crate::archive::spawn_trace::note("crew");
+            scope.spawn(move || {
+                let mut f = f;
+                let mut scratch = PayloadScratch::new();
+                for job in job_rx {
+                    job.run(archive, &mut f, &mut scratch, header_len);
+                    // Release the chunk *before* saying it is finished, so the
+                    // dispatcher's `Arc::try_unwrap` cannot race the last worker.
+                    drop(job);
+                    if ack.send(0).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Ok(DecodeCrew {
+            link: Mutex::new(CrewLink { jobs, done: done_rx }),
+            workers: n,
+        })
+    }
+
+    /// Decode one chunk: hand `headers` and `out` to `k` workers and wait for all of them.
+    ///
+    /// `k` is the caller's live width, never more than the crew or the blocks - so a
+    /// chunk of two blocks on a 24-thread crew uses two workers, exactly as the scoped
+    /// version did.
+    fn dispatch(
+        &self,
+        headers: Vec<(u64, format::BlockHeader)>,
+        out: Vec<Block>,
+        k: usize,
+    ) -> Result<Vec<Block>> {
+        let n = headers.len();
+        let k = k.max(1).min(self.workers).min(n);
+        let work = std::sync::Arc::new(ChunkWork {
+            headers,
+            slots: Mutex::new(out.into_iter().map(Some).collect()),
+            next: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+            err: Mutex::new(None),
+        });
+        let link = self.link.lock().unwrap();
+        for j in 0..k {
+            link.jobs[j]
+                .send(std::sync::Arc::clone(&work))
+                .map_err(|_| Error::io_text("decode worker vanished"))?;
+        }
+        for _ in 0..k {
+            link.done
+                .recv()
+                .map_err(|_| Error::io_text("decode worker vanished"))?;
+        }
+        drop(link);
+        let work = std::sync::Arc::try_unwrap(work)
+            .map_err(|_| Error::io_text("decode worker still holds its chunk"))?;
+        if let Some(e) = work.err.into_inner().unwrap() {
+            return Err(e);
+        }
+        Ok(work
+            .slots
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|o| o.unwrap())
+            .collect())
     }
 }
 
@@ -2145,6 +2320,7 @@ impl Archive {
         threads: usize,
         budget: u64,
         pool: &Mutex<DecodePool>,
+        crew: Option<&DecodeCrew>,
         reuse: &mut Vec<Block>,
     ) -> Result<Vec<Block>> {
         let n = wanted.len();
@@ -2234,6 +2410,13 @@ impl Archive {
             }
             return Ok(out);
         }
+        // A crew means the threads already exist: the chunk crosses two channels
+        // instead of `threads` thread starts. Everything inside the workers is the same
+        // code and the same claim order, so this is a scheduling change and not a decode
+        // change - the block a worker takes is still "the next index off one counter".
+        if let Some(crew) = crew {
+            return crew.dispatch(headers, out, threads);
+        }
         let next = AtomicUsize::new(0);
         // `Option` because a worker takes its destination *out* of the slot to decode into
         // it and puts it back: two lock acquisitions per block on the same uncontended
@@ -2241,6 +2424,16 @@ impl Archive {
         // allocates or zero-fills.
         let blocks: Mutex<Vec<Option<Block>>> = Mutex::new(out.into_iter().map(Some).collect());
         let err: Mutex<Option<Error>> = Mutex::new(None);
+        // No crew means a history-chain archive: `DecodeCrew` is created for every
+        // extraction whose archive does not declare HISTORY, and a block may not carry a
+        // history or anchor flag without it (checked in `block_header_at_inner`), so the
+        // only way to arrive here is the path that owns the rented slots.
+        debug_assert!(
+            workers.len() >= threads,
+            "a chunk decode with no crew needs {} rented handles, the pool has {}",
+            threads,
+            workers.len()
+        );
         std::thread::scope(|s| {
             for (f, scratch) in workers.iter_mut().take(threads) {
                 let next = &next;
@@ -3059,8 +3252,15 @@ impl Archive {
         // blocks - a 13-file corpus packed at 64 KiB is 11 blocks and does not need a
         // 24-handle set, and opening one costs a `CreateFile` that an on-access scanner
         // inspects.
-        let decode_pool =
-            Mutex::new(DecodePool::open(&self.path, threads.max(1).min(wanted.len().max(1)))?);
+        // The crew's width: one worker per thread, never more than the walk has blocks.
+        let crew_width = threads.max(1).min(wanted.len().max(1));
+        // A crew owns the workers' handles, so the rented set is opened only when there is
+        // no crew - never both, and never neither.
+        let use_crew = threads >= 2 && !chained_archive;
+        let decode_pool = Mutex::new(DecodePool::open(
+            &self.path,
+            if use_crew { 0 } else { crew_width },
+        )?);
         // ---- is a chunk big enough to want a thread of its own? ----------
         //
         // The pipeline below overlaps the decode of chunk N+1 with the write of chunk N,
@@ -3117,6 +3317,24 @@ impl Archive {
             let mut idx = 0usize;
             let mut cur_chunk = chunk_at(0);
             let pool = &decode_pool;
+            // The decode threads, created once for the whole walk. A history-chain
+            // archive keeps the old per-chunk path, because `decode_chain` and the anchor
+            // wave borrow the caller's handle and never reach the parallel branch with a
+            // width above one; every other archive decodes through the crew.
+            // `Arc` rather than a borrow because the pipeline hands a chunk's decode to a
+            // second scope thread, and that thread dispatches into the same crew.
+            let crew = if use_crew {
+                Some(std::sync::Arc::new(DecodeCrew::spawn(
+                    scope,
+                    self,
+                    &self.path,
+                    crew_width,
+                    self.block_header_len(),
+                )?))
+            } else {
+                None
+            };
+            let crew_ref = crew.as_deref();
             // The free list of block buffers. Every chunk decodes into the buffers the
             // chunk before it has finished with, so a worker allocates and zero-fills a
             // block buffer once per size class for the whole extraction instead of once
@@ -3126,7 +3344,14 @@ impl Archive {
             // `cur_raw` into `spare` and then into the next-but-one decode.
             let mut spare: Vec<Block> = Vec::with_capacity(window);
             let mut cur_raw =
-                self.read_blocks_parallel(&cur_chunk, threads, self.budget.0, pool, &mut spare)?;
+                self.read_blocks_parallel(
+                    &cur_chunk,
+                    threads,
+                    self.budget.0,
+                    pool,
+                    crew_ref,
+                    &mut spare,
+                )?;
             loop {
                 for &k in &cur_chunk {
                     let desc = &self.index.blocks[k];
@@ -3145,11 +3370,20 @@ impl Archive {
                     let next = chunk_at(idx);
                     let mine = next.clone();
                     let lend = std::mem::take(&mut spare);
+                    let crew = crew.clone();
                     crate::archive::spawn_trace::note("xpipe");
                     Some((next, scope.spawn(move || {
+                        let crew_ref = crew.as_deref();
                         let mut lend = lend;
                         let got =
-                            self.read_blocks_parallel(&mine, threads, self.budget.0, pool, &mut lend);
+                            self.read_blocks_parallel(
+                                &mine,
+                                threads,
+                                self.budget.0,
+                                pool,
+                                crew_ref,
+                                &mut lend,
+                            );
                         (got, lend)
                     })))
                 } else {
@@ -3311,6 +3545,7 @@ impl Archive {
                             threads,
                             self.budget.0,
                             pool,
+                            crew_ref,
                             &mut lend,
                         )?;
                         spare = lend;
