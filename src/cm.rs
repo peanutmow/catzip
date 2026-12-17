@@ -1208,6 +1208,74 @@ pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE: u8 = 94;
 /// table they read (`exp4` bit 7, which neither 92's agreement stage nor 93's body template
 /// touches).
 const LINE_COL_MM_WIDE_LONG_FINE_EXP4: u16 = LINE_COL_MM_WIDE_LONG_EXP4 | LONG_FINE_COUNT;
+/// Method 82's lane over the columnar body of a dated table (method 95).
+///
+/// The two transforms this tree already had each solve half of a CSV and neither meets the
+/// other. Method 71 transposes a table's columns so the line model reads a column at a time,
+/// but the dates in that column are still twenty decimal digits each. Method 87 replaces the
+/// dates with nine-digit deltas, but it does it **in place**, so every row stays where
+/// it was and the delta is the head of a line rather than a column. [`crate::rectab`] is the
+/// composition: the columns transposed *and* the date column written as deltas, so the series
+/// is contiguous and the fields that carry it are nine digits wide.
+///
+/// Measured on the 2 MiB middle slice of `an earlier benchmark`, one block, `ultra`'s table
+/// size (2^27), the three forms coded by the best lane each:
+///
+/// | form | lane | payload |
+/// |---|---:|---:|
+/// | untouched | 87 (the shipped lane) | **212,692** |
+/// | transposed, dates verbatim | 78 | 213,359 |
+/// | transposed, dates as deltas | 82 | **210,090** |
+///
+/// So the transpose alone is *worse* than what ships (that is what method 71 measures on this
+/// corpus), the date delta alone is what ships, and only the pair is smaller than both:
+/// -2,602 B (-1.22 %) against the block's shipped payload. On the whole 5,036,036 B `csv`
+/// block - one block at the geometry `ultra` keeps - the same comparison is 508,298 B
+/// shipped against **503,422 B**, -4,876 B (-0.96 %), and the lane is 82's rather than 78's
+/// there too. `the measurement log` §128 has the series.
+///
+/// The lane is method 82's exactly: same model, same three switch words, same absence of the
+/// match-model bits. On the transformed body 82 and its three nearest siblings are within
+/// 214 B of each other over 5 MB (82 503,422, 84 503,423, 83 503,429, 92 503,611), so the
+/// choice is not delicate, and taking the *simplest* of the leaders is what makes the payload
+/// cheap to describe.
+///
+/// Cost: one 5 MB pass per block that the trial admits, no table of its own beyond 82's, and
+/// the body itself - one block's worth of bytes, held for the length of the pass.
+pub const METHOD_CM_COL_TS: u8 = 95;
+
+/// The columnar form of a dated table (method 95). Declines - returns a stored payload -
+/// when the block is not a comma table with a monotone date column.
+pub fn encode_column_ts_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let stored = |d: &[u8]| {
+        let mut out = Vec::with_capacity(d.len() + 1);
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(d);
+        out
+    };
+    let Some((body, l)) = crate::rectab::encode(data) else {
+        return stored(data);
+    };
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = LINE_COL_EXP2;
+    let p = &p.clamped();
+    let mut out = Vec::with_capacity(body.len() / 3 + 32);
+    out.push(METHOD_CM_COL_TS);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
+    // The body is shorter than the block - every dated row loses eleven bytes - so its
+    // length cannot be derived from the block's, exactly as 71's and 87's cannot.
+    crate::varint::write_varint(&mut out, body.len() as u64);
+    crate::varint::write_varint(&mut out, l.ts_col as u64);
+    crate::varint::write_varint(&mut out, l.first);
+    let body_start = out.len();
+    encode_stream(&body, p, &mut out);
+    if out.len() - body_start >= data.len() {
+        return stored(data);
+    }
+    out
+}
 
 
 /// Method 83's lane with three more switches, all of them found by the round-15
@@ -3092,7 +3160,7 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         | METHOD_CM_LINE_PAIR_BM_BUCKET
         | METHOD_CM_LINE_PAIR_BUCKET => Some((SELECTOR_EXP, 0x10)),
         METHOD_CM_SECOND_LAYER_BM_MM => Some((LAYER_EXP, LAYER_EXP2)),
-        METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM | METHOD_CM_LINE_COL_TS => {
+        METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM | METHOD_CM_LINE_COL_TS | METHOD_CM_COL_TS => {
             Some((SELECTOR_EXP, LINE_COL_EXP2))
         }
         // 84 is 83 plus the two probe bits for the wider sparse pair and the two-byte
@@ -6863,7 +6931,8 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_LINE_COL_MM_WIDE_LR | METHOD_CM_LINE_COL_TS => Model::V29,
         METHOD_CM_LINE_COL_MM_WIDE_LONG
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
-        | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE => Model::V29,
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
+        | METHOD_CM_COL_TS => Model::V29,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => Model::V29,
         METHOD_CM_LINE_COL_LAYER_BUCKET => Model::V29,
         METHOD_CM_SECOND_LAYER_BM_MM => Model::V11,
@@ -6945,6 +7014,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_COL
             | METHOD_CM_LINE_COL_MM
             | METHOD_CM_LINE_COL_TS
+            | METHOD_CM_COL_TS
             | METHOD_CM_LINE_COL_MM_WIDE
             | METHOD_CM_LINE_COL_MM_WIDE_LR
             | METHOD_CM_LINE_COL_LAYER_BUCKET
@@ -7007,6 +7077,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_COL
                 | METHOD_CM_LINE_COL_MM
                 | METHOD_CM_LINE_COL_TS
+                | METHOD_CM_COL_TS
                 | METHOD_CM_LINE_COL_MM_WIDE
                 | METHOD_CM_LINE_COL_MM_WIDE_LR
                 | METHOD_CM_LINE_COL_LAYER_BUCKET
@@ -7263,6 +7334,18 @@ fn decode_inner(
     } else {
         None
     };
+    // The columnar dated-table lane (95) carries the same shape of extra state - the body's
+    // length, and the two facts the body cannot state: which column is the date column and
+    // what the block's first timestamp was. The column count, the row count and the leading
+    // fragment are the body's own header, so nothing is carried twice.
+    let rtab = if method == METHOD_CM_COL_TS {
+        let len = crate::varint::read_varint(payload, &mut hpos)? as usize;
+        let ts_col = crate::varint::read_varint(payload, &mut hpos)? as usize;
+        let first = crate::varint::read_varint(payload, &mut hpos)?;
+        Some((len, ts_col, first))
+    } else {
+        None
+    };
     let mut params = CmParams {
         exp2: 0,
         exp3: 0,
@@ -7412,6 +7495,17 @@ fn decode_inner(
             return Err(Error::Corrupt("record-date offset out of range"));
         }
         len
+    } else if method == METHOD_CM_COL_TS {
+        // The columnar body is a contraction - every dated row loses eleven bytes - and it
+        // carries at least its nine-byte header, so a length outside that window is refused
+        // before the coder runs. The date column has to be a column the body can hold; the
+        // body's own header is what says how many there are, so the check sits in the
+        // inverse, which refuses `ts_col >= ncol` rather than reading past it.
+        let (len, _, _) = rtab.ok_or(Error::Corrupt("columnar dated-table header missing"))?;
+        if len <= crate::rectab::HEADER || len >= expected_len {
+            return Err(Error::Corrupt("columnar body length out of range"));
+        }
+        len
     } else {
         expected_len
     };
@@ -7480,6 +7574,12 @@ fn decode_inner(
         let (l, _) = rdate.ok_or(Error::Corrupt("record-date layout missing"))?;
         decoded = crate::recdate::decode(&decoded, l, expected_len)
             .ok_or(Error::Corrupt("record-date delta does not invert"))?;
+    }
+    if method == METHOD_CM_COL_TS {
+        let (_, ts_col, first) =
+            rtab.ok_or(Error::Corrupt("columnar dated-table header missing"))?;
+        decoded = crate::rectab::decode(&decoded, ts_col, first, expected_len)
+            .ok_or(Error::Corrupt("columnar table does not invert"))?;
     }
     if filter != crate::filters::FILTER_NONE {
         crate::filters::decode(filter, &mut decoded);
@@ -10914,7 +11014,9 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
     fn input_for(method: u8) -> Vec<u8> {
         match method {
             METHOD_CM_LINE_TS | METHOD_CM_LINE_TS_LANE | METHOD_CM_LINE_TS_TPL => log_fixture(),
-            METHOD_CM_LINE_COL_TS => date_fixture(),
+            // The two dated-table lanes want a dated table: 87's transform and 95's both
+            // decline a block without one, and a *stored* payload pins nothing.
+            METHOD_CM_LINE_COL_TS | METHOD_CM_COL_TS => date_fixture(),
             _ => fixture(),
         }
     }
@@ -11014,6 +11116,10 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
             ("84 line col wide", encode_line_col_mm_wide_block(&data, &mem)),
             ("87 record date", encode_line_col_ts_block(&data, &mem)),
             (
+                "95 columnar dated table",
+                encode_column_ts_block(&data, &mem),
+            ),
+            (
                 "88 line col per-context rate",
                 encode_line_col_mm_wide_lr_block(&data, &mem),
             ),
@@ -11102,6 +11208,14 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
             crate::varint::write_varint(&mut out, l.first);
             crate::varint::write_varint(&mut out, l.off as u64);
             coded = stream;
+        } else if method == METHOD_CM_COL_TS {
+            crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+            let (body, l) = crate::rectab::encode(data)
+                .expect("the fixture is a dated table, so the columnar lane takes it");
+            crate::varint::write_varint(&mut out, body.len() as u64);
+            crate::varint::write_varint(&mut out, l.ts_col as u64);
+            crate::varint::write_varint(&mut out, l.first);
+            coded = body;
         } else if is_dictionary(method) {
             crate::varint::write_varint(&mut out, DICT_ID as u64);
             crate::varint::write_varint(&mut out, DICT.len() as u64);
@@ -11258,6 +11372,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         // against 392), which is the direction the container measures on `logs`.
         (93, 342, 0x4fabc94f2732adf8),
         (94, 228, 0x391ee763318f1c99),
+        (95, 162, 0x992c98b271e29010),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
@@ -11287,7 +11402,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
                 METHOD_CM_LINE_TS | METHOD_CM_LINE_TS_LANE | METHOD_CM_LINE_TS_TPL => {
                     TS_DECODED_XXH64
                 }
-                METHOD_CM_LINE_COL_TS => RDATE_DECODED_XXH64,
+                METHOD_CM_LINE_COL_TS | METHOD_CM_COL_TS => RDATE_DECODED_XXH64,
                 _ => DECODED_XXH64,
             };
             let payload = build(method, &fx);

@@ -739,7 +739,7 @@ const PREP_MAX_WORKERS: usize = 8;
 /// through [`prep_chunks`] so the seam is read once per pack.
 #[cfg(test)]
 fn prep_workers(threads: usize) -> usize {
-    prep_workers_with(threads, None)
+    prep_workers_with(threads, prep_seam())
 }
 
 /// The `CAT_PREP` seam, parsed once per call: `None` is the shipped policy.

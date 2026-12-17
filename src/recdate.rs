@@ -371,8 +371,16 @@ fn parse_ts_at(line: &[u8], off: usize) -> Option<u64> {
     (text(secs)[..] == *head).then_some(secs)
 }
 
+/// The seconds of a field that is one canonical [`TS_LEN`] timestamp and nothing else.
+///
+/// The whole-field form of [`parse_ts_at`], shared with the columnar transform
+/// ([`crate::rectab`]) that carries the same dates as a column of its own.
+pub(crate) fn parse_ts(field: &[u8]) -> Option<u64> {
+    parse_ts_at(field, 0)
+}
+
 /// The value of one [`SECS_LEN`]-digit field.
-fn parse_delta(field: &[u8]) -> Option<u64> {
+pub(crate) fn parse_delta(field: &[u8]) -> Option<u64> {
     if field.len() != SECS_LEN {
         return None;
     }
@@ -387,7 +395,7 @@ fn parse_delta(field: &[u8]) -> Option<u64> {
 }
 
 /// Append one zero-padded [`SECS_LEN`]-digit field.
-fn write_delta(out: &mut Vec<u8>, delta: u64) {
+pub(crate) fn write_delta(out: &mut Vec<u8>, delta: u64) {
     debug_assert!(delta <= DELTA_MAX);
     let mut digits = [b'0'; SECS_LEN];
     let mut v = delta;
