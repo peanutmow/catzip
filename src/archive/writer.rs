@@ -3014,6 +3014,52 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
     Ok(summary)
 }
 
+/// Which `ultra` geometries a corpus of `total` bytes is actually packed at.
+///
+/// Three rules, in the order they were measured:
+///
+/// * a version series takes [`SERIES_GEOMETRY`] alone - [`ULTRA_GEOMETRIES`] does not
+///   contain it, and one version per block is the cut the alignment needs;
+/// * nothing can differ at or below the smallest candidate's block size, where every
+///   candidate produces the same single block, and above [`ULTRA_TRIAL_MAX`] the extra
+///   passes would each repeat a pack that is already hours long;
+/// * and **a candidate at or above the corpus is the same archive as any larger one**.
+///   A block's payload is a pure function of the bytes it covers: the block size a pass
+///   was *planned* with is not in the container (its header carries no geometry) and the
+///   codec's gates read the block's own length, so two candidates that both cut one block
+///   of the whole corpus write the same file. Only the largest of them can be the
+///   smallest, so the rest are dropped.
+///
+/// The last rule is the one this round added, and it is not a rounding detail: the scored
+/// corpora are 2.8-15.2 MB, so the trial fires on twelve of thirteen and on ten of those
+/// the 8 MiB and 64 MiB candidates cut the same single block. Packing the duplicate costs
+/// a third of `ultra`'s pack wall on those ten and cannot change a byte - measured on
+/// `enwik8` and `silesia` (8,388,608 B), where `-b 8M`, `-b 64M` and `-b 128M` are one
+/// sha256. Which archive is *kept* cannot change either: a dropped candidate could only
+/// have tied the largest one.
+fn ultra_trial_sizes(total: u64, series_like: bool) -> Vec<usize> {
+    if series_like {
+        return vec![SERIES_GEOMETRY];
+    }
+    let small_block = ULTRA_GEOMETRIES[ULTRA_GEOMETRIES.len() - 1] as u64;
+    if !(total > small_block && total <= ULTRA_TRIAL_MAX) {
+        return vec![ULTRA_GEOMETRIES[0]];
+    }
+    let mut sizes: Vec<usize> = Vec::with_capacity(ULTRA_GEOMETRIES.len());
+    let mut kept_one_block = false;
+    for &g in ULTRA_GEOMETRIES.iter() {
+        if g as u64 >= total {
+            // `ULTRA_GEOMETRIES` is descending, so the first keeper is the largest.
+            if kept_one_block {
+                continue;
+            }
+            kept_one_block = true;
+        }
+        sizes.push(g);
+    }
+    sizes
+}
+
 /// Pack at every [`ULTRA_GEOMETRIES`] point, keep the smallest archive, and move it into
 /// place.
 ///
@@ -3036,14 +3082,13 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
         tmp.push(format!(".geom{}", size >> 10));
         PathBuf::from(tmp)
     };
-    // Whether a second geometry can differ at all, decided before any pass runs instead of
-    // after the first one: nothing can differ at or below one block of the *smallest*
-    // geometry, where every run produces exactly the same single block, and above
-    // `ULTRA_TRIAL_MAX` the extra passes would each repeat a pack that is already hours long.
-    // The walk is metadata only and the skip path is the one the first candidate will pass to
-    // `write_archive`, so the total is the same number that pass would have reported.
+    // Whether a second geometry can differ at all is [`ultra_trial_sizes`]'s rule, and it is
+    // applied before any pass runs instead of after the first one: a candidate that cuts the
+    // same block(s) as a larger one is dropped, so a duplicate pack is never started and a
+    // duplicate `.geom<KiB>` temporary is never created. The walk is metadata only and the
+    // skip path is the one the first candidate will pass to `write_archive`, so the total is
+    // the same number that pass would have reported.
     let outputs = own_outputs(archive);
-    let small_block = ULTRA_GEOMETRIES[ULTRA_GEOMETRIES.len() - 1] as u64;
     let scanned = walk_parallel(inputs, &outputs, opts.threads)?;
     let total: u64 = scanned.iter().map(|s| s.size).sum();
     // A version series is the one shape where the two candidates cannot differ: `large_align`
@@ -3060,14 +3105,7 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
         }
     }
     let series_like = same_size.values().copied().max().unwrap_or(0) >= 2;
-    let want_second = !series_like && total > small_block && total <= ULTRA_TRIAL_MAX;
-    let sizes: Vec<usize> = if series_like {
-        vec![SERIES_GEOMETRY]
-    } else if want_second {
-        ULTRA_GEOMETRIES.to_vec()
-    } else {
-        vec![ULTRA_GEOMETRIES[0]]
-    };
+    let sizes: Vec<usize> = ultra_trial_sizes(total, series_like);
     let share = (opts.memory / sizes.len() as u64).max(1);
     let outputs = &outputs;
     let outcomes: Vec<Result<(PathBuf, Summary)>> = std::thread::scope(|s| {
@@ -5365,6 +5403,68 @@ mod header_patch_tests {
             }
             assert_eq!(h.required_features, want, "history={history} pq={pq} anchor={anchor}");
             assert_eq!(h.minor, want_minor, "history={history} pq={pq} anchor={anchor}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod trial_sizes_tests {
+    use super::{ultra_trial_sizes, ULTRA_GEOMETRIES, ULTRA_TRIAL_MAX};
+
+    /// The reason the rule exists: two candidates that both cut one block of the whole
+    /// corpus write the same archive, so the trial runs one of them.
+    ///
+    /// The sizes are the scored corpora that the trial reaches (2.8-15.2 MB): at 8 MiB and
+    /// below the 8 MiB candidate is the 64 MiB candidate, and above it all three can differ.
+    #[test]
+    fn a_candidate_that_cuts_one_block_is_never_packed_twice() {
+        let big = ULTRA_GEOMETRIES[0];
+        let mid = ULTRA_GEOMETRIES[1];
+        let small = ULTRA_GEOMETRIES[ULTRA_GEOMETRIES.len() - 1];
+        // Below the smallest candidate, and exactly at it: one candidate, the profile's own.
+        assert_eq!(ultra_trial_sizes(2326, false), vec![big]);
+        assert_eq!(ultra_trial_sizes(small as u64, false), vec![big]);
+        // A byte above it: the 2 MiB arm can now differ, the 8 MiB one still cannot.
+        assert_eq!(ultra_trial_sizes(small as u64 + 1, false), vec![big, small]);
+        // canterbury 2,810,784 / tree 4,195,609 / csv 5,662,560 / versioned 6,934,716.
+        for total in [2_810_784u64, 4_195_609, 5_662_560, 6_934_716] {
+            assert_eq!(ultra_trial_sizes(total, false), vec![big, small], "{total}");
+        }
+        // enwik8 and silesia are exactly the middle candidate's block size.
+        assert_eq!(ultra_trial_sizes(mid as u64, false), vec![big, small]);
+        // media 10,678,530 and binaries 15,174,110 are above it, so all three arms differ.
+        for total in [10_678_530u64, 15_174_110] {
+            assert_eq!(ultra_trial_sizes(total, false), ULTRA_GEOMETRIES.to_vec(), "{total}");
+        }
+        // Above the trial cap the profile keeps its own geometry alone.
+        assert_eq!(ultra_trial_sizes(ULTRA_TRIAL_MAX + 1, false), vec![big]);
+        assert_eq!(ultra_trial_sizes(292 << 20, false), vec![big]);
+        // A version series is its own geometry, and the dedupe never touches it.
+        assert_eq!(ultra_trial_sizes(6_934_716, true).len(), 1);
+    }
+
+    /// The invariant behind it: every candidate the trial still packs cuts a different
+    /// number of blocks, so no pass can repeat another one's archive.
+    #[test]
+    fn every_packed_candidate_cuts_a_different_block_count() {
+        let mut total = 0u64;
+        while total <= (200 << 20) {
+            for series in [false, true] {
+                let sizes = ultra_trial_sizes(total, series);
+                let counts: Vec<u64> = sizes
+                    .iter()
+                    .map(|&g| total.div_ceil(g as u64).max(1))
+                    .collect();
+                let mut sorted = counts.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                assert_eq!(
+                    sorted.len(),
+                    counts.len(),
+                    "total {total} series {series}: candidates {sizes:?} cut {counts:?}"
+                );
+            }
+            total += 1 << 20;
         }
     }
 }
