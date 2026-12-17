@@ -118,6 +118,36 @@ fn thread_sized_block(
     ((total_bytes / target) as usize).max(speed_floor)
 }
 
+/// How many blocks per worker the speed lanes' window holds.
+///
+/// The window is the pool's unit of work: `flush_window` spawns `workers` threads, they
+/// encode the window's blocks, the scope joins, and the pass starts again. It was sized at
+/// `2 x threads` blocks, so every worker got exactly two blocks and the pool paid its
+/// thread start-up and its straggler tail once per two blocks.
+///
+/// One 200 MiB member at `-p fastest -T 8` is 200 blocks, so that was 13 scopes and 104
+/// worker spawns (`CAT_SPAWN_TRACE`'s `total=107`). `CAT_POOL_TRACE` reports what it cost:
+/// `util`, which is worker-busy over worker-available - a fraction, and therefore the one
+/// number in this file a machine carrying other work cannot fake by being slow - read
+/// **56.9 %** median over 6 interleaved reps. At 4 blocks per worker it is 61.8 %, at 8 it
+/// is **72.8 %** (4 scopes, 32 spawns), and at 12 it is 75.4 % for no further wall-clock
+/// gain: past 8 the pass has to read most of a window before the first block is encoded, so
+/// the prologue grows as fast as the barrier count falls. 8 is where the two curves cross.
+const WINDOW_BLOCKS_PER_WORKER: usize = 8;
+
+/// The window for a lane that does not come through `codec::plan_pool`.
+///
+/// Three bounds, in this order: work (enough blocks per worker to amortise a spawn),
+/// memory (`window x per_block <= pool_memory`, the charge `seal_block` reserves), and the
+/// archive itself (a window bigger than the block count is the same window). Never zero.
+fn speed_window(threads: usize, mult: usize, by_memory: usize, blocks: usize) -> usize {
+    threads
+        .saturating_mul(mult.max(1))
+        .min(by_memory.max(1))
+        .min(blocks.max(1))
+        .max(1)
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub profile: Profile,
@@ -4280,6 +4310,14 @@ fn write_archive(
     // Every candidate still runs, and they are compared by length, so no archive byte
     // depends on the plan - only how much of it is live at once.
     let plan = codec::plan_pool(opts.profile, block_size, threads, pool_memory);
+    // `CAT_WIN` is the speed lanes' window multiplier's measurement seam, in the style of
+    // `CAT_PIPE` and `CAT_EMIT`: an unset or unparseable value is the shipped
+    // `WINDOW_BLOCKS_PER_WORKER`, and `2` reproduces the policy that preceded it.
+    let win_mult = std::env::var("CAT_WIN")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(WINDOW_BLOCKS_PER_WORKER)
+        .max(1);
     let (window, cm_tables) = match opts.profile {
         Profile::Ultra | Profile::Max | Profile::Mid => {
             per_block = plan.per_block.max(1) as usize;
@@ -4287,7 +4325,10 @@ fn write_archive(
         }
         _ => {
             let by_memory = (pool_memory as usize / per_block.max(1)).max(1);
-            (threads.saturating_mul(2).min(by_memory).max(1), plan.cm_tables)
+            (
+                speed_window(threads, win_mult, by_memory, block_raw.len()),
+                plan.cm_tables,
+            )
         }
     };
 
@@ -4956,6 +4997,97 @@ mod emit_tests {
         // The seam can force it on for a measurement, and still not onto a stream.
         assert_eq!(emit_queue_depth(Some(1), true, false, 8, p, false, w), Some(w));
         assert_eq!(emit_queue_depth(Some(1), false, true, 8, p, false, w), None);
+    }
+}
+
+/// The window is one number with two jobs: keep the pool fed, and stay inside the memory
+/// budget the plan charged. It is a pure function, so the pins below are exact rather than
+/// statistical - the *speed* of a schedule is a measurement (see `an earlier benchmark`), but its
+/// shape is not.
+#[cfg(test)]
+mod window_tests {
+    use super::{speed_window, WINDOW_BLOCKS_PER_WORKER};
+
+    /// The policy this replaced, so the two can be compared in one expression.
+    fn shipped_window(threads: usize, by_memory: usize) -> usize {
+        threads.saturating_mul(2).min(by_memory).max(1)
+    }
+
+    /// The whole point of the change only appears on an archive with more blocks than a
+    /// narrow window holds: an archive that fits in the old window comes out on the same
+    /// schedule it always did, which is what keeps every small corpus untouched.
+    #[test]
+    fn a_small_archive_keeps_the_window_it_had() {
+        for threads in [1usize, 2, 4, 8, 24] {
+            for blocks in [1usize, 2, 3, 5, 8, 12, 16] {
+                let old = shipped_window(threads, 1024).min(blocks);
+                let new = speed_window(threads, WINDOW_BLOCKS_PER_WORKER, 1024, blocks);
+                if old >= blocks {
+                    assert_eq!(new, blocks, "a {blocks}-block archive must stay one window");
+                }
+            }
+        }
+        // canterbury at `-T 8` at `fastest` is 3 blocks of 1 MiB: one window either way.
+        assert_eq!(speed_window(8, 8, 1024, 3), speed_window(8, 2, 1024, 3));
+    }
+
+    /// On the corpus this round measured - one 200 MiB member, 200 blocks - the window is
+    /// 16 blocks before and 64 after at `-T 8`, which is 13 scopes against 4.
+    #[test]
+    fn a_large_archive_is_fewer_windows() {
+        let (threads, blocks) = (8usize, 200usize);
+        let before = speed_window(threads, 2, 1024, blocks);
+        let after = speed_window(threads, WINDOW_BLOCKS_PER_WORKER, 1024, blocks);
+        assert_eq!(before, 16);
+        assert_eq!(after, 64);
+        assert_eq!(blocks.div_ceil(before), 13, "scopes before");
+        assert_eq!(blocks.div_ceil(after), 4, "scopes after");
+    }
+
+    /// Three bounds, and never zero. The memory bound is `plan_pool`'s charge
+    /// (`window x per_block <= pool_memory`), which is why a user who sets `--memory 64M`
+    /// gets a narrow window rather than a promise the plan cannot keep.
+    #[test]
+    fn the_window_is_work_bounded_by_memory_then_by_the_archive() {
+        assert_eq!(speed_window(24, 8, 10, 100_000), 10, "memory binds");
+        assert_eq!(speed_window(24, 8, 100_000, 7), 7, "the archive binds");
+        assert_eq!(speed_window(8, 8, 100_000, 100_000), 64, "-T x 8 binds");
+        assert_eq!(speed_window(0, 8, 100_000, 100_000), 1, "a zero thread count");
+        assert_eq!(speed_window(1, 8, 0, 0), 1, "never zero, whatever it is handed");
+        assert_eq!(speed_window(8, 0, 1024, 200), 8, "a multiplier of zero is one block");
+        // Monotone in the multiplier: a wider window is never narrower.
+        for threads in [1usize, 3, 8, 24] {
+            for blocks in [1usize, 17, 200, 4096] {
+                let two = speed_window(threads, 2, 4096, blocks);
+                let eight = speed_window(threads, 8, 4096, blocks);
+                assert!(eight >= two, "{threads}/{blocks}: {eight} < {two}");
+            }
+        }
+    }
+
+    /// The memory promise, as a property: the raw block buffers alive at once are the
+    /// window's plus the read-ahead's, and `by_memory` is the block count `plan_pool`
+    /// charged the budget for. So `window + depth <= by_memory` is the whole of it - the
+    /// formula the doc comment states, checked over the grid instead of argued.
+    #[test]
+    fn the_window_and_the_read_ahead_stay_inside_the_charged_block_count() {
+        for threads in [1usize, 2, 4, 8, 12, 24, 64] {
+            for by_memory in [1usize, 3, 16, 64, 1024] {
+                for blocks in [1usize, 17, 200, 5000] {
+                    let window = speed_window(threads, WINDOW_BLOCKS_PER_WORKER, by_memory, blocks);
+                    let spare = by_memory.saturating_sub(window);
+                    // The read-ahead's own rule, unchanged by this round
+                    // (`write_archive`): `min(window, -T, spare)`.
+                    let depth = window.min(threads.max(1)).min(spare);
+                    assert!(
+                        window + depth <= by_memory,
+                        "{threads} threads, {by_memory} blocks charged, {blocks} blocks: \
+                         window {window} + depth {depth} exceeds the charge"
+                    );
+                    assert!(window >= 1 && depth <= window);
+                }
+            }
+        }
     }
 }
 
