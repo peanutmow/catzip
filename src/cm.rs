@@ -1277,6 +1277,68 @@ pub fn encode_column_ts_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     out
 }
 
+/// A JSON block whose member names were replaced by one-byte ids (method 96).
+///
+/// The names of a JSON Lines block are the one part a model can *know*: fifteen of them,
+/// 1,524,600 B of the 4,306,179 B `json` corpus, each occurring exactly 12,600 times in a
+/// fixed order. Deleting them entirely codes to 90,810 B on a 1 MiB slice against the raw
+/// block's 90,910 - the match model has already given the text away, which is why this is not
+/// a dictionary with a smaller alphabet. Replacing each name with *one byte, distinct per
+/// name* codes to **90,316 B, -594 (-0.653 %)** at 2^27 on the same slice, on every one of the
+/// ten lanes measured (-594 at 94, -970 at 78): what is worth the bytes is the one-byte
+/// *identity*, a context that says which field's value is coming, and it is worth four times
+/// what the same bytes without their identity are worth (90,749 with one shared id byte). The
+/// two shapes that separate the ids or the values from the block lose - +55 B and +5,860 B -
+/// because the ranges the model exploits are line ranges (`crate::jsonkeys` has the table).
+///
+/// So the body is the block itself with each name replaced in place, the table carried once at
+/// the front of the *coded* stream, and the lane is method 94's - the lane `json` ships today.
+/// `jsonkeys::worth_it` is one allocation-free pass over the first 8 KiB that answers yes only
+/// when the block starts with an object or array and holds eight name occurrences and four
+/// distinct names, so a block that is not JSON declines there and pays that pass and nothing
+/// more. Compared by size, so a block where 94 still wins keeps 94's payload byte for byte.
+///
+/// Cost: one more pair lane per block the gate admits, sharing 94's table (so no new table),
+/// plus the transform's own two passes over the block. `the measurement log` §133.
+pub const METHOD_CM_JSON_KEYS: u8 = 96;
+
+/// The JSON name-id lane (method 96): 94's model over a body whose member names are one-byte
+/// ids. Declines - returns a stored payload - when the block is not JSON this transform can
+/// state, and `crate::jsonkeys::encode` declines on anything whose inverse is not the block.
+pub fn encode_json_keys_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let stored = |d: &[u8]| {
+        let mut out = Vec::with_capacity(d.len() + 1);
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(d);
+        out
+    };
+    if !crate::jsonkeys::worth_it(data) {
+        return stored(data);
+    }
+    let Some(body) = crate::jsonkeys::encode(data) else {
+        return stored(data);
+    };
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = LINE_COL_MM_WIDE_EXP2;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+    p.exp4 = LINE_COL_MM_WIDE_LONG_FINE_EXP4;
+    let p = &p.clamped();
+    let mut out = Vec::with_capacity(body.len() / 3 + 32);
+    out.push(METHOD_CM_JSON_KEYS);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
+    // The body is shorter than the block - every name loses at least one byte - so its length
+    // cannot be derived from the block's, exactly as 71's, 87's and 95's cannot.
+    crate::varint::write_varint(&mut out, body.len() as u64);
+    let body_start = out.len();
+    encode_stream(&body, p, &mut out);
+    if out.len() - body_start >= data.len() {
+        return stored(data);
+    }
+    out
+}
+
 
 /// Method 83's lane with three more switches, all of them found by the round-15
 /// combination search: a [`MATCH_BUCKET`]-way bucket on the match table, the second mixer
@@ -3088,9 +3150,10 @@ fn method_exp3(method: u8) -> u16 {
         }
         METHOD_CM_LINE_COL_MM_WIDE => LINE_COL_MM_WIDE_EXP3,
         METHOD_CM_LINE_COL_MM_WIDE_LR => LINE_COL_MM_WIDE_EXP3,
-        METHOD_CM_LINE_COL_MM_WIDE_LONG | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE => {
-            LINE_COL_MM_WIDE_EXP3
-        }
+        METHOD_CM_LINE_COL_MM_WIDE_LONG
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
+        | METHOD_CM_JSON_KEYS => LINE_COL_MM_WIDE_EXP3,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => {
             MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET
         }
@@ -3106,7 +3169,9 @@ fn method_exp4(method: u8) -> u16 {
     match method {
         METHOD_CM_LINE_COL_MM_WIDE_LONG => LINE_COL_MM_WIDE_LONG_EXP4,
         METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE => LINE_COL_MM_WIDE_LONG_AGREE_EXP4,
-        METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE => LINE_COL_MM_WIDE_LONG_FINE_EXP4,
+        METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE | METHOD_CM_JSON_KEYS => {
+            LINE_COL_MM_WIDE_LONG_FINE_EXP4
+        }
         _ => 0,
     }
 }
@@ -3170,9 +3235,10 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         METHOD_CM_LINE_COL_LAYER_BUCKET => Some((SELECTOR_EXP, LINE_COL_LAYER_EXP2)),
         // 91 is 84 plus the long-context word, which lives in a switch word of its
         // own (`method_exp4`); the two it shares with 84 are 84's exactly.
-        METHOD_CM_LINE_COL_MM_WIDE_LONG | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE => {
-            Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2))
-        }
+        METHOD_CM_LINE_COL_MM_WIDE_LONG
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
+        | METHOD_CM_JSON_KEYS => Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2)),
         _ => None,
     }
 }
@@ -6932,7 +6998,8 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_LINE_COL_MM_WIDE_LONG
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
-        | METHOD_CM_COL_TS => Model::V29,
+        | METHOD_CM_COL_TS
+        | METHOD_CM_JSON_KEYS => Model::V29,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => Model::V29,
         METHOD_CM_LINE_COL_LAYER_BUCKET => Model::V29,
         METHOD_CM_SECOND_LAYER_BM_MM => Model::V11,
@@ -7015,6 +7082,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_COL_MM
             | METHOD_CM_LINE_COL_TS
             | METHOD_CM_COL_TS
+            | METHOD_CM_JSON_KEYS
             | METHOD_CM_LINE_COL_MM_WIDE
             | METHOD_CM_LINE_COL_MM_WIDE_LR
             | METHOD_CM_LINE_COL_LAYER_BUCKET
@@ -7078,6 +7146,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_COL_MM
                 | METHOD_CM_LINE_COL_TS
                 | METHOD_CM_COL_TS
+                | METHOD_CM_JSON_KEYS
                 | METHOD_CM_LINE_COL_MM_WIDE
                 | METHOD_CM_LINE_COL_MM_WIDE_LR
                 | METHOD_CM_LINE_COL_LAYER_BUCKET
@@ -7346,6 +7415,14 @@ fn decode_inner(
     } else {
         None
     };
+    // The JSON name-id lane (96) carries one figure and nothing else: the body's length. The
+    // table is in the body, and everything the inverse needs beyond it - which name each id
+    // is, and where a name goes - is in the table and in the structure of the stream.
+    let jkeys = if method == METHOD_CM_JSON_KEYS {
+        Some(crate::varint::read_varint(payload, &mut hpos)? as usize)
+    } else {
+        None
+    };
     let mut params = CmParams {
         exp2: 0,
         exp3: 0,
@@ -7506,6 +7583,15 @@ fn decode_inner(
             return Err(Error::Corrupt("columnar body length out of range"));
         }
         len
+    } else if method == METHOD_CM_JSON_KEYS {
+        // Every name loses at least one byte (`""` is two), so the body is a contraction and
+        // the header has to say so before the coder runs: a length that is not smaller than
+        // the block is corruption, and so is one too short to hold a table and a document.
+        let len = jkeys.ok_or(Error::Corrupt("json name-id body length missing"))?;
+        if len < 4 || len >= expected_len {
+            return Err(Error::Corrupt("json name-id body length out of range"));
+        }
+        len
     } else {
         expected_len
     };
@@ -7580,6 +7666,10 @@ fn decode_inner(
             rtab.ok_or(Error::Corrupt("columnar dated-table header missing"))?;
         decoded = crate::rectab::decode(&decoded, ts_col, first, expected_len)
             .ok_or(Error::Corrupt("columnar table does not invert"))?;
+    }
+    if method == METHOD_CM_JSON_KEYS {
+        decoded = crate::jsonkeys::decode(&decoded, expected_len)
+            .ok_or(Error::Corrupt("json name-id body does not invert"))?;
     }
     if filter != crate::filters::FILTER_NONE {
         crate::filters::decode(filter, &mut decoded);
@@ -11007,16 +11097,45 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         out
     }
 
+    /// The input method 96 is pinned against: JSON Lines, one record a line, with the names
+    /// in a fixed order and the CRLF the corpus has. A block that is not JSON declines, and a
+    /// *stored* payload pins nothing about the lane.
+    fn json_fixture() -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 0..48u32 {
+            out.extend_from_slice(
+                format!(
+                    "{{\"id\":{},\"uuid\":\"1de9ea66-01ea-1734-e935-{:012x}\",\"user\":{{\"first\":\"{}\",\"last\":\"Chen\",\"email_domain\":\"example.com\"}},\"city\":\"{}\",\"status\":\"closed\",\"tags\":[\"b2c\"],\"amount_cents\":{},\"currency\":\"EUR\",\"created_at\":\"2024-10-27T03:46:37Z\",\"score\":{}.{},\"active\":{},\"notes\":\"order processed by worker-{} via queue-C\"}}
+
+",
+                    128_883 + i,
+                    i as u64,
+                    ["Maria", "Ivan", "Sofia", "Kai", "Elena"][(i % 5) as usize],
+                    ["Riga", "Lyon", "Perth", "Osaka", "Berlin"][(i % 5) as usize],
+                    32_410 + i,
+                    10 + (i * 7) % 89,
+                    (i * 37) % 1_000,
+                    if i % 3 == 0 { "false" } else { "true" },
+                    (i * 11) % 40,
+                )
+                .as_bytes(),
+            );
+        }
+        out
+    }
+
     /// The input method `method` is pinned against. One shape per transform: the
     /// fixture above is a fixed-schema table (the column and record lanes need one),
-    /// `log_fixture` is a stamped log (the timestamp lane needs one) and `date_fixture`
-    /// is a dated table (the record-date lane needs one).
+    /// `log_fixture` is a stamped log (the timestamp lane needs one), `date_fixture`
+    /// is a dated table (the record-date lane needs one) and `json_fixture` is JSON Lines
+    /// (the name-id lane needs one).
     fn input_for(method: u8) -> Vec<u8> {
         match method {
             METHOD_CM_LINE_TS | METHOD_CM_LINE_TS_LANE | METHOD_CM_LINE_TS_TPL => log_fixture(),
             // The two dated-table lanes want a dated table: 87's transform and 95's both
             // decline a block without one, and a *stored* payload pins nothing.
             METHOD_CM_LINE_COL_TS | METHOD_CM_COL_TS => date_fixture(),
+            METHOD_CM_JSON_KEYS => json_fixture(),
             _ => fixture(),
         }
     }
@@ -11146,6 +11265,37 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         assert!(lane.sharp_apm, "method 87 must be a sharpened-selector lane");
     }
 
+    /// Method 96 has to invert through the parameter set the **container** builds too: its
+    /// builder sets `sharp_apm`, the selector word, the two continuing-match bits and the
+    /// fourth word, and `decode_inner` derives all four from the byte. Method 87 shipped
+    /// without the last of those and every `csv` archive failed with "compressed stream
+    /// truncated"; this is the same check for the same class of mistake.
+    #[test]
+    fn the_json_lane_inverts_through_the_containers_parameter_set() {
+        let json = json_fixture();
+        let mut mem = CmParams::max();
+        mem.mem_bits = 20;
+        let payload = encode_json_keys_block(&json, &mem);
+        assert_eq!(payload[0], METHOD_CM_JSON_KEYS, "the gate must take this fixture");
+        let mut out = Vec::new();
+        decode_block_with_dicts(&payload, &mut out, json.len(), &CmParams::wide(), &|_| None)
+            .expect("method 96 must decode through the container's base");
+        assert_eq!(out, json, "the json lane through the container's base");
+        // and the specific mechanism: the byte alone has to name the sharpened selector
+        let lane = payload_params(METHOD_CM_JSON_KEYS, decoder_mem_bytes(&{
+            let mut q = adaptive_params(Model::V29, &mem);
+            q.sharp_apm = true;
+            q.exp = SELECTOR_EXP;
+            q.exp2 = LINE_COL_MM_WIDE_EXP2;
+            q.exp3 = LINE_COL_MM_WIDE_EXP3;
+            q.exp4 = LINE_COL_MM_WIDE_LONG_FINE_EXP4;
+            q.clamped()
+        }))
+        .expect("method 96 names a parameter record");
+        assert!(lane.sharp_apm, "method 96 must be a sharpened-selector lane");
+        assert_eq!(lane.exp4, LINE_COL_MM_WIDE_LONG_FINE_EXP4, "94's fourth word");
+    }
+
     fn build(method: u8, data: &[u8]) -> Vec<u8> {
         let p = params(method);
         assert_eq!(p.model, model_for_method(method).unwrap(), "method {method}");
@@ -11215,6 +11365,12 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
             crate::varint::write_varint(&mut out, body.len() as u64);
             crate::varint::write_varint(&mut out, l.ts_col as u64);
             crate::varint::write_varint(&mut out, l.first);
+            coded = body;
+        } else if method == METHOD_CM_JSON_KEYS {
+            crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+            let body = crate::jsonkeys::encode(data)
+                .expect("the fixture is JSON Lines, so the name-id lane takes it");
+            crate::varint::write_varint(&mut out, body.len() as u64);
             coded = body;
         } else if is_dictionary(method) {
             crate::varint::write_varint(&mut out, DICT_ID as u64);
@@ -11373,6 +11529,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (93, 342, 0x4fabc94f2732adf8),
         (94, 228, 0x391ee763318f1c99),
         (95, 162, 0x992c98b271e29010),
+        (96, 860, 0xd32770a1c8a16629),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
@@ -11392,6 +11549,11 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
     /// input it does not model, and a *stored* payload would pin nothing.
     const RDATE_DECODED_XXH64: u64 = 0xc79e45728cff7146;
 
+    /// The digest of [`json_fixture`]: what method 96 has to hand back. A fourth value for
+    /// the same reason again: the name-id lane declines a block that is not JSON, and the
+    /// table fixture is a CSV.
+    const JK_DECODED_XXH64: u64 = 0x5e82953e5d4acfe4;
+
     #[test]
     fn every_frozen_method_id_matches_its_pinned_payload_and_decodes_the_pinned_bytes() {
         let mut failures: Vec<String> = Vec::new();
@@ -11403,6 +11565,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
                     TS_DECODED_XXH64
                 }
                 METHOD_CM_LINE_COL_TS | METHOD_CM_COL_TS => RDATE_DECODED_XXH64,
+                METHOD_CM_JSON_KEYS => JK_DECODED_XXH64,
                 _ => DECODED_XXH64,
             };
             let payload = build(method, &fx);
@@ -11500,6 +11663,10 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         println!(
             "    const RDATE_DECODED_XXH64: u64 = {:#018x};",
             xxh(&date_fixture())
+        );
+        println!(
+            "    const JK_DECODED_XXH64: u64 = {:#018x};",
+            xxh(&json_fixture())
         );
     }
 }

@@ -1929,9 +1929,10 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// mixer layer, the sparse pair and the 16-bit indirect history), rounds 15-16 to 16 with
 /// methods 84, 88 and 87, an earlier sweep to 19 with the digit-plane timestamp lane (90), 84's
 /// lane plus the long contexts (91) and the record-date lane (87) they sit beside, an earlier sweep
-/// to 20 with the agreement stage (92), and an earlier sweep to 22 with the log-template lane (93)
-/// and 91's lane under a finer slot (94). The number returned is one larger than the lanes,
-/// because 85 and 86 are the two arms of a single slot and the charge counts both.
+/// to 20 with the agreement stage (92), an earlier sweep to 22 with the log-template lane (93) and
+/// 91's lane under a finer slot (94), and 23 to 24 with the JSON name-id lane (96). The
+/// number returned is one larger than the lanes, because 85 and 86 are the two arms of a
+/// single slot and the charge counts both.
 /// An earlier sweep priced a twentieth (88 plus a match-length SSE stage) and did not keep it: it
 /// moved no corpus, and the switch bit is retired. The twentieth that did ship is method
 /// 92, 91's lane plus the agreement stage (`exp4` bit 6) - also one pair lane, and the
@@ -1943,7 +1944,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// twice, and not once per id.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 23,
+        Profile::Ultra => 24,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1953,7 +1954,7 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
-        // The twenty-three: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
+        // The twenty-four: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
         // (78), line-pair with the continuing match model (80), second layer with the same
         // model (81, big blocks only), the bucketed line-pair lane (85 or 86, exactly one
         // of the two per block), line-column (82), line-column with the continuing match
@@ -1964,17 +1965,24 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
         // (79), the delta lane (90) and 90's lane over a template model of its body (93),
         // the same line-column lane with the agreement stage (92), again under a finer slot
         // in the table its dedicated context reads (94), and the columnar dated-table lane
-        // (95), which is 82's model and 82's switches over a different body.
-        // Twenty hold the 32-bit pair slot; the three plain-table lanes are V11,
+        // (95), which is 82's model and 82's switches over a different body, and the JSON
+        // name-id lane (96), which is 94's model and 94's switches over a body whose member
+        // names are one byte each.
+        // Twenty-one hold the 32-bit pair slot; the three plain-table lanes are V11,
         // line-indirect and the column lane, and the gated lanes run only where their trial
         // fires - charged here as if they always did, which is the conservative side of a
         // memory bound. 79, 90 and 93 share `logts::worth_it`, so a block that reaches one
-        // reaches all three. Methods 91, 92, 94 and 95 are the four pair lanes that allocate
-        // a table of their own on top of the counter table: `t_long`, which 94's finer slot
-        // doubles from 8 MiB to 16. Exactly one of them runs per block, so the table is
-        // charged once and at the wider 16 MiB: a block that ends up on 91, 92 or 95 is
-        // priced as if it held 94's table, which is the conservative side, and 94 is priced
-        // at what it really allocates.
+        // reaches all three. Methods 91, 92, 94, 95 and 96 are the five pair lanes that
+        // allocate a table of their own on top of the counter table: `t_long`, which 94's
+        // finer slot doubles from 8 MiB to 16. Exactly one of them runs per block, so the
+        // table is charged once and at the wider 16 MiB: a block that ends up on 91, 92 or 95
+        // is priced as if it held 94's table, which is the conservative side, and 94 and 96,
+        // which share it, are priced at what they really allocate.
+        24 => {
+            21 * cm::candidate_bytes(bits, big, true)
+                + 3 * cm::candidate_bytes(bits, big, false)
+                + cm::LONG_TABLE_BYTES_FINE
+        }
         23 => {
             20 * cm::candidate_bytes(bits, big, true)
                 + 3 * cm::candidate_bytes(bits, big, false)
@@ -2495,6 +2503,15 @@ fn cm_dense_payload(
     // block where 87 still wins keeps 87's payload byte for byte.
     let ct_worth = effort >= 3 && crate::rectab::worth_it(filtered);
     let ct_job = || cm::encode_column_ts_block(filtered, cmp);
+    // The JSON name-id lane (method 96): the lane `json` ships today (94) over a body whose
+    // member names are one byte each. `jsonkeys::worth_it` is one allocation-free pass over
+    // the first 8 KiB that answers yes only when the block starts with an object or array and
+    // holds eight name occurrences and four distinct names, so every non-JSON block declines
+    // there and pays that pass and nothing more (`a measurement probe`: it fires on `json` and
+    // on none of the other sixteen corpora). Compared by size, so a block where 94 still wins
+    // keeps 94's payload byte for byte.
+    let jk_worth = effort >= 3 && crate::jsonkeys::worth_it(filtered);
+    let jk_job = || cm::encode_json_keys_block(filtered, cmp);
     // Method 78 plus the four switches no shipped byte could set: the column contexts
     // (`exp2` bit 7), a second first-layer mixer (bit 12), learned match confidence
     // (bit 13) and the indirect word model (bit 14). An earlier sweep's dead-lane audit found them
@@ -2601,6 +2618,9 @@ fn cm_dense_payload(
     if ct_worth {
         jobs.push(&ct_job);
     }
+    if jk_worth {
+        jobs.push(&jk_job);
+    }
     let mut results = run_wave(&jobs, cm_tables).into_iter();
     let here = results.next().expect("primary lane");
     let other = (effort >= 2).then(|| results.next().expect("alt primary"));
@@ -2633,6 +2653,7 @@ fn cm_dense_payload(
     let ts_tpl = ts_worth.then(|| results.next().expect("line timestamp, template body"));
     let rd = rd_worth.then(|| results.next().expect("line col, record date"));
     let ct = ct_worth.then(|| results.next().expect("columnar dated table"));
+    let jk = jk_worth.then(|| results.next().expect("json name ids"));
     // Every job pushed above is consumed exactly once, in the order it was pushed. Without
     // this a candidate can be *computed and thrown away* - which is what happened to the
     // record-date lane on its first afternoon: it was pushed fifteenth, the fourteen
@@ -2786,6 +2807,14 @@ fn cm_dense_payload(
     // date column as its deltas. Last among the table lanes and by the same rule, so a
     // block 87 wins keeps 87's payload byte for byte.
     best = match ct {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    // Method 96, the JSON name-id lane: 94's lane over the same block with each member name
+    // replaced by one byte. Last in the order and by the same rule, so a block where 94 still
+    // wins keeps 94's payload byte for byte - and since `json` ships 94 today, the lane can
+    // only ever *remove* bytes from a block that was already JSON.
+    best = match jk {
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };
@@ -3783,8 +3812,9 @@ mod tests {
         );
     }
 
-    /// Methods 91, 92 and 94 hold the *same* `t_long` at two different widths, and exactly
-    /// one of them runs on a block. The plan has to charge that table once and at the wider
+    /// Methods 91, 92, 94 and 96 hold the *same* `t_long` at two different widths, and
+    /// exactly one of them runs on a block. The plan has to charge that table once and at the
+    /// wider
     /// width - not once per id (24 MiB for a block that allocates 16) and not the narrow one
     /// (which would under-state the widest candidate the ladder can win with).
     ///
@@ -3797,11 +3827,11 @@ mod tests {
         let bits = cm_mem_bits(Profile::Ultra, block);
         let pair = cm::candidate_bytes(bits, false, true);
         let single = cm::candidate_bytes(bits, false, false);
-        assert_eq!(cm_candidate_count(Profile::Ultra), 23, "ultra's candidate set");
+        assert_eq!(cm_candidate_count(Profile::Ultra), 24, "ultra's candidate set");
         assert_eq!(
             cm_wave_bytes(Profile::Ultra, block),
-            20 * pair + 3 * single + cm::LONG_TABLE_BYTES_FINE,
-            "twenty pair lanes, three plain ones, and the long table once at 16 MiB"
+            21 * pair + 3 * single + cm::LONG_TABLE_BYTES_FINE,
+            "twenty-one pair lanes, three plain ones, and the long table once at 16 MiB"
         );
         assert_eq!(
             cm::LONG_TABLE_BYTES_FINE,
@@ -3812,7 +3842,7 @@ mod tests {
         // `LONG_TABLE_BYTES + LONG_TABLE_BYTES_FINE` would have cost.
         assert!(
             cm_wave_bytes(Profile::Ultra, block)
-                < 20 * pair + 3 * single + cm::LONG_TABLE_BYTES + cm::LONG_TABLE_BYTES_FINE,
+                < 21 * pair + 3 * single + cm::LONG_TABLE_BYTES + cm::LONG_TABLE_BYTES_FINE,
             "the shared table is charged at its width, not once per id that holds it"
         );
     }
