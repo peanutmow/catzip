@@ -1299,6 +1299,89 @@ pub fn encode_line_ts_lane_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     out
 }
 
+/// Method 93: the delta lane (90) with its **body lane replaced by a template model**.
+///
+/// The two timestamp lanes model the clock and nothing else, and the clock is the larger
+/// half of what a log costs: on the quick-tier corpus the delta series owns 9.887 bits a
+/// line and the rest of the line still costs 36.3. That rest is a sequence of a small
+/// number of *line templates* with variable fields in fixed positions - masking a digit
+/// run of two or more, a hex run of four or more and a quoted string leaves 295 distinct
+/// templates over 51,200 lines, the top 48 covering 86.9 % of them - and no shipped lane
+/// looks at it that way.
+///
+/// [`crate::ltpl::encode_body`] turns the body lane into a template dictionary, one id per
+/// line and one **column per (template, field slot)**, and this payload is
+///
+/// ```text
+/// [93][uvar mem][uvar lines][uvar first_ms][uvar width][uvar g_len][coded g ++ planes]
+/// ```
+///
+/// so the delta planes of method 90 are carried byte for byte and the only new work is the
+/// body. Column and not one field stream, because a field's value is mostly a function of
+/// which field it is: at `-p max` on the whole corpus the body lane costs 236,444 B as
+/// text, 326,110 B as a marker skeleton plus one undifferentiated field stream, and
+/// **205,941 B** through this transform, which makes the whole payload **269,431 B against
+/// method 90's 299,685 B**. `the measurement log` §128 has the arms, the per-corpus table and
+/// the two shapes this is not.
+///
+/// Why a new id: 90's stream is shipped, so its bytes are a contract, and this changes what
+/// the body is. A reader that predates 93 refuses the block ("unknown cm method byte")
+/// rather than decoding it into different bytes - the additive axis of the format specification §5.1.3.
+/// Offered beside 79 and 90 on the same gate and compared by size, so a block where either
+/// still wins keeps that payload byte for byte.
+pub const METHOD_CM_LINE_TS_TPL: u8 = 93;
+
+/// Method 90's lane over the template model of its body lane (method 93).
+///
+/// Declines - returns a stored payload - when the block is not a stamped log, when its body
+/// lane is not a templated one, and when the coded stream would not be smaller than the
+/// block itself.
+pub fn encode_line_ts_tpl_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let stored = |d: &[u8]| {
+        let mut out = Vec::with_capacity(d.len() + 1);
+        out.push(crate::lz::METHOD_STORED);
+        out.extend_from_slice(d);
+        out
+    };
+    let Some(l) = crate::logts::encode_lanes(data) else {
+        return stored(data);
+    };
+    // The body lane is the block with one timestamp per line removed, and the planes are
+    // that many digits per line; `encode_lanes` puts them in that order.
+    let Some(planes_at) = l.lines.checked_mul(l.width).and_then(|n| l.stream.len().checked_sub(n))
+    else {
+        return stored(data);
+    };
+    let (body, planes) = l.stream.split_at(planes_at);
+    let Some(g) = crate::ltpl::encode_body(body) else {
+        return stored(data);
+    };
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = 0x10;
+    let p = &p.clamped();
+    let mut stream = Vec::with_capacity(g.len() + planes.len());
+    stream.extend_from_slice(&g);
+    stream.extend_from_slice(planes);
+    let mut out = Vec::with_capacity(stream.len() / 3 + 40);
+    out.push(METHOD_CM_LINE_TS_TPL);
+    crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
+    // What the inverse cannot derive: the line count (a plane is that many bytes long),
+    // the block's first timestamp, the width of one delta field, and the length of the
+    // template stream - the planes are what is left, so the two halves need a split.
+    crate::varint::write_varint(&mut out, l.lines as u64);
+    crate::varint::write_varint(&mut out, l.first_ms);
+    crate::varint::write_varint(&mut out, l.width as u64);
+    crate::varint::write_varint(&mut out, g.len() as u64);
+    let body_start = out.len();
+    encode_stream(&stream, p, &mut out);
+    if out.len() - body_start >= data.len() {
+        return stored(data);
+    }
+    out
+}
+
 /// The line lane on merged pair counters with the **continuing** match model
 /// ([`METHOD_CM_LINE_PAIR_MM`], method 80).
 ///
@@ -2851,6 +2934,7 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         | METHOD_CM_LINE_PAIR
         | METHOD_CM_LINE_TS
         | METHOD_CM_LINE_TS_LANE
+        | METHOD_CM_LINE_TS_TPL
         | METHOD_CM_LINE_PAIR_MM
         | METHOD_CM_LINE_PAIR_BM_BUCKET
         | METHOD_CM_LINE_PAIR_BUCKET => Some((SELECTOR_EXP, 0x10)),
@@ -6524,7 +6608,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_V27_INDIRECT => Model::V28,
         METHOD_CM_LINE_IND => Model::V23,
         METHOD_CM_LINE_PAIR | METHOD_CM_LINE_TS | METHOD_CM_LINE_PAIR_MM => Model::V29,
-        METHOD_CM_LINE_TS_LANE => Model::V29,
+        METHOD_CM_LINE_TS_LANE | METHOD_CM_LINE_TS_TPL => Model::V29,
         METHOD_CM_LINE_COL | METHOD_CM_LINE_COL_MM | METHOD_CM_LINE_COL_MM_WIDE => Model::V29,
         METHOD_CM_LINE_COL_MM_WIDE_LR | METHOD_CM_LINE_COL_TS => Model::V29,
         METHOD_CM_LINE_COL_MM_WIDE_LONG | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE => Model::V29,
@@ -6603,6 +6687,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_PAIR
             | METHOD_CM_LINE_TS
             | METHOD_CM_LINE_TS_LANE
+            | METHOD_CM_LINE_TS_TPL
             | METHOD_CM_LINE_PAIR_MM
             | METHOD_CM_SECOND_LAYER_BM_MM
             | METHOD_CM_LINE_COL
@@ -6663,6 +6748,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_PAIR
                 | METHOD_CM_LINE_TS
                 | METHOD_CM_LINE_TS_LANE
+                | METHOD_CM_LINE_TS_TPL
                 | METHOD_CM_LINE_PAIR_MM
                 | METHOD_CM_SECOND_LAYER_BM_MM
                 | METHOD_CM_LINE_COL
@@ -6890,7 +6976,16 @@ fn decode_inner(
         let lines = crate::varint::read_varint(payload, &mut hpos)? as usize;
         let first = crate::varint::read_varint(payload, &mut hpos)?;
         let width = crate::varint::read_varint(payload, &mut hpos)? as usize;
-        Some((lines, first, width))
+        Some((lines, first, width, 0usize))
+    } else if method == METHOD_CM_LINE_TS_TPL {
+        // Method 93 carries one figure more than 90: the template stream's length, because
+        // the delta planes are what is left of the coded stream and the two halves have to
+        // be split apart before either inverse can run.
+        let lines = crate::varint::read_varint(payload, &mut hpos)? as usize;
+        let first = crate::varint::read_varint(payload, &mut hpos)?;
+        let width = crate::varint::read_varint(payload, &mut hpos)? as usize;
+        let g = crate::varint::read_varint(payload, &mut hpos)? as usize;
+        Some((lines, first, width, g))
     } else {
         None
     };
@@ -7014,13 +7109,13 @@ fn decode_inner(
             return Err(Error::Corrupt("timestamp delta length out of range"));
         }
         delta_len
-    } else if method == METHOD_CM_LINE_TS_LANE {
+    } else if method == METHOD_CM_LINE_TS_LANE || method == METHOD_CM_LINE_TS_TPL {
         // The delta lane loses one timestamp per line and adds `width` digits per line, so
         // its stream is `block - lines*TS_LEN + width*lines`: shorter than the block for
         // every width the field admits (12 < 24), which is what bounds it here. A line
         // count that cannot fit the block, a width outside the field and a body lane of
         // zero bytes are all refused before the coder runs.
-        let (lines, _, width) = tsl.ok_or(Error::Corrupt("timestamp lane header missing"))?;
+        let (lines, _, width, g) = tsl.ok_or(Error::Corrupt("timestamp lane header missing"))?;
         if width == 0 || width > crate::logts::DELTA_WIDTH || lines == 0 {
             return Err(Error::Corrupt("timestamp lane width out of range"));
         }
@@ -7033,8 +7128,23 @@ fn decode_inner(
         if body == 0 {
             return Err(Error::Corrupt("timestamp lane has no body"));
         }
-        body.checked_add(width * lines)
-            .ok_or(Error::Corrupt("timestamp lane length out of range"))?
+        if method == METHOD_CM_LINE_TS_TPL {
+            // 93's stream is the template stream followed by 90's planes, and the template
+            // stream is a contraction of the body lane at worst, so both figures are
+            // bounded by the block before either inverse runs. A declared `g` of zero or
+            // one that leaves no room for the planes is refused here.
+            let planes = width
+                .checked_mul(lines)
+                .ok_or(Error::Corrupt("template lane length out of range"))?;
+            if g == 0 || g > body {
+                return Err(Error::Corrupt("template lane stream length out of range"));
+            }
+            g.checked_add(planes)
+                .ok_or(Error::Corrupt("template lane length out of range"))?
+        } else {
+            body.checked_add(width * lines)
+                .ok_or(Error::Corrupt("timestamp lane length out of range"))?
+        }
     } else if method == METHOD_CM_LINE_COL_TS {
         // Same argument: 20 bytes of date become 9, so `delta_len < expected_len` holds
         // for every block the encoder accepted. The offset and the head length are the
@@ -7083,10 +7193,34 @@ fn decode_inner(
             .ok_or(Error::Corrupt("timestamp delta does not invert"))?;
     }
     if method == METHOD_CM_LINE_TS_LANE {
-        let (lines, first, width) =
+        let (lines, first, width, _) =
             tsl.ok_or(Error::Corrupt("timestamp lane header missing"))?;
         decoded = crate::logts::decode_lanes(&decoded, first, width, lines, expected_len)
             .ok_or(Error::Corrupt("timestamp lane does not invert"))?;
+    }
+    if method == METHOD_CM_LINE_TS_TPL {
+        let (lines, first, width, g) =
+            tsl.ok_or(Error::Corrupt("timestamp lane header missing"))?;
+        // The body lane is what the block lost: one timestamp per line. Its length is not
+        // carried anywhere, exactly as in 90, and it is also what bounds the template
+        // stream, so a header that cannot produce it is refused before the inverse runs.
+        let body_len = expected_len
+            .checked_sub(
+                lines
+                    .checked_mul(crate::logts::TS_LEN)
+                    .ok_or(Error::Corrupt("template lane line count out of range"))?,
+            )
+            .ok_or(Error::Corrupt("template lane line count out of range"))?;
+        if g > decoded.len() || g == 0 || body_len == 0 {
+            return Err(Error::Corrupt("template lane stream length out of range"));
+        }
+        let body = crate::ltpl::decode_body(&decoded[..g], body_len, lines)
+            .ok_or(Error::Corrupt("template model does not invert"))?;
+        let mut stream = Vec::with_capacity(decoded.len() - g + body_len);
+        stream.extend_from_slice(&body);
+        stream.extend_from_slice(&decoded[g..]);
+        decoded = crate::logts::decode_lanes(&stream, first, width, lines, expected_len)
+            .ok_or(Error::Corrupt("template delta lanes do not invert"))?;
     }
     if method == METHOD_CM_LINE_COL_TS {
         let (l, _) = rdate.ok_or(Error::Corrupt("record-date layout missing"))?;
@@ -10394,7 +10528,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
     /// is a dated table (the record-date lane needs one).
     fn input_for(method: u8) -> Vec<u8> {
         match method {
-            METHOD_CM_LINE_TS | METHOD_CM_LINE_TS_LANE => log_fixture(),
+            METHOD_CM_LINE_TS | METHOD_CM_LINE_TS_LANE | METHOD_CM_LINE_TS_TPL => log_fixture(),
             METHOD_CM_LINE_COL_TS => date_fixture(),
             _ => fixture(),
         }
@@ -10561,6 +10695,20 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
             crate::varint::write_varint(&mut out, l.first_ms);
             crate::varint::write_varint(&mut out, l.width as u64);
             coded = l.stream;
+        } else if method == METHOD_CM_LINE_TS_TPL {
+            crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
+            let l = crate::logts::encode_lanes(data)
+                .expect("the fixture is a stamped log, so the template lane takes it");
+            let planes_at = l.stream.len() - l.width * l.lines;
+            let g = crate::ltpl::encode_body(&l.stream[..planes_at])
+                .expect("the fixture's body lane is a templated one");
+            crate::varint::write_varint(&mut out, l.lines as u64);
+            crate::varint::write_varint(&mut out, l.first_ms);
+            crate::varint::write_varint(&mut out, l.width as u64);
+            crate::varint::write_varint(&mut out, g.len() as u64);
+            let mut stream = g;
+            stream.extend_from_slice(&l.stream[planes_at..]);
+            coded = stream;
         } else if method == METHOD_CM_LINE_COL_TS {
             crate::varint::write_varint(&mut out, decoder_mem_bytes(&p));
             let (stream, l) = crate::recdate::encode(data)
@@ -10720,6 +10868,10 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (90, 392, 0xfba616360cf89372),
         (91, 228, 0x3f7d1a58a76697a6),
         (92, 228, 0xfc19af028882aa59),
+        // 93 is 90's lane over a template model of its body, pinned against the same
+        // stamped log. It is 50 bytes smaller than 90's payload on that fixture (342
+        // against 392), which is the direction the container measures on `logs`.
+        (93, 342, 0x4fabc94f2732adf8),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
@@ -10746,7 +10898,9 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         for &(method, len, hash) in PINS {
             let fx = input_for(method);
             let want = match method {
-                METHOD_CM_LINE_TS | METHOD_CM_LINE_TS_LANE => TS_DECODED_XXH64,
+                METHOD_CM_LINE_TS | METHOD_CM_LINE_TS_LANE | METHOD_CM_LINE_TS_TPL => {
+                    TS_DECODED_XXH64
+                }
                 METHOD_CM_LINE_COL_TS => RDATE_DECODED_XXH64,
                 _ => DECODED_XXH64,
             };

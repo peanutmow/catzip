@@ -1937,7 +1937,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// candidate: both lanes hold the same table and only one of them runs per block.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 20,
+        Profile::Ultra => 21,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -1947,21 +1947,27 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
     match cm_candidate_count(profile) {
-        // The eighteen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
+        // The nineteen: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
         // (78), line-pair with the continuing match model (80), second layer with the same
         // model (81, big blocks only), the bucketed line-pair lane (85 or 86, exactly one
         // of the two per block), line-column (82), line-column with the continuing match
         // model (83), that lane with the two wider switches (84), the same lane with the
         // per-context learning-rate schedule (88), 83 with the bucket/layer/sparse/ind16
         // stack (89), the record-date lane (87), 84's lane with the long contexts (91), the
-        // column lane (71) and the two timestamp lanes on the same gate - the delta field
-        // (79) and the delta lane (90). Sixteen hold the 32-bit pair slot; the three
-        // plain-table lanes are V11, line-indirect and the column lane, and the gated lanes
-        // run only where their trial fires - charged here as if they always did, which is
-        // the conservative side of a memory bound. 79 and 90 share `logts::worth_it`, so a
-        // block that reaches one reaches both. Method 91 is the only pair lane that
-        // allocates a table of its own on top of the counter table: `t_long`, 8 MiB, priced
-        // here so the plan is not optimistic by that much for every block that runs it.
+        // column lane (71) and the three timestamp lanes on the same gate - the delta field
+        // (79), the delta lane (90) and 90's lane over a template model of its body (93).
+        // Seventeen hold the 32-bit pair slot; the three plain-table lanes are V11,
+        // line-indirect and the column lane, and the gated lanes run only where their trial
+        // fires - charged here as if they always did, which is the conservative side of a
+        // memory bound. 79, 90 and 93 share `logts::worth_it`, so a block that reaches one
+        // reaches all three. Method 91 is the only pair lane that allocates a table of its
+        // own on top of the counter table: `t_long`, 8 MiB, priced here so the plan is not
+        // optimistic by that much for every block that runs it.
+        21 => {
+            18 * cm::candidate_bytes(bits, big, true)
+                + 3 * cm::candidate_bytes(bits, big, false)
+                + cm::LONG_TABLE_BYTES
+        }
         20 => {
             17 * cm::candidate_bytes(bits, big, true)
                 + 3 * cm::candidate_bytes(bits, big, false)
@@ -2445,6 +2451,13 @@ fn cm_dense_payload(
     // payload and nothing can grow. Measured on `logs` at the container: see the measurement log
     // an earlier sweep.
     let ts_lane_job = || cm::encode_line_ts_lane_block(filtered, cmp);
+    // Method 93: 90's lane with its *body* lane replaced by a template model - the
+    // templates of the block, one id per line and one column per (template, field slot).
+    // The clock is not the whole of a log: on the quick-tier corpus the delta series owns
+    // 9.887 bits a line and the rest of the line still costs 36.3. Offered on the same
+    // gate as 79 and 90 (so no corpus but a stamped log pays for it) and compared by size
+    // after both, so a block where either still wins keeps that payload byte for byte.
+    let ts_tpl_job = || cm::encode_line_ts_tpl_block(filtered, cmp);
     // The record-date delta lane (method 87): method 82's lane over a block whose
     // *column* of dates - a CSV's `timestamp`, at one byte offset on every line - was
     // replaced by the second-deltas between consecutive rows. It is the same series as
@@ -2518,7 +2531,7 @@ fn cm_dense_payload(
     // 64 KiB sample that gates the other lanes mis-reads this family on `binaries`, and
     // the ladder's compare-by-size keeps every block where it does not win.
     let lc_mm_long_agree_job = || cm::encode_line_col_mm_wide_long_agree_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(20);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(21);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2551,6 +2564,7 @@ fn cm_dense_payload(
     if ts_worth {
         jobs.push(&ts_job);
         jobs.push(&ts_lane_job);
+        jobs.push(&ts_tpl_job);
     }
     if rd_worth {
         jobs.push(&rd_job);
@@ -2582,6 +2596,7 @@ fn cm_dense_payload(
     let col = column_worth.then(|| results.next().expect("column lane"));
     let ts = ts_worth.then(|| results.next().expect("line timestamp"));
     let ts_lane = ts_worth.then(|| results.next().expect("line timestamp lane"));
+    let ts_tpl = ts_worth.then(|| results.next().expect("line timestamp, template body"));
     let rd = rd_worth.then(|| results.next().expect("line col, record date"));
     // Every job pushed above is consumed exactly once, in the order it was pushed. Without
     // this a candidate can be *computed and thrown away* - which is what happened to the
@@ -2707,6 +2722,13 @@ fn cm_dense_payload(
     // block's widest delta and moved out of the line head. Immediately after 79 and by the
     // same rule, so a block 79 still wins keeps 79's payload byte for byte.
     best = match ts_lane {
+        Some(t) if t.len() < best.len() => t,
+        _ => best,
+    };
+    // Method 93 over the template model of the same body lane. Immediately after 90 and by
+    // the same rule, so a block 90 still wins keeps 90's payload byte for byte and a block
+    // neither wins keeps whatever 79 or the general lanes wrote.
+    best = match ts_tpl {
         Some(t) if t.len() < best.len() => t,
         _ => best,
     };
