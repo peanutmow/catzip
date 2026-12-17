@@ -4203,6 +4203,16 @@ fn write_archive(
             // capability is declared before the first block.
             feats |= features::BCJ3;
             minor = minor.max(format::VERSION_MINOR_BCJ3);
+            // And once more for 1.12: a block may declare the length its payload is
+            // transformed to (`format::BLOCK_FLAG_TRANSFORM_LEN`), which an ultra archive is
+            // the one that may set, and a stream has to promise the capability before the
+            // first block. No filter in this build asks for the flag, so a streamed ultra
+            // archive carries the bit and 1.12 without using either - the same "may carry it"
+            // contract `BCJ2`, `BCJ3`, `PQ` and `FAST_LZ4` are declared under. A *file* keeps
+            // the 1.11 floor at the bottom of this function and is raised to 1.12 only when a
+            // block actually sets the flag, which is why this change moves no archive's bytes.
+            feats |= features::DEFLATE;
+            minor = minor.max(format::VERSION_MINOR_DEFLATE);
             // `fastest` is the config that emits method 15, and a stream cannot patch its
             // header, so the capability is declared before the first block.
             feats |= features::FAST_LZ4;

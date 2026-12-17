@@ -479,6 +479,35 @@ fn about_block(block: usize, e: Error) -> Error {
     }
 }
 
+/// The transformed length a block declared, and how many bytes of its stored payload the
+/// declaration takes: `(length, skip)`, or `None` when the block declares nothing.
+///
+/// `BLOCK_FLAG_TRANSFORM_LEN` (the format specification §5): a block that sets bit2 begins its **stored**
+/// bytes - the bytes `stored_len` counts and the stored digest covers - with an unsigned
+/// LEB128 varint holding the length its payload is transformed to, i.e. what the codec
+/// produces before the inverse filter maps it back onto `raw_len`. The varint is
+/// [`crate::varint::read_varint`]'s, so it is canonical-form only and reports `Truncated`
+/// when the stored bytes run out inside it; nothing here re-implements it.
+///
+/// The declared length is bounded by [`format::MAX_BLOCK_RAW`] before any decoder sizes a
+/// buffer from it. It is *not* compared against `stored_len`: a filter that expands - a
+/// deflate stream of a compressible block - legitimately declares more bytes than it stores,
+/// and the codec's own length check is what proves the claim.
+fn declared_transform_len(
+    h: &format::BlockHeader,
+    stored: &[u8],
+) -> Result<Option<(usize, usize)>> {
+    if h.flags & format::BLOCK_FLAG_TRANSFORM_LEN == 0 {
+        return Ok(None);
+    }
+    let mut skip = 0usize;
+    let len = crate::varint::read_varint(stored, &mut skip)?;
+    if len > format::MAX_BLOCK_RAW as u64 {
+        return Err(Error::Corrupt("block transformed length out of range"));
+    }
+    Ok(Some((len as usize, skip)))
+}
+
 /// Every byte of `[data_start, data_end)` must be a block record the index names, or
 /// a record the reader is allowed to skip.
 ///
@@ -1902,15 +1931,27 @@ impl Archive {
         // that declaration is what an older reader refuses. The mask in
         // `BlockHeader::parse` covers bits this build does not define; this is the direction
         // no checksum covers - a block that *uses* a feature the header does not declare.
-        // Both defined bits are covered by `HISTORY` (an anchor block is a history block
+        // The two history bits are covered by `HISTORY` (an anchor block is a history block
         // that names block 0), so one test covers them. Without it the feature word is a
         // comment: a writer that forgot to patch the header would produce an archive that
         // this reader decodes and a 1.0 reader decodes differently.
-        if h.flags & format::BLOCK_FLAG_KNOWN != 0
+        if h.flags & (format::BLOCK_FLAG_HISTORY | format::BLOCK_FLAG_DICT_ANCHOR) != 0
             && (self.header.required_features & format::features::HISTORY) == 0
         {
             return Err(Error::Corrupt(
                 "block sets a history flag but the archive does not declare the HISTORY feature",
+            ));
+        }
+        // The same rule for the length declaration, and it is the one 1.12 added: a block that
+        // sets bit2 without the `DEFLATE` bit is either a writer that forgot the header or an
+        // archive whose header was rewritten, and both have to be refused here rather than
+        // decoded by a rule the header never promised.
+        if h.flags & format::BLOCK_FLAG_TRANSFORM_LEN != 0
+            && (self.header.required_features & format::features::DEFLATE) == 0
+        {
+            return Err(Error::Corrupt(
+                "block declares a transformed length but the archive does not declare the \
+                 DEFLATE feature",
             ));
         }
         Ok(h)
@@ -2009,13 +2050,31 @@ impl Archive {
         if codec::stored_digest(payload) != h.stored_digest {
             return Err(Error::Corrupt("block payload checksum mismatch"));
         }
+        // A block that declared its transformed length keeps it in the first bytes of its
+        // *stored* payload: an unsigned LEB128 varint, then the codec payload. `stored_len`
+        // covers both, so the digest above hashed exactly the declaration and the payload,
+        // and everything below reads the payload *after* it. Stripping it here is the whole
+        // point of the flag: a reader that accepted the bit and handed the varint on would
+        // decode the right number of wrong bytes with a valid stored digest, and only the
+        // block's content digest - after the file had been written - would notice.
+        let transform = declared_transform_len(h, payload)?;
+        let (transformed_len, payload) = match transform {
+            Some((len, skip)) => (Some(len), &payload[skip..]),
+            None => (None, payload),
+        };
         // A stored block's payload *is* the block, and the line above has already proved
         // it byte for byte. Handing the buffer over instead of allocating a second
         // `raw_len` buffer and copying into it removes one full pass and one fresh
         // allocation per stored block - the whole cost of a stored block beyond the read
         // and the digest. `codec::decode` would do exactly this copy, and would reject a
         // filter or a length that does not match, so both are checked here.
-        let stored_as_is = h.codec == codec::CODEC_STORE
+        //
+        // A block that declared a transformed length never takes it: the buffer it would hand
+        // over still starts with the varint, so the payload is a *suffix* of it. Such a block
+        // goes through the codec instead, which copies past the declaration and refuses a
+        // declared length the payload does not have (`CODEC_STORE`'s own length check).
+        let stored_as_is = transform.is_none()
+            && h.codec == codec::CODEC_STORE
             && h.filter == codec::FILTER_NONE
             && payload.len() == h.raw_len as usize;
         if stored_as_is {
@@ -2032,7 +2091,9 @@ impl Archive {
         // The one lane whose decoder writes a caller's buffer from its first byte to its
         // last: method 15 with no word transform, which is what the `fastest` profile
         // emits. It gets the recycled buffer, so after the first block it pays neither
-        // the allocation nor the zero-fill.
+        // the allocation nor the zero-fill. A block that declared a transformed length is
+        // excluded: `fills_in_place` reads the method byte and the length fields out of the
+        // payload, and a declared length is neither the block's length nor the payload's.
         //
         // Everything else keeps exactly the path it had - `codec::decode_with_dict` into
         // a `Vec` sized to the block, which is then handed to `dst` - because a lane that
@@ -2040,7 +2101,8 @@ impl Archive {
         // column filter's transpose, a stored block's handed-over payload) would pay a
         // second full copy to land in a slice instead. `fast::fills_in_place` is the same
         // question the decoder itself asks, so the two cannot disagree.
-        if h.codec == codec::CODEC_FAST
+        if transformed_len.is_none()
+            && h.codec == codec::CODEC_FAST
             && h.filter == codec::FILTER_NONE
             && crate::fast::fills_in_place(payload)
         {
@@ -2053,8 +2115,20 @@ impl Archive {
             // allocates the one it will use, so a 64 MiB block under a 4 MiB budget does
             // not cost two of them - `a regression test` measures exactly that.
             dst.release();
-            let mut out = Vec::with_capacity(raw_len);
-            codec::decode_with_dict(h.codec, h.filter, payload, &mut out, raw_len, dict)?;
+            // The buffer the codec assembles into is sized to what it has to *produce*: a
+            // declared transformed length can be larger than the block (a filter that
+            // expands), and the bound in `declared_transform_len` is what keeps that from
+            // being an allocation an archive asks for without carrying the bytes.
+            let mut out = Vec::with_capacity(transformed_len.map_or(raw_len, |n| raw_len.max(n)));
+            codec::decode_with_dict(
+                h.codec,
+                h.filter,
+                payload,
+                &mut out,
+                raw_len,
+                transformed_len,
+                dict,
+            )?;
             dst.set_owned(out);
         }
         self.check_block_digest(h, dst.bytes())?;

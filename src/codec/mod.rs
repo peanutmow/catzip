@@ -3436,29 +3436,43 @@ fn install_decoded(
 /// longer. Any inconsistency is an error; `out` is rolled back on failure so a
 /// caller never sees a half block.
 pub fn decode(codec: u8, filter: u8, payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Result<()> {
-    decode_with_dict(codec, filter, payload, out, expected_len, None)
+    decode_with_dict(codec, filter, payload, out, expected_len, None, None)
 }
 
 /// Decode one payload that may reference `dict` as history (LZ method 5).
+///
+/// `transformed_len` is a length the block itself declared: how long its payload is *after*
+/// the filter's forward transform, i.e. exactly what this codec has to produce before the
+/// inverse filter maps it back onto `expected_len` (`BLOCK_FLAG_TRANSFORM_LEN`, an LEB128
+/// varint in front of the payload, stripped by the reader). `None` means the block declared
+/// nothing and the length is derived from `expected_len` as it always was.
+///
+/// The two lengths are separate parameters on purpose. `expected_len` is the *block's* length,
+/// and filter id 7's arms add their fixed header to it; passing a declared transformed length
+/// through that field would silently corrupt every column-filtered block, because the header
+/// would be added to a number that already includes it.
 pub fn decode_with_dict(
     codec: u8,
     filter: u8,
     payload: &[u8],
     out: &mut Vec<u8>,
     expected_len: usize,
+    transformed_len: Option<usize>,
     dict: Option<&[u8]>,
 ) -> Result<()> {
     check_filter(filter)?;
     let start = out.len();
-    // The column filter's payload is the transposed stream, which is the block plus a
-    // fixed nine-byte header - so the lane's output length is known before decoding
-    // and no new block-header field is needed.
-    let transposed_len = if filter == FILTER_COLUMN {
-        expected_len + filters::COLUMN_HEADER
-    } else if filter == FILTER_COLUMN_DELTA {
-        expected_len + filters::COLUMN_DELTA_HEADER
-    } else {
-        expected_len
+    // The length the codec has to produce. A block that declared one is taken at its word
+    // here and checked twice: the codec below must produce exactly it, and the inverse filter
+    // must then land on `expected_len` (the `LengthMismatch` after the filter match).
+    let transposed_len = match transformed_len {
+        Some(n) => n,
+        // The column filter's payload is the transposed stream, which is the block plus a
+        // fixed nine-byte header - so the lane's output length is known before decoding
+        // and no new block-header field is needed.
+        None if filter == FILTER_COLUMN => expected_len + filters::COLUMN_HEADER,
+        None if filter == FILTER_COLUMN_DELTA => expected_len + filters::COLUMN_DELTA_HEADER,
+        None => expected_len,
     };
     let res = match codec {
         CODEC_STORE => {
@@ -3546,6 +3560,21 @@ pub fn decode_with_dict(
                 "unknown block filter id"
             }));
         }
+    }
+    // Whatever the filter did, the block is `expected_len` bytes. A declared transformed
+    // length says what the *codec* produced, not what the reader hands on, so a block whose
+    // filter does not map the declared length back onto the block's own length is corruption
+    // - and without this check the caller would digest and write a buffer of the declared
+    // size in place of the block, which is the "right checksum, wrong bytes" trap the length
+    // field exists to close. Every filter arm above already lands on `expected_len`, so this
+    // is unreachable for an archive that declared nothing.
+    let produced = out.len() - start;
+    if produced != expected_len {
+        out.truncate(start);
+        return Err(Error::LengthMismatch {
+            expected: expected_len,
+            actual: produced,
+        });
     }
     Ok(())
 }
@@ -4751,7 +4780,7 @@ mod tests {
             );
             let payload = vec![0xAAu8; data.len()];
             let mut out = Vec::new();
-            let err = decode_with_dict(CODEC_STORE, id, &payload, &mut out, data.len(), None)
+            let err = decode_with_dict(CODEC_STORE, id, &payload, &mut out, data.len(), None, None)
                 .expect_err("a reserved filter id must be refused");
             // Reserved is corruption, not a capability gap: no conforming writer emits
             // 3/4/5, and an archive that declares itself readable and carries one is
@@ -4801,7 +4830,7 @@ mod tests {
             enc.payload.first()
         );
         let mut out = Vec::new();
-        decode_with_dict(enc.codec, enc.filter, &enc.payload, &mut out, text.len(), None)
+        decode_with_dict(enc.codec, enc.filter, &enc.payload, &mut out, text.len(), None, None)
             .unwrap_or_else(|e| panic!("fastest payload must decode: {e:?}"));
         assert_eq!(out, text, "fastest round-trip changed the bytes");
 
@@ -4838,7 +4867,7 @@ mod tests {
             let mut payload = vec![0u8];
             payload.extend_from_slice(&data);
             let mut out = Vec::new();
-            decode_with_dict(codec, FILTER_NONE, &payload, &mut out, data.len(), None)
+            decode_with_dict(codec, FILTER_NONE, &payload, &mut out, data.len(), None, None)
                 .unwrap_or_else(|e| panic!("codec {codec} method 0 must decode: {e:?}"));
             assert_eq!(out, data, "codec {codec} method 0 changed the bytes");
         }
