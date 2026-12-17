@@ -1,4 +1,4 @@
-//! CAT format 1.11: header, footer, records, block headers.
+//! CAT format 1.12: header, footer, records, block headers.
 //!
 //! The layout is in `the format specification`; this module is the single place where its byte
 //! offsets live. Nothing here trusts a length or an offset it read: every field
@@ -66,6 +66,19 @@ pub const VERSION_MINOR_BCJ2: u16 = 10;
 /// filter; an archive that uses none is the same size as the 1.10 writer's and differs
 /// from it only in the header's minor byte, which this writer stamps on every archive.
 pub const VERSION_MINOR_BCJ3: u16 = 11;
+/// 1.12: a block may declare the length its payload is *transformed to* before a codec sees
+/// it (`BLOCK_FLAG_TRANSFORM_LEN`), which is what a filter that changes the payload's length
+/// needs - the deflate-stream re-encoder of filter id 11 - because the block's `raw_len` is
+/// the length the filter hands *back*, not the length the codec produces.
+///
+/// Same argument as 1.10 and 1.11 one field further: a 1.11 reader does not define flag bit
+/// 2, so it refuses such a block (`BLOCK_FLAG_KNOWN`), and the version is what says whether
+/// the archive is newer or damaged. The minor is raised **where the bit is declared**: an
+/// ultra *stream* declares both before its first block, because a stream cannot patch its
+/// header; a file archive is raised to 1.12 only when a block actually sets the flag. No
+/// filter in this build asks for one, so every archive this writer emits for a file is
+/// byte-identical to the 1.11 writer's (`the format specification` §11).
+pub const VERSION_MINOR_DEFLATE: u16 = 12;
 
 /// 1.4: the metadata region may be a single `META_PACK` record whose body is one
 /// codec payload. A reader that does not know kind 6 stops (it is a *required*
@@ -178,6 +191,17 @@ pub mod features {
     /// block actually chose the filter, so an archive that does not use it keeps the
     /// feature word (and the bytes) it has today.
     pub const BCJ3: u32 = 1 << 12;
+    /// At least one block declares the length its payload is transformed to
+    /// (`BLOCK_FLAG_TRANSFORM_LEN`, minor 12). The rule this file states for the flag mask is
+    /// that **a new flag bit MUST ship with a bit in `required_features`**: a reader that
+    /// ignored bit2 would feed the length varint to the codec as if it were payload and get
+    /// the right number of wrong bytes with a valid stored digest, and only the block digest
+    /// would notice, after the file had been written. With the bit, a reader that cannot
+    /// consume such a block refuses the archive at the header and says which capability it
+    /// is missing, instead of arriving at the block and calling a sound archive corrupt.
+    /// Set only when a block actually sets the flag, so an archive that does not use it
+    /// keeps the feature word (and the bytes) it has today.
+    pub const DEFLATE: u32 = 1 << 13;
     pub const KNOWN: u32 = CDC
         | HISTORY
         | PQ
@@ -190,7 +214,8 @@ pub mod features {
         | SPAN_CONTINUATION
         | FAST_LZ4
         | BCJ2
-        | BCJ3;
+        | BCJ3
+        | DEFLATE;
 }
 
 /// Record kinds. 0x00..0x7f are required: a reader that does not know one must
@@ -237,6 +262,28 @@ pub const BLOCK_FLAG_HISTORY: u16 = 1 << 0;
 /// six megabytes away keeps 99 % of the predecessor's gain on enwik8 (+5.35 % against
 /// +5.42 %) and 75 % on a source tree (+2.35 % against +3.14 %).
 pub const BLOCK_FLAG_DICT_ANCHOR: u16 = 1 << 1;
+/// The block's **stored** bytes begin with an unsigned LEB128 varint holding the length the
+/// payload is *transformed to*: what the codec decodes to, before the inverse filter maps it
+/// back onto the block's `raw_len`. The codec payload follows the varint.
+///
+/// It exists because a filter may change the payload's length, and until 1.12 no block could
+/// say so. The column filters get away without it - their transposed stream is the block plus
+/// a *fixed* header, so the codec's output length is `raw_len + filters::COLUMN_HEADER` and
+/// [`crate::codec::decode_with_dict`] derives it - but a deflate re-encoder's transformed
+/// length is a property of the stream, so the block states it and the reader hands it to the
+/// codec as the length to produce (`decode_with_dict`'s `transformed_len`).
+///
+/// `stored_len` **includes** the varint, which is what keeps this additive: the record
+/// framing (`record_header(kinds::BLOCK, header + payload)`) and the stored digest both
+/// cover exactly the bytes on disk, and nothing else in the container moves. Everything that
+/// consumes the payload strips it first, a stored block included: a reader that accepted the
+/// bit and passed the varint on would decode the right number of wrong bytes with a valid
+/// stored digest, which is the one failure a digest over stored bytes cannot see.
+///
+/// The varint is [`crate::varint::write_varint`]'s: canonical LEB128, refused when padded,
+/// and `Truncated` when the stored bytes run out inside it. A declared length above
+/// [`MAX_BLOCK_RAW`] is refused before anything allocates it.
+pub const BLOCK_FLAG_TRANSFORM_LEN: u16 = 1 << 2;
 
 /// Every block flag bit this build defines. A writer MUST NOT set a bit outside it, and a
 /// reader MUST refuse one rather than ignore it (`the format specification` §5, §7).
@@ -248,10 +295,11 @@ pub const BLOCK_FLAG_DICT_ANCHOR: u16 = 1 << 1;
 /// its predecessor instead of the anchor and produce the right number of wrong bytes; only
 /// the per-entry digest would notice, after the file had been written. So **a new flag bit
 /// MUST ship with a bit in `required_features`** (which an older reader refuses at the
-/// header, before it reads a block), and this mask is the belt to that brace: bits that
-/// predate the rule - bit0 and bit1, both covered by `features::HISTORY` - stay legal, and
-/// everything else is an error today.
-pub const BLOCK_FLAG_KNOWN: u16 = BLOCK_FLAG_HISTORY | BLOCK_FLAG_DICT_ANCHOR;
+/// header, before it reads a block), and this mask is the belt to that brace: bit0 and bit1
+/// (both covered by `features::HISTORY`), and bit2 since 1.12 (covered by
+/// `features::DEFLATE`), are legal; bits 3..15 are an error today.
+pub const BLOCK_FLAG_KNOWN: u16 =
+    BLOCK_FLAG_HISTORY | BLOCK_FLAG_DICT_ANCHOR | BLOCK_FLAG_TRANSFORM_LEN;
 
 /// Maximum sizes a v1.0 reader will accept, so a corrupted header cannot make it
 /// allocate the address space.
@@ -618,6 +666,74 @@ mod tests {
         assert_eq!(new.required_features & !features::KNOWN, 0);
     }
 
+    /// A 1.11 reader refuses a 1.12 archive **at the header**, and a 1.12 reader reads both.
+    ///
+    /// The same claim as the test above, one minor later, and written the same way: "a 1.11
+    /// reader" is the feature word that build shipped - every bit `features::KNOWN` has today
+    /// except the one that arrived with minor 12 - and the predicate it refuses on is
+    /// `required_features & !KNOWN_1_11`, which is exactly what `Header::parse` runs. The
+    /// first assertion is the one that keeps the fixture honest: if a second bit is ever added
+    /// without moving this test forward, `KNOWN_1_11 | DEFLATE` stops being `KNOWN` and the
+    /// failure names the bit instead of quietly testing a reader that never existed.
+    #[test]
+    fn a_1_11_reader_refuses_a_1_12_header_while_a_1_12_reader_reads_both() {
+        /// The feature word a 1.11 build knows: `KNOWN` without the 1.12 arrival.
+        const KNOWN_1_11: u32 = features::KNOWN & !features::DEFLATE;
+        assert_eq!(
+            KNOWN_1_11 | features::DEFLATE,
+            features::KNOWN,
+            "the only bit added after 1.11 is DEFLATE; if that changes, this test's \
+             'the older reader' has to be rebuilt from the new bit"
+        );
+
+        // A 1.11 archive: nothing from 1.12 in it.
+        let old = Header {
+            major: VERSION_MAJOR,
+            minor: VERSION_MINOR_BCJ3,
+            required_features: features::BLOCK_DIGESTS
+                | features::DEDUP_BY_INDEX
+                | features::LEAN_BLOCKS
+                | features::SPAN_CONTINUATION
+                | features::BCJ2
+                | features::BCJ3,
+            header_bytes: HEADER_BYTES as u32,
+        };
+        // A 1.12 archive: the same archive whose block declared a transformed length.
+        let new = Header {
+            minor: VERSION_MINOR_DEFLATE,
+            required_features: old.required_features | features::DEFLATE,
+            ..old
+        };
+
+        // 1.12 reads both - through the shipped parser, not the predicate.
+        assert_eq!(Header::parse(&old.encode()).unwrap().minor, 11);
+        let read = Header::parse(&new.encode()).unwrap();
+        assert_eq!(read.minor, 12);
+        assert_ne!(read.required_features & features::DEFLATE, 0);
+
+        // A 1.11 reader reads the 1.11 archive and refuses the 1.12 one at the header, as
+        // `Unsupported` and never `Corrupt`: the archive is sound, the reader is older.
+        assert_eq!(old.required_features & !KNOWN_1_11, 0, "1.11 must read 1.11");
+        assert_ne!(
+            new.required_features & !KNOWN_1_11,
+            0,
+            "a 1.11 reader must refuse a 1.12 archive at the header"
+        );
+        // The refusal is the classification, not merely "an error": a feature word with a bit
+        // this build does not know is `Unsupported` - upgrade the reader - and never
+        // `Corrupt`, which would tell a user to restore an archive that is intact.
+        let future = Header {
+            required_features: new.required_features | (1 << 31),
+            ..new
+        };
+        match Header::parse(&future.encode()) {
+            Err(Error::Unsupported(_)) => {}
+            other => panic!("an unknown feature bit must be Unsupported, got {other:?}"),
+        }
+        // And the shipped reader's own gate is that same expression with today's word.
+        assert_eq!(new.required_features & !features::KNOWN, 0);
+    }
+
     #[test]
     fn block_header_rejects_nonzero_reserved_bytes() {
         let h = BlockHeader {
@@ -684,6 +800,66 @@ mod tests {
                 BlockHeader::parse(&BlockHeader { flags, ..base }.encode()).is_err(),
                 "flags {flags:#06x} must be refused"
             );
+        }
+    }
+
+    /// Bit2 is defined and bits 3..15 are not: the mask grew by exactly one bit in 1.12, and
+    /// a block that sets anything above it is still refused.
+    ///
+    /// This is the other half of the exhaustive test above, stated as a claim about *which*
+    /// bits are legal rather than about the mask's shape, because "an undefined bit is
+    /// refused" is only worth as much as the set it is refused against: a mask that grew to
+    /// cover bit3 as well would pass a refusal test that never asked for bit2.
+    #[test]
+    fn block_header_accepts_bit_two_and_still_refuses_every_undefined_bit() {
+        assert_eq!(
+            BLOCK_FLAG_KNOWN,
+            BLOCK_FLAG_HISTORY | BLOCK_FLAG_DICT_ANCHOR | BLOCK_FLAG_TRANSFORM_LEN,
+            "1.12 adds exactly one flag bit; a second one needs a feature bit of its own"
+        );
+        let base = BlockHeader {
+            block_index: 0,
+            raw_len: 4096,
+            stored_len: 1000,
+            codec: 1,
+            filter: 0,
+            flags: 0,
+            stored_digest: 0x0123_4567_89AB_CDEF,
+        };
+        // Every defined bit, alone and all three together, survives the header.
+        for flags in [
+            BLOCK_FLAG_TRANSFORM_LEN,
+            BLOCK_FLAG_HISTORY | BLOCK_FLAG_TRANSFORM_LEN,
+            BLOCK_FLAG_KNOWN,
+        ] {
+            let back = BlockHeader::parse(&BlockHeader { flags, ..base }.encode())
+                .unwrap_or_else(|e| panic!("flags {flags:#06x} must parse, got {e:?}"));
+            assert_eq!(back.flags, flags);
+        }
+        // And an undefined bit is still a refusal that names the flag - the transform bit did
+        // not become a hole for bits 3..15.
+        for bit in 3..16u16 {
+            let flags = 1u16 << bit;
+            match BlockHeader::parse(&BlockHeader { flags, ..base }.encode()) {
+                Err(Error::Unsupported(msg)) => assert!(msg.contains("flag"), "bit {bit}: {msg:?}"),
+                other => panic!("bit {bit} is undefined and must be refused, got {other:?}"),
+            }
+        }
+        // The 12-byte header of a 1.9 archive is the shape this writer actually emits, and it
+        // carries the same mask: bit2 parses, bit3 does not. Its lengths and ids come from the
+        // index instead of the header, so the flags word is the one field to check by hand.
+        let lean = |flags: u16| {
+            let mut b = [0u8; LEAN_BLOCK_HEADER_BYTES];
+            b[0..2].copy_from_slice(&flags.to_le_bytes());
+            b[2..10].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
+            let crc = crc32c(&b[..10]) as u16;
+            b[10..12].copy_from_slice(&crc.to_le_bytes());
+            BlockHeader::parse_lean(&b, 0, 4096, 1000, 1, 0)
+        };
+        assert_eq!(lean(BLOCK_FLAG_TRANSFORM_LEN).unwrap().flags, BLOCK_FLAG_TRANSFORM_LEN);
+        match lean(1 << 3) {
+            Err(Error::Unsupported(msg)) => assert!(msg.contains("flag"), "{msg:?}"),
+            other => panic!("the lean header must refuse bit3 too, got {other:?}"),
         }
     }
 
