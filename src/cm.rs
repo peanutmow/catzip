@@ -1343,11 +1343,14 @@ const MEM_BITS_MAX: u32 = 28;
 
 /// The largest counter table a payload of `method` may declare.
 ///
-/// The one id whose entire purpose is the wider table is 98; every other id keeps the
-/// 2^27 ceiling it was shipped with, byte for byte, so no archive written yesterday
-/// changes what it decodes to.
+/// The two ids whose entire purpose is the wider table are 98 and 99; every other id
+/// keeps the 2^27 ceiling it was shipped with, byte for byte, so no archive written
+/// yesterday changes what it decodes to.
 fn mem_ceiling_for_method(method: u8) -> u32 {
-    if method == METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28 {
+    if matches!(
+        method,
+        METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28 | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
+    ) {
         MEM_BITS_MAX
     } else {
         MEM_BITS_SHIPPED_MAX
@@ -1387,6 +1390,49 @@ pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28: u8 = 98;
 /// The wide table is not a model switch - it is the size of the table the existing
 /// switches already read - so the word, the third word, `exp` and `exp2` are all 92's.
 const LINE_COL_MM_WIDE_LONG_TABLE28_EXP4: u16 = LINE_COL_MM_WIDE_LONG_AGREE_EXP4;
+
+/// Method 97's lane with the counter table at **2^28 slots** (id 99).
+///
+/// 97 and 98 landed together and are orthogonal: 97 is 92's lane plus the causal x86-64
+/// role context (a *model* switch), 98 is 92's lane at 2^28 (a *table* size). Neither can
+/// name the other's feature - 97's ceiling is 2^27 and 98's word has no x86 bit - so the
+/// cell that combines them needs an id of its own, exactly as 97's and 98's reasons for
+/// being separate ids predict.
+///
+/// Priced in the probe before it was built, which is the order this round's brief asked
+/// for and the reason the pool exists. Seven 1 MiB `BCJ3`-filtered middle slices of
+/// `binaries`' `cargo.exe`, pooled, 97's switch words at both table sizes
+/// (`a measurement probe`, `an earlier benchmark`, control +0 B at both sizes):
+///
+/// | | 2^27 | 2^28 | delta |
+/// |---|---:|---:|---:|
+/// | 97's lane | 1,880,252 | **1,871,161** | **-9,091 B (-0.4835 %)** |
+/// | 92's lane (98) | 1,934,112 | 1,924,828 | -9,284 B (-0.4800 %) |
+///
+/// The table pays the same on the sibling lane, so that is the table and not an
+/// interaction with the sweep, and -0.4835 % is ten times the -0.05 % bar the brief set
+/// for refusing on the second gigabyte. CPU seconds rise **+6.5 %** per pass (the control
+/// band at 2^28 on this box was 0.982-0.999), which the container multiplies by one more
+/// candidate pass per block, and the declared figure doubles to what 98 already carries.
+///
+/// Cost, and it is the whole objection: a 99 block declares **1,090,584,576 B** - the same
+/// figure 98 declares, to the byte, because the lane is a pair lane with the same 8 MiB
+/// `t_long` inside a 1 GiB counter table - and the reader prices **1,099,842,304 B** for
+/// it, 524,288 more than 98's 1,099,318,016, which is the mixer's weight vector grown by
+/// the window's four inputs on 32,768 contexts (`model_bytes`) and not a table. Two ids may now declare 2^28,
+/// so `codec::wave_cost` charges a wave **two** wide lanes rather than one: a batch of
+/// `allow` passes can hold both, and pricing it at one would under-state the plan by
+/// 512 MiB.
+///
+/// The three x86 bits are 97's exactly, the table is 98's exactly, and nothing else
+/// differs - which is what makes the id one difference from a sibling and not two.
+pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28: u8 = 99;
+
+/// The fourth switch word method 99 is: 97's, unchanged.
+///
+/// The wide table is not a model switch, exactly as for 98, so this id's two switch words
+/// are 97's and the only thing the byte adds is the ceiling on the declared figure.
+const LINE_COL_MM_WIDE_LONG_X86_TABLE28_EXP4: u16 = LINE_COL_MM_WIDE_LONG_X86_EXP4;
 
 /// The columnar form of a dated table (method 95). Declines - returns a stored payload -
 /// when the block is not a comma table with a monotone date column.
@@ -2055,6 +2101,26 @@ pub fn encode_line_col_mm_wide_long_table28_block(data: &[u8], mem: &CmParams) -
     p.exp4 = LINE_COL_MM_WIDE_LONG_TABLE28_EXP4;
     p.mem_bits = MEM_BITS_MAX;
     encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28)
+}
+
+/// Method 97's lane with the counter table at 2^28 slots (method 99), see
+/// [`METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28`].
+///
+/// Two things, and only two, differ from [`encode_line_col_mm_wide_long_x86_block`]: the
+/// id in the payload and `mem_bits`, which is 2^28 here whatever the caller holds - the
+/// caller's `mem` supplies the rates, the match model and the record length as usual.
+/// Relative to [`encode_line_col_mm_wide_long_table28_block`] it differs in exactly one
+/// thing that is not the id, and that is 97's fourth switch word (the three x86 bits) -
+/// this id is the one cell neither 97 nor 98 could name.
+pub fn encode_line_col_mm_wide_long_x86_table28_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = LINE_COL_MM_WIDE_EXP2;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+    p.exp4 = LINE_COL_MM_WIDE_LONG_X86_TABLE28_EXP4;
+    p.mem_bits = MEM_BITS_MAX;
+    encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28)
 }
 
 /// Method 84's lane with the per-context mixer learning rate (method 88), see
@@ -3377,9 +3443,9 @@ fn method_exp3(method: u8) -> u16 {
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
         | METHOD_CM_JSON_KEYS => LINE_COL_MM_WIDE_EXP3,
-        | METHOD_CM_JSON_KEYS
-        | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28 => LINE_COL_MM_WIDE_EXP3,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => {
             MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET
         }
@@ -3400,6 +3466,7 @@ fn method_exp4(method: u8) -> u16 {
         }
         METHOD_CM_LINE_COL_MM_WIDE_LONG_X86 => LINE_COL_MM_WIDE_LONG_X86_EXP4,
         METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28 => LINE_COL_MM_WIDE_LONG_TABLE28_EXP4,
+        METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28 => LINE_COL_MM_WIDE_LONG_X86_TABLE28_EXP4,
         _ => 0,
     }
 }
@@ -3489,11 +3556,9 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
         | METHOD_CM_JSON_KEYS => Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2)),
-        | METHOD_CM_JSON_KEYS
-        | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28 => {
-            Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2))
-        }
         _ => None,
     }
 }
@@ -7397,6 +7462,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
         | METHOD_CM_COL_TS
         | METHOD_CM_JSON_KEYS => Model::V29,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => Model::V29,
@@ -7490,6 +7556,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
+            | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
             | METHOD_CM_LINE_PAIR_BM_BUCKET
             | METHOD_CM_LINE_PAIR_BUCKET
             | METHOD_CM_EXPERIMENT
@@ -7556,6 +7623,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
+                | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
                 | METHOD_CM_LINE_PAIR_BM_BUCKET
                 | METHOD_CM_LINE_PAIR_BUCKET
                 | METHOD_CM_EXPERIMENT
@@ -11910,6 +11978,124 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         );
     }
 
+    /// Method 99 is 97's lane at 98's table: the same three x86 bits, the same declared
+    /// figure, and a reader that knows the id recovers the width it was written with.
+    ///
+    /// The four things asserted here are the four that can go wrong with an id that is a
+    /// *combination* of two others, and each one has bitten a previous round:
+    ///
+    /// 1. the switch word is 97's, not 98's and not the fine/unioned value (the `matches!`
+    ///    lists in `params_for_method_inner` and `sharp_apm` are two, and §141 records a
+    ///    round where only one of them was patched - the block then decoded to the right
+    ///    number of wrong bytes);
+    /// 2. the declared figure is the *same* as 98's, because the lane is the same shape -
+    ///    a pair lane with the same 8 MiB `t_long` in a 1 GiB counter table;
+    /// 3. a reader that knows 97 but not 99 clamps that figure back to 2^27, which is why
+    ///    the combination could not ship as "97 with a bigger table" - the old reader would
+    ///    build a table half the size and mis-decode the block rather than refuse it;
+    /// 4. it round-trips through the container's entry point with the *caller's* base
+    ///    parameters, so nothing about the lane comes from outside the payload.
+    #[test]
+    fn method_99_is_the_2p28_lane_at_97s_switches() {
+        // Code-shaped, so the three x86 bits have something to say: the same fixture
+        // `method_97_codes_the_probe_configuration_its_sweep_measured` uses.
+        let mut data: Vec<u8> = Vec::new();
+        for i in 0..600u32 {
+            data.extend_from_slice(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+            data.extend_from_slice(&[0x8B, 0x84, 0x24, (i & 0x7f) as u8, 0x00, 0x00, 0x00]);
+            data.extend_from_slice(&[0x0F, 0xB6, 0xC0]); // movzx eax, al
+            data.extend_from_slice(&[0xE8, 0x10, 0x00, 0x00, 0x00]);
+            data.extend_from_slice(&[0x05, (i >> 8) as u8, 0x01, 0x00, 0x00]);
+        }
+        let mem = CmParams::max();
+        let payload = encode_line_col_mm_wide_long_x86_table28_block(&data, &mem);
+        assert_eq!(payload[0], METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28);
+        assert_eq!(
+            model_for_method(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28),
+            Ok(Model::V29),
+            "99 is 97's model"
+        );
+        // (1) 97's fourth word, and only 97's: no finer slot, no region class.
+        assert_eq!(
+            method_exp4(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28),
+            method_exp4(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86),
+            "99's switches are 97's exactly"
+        );
+        assert_eq!(
+            method_exp4(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28) & X86_REGION,
+            0,
+            "the region class stays probe-only"
+        );
+        // (2) the figure, byte for byte 98's.
+        let mut hpos = 1usize;
+        let declared = crate::varint::read_varint(&payload, &mut hpos).expect("declared memory");
+        assert_eq!(
+            declared, 1_090_584_576,
+            "2^28 four-byte slots (1 GiB) + 2 x 4 B x 2^20 match slots + 64 KiB + 8 MiB t_long"
+        );
+        let (declared98, priced98) = {
+            let p98 = encode_line_col_mm_wide_long_table28_block(&data, &mem);
+            let mut at = 1usize;
+            (crate::varint::read_varint(&p98, &mut at).expect("declared memory"), declared_memory(&p98))
+        };
+        assert_eq!(declared, declared98, "99 declares what 98 declares");
+        // The reader prices a *little* more for 99 than for 98, and the difference is the
+        // one place the three x86 bits are not free: `model_bytes` sizes the mixer's weight
+        // vector by its input count, and the window is four more inputs (`X86_WINDOW`) on
+        // 32,768 contexts - 4 * 32,768 * 4 B = 524,288 B. That is not a table (§141.5's
+        // point) and it is three orders of magnitude below the table both ids hold; it is
+        // recorded here because "99 costs what 98 costs" is the kind of sentence a format
+        // doc repeats until it is false.
+        assert_eq!(
+            declared_memory(&payload) - priced98,
+            (X86_WINDOW * 32_768 * 4) as u64,
+            "99 prices 98's tables plus the mixer's four extra inputs (32,768 contexts)"
+        );
+        assert_eq!(declared_memory(&payload), 1_099_842_304);
+        assert_eq!(priced98, 1_099_318_016);
+        let lane = payload_params(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28, declared)
+            .expect("method 99 names a parameter record");
+        assert_eq!(lane.mem_bits, 28, "99 recovers the table it declared");
+        assert_eq!(
+            mem_ceiling_for_method(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28),
+            28,
+            "99 is the second id allowed the wide table"
+        );
+        assert_eq!(
+            declared_memory(&payload),
+            model_bytes(&lane),
+            "the reader prices what it allocates, not the smaller declaration"
+        );
+        // (3) 97 keeps its ceiling, so the same figure reads back as 27 through 97's
+        // record - which is the mis-decode the id exists to prevent.
+        assert_eq!(
+            payload_params(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86, declared).map(|p| p.mem_bits),
+            Some(27),
+            "a reader that knows 97 but not 99 rebuilds a 2^27 table, so the id is load-bearing"
+        );
+        // (4) the round trip, through the container entry point and a caller that holds
+        // none of the lane's parameters.
+        let mut back = Vec::new();
+        decode_block_with_dicts(&payload, &mut back, data.len(), &CmParams::wide(), &|_| None)
+            .expect("a 99 payload must decode through the container's base parameters");
+        assert_eq!(back, data, "method 99 round-trips");
+        // And the table is not a no-op on this fixture: the wider lane re-codes the bytes,
+        // so a pin cannot pass by accident on a payload that is 97's. The body starts after
+        // the method byte and the `mem` varint, which is read rather than assumed.
+        let p97 = encode_line_col_mm_wide_long_x86_block(&data, &CmParams::max());
+        assert_eq!(p97[0], METHOD_CM_LINE_COL_MM_WIDE_LONG_X86);
+        let body_of = |payload: &[u8]| {
+            let mut at = 1usize;
+            crate::varint::read_varint(payload, &mut at).expect("declared memory");
+            payload[at..].to_vec()
+        };
+        assert_ne!(
+            body_of(&payload),
+            body_of(&p97),
+            "99's table is wider than 97's, so the coded body differs"
+        );
+    }
+
     fn build(method: u8, data: &[u8]) -> Vec<u8> {
         let p = params(method);
         assert_eq!(p.model, model_for_method(method).unwrap(), "method {method}");
@@ -12146,6 +12332,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (96, 860, 0xd32770a1c8a16629),
         (97, 218, 0x912fb276e2f78661),
         (98, 228, 0xd7f0fbfddc04dba0),
+        (99, 218, 0xf52b0d6e5de3eb72),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.

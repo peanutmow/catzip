@@ -2212,17 +2212,20 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// them runs per block, so the charge below prices it **once**, at the wider 16 MiB - not
 /// twice, and not once per id.
 ///
-/// An earlier sweep adds the twenty-fifth: method 97, 92's lane with the counter table at 2^28
-/// slots instead of 2^27 (an earlier sweep's own twenty-fourth is method 96, the JSON name-id lane,
-/// which is 94's model over a body whose member names are one byte each and holds no table
-/// beyond the shared one). 97 is the one candidate whose counter table is wider than the
-/// rest (1 GiB against 512 MiB, 1.09 GiB of declared decoder memory against 0.55), so it is
-/// charged at its own size here and in `wave_cost` - a plan that admits `allow` passes holds
-/// one wide table and `allow - 1` narrow ones, and nothing else in the wave can hold a 2^28
-/// table because no other id may declare one.
+/// An earlier sweep adds two. The twenty-fifth is method 97 - 92's lane plus the causal x86-64
+/// role context, one pair lane, no table of its own beyond the shared `t_long` (an earlier sweep's
+/// own twenty-fourth is method 96, the JSON name-id lane, which is 94's model over a body
+/// whose member names are one byte each and holds no table beyond the shared one). The
+/// twenty-sixth is method 98, 92's lane at 2^28, the one candidate whose counter table is
+/// wider than the rest (1 GiB against 512 MiB, 1.09 GiB of declared decoder memory against
+/// 0.55), and the twenty-seventh is method 99, 97's lane at that same width. **Two** ids
+/// may now declare 2^28, so both this charge and `wave_cost` price a wave as holding two
+/// wide tables and `allow - 2` narrow ones: a batch is `allow` candidates drawn from the
+/// set, and 98 and 99 can be in it together. Charging one wide lane would under-state the
+/// plan by 512 MiB.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 26,
+        Profile::Ultra => 27,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -2259,7 +2262,19 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
         // table is charged once and at the wider 16 MiB: a block that ends up on 91, 92 or 95
         // is priced as if it held 94's table, which is the conservative side, and 94, 96 and
         // 97, which share it, are priced at what they really allocate.
+        27 => {
+            // The same set plus 99, 97's lane at 2^28: twenty-two narrow pair lanes, the
+            // two wide ones, three plain, and the shared 16 MiB `t_long` once.
+            22 * cm::candidate_bytes(bits, big, true)
+                + 2 * cm::candidate_bytes(bits.saturating_add(1), big, true)
+                + 3 * cm::candidate_bytes(bits, big, false)
+                + cm::LONG_TABLE_BYTES_FINE
+        }
         26 => {
+            // The same set without 99: twenty-two pair lanes, 98's 2^28 lane as its own
+            // charge, three plain ones, the long table once at 16 MiB. Kept so a tree that
+            // carries 97 and 98 but not yet 99 is priced exactly as well as one that
+            // carries all three.
             22 * cm::candidate_bytes(bits, big, true)
                 + cm::candidate_bytes(bits.saturating_add(1), big, true)
                 + 3 * cm::candidate_bytes(bits, big, false)
@@ -2403,15 +2418,20 @@ fn wave_cost(profile: Profile, block_size: usize, allow: usize) -> u64 {
         let bits = cm_mem_bits(profile, block_size);
         return pair + cm::candidate_bytes(bits, false, false);
     }
-    // `ultra` offers one candidate (method 96) that holds a counter table one bit wider
-    // than the rest, and `allow` passes run at once, so the widest set of `allow` passes
-    // contains that lane once: `(allow - 1)` pairs plus the 2^28 one. Charging `allow`
-    // pairs would price the wave at half of what it can hold, and charging one pair would
-    // price it at what it holds only when the wide lane is not in the batch.
+    // `ultra` offers **two** candidates (methods 98 and 99) that hold a counter table one
+    // bit wider than the rest, and `allow` passes run at once, so the widest set of `allow`
+    // passes contains both of them: `(allow - 2)` pairs plus the two 2^28 ones. Charging
+    // `allow` pairs would price the wave at half of what it can hold, charging one pair
+    // would price it at what it holds only when neither wide lane is in the batch, and
+    // charging one wide lane - which was right while 98 was the only id that could declare
+    // 2^28 - under-states a batch that holds both by 512 MiB.
     if profile == Profile::Ultra {
         let big = block_size >= (8 << 20);
         let huge = cm::candidate_bytes(cm_mem_bits(profile, block_size).saturating_add(1), big, true);
-        return pair * allow.saturating_sub(1) as u64 + huge;
+        // A batch of one holds one wide lane and a batch of two or more holds both, so
+        // the wide term is `min(allow, 2)` and the narrow one is the rest.
+        let wide = allow.min(2) as u64;
+        return pair * (allow as u64 - wide) + wide * huge;
     }
     pair * allow as u64
 }
@@ -2892,14 +2912,22 @@ fn cm_dense_payload(
     // and on `binaries` the sweep needs a megabyte to fill its roles, so a cheap gate would
     // measure the cold start rather than the feature.
     let lc_mm_long_x86_job = || cm::encode_line_col_mm_wide_long_x86_block(filtered, cmp);
-    // Method 96: the same lane under a counter table one bit wider (2^28 slots), which no
-    // other id may declare. It is a *candidate* and nothing else - the pass runs, the
-    // payload is compared by length like every other one, and a block where the wider
+    // Method 99: 97's lane under the counter table 98 widened - the one cell that neither
+    // id could name, since 97's ceiling is 2^27 and 98's word has no x86 bit. Priced in the
+    // probe first, on the same seven slices 97 was priced on: the table is worth -0.4835 %
+    // pooled on top of 97's lane, ten times the bar this candidate was supposed to clear.
+    // Offered immediately after 97 and compared by size like every other candidate, so a
+    // block where the wider table does not pay keeps the payload 97 wrote.
+    let lc_mm_long_x86_wide_job =
+        || cm::encode_line_col_mm_wide_long_x86_table28_block(filtered, cmp);
+    // Method 98: the same lane under a counter table one bit wider (2^28 slots), which no
+    // other id but 99 may declare. It is a *candidate* and nothing else - the pass runs,
+    // the payload is compared by length like every other one, and a block where the wider
     // table does not pay keeps the payload an earlier lane wrote, so this can only ever
     // shrink an archive. What it costs is a full CM pass per admitted block and 1.09 GiB
     // of declared decoder memory instead of 0.55 GiB, both of which `plan_pool` prices.
     let lc_mm_long_wide_job = || cm::encode_line_col_mm_wide_long_table28_block(filtered, cmp);
-    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(23);
+    let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(24);
     jobs.push(&here_job);
     if effort >= 2 {
         jobs.push(&other_job);
@@ -2926,6 +2954,7 @@ fn cm_dense_payload(
             jobs.push(&lc_mm_long_agree_job);
             jobs.push(&lc_mm_long_fine_job);
             jobs.push(&lc_mm_long_x86_job);
+            jobs.push(&lc_mm_long_x86_wide_job);
             jobs.push(&lc_mm_long_wide_job);
         }
     }
@@ -2974,6 +3003,8 @@ fn cm_dense_payload(
         lcol_worth.then(|| results.next().expect("line col, wider, long contexts, finer state"));
     let lc_mm_long_x86 =
         lcol_worth.then(|| results.next().expect("line col, wider, long contexts, x86 roles"));
+    let lc_mm_long_x86_wide = lcol_worth
+        .then(|| results.next().expect("line col, wider, long contexts, x86 roles, 2^28 table"));
     let lc_mm_long_wide =
         lcol_worth.then(|| results.next().expect("line col, wider, long contexts, 2^28 table"));
     let col = column_worth.then(|| results.next().expect("column lane"));
@@ -3106,10 +3137,17 @@ fn cm_dense_payload(
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };
+    // Method 99: 97's lane with the counter table at 2^28 slots. Immediately after 97 and
+    // by the same rule, so a block where the wider table does not pay keeps 97's payload
+    // byte for byte - and a block where the two tie keeps 97, which is the cheaper read.
+    best = match lc_mm_long_x86_wide {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
     // Method 98: 92's lane with the counter table at 2^28 slots. Last of the family and by
     // the same rule, so a block where the wider table does not pay keeps the payload 91,
-    // 92 or 94 wrote. It is the only candidate that declares more than 2^27 slots, and the
-    // only one priced above a pair lane in `wave_cost`.
+    // 92 or 94 wrote. With 99 it is one of the two candidates that declare more than 2^27
+    // slots, and one of the two `wave_cost` charges at the wider size.
     best = match lc_mm_long_wide {
         Some(d) if d.len() < best.len() => d,
         _ => best,
@@ -4214,19 +4252,27 @@ mod tests {
         // worth, built before its pass and dropped after it - so its fixed term is three
         // blocks and not the two every other profile pays.
         //
-        // And one of the five passes it holds is method 96, the 2^28 lane, so the wave is
-        // four pair lanes *plus* the wide one - the same `allow` the budget bought before
-        // the id existed, not one fewer, because the charge follows what the passes hold
-        // rather than a count of them.
-        assert_eq!(ul.cm_tables, 5, "4 GiB holds five ultra passes at a 64 MiB block");
+        // Two of the passes it can hold are the wide lanes, 98 and 99 - a batch is `allow`
+        // candidates drawn from the set, and both wide ones can be in it - so the wave is
+        // `allow - 2` pair lanes plus two wide ones. At 4 GiB and a 64 MiB block that is
+        // **four passes where five fit before 99 existed**: the second 1 GiB table is what
+        // the wider line costs, and it is paid here, in the plan, rather than in a byte.
+        // (Every candidate still runs and is still compared by length, so no archive
+        // changes size because of this number - `run_wave` only bounds how many tables are
+        // live at once.)
+        assert_eq!(ul.cm_tables, 4, "4 GiB holds four ultra passes at a 64 MiB block");
         assert_eq!(
             ul.per_block,
-            BLOCK_FIXED_BYTES + (192 << 20) + 4 * ul_pair + ul_wide
+            BLOCK_FIXED_BYTES + (192 << 20) + 2 * ul_pair + 2 * ul_wide
         );
         assert_eq!(
-            ul.per_block - (BLOCK_FIXED_BYTES + (192 << 20) + 5 * ul_pair),
-            ul_wide - ul_pair,
-            "the wave is dearer than five narrow passes by exactly one table width"
+            ul.per_block - (BLOCK_FIXED_BYTES + (192 << 20) + 4 * ul_pair),
+            2 * (ul_wide - ul_pair),
+            "the wave is dearer than four narrow passes by exactly two table widths"
+        );
+        assert!(
+            BLOCK_FIXED_BYTES + (192 << 20) + 3 * ul_pair + 2 * ul_wide > budget,
+            "five passes of the two-wide-lane plan do not fit, which is why it lost one"
         );
     }
 
@@ -4239,11 +4285,13 @@ mod tests {
     /// its own branch as `LONG_TABLE_BYTES + LONG_TABLE_BYTES_FINE`, which is the sum, and
     /// the sum is memory no block ever holds.
     ///
-    /// It is also the assertion that prices method 96: its counter table is one bit wider
-    /// than every other candidate's, so the wave charges one 2^28 pair lane and `allow - 1`
-    /// 2^27 ones - not `allow` pairs of the narrow size (which would under-state the wave by
-    /// 512 MiB) and not `allow` wide ones (which no batch can hold, since only one candidate
-    /// is wide).
+    /// It is also the assertion that prices the two wide lanes, 98 and 99: their counter
+    /// table is one bit wider than every other candidate's, so the wave charges at most two
+    /// 2^28 pair lanes and `allow - 2` 2^27 ones - not `allow` pairs of the narrow size
+    /// (which would under-state the wave by 512 MiB), not `allow` wide ones (which no batch
+    /// can hold, since only two candidates are wide), and not one wide lane, which was right
+    /// while 98 was the only id that could declare a 2^28 table and under-states a batch of
+    /// `{98, 99}` by exactly one table.
     #[test]
     fn the_pool_charges_the_shared_long_table_once_at_the_finer_width() {
         let block = 1usize << 20;
@@ -4251,14 +4299,14 @@ mod tests {
         let pair = cm::candidate_bytes(bits, false, true);
         let single = cm::candidate_bytes(bits, false, false);
         let wide = cm::candidate_bytes(bits + 1, false, true);
-        assert_eq!(cm_candidate_count(Profile::Ultra), 26, "ultra's candidate set");
-        // Twenty-two pair lanes since method 97 (it holds the pair slot and shares `t_long`
-        // with 91/92/94, which is why that table is charged once at 16 MiB), plus the 2^28
-        // lane as its own charge, plus three plain ones.
+        assert_eq!(cm_candidate_count(Profile::Ultra), 27, "ultra's candidate set");
+        // Twenty-two narrow pair lanes (97 among them: it holds the pair slot and shares
+        // `t_long` with 91/92/94, which is why that table is charged once at 16 MiB), plus
+        // the two 2^28 lanes as their own charge, plus three plain ones.
         assert_eq!(
             cm_wave_bytes(Profile::Ultra, block),
-            22 * pair + wide + 3 * single + cm::LONG_TABLE_BYTES_FINE,
-            "twenty-two pair lanes, the 2^28 lane, three plain ones, and the long table once at 16 MiB"
+            22 * pair + 2 * wide + 3 * single + cm::LONG_TABLE_BYTES_FINE,
+            "twenty-two pair lanes, the two 2^28 lanes, three plain ones, and the long table once at 16 MiB"
         );
         assert_eq!(
             cm::LONG_TABLE_BYTES_FINE,
@@ -4270,24 +4318,40 @@ mod tests {
         assert!(
             cm_wave_bytes(Profile::Ultra, block)
                 < 22 * pair
-                    + wide
+                    + 2 * wide
                     + 3 * single
                     + cm::LONG_TABLE_BYTES
                     + cm::LONG_TABLE_BYTES_FINE,
             "the shared table is charged at its width, not once per id that holds it"
         );
-        // A wave of `allow` passes holds the wide lane at most once: `allow - 1` pairs plus
-        // it. Both ends of the mistake are excluded by its own arithmetic.
+        // A wave of `allow` passes holds both wide lanes as soon as it holds two passes:
+        // `allow - 2` pairs plus the two 2^28 ones. Both ends of the mistake are excluded by
+        // its own arithmetic, and so is the one-wide-lane charge `{98}` alone used to have.
         assert_eq!(
             wave_cost(Profile::Ultra, block, 4),
-            3 * pair + wide,
-            "one wide lane and three narrow ones"
+            2 * pair + 2 * wide,
+            "two narrow lanes and the two wide ones"
+        );
+        assert_eq!(
+            wave_cost(Profile::Ultra, block, 2),
+            2 * wide,
+            "a batch of two can be 98 and 99: the widest plan this set can hold"
+        );
+        assert_eq!(
+            wave_cost(Profile::Ultra, block, 1),
+            wide,
+            "a batch of one runs one candidate, so it holds one table"
         );
         assert!(wave_cost(Profile::Ultra, block, 4) > 4 * pair);
         assert!(wave_cost(Profile::Ultra, block, 4) < 4 * wide);
-        // And the wide lane is the one `cm::declared_memory` prices for a 96 payload: the
-        // pool's charge and the reader's budget are the same function of the same params,
-        // asserted in `cm::tests::the_2p28_lane_is_the_one_the_reader_prices`.
+        assert!(
+            wave_cost(Profile::Ultra, block, 3) == pair + 2 * wide,
+            "three passes: one narrow lane and both wide ones"
+        );
+        // And the wide lanes are the ones `cm::declared_memory` prices for a 98/99 payload:
+        // the pool's charge and the reader's budget are the same function of the same
+        // params, asserted in `cm::tests::the_2p28_lane_is_the_one_the_reader_prices` and
+        // `cm::tests::method_99_is_the_2p28_lane_at_97s_switches`.
     }
 
     /// The writer's charge for the PAQ lane has to be the memory the lane allocates, and
