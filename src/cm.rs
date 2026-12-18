@@ -1349,7 +1349,9 @@ const MEM_BITS_MAX: u32 = 28;
 fn mem_ceiling_for_method(method: u8) -> u32 {
     if matches!(
         method,
-        METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28 | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
+        METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
+            | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
+            | METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28
     ) {
         MEM_BITS_MAX
     } else {
@@ -1433,6 +1435,34 @@ pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28: u8 = 99;
 /// The wide table is not a model switch, exactly as for 98, so this id's two switch words
 /// are 97's and the only thing the byte adds is the ceiling on the declared figure.
 const LINE_COL_MM_WIDE_LONG_X86_TABLE28_EXP4: u16 = LINE_COL_MM_WIDE_LONG_X86_EXP4;
+
+/// Method 98's lane with the per-context learning-rate schedule, at 2^28 slots (method
+/// 100).
+///
+/// The cell neither of its two parents could name. [`METHOD_CM_LINE_COL_MM_WIDE_LR`] (88)
+/// carries the schedule but its ceiling is 2^27, so it cannot declare the table
+/// [`METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28`] (98) declares; 98 carries the table but not
+/// the schedule. `silesia` is the block that wants both: it is the densest text block in
+/// the set (72.6 % lowercase, 17.0 % space, 0.023 % digits) and its winner before 98 was
+/// 88, i.e. the schedule was already the best thing a 2^27 table could do there.
+///
+/// The schedule is *not* a new mechanism. It is [`LR_CTX_SCHED`], the same three knees
+/// method 88 ships, applied by the same [`apply_lr_ctx_sched`] from the same `exp` bit 14.
+/// Nothing new travels in the payload and no switch bit is spent: the model, both rate
+/// words, the two match-model bits and the long-context word are 98's exactly, and the
+/// only thing this id adds is the pair (schedule, ceiling) that no existing id can spell.
+///
+/// the earlier notes is the corpus study that pointed here, and
+/// `the measurement log` §148 is the measurement: on `silesia`'s own 8 MiB block the schedule
+/// is worth **-6,050 B** on 92's lane at 2^27, seven times the three-corpus bar, while
+/// every *context* addition the switch space has left is worth zero or less on this block.
+pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28: u8 = 100;
+
+/// The fourth switch word method 100 is: 98's, unchanged.
+///
+/// The schedule lives in `exp` ([`LR_CTX`]) and the table is not a model switch, so this
+/// id's long-context word is 98's exactly.
+const LINE_COL_MM_WIDE_LONG_LR_TABLE28_EXP4: u16 = LINE_COL_MM_WIDE_LONG_TABLE28_EXP4;
 
 /// The columnar form of a dated table (method 95). Declines - returns a stored payload -
 /// when the block is not a comma table with a monotone date column.
@@ -2121,6 +2151,24 @@ pub fn encode_line_col_mm_wide_long_x86_table28_block(data: &[u8], mem: &CmParam
     p.exp4 = LINE_COL_MM_WIDE_LONG_X86_TABLE28_EXP4;
     p.mem_bits = MEM_BITS_MAX;
     encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28)
+}
+
+/// Method 98's lane with the per-context learning-rate schedule (method 100), see
+/// [`METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28`].
+///
+/// One thing, and only one, differs from [`encode_line_col_mm_wide_long_table28_block`]:
+/// the `LR_CTX` bit in `exp`. `mem_bits` is 2^28 here whatever the caller holds, as it is
+/// for 98 and 99.
+pub fn encode_line_col_mm_wide_long_lr_table28_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = LINE_COL_MM_WIDE_LR_EXP;
+    p.exp2 = LINE_COL_MM_WIDE_EXP2;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+    p.exp4 = LINE_COL_MM_WIDE_LONG_LR_TABLE28_EXP4;
+    p.mem_bits = MEM_BITS_MAX;
+    apply_lr_ctx_sched(&mut p, true);
+    encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28)
 }
 
 /// Method 84's lane with the per-context mixer learning rate (method 88), see
@@ -3445,6 +3493,7 @@ fn method_exp3(method: u8) -> u16 {
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28
         | METHOD_CM_JSON_KEYS => LINE_COL_MM_WIDE_EXP3,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => {
             MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET
@@ -3466,6 +3515,7 @@ fn method_exp4(method: u8) -> u16 {
         }
         METHOD_CM_LINE_COL_MM_WIDE_LONG_X86 => LINE_COL_MM_WIDE_LONG_X86_EXP4,
         METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28 => LINE_COL_MM_WIDE_LONG_TABLE28_EXP4,
+        METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28 => LINE_COL_MM_WIDE_LONG_LR_TABLE28_EXP4,
         METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28 => LINE_COL_MM_WIDE_LONG_X86_TABLE28_EXP4,
         _ => 0,
     }
@@ -3549,6 +3599,12 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         // indirect history, so its `exp2` word is the one difference between the ids.
         METHOD_CM_LINE_COL_MM_WIDE => Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2)),
         METHOD_CM_LINE_COL_MM_WIDE_LR => Some((LINE_COL_MM_WIDE_LR_EXP, LINE_COL_MM_WIDE_EXP2)),
+        // 100 is 98's lane with the *first* word's `LR_CTX` bit set, so its rate words are
+        // 88's `exp` and 84's `exp2`: the two ids it is a combination of contribute one
+        // word each, and neither word is new.
+        METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28 => {
+            Some((LINE_COL_MM_WIDE_LR_EXP, LINE_COL_MM_WIDE_EXP2))
+        }
         METHOD_CM_LINE_COL_LAYER_BUCKET => Some((SELECTOR_EXP, LINE_COL_LAYER_EXP2)),
         // 91 is 84 plus the long-context word, which lives in a switch word of its
         // own (`method_exp4`); the two it shares with 84 are 84's exactly.
@@ -7463,6 +7519,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28
         | METHOD_CM_COL_TS
         | METHOD_CM_JSON_KEYS => Model::V29,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => Model::V29,
@@ -7557,6 +7614,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
+            | METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28
             | METHOD_CM_LINE_PAIR_BM_BUCKET
             | METHOD_CM_LINE_PAIR_BUCKET
             | METHOD_CM_EXPERIMENT
@@ -7624,6 +7682,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
+                | METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28
                 | METHOD_CM_LINE_PAIR_BM_BUCKET
                 | METHOD_CM_LINE_PAIR_BUCKET
                 | METHOD_CM_EXPERIMENT
@@ -7683,7 +7742,13 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
 /// reasoning `apply_lr_ctx_sched` itself exists for.
 fn params_for_method(method: u8) -> Option<CmParams> {
     let mut p = params_for_method_inner(method)?;
-    apply_lr_ctx_sched(&mut p, method == METHOD_CM_LINE_COL_MM_WIDE_LR);
+    apply_lr_ctx_sched(
+        &mut p,
+        matches!(
+            method,
+            METHOD_CM_LINE_COL_MM_WIDE_LR | METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28
+        ),
+    );
     Some(p)
 }
 
@@ -12096,6 +12161,159 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         );
     }
 
+    /// Method 100 is 98's lane with method 88's schedule, and nothing else.
+    ///
+    /// The id is a *combination* of two shipped ones, so the test that matters is that it
+    /// is exactly the combination and not a third thing: every parameter `params_for_method`
+    /// derives for 100 has to be either 98's or the three schedule knees 88 sets, and the
+    /// two ids it combines have to keep their own records unchanged. It is written as a
+    /// four-part assertion for the same reasons `method_99_is_the_2p28_lane_at_97s_switches`
+    /// is:
+    ///
+    /// 1. the rate words and the long-context word are 98's, and the *only* difference
+    ///    between the two `CmParams` is the schedule - asserted field by field, so a later
+    ///    lane cannot quietly ride along on this id;
+    /// 2. the schedule is really applied (the knees are `LR_CTX_SCHED`, not the defaults),
+    ///    and it is applied *because* of the `exp` bit, so the same body cannot be read
+    ///    without it;
+    /// 3. the ceiling is 2^28 and the payload declares 98's figure byte for byte, while 92
+    ///    handed the same figure reads back 2^27 - which is what makes the id load-bearing;
+    /// 4. it round-trips through the container's entry point with the *caller's* base
+    ///    parameters, and the body differs from 98's, so the pin cannot pass by accident.
+    #[test]
+    fn method_100_is_the_2p28_lane_with_the_schedule() {
+        // Text-shaped, then binary-shaped: the schedule is a mixer property and must not
+        // depend on the block looking like the corpus it was priced on.
+        let mut text = Vec::new();
+        for _ in 0..40u32 {
+            text.extend_from_slice(
+                b"the quick brown fox jumps over the lazy dog; and then the dog, \
+                  having been jumped over, said nothing at all about it.\r\n",
+            );
+        }
+        let mut bin: Vec<u8> = Vec::new();
+        for i in 0..800u32 {
+            bin.extend_from_slice(&[0x48, 0x89, 0xE5, 0x8B, 0x84, 0x24, (i & 0x7f) as u8]);
+            bin.extend_from_slice(&[0x0F, 0xB6, 0xC0, 0xE8, 0x10, 0x00, 0x00, 0x00]);
+        }
+        let mem = CmParams::max();
+        for data in [&text, &bin] {
+            let payload = encode_line_col_mm_wide_long_lr_table28_block(data, &mem);
+            assert_eq!(payload[0], METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28);
+            assert_eq!(
+                model_for_method(METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28),
+                Ok(Model::V29),
+                "100 is 98's model"
+            );
+            // (1) 98's three words, and 88's schedule on top - the combination, both halves.
+            assert_eq!(
+                method_exp4(METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28),
+                method_exp4(METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28),
+                "100's long-context word is 98's exactly"
+            );
+            assert_eq!(method_exp3(METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28),
+                       method_exp3(METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28),
+                       "100's match-model word is 98's exactly");
+            let (exp100, exp2_100) =
+                method_switches(METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28).expect("100's words");
+            let (exp98, exp2_98) =
+                method_switches(METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28).expect("98's words");
+            assert_eq!(exp2_100, exp2_98, "100's second word is 98's exactly");
+            assert_eq!(
+                exp100,
+                exp98 | LR_CTX,
+                "100's first word is 98's plus the schedule bit - one bit, and it is 88's"
+            );
+            assert_eq!(exp100, LINE_COL_MM_WIDE_LR_EXP, "and that word is 88's `exp`");
+            let a = params_for_method(METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28).expect("100");
+            let b = params_for_method(METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28).expect("98");
+            // (2) the schedule is applied, and it is the only field that differs.
+            //
+            // The `exp` *bit* is `method_switches`' job (assertion (1) above), not this
+            // table's: every rate record is built from `CmParams::max()`, whose `exp` is 0,
+            // and the switches are applied on top of it by `decode_inner`. What this table
+            // has to carry is the three knees, because they are decoder constants and not
+            // switches - which is exactly why `params_for_method` applies them explicitly.
+            let (w1, w2, cool) = LR_CTX_SCHED;
+            assert_eq!((a.lr_warm1, a.lr_warm2, a.lr_cool), (w1, w2, cool));
+            assert_eq!(
+                (b.lr_warm1, b.lr_warm2, b.lr_cool),
+                (4, 16, 96),
+                "98 keeps the shipped knees, so the two ids are not the same record"
+            );
+            assert_ne!(a.lr_warm1, b.lr_warm1, "the schedule is what the id buys");
+            assert_eq!(a.exp, b.exp, "neither record carries a switch word's bit");
+            let mut b_plus_sched = b;
+            apply_lr_ctx_sched(&mut b_plus_sched, true);
+            // `CmParams` is not `PartialEq`, and should not become so for a test, so the
+            // "nothing else differs" assertion is field by field. Every field is compared,
+            // so a later lane cannot quietly ride along on this id.
+            assert_eq!(a.adaptive, b_plus_sched.adaptive);
+            assert_eq!(a.sse_weights, b_plus_sched.sse_weights);
+            assert_eq!(a.match_conf, b_plus_sched.match_conf);
+            assert_eq!(a.apm_rate, b_plus_sched.apm_rate);
+            assert_eq!(a.mem_bits, b_plus_sched.mem_bits);
+            assert_eq!(a.rate, b_plus_sched.rate);
+            assert_eq!(a.mixer_lr, b_plus_sched.mixer_lr);
+            assert_eq!((a.lr_warm1, a.lr_warm2, a.lr_cool, a.lr_warm_step),
+                       (b_plus_sched.lr_warm1, b_plus_sched.lr_warm2,
+                        b_plus_sched.lr_cool, b_plus_sched.lr_warm_step),
+                       "100 is 98 with the schedule applied and nothing else");
+            assert_eq!(a.model, b_plus_sched.model);
+            assert_eq!(a.record, b_plus_sched.record);
+            assert_eq!(a.sharp_apm, b_plus_sched.sharp_apm);
+            assert_eq!(a.exp, b_plus_sched.exp);
+            assert_eq!(a.exp2, b_plus_sched.exp2);
+            assert_eq!(a.exp3, b_plus_sched.exp3);
+            assert_eq!(a.exp4, b_plus_sched.exp4);
+            assert_eq!(a.big_match, b_plus_sched.big_match);
+            // (3) the ceiling, the declaration, and the id that is load-bearing for it.
+            let mut hpos = 1usize;
+            let declared =
+                crate::varint::read_varint(&payload, &mut hpos).expect("declared memory");
+            let p98 = encode_line_col_mm_wide_long_table28_block(data, &mem);
+            let mut at98 = 1usize;
+            assert_eq!(
+                declared,
+                crate::varint::read_varint(&p98, &mut at98).expect("declared memory"),
+                "100 declares what 98 declares"
+            );
+            assert_eq!(
+                mem_ceiling_for_method(METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28),
+                28,
+                "the third id allowed the wide table"
+            );
+            assert_eq!(
+                payload_params(METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28, declared)
+                    .map(|p| p.mem_bits),
+                Some(28),
+                "100 recovers the table it declared"
+            );
+            assert_eq!(
+                payload_params(METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE, declared)
+                    .map(|p| p.mem_bits),
+                Some(27),
+                "a reader that knows 92 but not 100 rebuilds a 2^27 table, so the id is load-bearing"
+            );
+            // (4) the round trip through the container entry point, and a body that is not
+            // 98's - so the pin cannot pass by accident on a payload that is already 98's.
+            let mut back = Vec::new();
+            decode_block_with_dicts(&payload, &mut back, data.len(), &CmParams::wide(), &|_| None)
+                .expect("a 100 payload must decode through the container's base parameters");
+            assert_eq!(&back, data, "method 100 round-trips");
+            let body_of = |payload: &[u8]| {
+                let mut at = 1usize;
+                crate::varint::read_varint(payload, &mut at).expect("declared memory");
+                payload[at..].to_vec()
+            };
+            assert_ne!(
+                body_of(&payload),
+                body_of(&p98),
+                "the schedule changes the coded body, so it is not a comment"
+            );
+        }
+    }
+
     fn build(method: u8, data: &[u8]) -> Vec<u8> {
         let p = params(method);
         assert_eq!(p.model, model_for_method(method).unwrap(), "method {method}");
@@ -12333,6 +12551,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (97, 218, 0x912fb276e2f78661),
         (98, 228, 0xd7f0fbfddc04dba0),
         (99, 218, 0xf52b0d6e5de3eb72),
+        (100, 194, 0x61f1a8785f53d7e5),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
