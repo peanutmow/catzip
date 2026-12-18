@@ -352,6 +352,23 @@ pub struct State {
     cur_target: u32,
     /// Length of the instruction before the current one, clipped at 15.
     prev_len: u8,
+
+    // ------------------------------------- second-order signals (`exp4` bit 15)
+    /// The opcode byte of the last *completed* instruction, and its `0F`-map partner
+    /// (`0` when the one-byte map was used). The first rung of the structure ladder
+    /// above the role: two instructions and the pair between them.
+    prev_op: u8,
+    prev_op2: u8,
+    /// A `0x66` operand-size prefix was read for the instruction in progress. With
+    /// `rex_w` this is the whole of the operand size a length decoder can know.
+    p66: bool,
+    /// The bytes of the current field so far, as a sign class: `0` no byte yet, `1` all
+    /// `0x00`, `2` all `0xFF`, `3` anything else. This is the signal that says whether a
+    /// four-byte field is an **address** (`BCJ` rewrote a RIP-relative displacement into
+    /// an absolute one, whose high bytes are nearly always `00`) or an **immediate**.
+    field_sign: u8,
+    /// The byte just stepped completed a four-byte `E8`/`E9` operand.
+    call_done: bool,
 }
 
 impl Default for State {
@@ -384,6 +401,11 @@ impl State {
             prev_target: 0,
             cur_target: 0,
             prev_len: 0,
+            prev_op: 0,
+            prev_op2: 0,
+            p66: false,
+            field_sign: 0,
+            call_done: false,
         }
     }
 
@@ -508,6 +530,69 @@ impl State {
         self.len.min(15)
     }
 
+    /// The opcode byte of the **last completed instruction**; `0` before one is read.
+    ///
+    /// [`State::op`] is this instruction's opcode, which says what *this* opcode is
+    /// likely to be only through the byte already coded. This one is the previous
+    /// instruction's, so it is available on the **first** byte of an instruction - which
+    /// is the byte an opcode bigram has to predict.
+    #[inline]
+    pub fn prev_op(&self) -> u8 {
+        self.prev_op
+    }
+
+    /// The `0F`-map opcode byte of the last completed instruction; `0` when it came from
+    /// the one-byte map. With [`State::prev_op`] this is the whole of the previous
+    /// instruction's identity, which [`State::op`] alone cannot be (a `0F`-prefixed
+    /// opcode reads as `0F` there).
+    #[inline]
+    pub fn prev_op2(&self) -> u8 {
+        self.prev_op2
+    }
+
+    /// The **operand size** the instruction in progress implies: `0` default (32-bit),
+    /// `1` `0x66` (16-bit), `2` `REX.W` (64-bit).
+    ///
+    /// `REX.W` wins over the operand-size prefix in 64-bit mode, which is the rule a
+    /// length decoder already applies to the `B8..BF` immediate and to nothing else. A
+    /// four-byte displacement and an eight-byte immediate are the same eight bytes to
+    /// orders 1-6; this is the one bit of state that says which form the operands will
+    /// take before they arrive.
+    #[inline]
+    pub fn opsize(&self) -> u8 {
+        match (self.rex_w, self.p66) {
+            (true, _) => 2,
+            (false, true) => 1,
+            (false, false) => 0,
+        }
+    }
+
+    /// The current field's bytes so far as a sign class: `0` none yet, `1` all `0x00`,
+    /// `2` all `0xFF`, `3` other. Valid for any field; the context built on it is offered
+    /// only inside operand fields, where address-or-immediate is the question.
+    #[inline]
+    pub fn field_sign(&self) -> u8 {
+        self.field_sign
+    }
+
+    /// The byte just stepped completed a four-byte `E8`/`E9` operand, so
+    /// [`State::prev_target`] was updated by that step.
+    #[inline]
+    pub fn call_done(&self) -> bool {
+        self.call_done
+    }
+
+    /// Whether the role is an operand field: the ModRM/SIB/displacement chain or the
+    /// immediate. These are the four slots of the instruction where "an address or a
+    /// constant" is the thing to decide.
+    #[inline]
+    pub fn in_operand_field(&self) -> bool {
+        matches!(
+            self.role(),
+            ROLE_MODRM | ROLE_SIB | ROLE_DISP | ROLE_IMM
+        )
+    }
+
     /// Advance with the byte that was just coded.
     ///
     /// The only caller is the model's per-byte hook, so the argument is always the byte at
@@ -524,11 +609,30 @@ impl State {
         // pad byte in code cannot lift it at all.
         self.bad_score = self.bad_score.saturating_sub(self.bad_score >> 3);
         self.since_call = (self.since_call + 1).min(15);
+        self.call_done = false;
+        // The field's sign class, accumulated over the bytes of the field *before* this
+        // one. `col` is this byte's index inside the field and every field start resets
+        // it to zero, so `col == 0` is exactly "this byte opens the field".
+        let sign = if b == 0 {
+            1
+        } else if b == 0xFF {
+            2
+        } else {
+            3
+        };
+        self.field_sign = if self.col == 0 {
+            sign
+        } else if self.field_sign == sign {
+            sign
+        } else {
+            3
+        };
         if self.call_col < 4 {
             self.cur_target |= (b as u32) << (8 * self.call_col);
             self.call_col += 1;
             if self.call_col == 4 {
                 self.prev_target = self.cur_target;
+                self.call_done = true;
             }
         }
 
@@ -570,6 +674,11 @@ impl State {
     /// End the current instruction and start the next one at `PREFIX`.
     fn finish_instr(&mut self) {
         self.prev_len = self.len.min(15);
+        // The completed instruction's identity becomes the next one's history. Read
+        // before the resets below, because that is what makes the opcode bigram available
+        // on an instruction's *first* byte.
+        self.prev_op = self.op;
+        self.prev_op2 = self.op2;
         self.len = 0;
         self.prefix_n = 0;
         self.col = 0;
@@ -580,6 +689,7 @@ impl State {
         self.imm = 0;
         self.group = 0;
         self.rex_w = false;
+        self.p66 = false;
         self.vex_map = 0;
         self.vex_left = 0;
         self.rem = 0;
@@ -644,6 +754,9 @@ impl State {
             _ => {
                 if is_prefix(b) {
                     self.prefix_n = (self.prefix_n + 1).min(3);
+                    if b == 0x66 {
+                        self.p66 = true;
+                    }
                     self.col = 0;
                 } else {
                     self.start_op1(b);

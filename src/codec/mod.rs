@@ -2317,7 +2317,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// plan by 512 MiB.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 28,
+        Profile::Ultra => 29,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -2354,12 +2354,29 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
         // table is charged once and at the wider 16 MiB: a block that ends up on 91, 92 or 95
         // is priced as if it held 94's table, which is the conservative side, and 94, 96 and
         // 97, which share it, are priced at what they really allocate.
+        29 => {
+            // The same set plus 101, 97's lane with the one second-order instruction
+            // context `exp4` had a bit left for: **twenty-three** narrow pair lanes, three
+            // plain ones, and still three wide ones (98, 99, 100). 101 declares 2^27 like
+            // its parent and allocates no table of its own - its slot reads the counter
+            // table every pair lane already holds - so the only thing it adds to the charge
+            // is one more pair lane. Its one extra mixer input (131,072 B on 32,768
+            // contexts) is inside `MIXER_BYTES_MAX`, which `candidate_bytes` already
+            // charges as a ceiling.
+            23 * cm::candidate_bytes(bits, big, true)
+                + 3 * cm::candidate_bytes(bits.saturating_add(1), big, true)
+                + 3 * cm::candidate_bytes(bits, big, false)
+                + cm::LONG_TABLE_BYTES_FINE
+        }
         28 => {
             // The same set plus 100, 98's lane with the learning-rate schedule: still
             // twenty-two narrow pair lanes and three plain ones, and now **three** wide
             // ones (98, 99, 100), because a third id may declare 2^28. One of the three
             // runs per block, but `wave_cost` has to assume the widest batch a plan can
             // hold, so all three are charged.
+            //
+            // Kept so a tree that carries 97/98/99/100 but not yet 101 is priced exactly as
+            // well as one that carries all five.
             22 * cm::candidate_bytes(bits, big, true)
                 + 3 * cm::candidate_bytes(bits.saturating_add(1), big, true)
                 + 3 * cm::candidate_bytes(bits, big, false)
@@ -3041,6 +3058,17 @@ fn cm_dense_payload(
     // says -0.383 % with all seven slices smaller.
     let lc_mm_long_wide_lr_job =
         || cm::encode_line_col_mm_wide_long_lr_table28_block(filtered, cmp);
+    // Method 101: 97's lane with the **second-order instruction context** `exp4` had one bit
+    // left for - the operand size `REX.W` and the `0x66` prefix imply, crossed with the
+    // field. Everything else is 97's: the same model, the same three words, the same
+    // 2^27 ceiling, the same 8 MiB `t_long`. It allocates no table, so what it costs is one
+    // more pair lane in the wave and one more full CM pass per admitted block, which is the
+    // number this round's -0.1 % bar was set against. Priced at -2.038 % pooled over seven
+    // `BCJ3`-filtered 1 MiB slices and -1.909 % on two `bash.exe` slices it was not priced
+    // on, and offered immediately after 97 so a block where the second-order slot does not
+    // pay keeps 97's payload byte for byte.
+    let lc_mm_long_x86_opsize_job =
+        || cm::encode_line_col_mm_wide_long_x86_opsize_block(filtered, cmp);
     let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(24);
     jobs.push(&here_job);
     if effort >= 2 {
@@ -3068,6 +3096,7 @@ fn cm_dense_payload(
             jobs.push(&lc_mm_long_agree_job);
             jobs.push(&lc_mm_long_fine_job);
             jobs.push(&lc_mm_long_x86_job);
+            jobs.push(&lc_mm_long_x86_opsize_job);
             jobs.push(&lc_mm_long_x86_wide_job);
             jobs.push(&lc_mm_long_wide_job);
             jobs.push(&lc_mm_long_wide_lr_job);
@@ -3118,6 +3147,8 @@ fn cm_dense_payload(
         lcol_worth.then(|| results.next().expect("line col, wider, long contexts, finer state"));
     let lc_mm_long_x86 =
         lcol_worth.then(|| results.next().expect("line col, wider, long contexts, x86 roles"));
+    let lc_mm_long_x86_opsize = lcol_worth
+        .then(|| results.next().expect("line col, wider, long contexts, x86 roles, operand size"));
     let lc_mm_long_x86_wide = lcol_worth
         .then(|| results.next().expect("line col, wider, long contexts, x86 roles, 2^28 table"));
     let lc_mm_long_wide =
@@ -3251,6 +3282,16 @@ fn cm_dense_payload(
     // Method 97: 94's lane plus the causal x86-64 role context. Last of the long-context
     // family and by the same rule, so a block where it does not win keeps 91/92/94's bytes.
     best = match lc_mm_long_x86 {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    // Method 101: 97's lane with the second-order instruction context. Immediately after
+    // 97, which is the lane it is a superset of, so a block where the second-order slot
+    // does not pay keeps 97's payload byte for byte and the candidate can only ever shrink
+    // a block. Compared *before* 99 and 98: the three are independent and a block can want
+    // any one of them, and a tie between 101 and 97 keeps 97 - the cheaper read of the two,
+    // since it declares one fewer mixer input.
+    best = match lc_mm_long_x86_opsize {
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };
@@ -4441,6 +4482,15 @@ mod tests {
     /// wide ones (which no batch can hold, since only three candidates are wide), and not
     /// two wide lanes, which was right while 98 and 99 were the only ids that could declare
     /// a 2^28 table and under-states a batch of `{98, 99, 100}` by exactly one table.
+    ///
+    /// An earlier sweep adds method 101, and this is the assertion that prices it: **one more
+    /// narrow pair lane** and nothing else. 101 declares 2^27 like its parent and allocates
+    /// no table of its own, so the wave goes 22 -> 23 narrow lanes and the wide-lane charge
+    /// does not move. The plan itself does not move either, which is the point: `wave_cost`
+    /// prices a batch by `allow`, not by the size of the set, so 28 candidates in batches of
+    /// three and 29 in batches of three are the same memory - what the extra candidate
+    /// costs is one more full CM pass per block per geometry and one more batch
+    /// (`ceil(29 / 3) = 10` against `ceil(28 / 3) = 10`, also the same).
     #[test]
     fn the_pool_charges_the_shared_long_table_once_at_the_finer_width() {
         let block = 1usize << 20;
@@ -4448,14 +4498,20 @@ mod tests {
         let pair = cm::candidate_bytes(bits, false, true);
         let single = cm::candidate_bytes(bits, false, false);
         let wide = cm::candidate_bytes(bits + 1, false, true);
-        assert_eq!(cm_candidate_count(Profile::Ultra), 28, "ultra's candidate set");
-        // Twenty-two narrow pair lanes (97 among them: it holds the pair slot and shares
-        // `t_long` with 91/92/94, which is why that table is charged once at 16 MiB), plus
-        // the three 2^28 lanes as their own charge, plus three plain ones.
+        assert_eq!(cm_candidate_count(Profile::Ultra), 29, "ultra's candidate set");
+        // Twenty-three narrow pair lanes (97 among them: it holds the pair slot and shares
+        // `t_long` with 91/92/94, which is why that table is charged once at 16 MiB; 101
+        // is a twenty-third, with no table of its own), plus the three 2^28 lanes as their
+        // own charge, plus three plain ones.
         assert_eq!(
             cm_wave_bytes(Profile::Ultra, block),
-            22 * pair + 3 * wide + 3 * single + cm::LONG_TABLE_BYTES_FINE,
-            "twenty-two pair lanes, the three 2^28 lanes, three plain ones, and the long table once at 16 MiB"
+            23 * pair + 3 * wide + 3 * single + cm::LONG_TABLE_BYTES_FINE,
+            "twenty-three pair lanes, the three 2^28 lanes, three plain ones, and the long table once at 16 MiB"
+        );
+        assert_eq!(
+            cm_wave_bytes(Profile::Ultra, block) - (22 * pair + 3 * wide + 3 * single + cm::LONG_TABLE_BYTES_FINE),
+            pair,
+            "101 costs exactly one narrow pair lane and no table"
         );
         assert_eq!(
             cm::LONG_TABLE_BYTES_FINE,
@@ -4466,7 +4522,7 @@ mod tests {
         // `LONG_TABLE_BYTES + LONG_TABLE_BYTES_FINE` would have cost.
         assert!(
             cm_wave_bytes(Profile::Ultra, block)
-                < 22 * pair
+                < 23 * pair
                     + 3 * wide
                     + 3 * single
                     + cm::LONG_TABLE_BYTES

@@ -95,7 +95,7 @@ there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 844 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 847 tests: unit + round-trip + corruption + fuzz smoke
 
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 cargo test --release --features stats --test fast_work   # 1 more: counted work, not time
@@ -167,7 +167,7 @@ record kind, so a reader that predates it refuses such an archive instead of mis
 it — the cross-block history of 1.1 alone took the snapshot corpus from 27.554 to
 48.814. Payload *method* ids move without a version bump, because they are inside a block and
 a reader that predates one refuses that block ("unknown cm method byte") rather than
-mis-decoding it: method 97 (`the measurement log` §139) is the newest. There is no encryption and
+mis-decoding it: method 101 (`the measurement log` §151) is the newest. There is no encryption and
 no in-place update.
 The codec engines are adapted from the original engine (see the notes). The fast
 profile is the competitive lane: it is the fastest compressing tool on 8 of 12

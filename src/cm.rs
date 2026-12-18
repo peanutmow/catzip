@@ -410,7 +410,7 @@ pub const AGREE_APM: u16 = 0x0040;
 /// finer slot touches - the stage is an APM, not a mixer input, and the slot keeps its
 /// index either way. [`long_layout`] reads [`LONG_FINE`] out of this word, so every bit
 /// listed here is load-bearing twice.
-const EXP4_ASSIGNED: u16 = EXP4_MASK | AGREE_APM | LONG_FINE | X86_MASK;
+const EXP4_ASSIGNED: u16 = EXP4_MASK | AGREE_APM | LONG_FINE | X86_MASK | X86_SECOND;
 
 /// Cells of [`AGREE_APM`]: the three agreement codes crossed with the partial byte - no
 /// match, agree, disagree. 768 cells of 33 two-byte buckets is 50,688 B, a third of what
@@ -467,6 +467,116 @@ pub const X86_REGION: u16 = 0x2000;
 /// context in the model can express - the idea the column transform applies to a table,
 /// applied to code.
 pub const X86_ALIGN: u16 = 0x4000;
+
+/// `exp4` bit 15: the **second-order instruction context**.
+///
+/// The role window above prices *one* instruction at a time: what field this byte is in,
+/// how far into it, which opcode opened it. Every one of those four contexts is a function
+/// of the instruction the byte belongs to and of the byte in front of it, and none of them
+/// can see the instruction *before* - which is where the second-order structure lives: a
+/// `mov` after a `call` is a different statement from a `mov` after a `mov`, an address
+/// after a `call` and a constant after a `cmp` are two different four-byte fields, and the
+/// operand size the prefixes imply decides the *shape* of the field that follows.
+///
+/// One bit, one slot, four candidates priced one at a time in the probe
+/// (`the measurement log` §151): this word had exactly one bit left and a fourth six-slot
+/// window does not exist, so the id names exactly one of them - [`x86b_kind`], fixed by
+/// the id and by nothing else, so an archive carries no second switch for it.
+pub const X86_SECOND: u16 = 0x8000;
+
+/// Slots the second-order window claims: one, whichever candidate the id names. Kept
+/// apart from [`X86_WINDOW`] because that constant is also the reserve the shipped x86
+/// lanes subtract from the mixer's initial weight split - widening it would move the first
+/// prediction of methods 97 and 99, i.e. change bytes an existing pin freezes.
+const X86_SECOND_WINDOW: usize = 1;
+
+/// Which second-order context an id names. These are not switch bits - there is no bit
+/// left for a second one - so exactly one of them is reachable from any writer, and the
+/// decoder reaches the same one through the method byte.
+///
+/// `0` is "none", which is what every lane that does not set [`X86_SECOND`] gets; the
+/// shipped value is [`X86B_SHIPPED`], and the probe overrides it per process
+/// (`CM_PROBE_X86B`) so four candidates can be priced in one build.
+pub const X86B_OPCODE_BIGRAM: u8 = 1;
+pub const X86B_OPSIZE: u8 = 2;
+pub const X86B_FIELD: u8 = 3;
+pub const X86B_BTB: u8 = 4;
+/// The same slot carrying two of the three, because there is one bit and not three.
+pub const X86B_OPSIZE_BIGRAM: u8 = 5;
+pub const X86B_OPSIZE_FIELD: u8 = 6;
+/// All three of them in the one slot.
+pub const X86B_ALL_THREE: u8 = 7;
+
+/// The three components of the second-order slot, each a pure function of what the sweep
+/// knows about the byte about to be coded.
+///
+/// They are separate functions rather than one hash so that the *combination* the id names
+/// is a choice of which of them to mix and not a second implementation: a lane that ships
+/// two of them and a probe that priced them one at a time are the same arithmetic.
+fn x86b_bigram(prev_op: u32, prev_op2: u32, first: u32, role: u32, col: u32, op: u32) -> u32 {
+    ((0x2C1B_3E4D ^ prev_op ^ (prev_op2 << 8) ^ (first << 16) ^ (role << 17) ^ (col << 20))
+        .wrapping_mul(0x0100_0193))
+        ^ (op << 7).wrapping_mul(0xC2B2_AE35)
+}
+
+fn x86b_opsize(os: u32, role: u32, col: u32, op: u32, op_class: u32) -> u32 {
+    ((0x7A31_D4C9 ^ os ^ (role << 3) ^ (col << 6) ^ (op << 9) ^ (op_class << 17))
+        .wrapping_mul(0x0100_0193))
+        ^ (os << 11).wrapping_mul(0x85EB_CA6B)
+        ^ (op_class << 3).wrapping_mul(0x9E37_79B1)
+}
+
+fn x86b_field(field_sign: u32, kindf: u32, col: u32, op_class: u32) -> u32 {
+    ((0x1B87_3F2B ^ kindf ^ (field_sign << 3) ^ (col << 6) ^ (op_class << 9))
+        .wrapping_mul(0x0100_0193))
+        ^ (field_sign << 13).wrapping_mul(0x6B43_9E2D)
+}
+
+fn x86b_btb(cc: u32, b: u32, op: u32, hi: u32) -> u32 {
+    ((0x6F4A_2D19 ^ cc ^ (b << 3) ^ (op << 11) ^ (hi << 19)).wrapping_mul(0x0100_0193))
+        ^ (b << 5).wrapping_mul(0x2545_F491)
+}
+
+fn x86b_mix2(a: u32, b: u32) -> u32 {
+    (a.wrapping_mul(0x9E37_79B1) ^ b.rotate_left(13)).wrapping_mul(0x0100_0193)
+}
+
+fn x86b_mix3(a: u32, b: u32, c: u32) -> u32 {
+    x86b_mix2(a, x86b_mix2(b, c))
+}
+
+/// The second-order context the lanes that set [`X86_SECOND`] ship with.
+///
+/// Zero until the probe has picked one: a build with this at `0` codes the second-order
+/// slot as an all-zero input, i.e. exactly what a lane without the bit codes.
+const X86B_SHIPPED: u8 = X86B_OPSIZE;
+
+/// Entries in the branch-target cache candidate ([`X86B_BTB`]).
+///
+/// 4,096 four-byte targets, 16 KiB: small enough to be noise beside a 1 GiB counter table,
+/// large enough that a call site's fingerprint is rarely evicted inside a 1 MiB slice, and
+/// **declared** rather than hidden - a table that is allocated and not priced makes
+/// `mem_bits_from_declared` divide the wrong figure.
+const BTB_SLOTS: usize = 1 << 12;
+pub const BTB_BYTES: u64 = (BTB_SLOTS * 4) as u64;
+
+/// The fingerprint of the call site whose `E8`/`E9` opcode sits at `at`: the eight bytes
+/// in front of it, or as many as the block has.
+///
+/// A function of bytes before `at` only, so the reader computes it while decoding the same
+/// bytes - there is no address, no symbol table and no side channel in it. `std::hash` is
+/// deliberately not used: the value has to be identical in every build that reads the
+/// archive the same build wrote.
+fn call_site_key(data: &[u8], at: usize) -> usize {
+    let lo = at.saturating_sub(8);
+    let mut h = 0x9E37_79B1u32;
+    let mut i = lo;
+    while i < at.min(data.len()) {
+        h = (h ^ data[i] as u32).wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    (h ^ 0x5BD1_E995) as usize
+}
 
 /// Slots the x86 window claims, one per bit, in bit order.
 const X86_WINDOW: usize = 4;
@@ -1490,6 +1600,53 @@ pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28: u8 = 100;
 /// id's long-context word is 98's exactly.
 const LINE_COL_MM_WIDE_LONG_LR_TABLE28_EXP4: u16 = LINE_COL_MM_WIDE_LONG_TABLE28_EXP4;
 
+/// Method 97's lane with the **second-order instruction context** (id 101).
+///
+/// 97 reads one instruction at a time - what field this byte is in, how far into it, which
+/// opcode opened it, and the byte in front of it - and it costs `binaries` 101,533 B
+/// (`the measurement log` section 141). Everything it reads is a property of the instruction
+/// the byte belongs to. The instruction *before* it is the next rung, and `exp4` had
+/// exactly one bit left, so one context of it ships.
+///
+/// The one that ships is the **operand size the prefixes imply**: `REX.W` and the `0x66`
+/// operand-size prefix, crossed with the field. They are the two bytes that decide whether
+/// the field about to arrive is one byte, four or eight, and nothing on the lane can see
+/// them - `prefixes()` is a *count* of prefixes, not their identity, and orders 1-6 see the
+/// prefix bytes without knowing what they mean. Priced on the seven `BCJ3`-filtered 1 MiB
+/// slices of `binaries``cargo.exe` at 2^27, one context at a time, on top of 97's own lane
+/// (`the measurement log` section 151):
+///
+/// | second-order context | pooled vs 97 | % |
+/// |---|---:|---:|
+/// | **operand size (`REX.W`, `0x66`)** | **-38,324 B** | **-2.038 %** |
+/// | the opcode bigram | -31,185 B | -1.658 % |
+/// | the field shape (address or immediate) | -23,360 B | -1.242 % |
+/// | the branch-target cache | -973 B | -0.052 % (refused) |
+/// | operand size + bigram | -33,460 B | -1.779 % |
+/// | operand size + field shape | -26,996 B | -1.436 % |
+/// | all three | -16,392 B | -0.872 % |
+///
+/// Twenty times the -0.1 % bar this round set for spending a full CM pass per block per
+/// geometry, and the combinations are all *worse* than their better half - a joint hash
+/// spreads the same evidence over the same table. Smaller on five of the seven slices and
+/// +36 / -33 B on the two `.rdata` ones, which is the ladder's problem and not this id's:
+/// `ultra` compares payloads by length, so a block where this lane loses keeps the payload
+/// 97 wrote.
+///
+/// It allocates **no table**: the slot reads the counter table every pair lane already
+/// holds, so `decoder_mem_bytes` is 97's figure to the byte and the reader prices
+/// `X86_SECOND_WINDOW` more inputs - 32,768 x 1 x 4 B = 131,072 B - through `model_bytes`,
+/// which is the same term 99's window is priced with and not a table either.
+///
+/// The other three candidates are priced and **not** shipped: the branch-target cache is
+/// under the bar by half (and is the only one that would need a table), and a second
+/// second-order context needs a bit the word does not have (`the measurement log` section
+/// 150.5).
+pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE: u8 = 101;
+
+/// The fourth switch word method 101 is: 97's, plus the one bit the word had left.
+const LINE_COL_MM_WIDE_LONG_X86_OPSIZE_EXP4: u16 = LINE_COL_MM_WIDE_LONG_X86_EXP4 | X86_SECOND;
+
 /// The columnar form of a dated table (method 95). Declines - returns a stored payload -
 /// when the block is not a comma table with a monotone date column.
 pub fn encode_column_ts_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
@@ -2112,6 +2269,21 @@ pub fn encode_line_col_mm_wide_long_x86_block(data: &[u8], mem: &CmParams) -> Ve
     encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG_X86)
 }
 
+/// Method 97's lane plus the second-order instruction context (method 101), see
+/// [`METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE`]. Every switch is 97's except the one
+/// `exp4` bit the second-order slot sits behind, and the *context in that slot* is the id's
+/// own (`method_x86b`), so a payload and its reader cannot disagree about which one it is.
+pub fn encode_line_col_mm_wide_long_x86_opsize_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = LINE_COL_MM_WIDE_EXP2;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+    p.exp4 = LINE_COL_MM_WIDE_LONG_X86_OPSIZE_EXP4;
+    p.x86b_kind = method_x86b(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE);
+    encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE)
+}
+
 /// Method 91's lane with its dedicated table's state made finer (method 94), see
 /// [`METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE`]. Every switch is 91's except the one more
 /// `exp4` bit that selects the four-byte slot, which the decoder derives from the id.
@@ -2437,7 +2609,15 @@ pub fn encode_experiment(data: &[u8], mem: &CmParams, exp: u16, exp2: u16) -> Ve
 /// * `CM_PROBE_LR_W1`, `CM_PROBE_LR_W2`, `CM_PROBE_LR_COOL` - the three knees of the
 ///   per-context learning-rate schedule ([`LR_CTX`]), so the shape can be chosen in one
 ///   build instead of one build per point.
+/// * `CM_PROBE_X86B` - which second-order instruction context the [`X86_SECOND`] slot
+///   carries ([`X86B_OPCODE_BIGRAM`], [`X86B_OPSIZE`], [`X86B_FIELD`], [`X86B_BTB`]). The
+///   word has one bit left and there are four candidates, so without this a sweep of the
+///   second-order ladder is a rebuild per candidate; with it, the choice is priced on the
+///   same slice in the same process, which is also the control control.
 fn probe_overrides(p: &mut CmParams) {
+    if let Some(v) = probe_env("CM_PROBE_X86B") {
+        p.x86b_kind = (v & 0xff) as u8;
+    }
     if let Some(v) = probe_env("CM_PROBE_RATE") {
         p.rate = v.clamp(1, 12);
     }
@@ -3285,6 +3465,15 @@ pub struct CmParams {
     /// byte is. Probe-only, through `CM_PROBE_JSONVAL`, because every switch word is full -
     /// a shipped id would set this the way method 97's byte sets its three x86 bits.
     pub json_val: bool,
+    /// Which second-order instruction context the [`X86_SECOND`] slot carries.
+    ///
+    /// Not a switch bit: the word has one bit left and four candidates were priced
+    /// against it, so the *choice* travels exactly where a shipped lane's switches travel
+    /// - in the method byte, derived by `method_x86b`. The field exists on `CmParams`
+    /// because the probe channel needs to vary it inside one build (`CM_PROBE_X86B`), and
+    /// because `CmModel` has to read the same value on both sides. Zero is "none", which
+    /// is what a lane without the bit gets.
+    pub x86b_kind: u8,
 }
 
 impl CmParams {
@@ -3322,6 +3511,7 @@ impl CmParams {
             exp2: 0,
             exp3: 0,
             exp4: 0,
+            x86b_kind: X86B_SHIPPED,
             big_match: false,
             json_val: false,
         }
@@ -3346,6 +3536,7 @@ impl CmParams {
             exp2: 0,
             exp3: 0,
             exp4: 0,
+            x86b_kind: X86B_SHIPPED,
             big_match: false,
             json_val: false,
         }
@@ -3370,6 +3561,7 @@ impl CmParams {
             exp2: 0,
             exp3: 0,
             exp4: 0,
+            x86b_kind: X86B_SHIPPED,
             big_match: false,
             json_val: false,
         }
@@ -3408,6 +3600,7 @@ impl CmParams {
             exp2: 0,
             exp3: 0,
             exp4: 0,
+            x86b_kind: X86B_SHIPPED,
             big_match: false,
             json_val: false,
         }
@@ -3437,6 +3630,7 @@ impl CmParams {
             exp2: 0,
             exp3: 0,
             exp4: 0,
+            x86b_kind: X86B_SHIPPED,
             big_match: false,
             json_val: false,
         }
@@ -3462,6 +3656,7 @@ impl CmParams {
             exp2: 0,
             exp3: 0,
             exp4: 0,
+            x86b_kind: X86B_SHIPPED,
             big_match: false,
             json_val: false,
         }
@@ -3477,12 +3672,23 @@ impl CmParams {
 /// dividing, because a constant term left in the dividend is read back as extra
 /// counter slots - at 2^16 a 8 MiB table recovered a 2^21-bit counter table and the
 /// block decoded to rubbish.
-fn extra_table_bytes(exp4: u16) -> u64 {
-    if exp4 & LONG_DEDICATED != 0 {
+fn extra_table_bytes(exp4: u16, x86b: u8) -> u64 {
+    let long = if exp4 & LONG_DEDICATED != 0 {
         LONG_SLOTS as u64 * long_slot_bytes(exp4)
     } else {
         0
-    }
+    };
+    // The second-order window's branch-target cache (16 KiB), priced on both sides for the
+    // same reason the long table is: a table that is allocated and not declared is read
+    // back as counter slots. Keyed on the *kind* rather than on the bit, because only the
+    // candidate that reads the cache allocates it - the lane that ships names a context
+    // with no table of its own and must not declare one.
+    let btb = if exp4 & X86_SECOND != 0 && x86b == X86B_BTB {
+        BTB_BYTES
+    } else {
+        0
+    };
+    long + btb
 }
 
 pub fn decoder_mem_bytes(p: &CmParams) -> u64 {
@@ -3494,7 +3700,7 @@ pub fn decoder_mem_bytes(p: &CmParams) -> u64 {
     (1u64 << p.mem_bits.clamp(16, MEM_BITS_MAX)) * p.model.slot_bytes()
         + slots * 4 * p.model.match_tables()
         + 64 * 1024
-        + extra_table_bytes(p.exp4)
+        + extra_table_bytes(p.exp4, p.x86b_kind)
 }
 
 /// Does this method byte carry the 2^24 match tables?
@@ -3537,6 +3743,7 @@ fn method_exp3(method: u8) -> u16 {
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE
         | METHOD_CM_JSON_KEYS => LINE_COL_MM_WIDE_EXP3,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => {
             MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET
@@ -3560,6 +3767,21 @@ fn method_exp4(method: u8) -> u16 {
         METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28 => LINE_COL_MM_WIDE_LONG_TABLE28_EXP4,
         METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28 => LINE_COL_MM_WIDE_LONG_LR_TABLE28_EXP4,
         METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28 => LINE_COL_MM_WIDE_LONG_X86_TABLE28_EXP4,
+        METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE => LINE_COL_MM_WIDE_LONG_X86_OPSIZE_EXP4,
+        _ => 0,
+    }
+}
+
+/// Which second-order instruction context a method byte *is* (`exp4` bit 15).
+///
+/// The fifth word has one bit and the ladder priced four contexts against it plus three
+/// combinations, so the choice of which one an id means is a property of the id - exactly
+/// where a shipped lane's switches live - and not a second switch in the payload. Zero for
+/// every id that does not set the bit, so `CmModel` reads "no second-order context" from
+/// the same place it reads everything else.
+fn method_x86b(method: u8) -> u8 {
+    match method {
+        METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE => X86B_SHIPPED,
         _ => 0,
     }
 }
@@ -3657,6 +3879,7 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE
         | METHOD_CM_JSON_KEYS => Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2)),
         _ => None,
     }
@@ -3737,7 +3960,12 @@ fn model_bytes(p: &CmParams) -> u64 {
         let n_in = p.model.n_inputs() as u64
             + if p.exp2 & (0x1f0 | 0x4000) != 0 { 10 } else { 0 }
             + if p.exp4 & EXP4_MASK != 0 { LONG_WINDOW as u64 } else { 0 }
-            + if p.exp4 & X86_MASK != 0 { X86_WINDOW as u64 } else { 0 };
+            + if p.exp4 & X86_MASK != 0 { X86_WINDOW as u64 } else { 0 }
+            + if p.exp4 & X86_MASK != 0 && p.exp4 & X86_SECOND != 0 {
+                X86_SECOND_WINDOW as u64
+            } else {
+                0
+            };
         bytes += ctxs * n_in * 4;
     }
     // Both match tables are allocated unconditionally, and `match_bits_for` follows the
@@ -3838,7 +4066,7 @@ fn payload_params(method: u8, declared: u64) -> Option<CmParams> {
         declared,
         model,
         big_match,
-        extra_table_bytes(method_exp4(method)),
+        extra_table_bytes(method_exp4(method), method_x86b(method)),
         mem_ceiling_for_method(method),
     );
     if let Some((exp, exp2)) = method_switches(method) {
@@ -3849,6 +4077,10 @@ fn payload_params(method: u8, declared: u64) -> Option<CmParams> {
         // payload) is never overwritten by this.
         p.exp3 = method_exp3(method);
         p.exp4 = method_exp4(method);
+        // The context behind bit 15 travels with the rest: it decides whether the
+        // second-order slot reads a table (`X86B_BTB`) or the shared counter table, and
+        // `mem_bits_from_declared` above already subtracted that term.
+        p.x86b_kind = method_x86b(method);
     }
     Some(p)
 }
@@ -4253,8 +4485,6 @@ pub struct CmModel {
     /// produced for the byte about to be coded. `x86_live[k]` is false where slot `k`'s
     /// precondition does not hold, which makes the input zero instead of a constant.
     x86: crate::x86ctx::State,
-    h_x86: [u32; 4],
-    x86_live: [bool; 4],
     /// The JSON member-value window ([`JSON_WINDOW`]): whether it is on, the last member id
     /// seen, how far into that member's value the reader is, a rolling hash of the value's
     /// own bytes, and the two slot hashes they produce.
@@ -4266,6 +4496,17 @@ pub struct CmModel {
     /// First mixer input of the window, resolved once in `new` so the bit loop never has to
     /// re-derive which windows are allocated ahead of it.
     json_base: usize,
+    h_x86: [u32; 4 + X86_SECOND_WINDOW],
+    x86_live: [bool; 4 + X86_SECOND_WINDOW],
+    /// Which second-order context slot 4 carries ([`X86_SECOND`]); `0` when the window is
+    /// off, which is every lane but the one id that names one.
+    x86b_kind: u8,
+    /// The branch-target cache candidate ([`X86B_BTB`]): the last target seen per call-site
+    /// fingerprint, `0` meaning "no target here yet".
+    ///
+    /// Allocated only when the id names that candidate, and declared to the reader
+    /// ([`BTB_BYTES`]) rather than carried silently.
+    btb: Vec<u32>,
     /// Word-prefix context (`exp4` bit 2): the current alphanumeric run joined with
     /// how many bytes into it the model already is.
     h_wordpos: u32,
@@ -4532,6 +4773,21 @@ impl CmModel {
         if x86_on {
             n_in += X86_WINDOW;
         }
+        // The second-order slot past them (`exp4` bit 15), gated on the window it sits in:
+        // a lane that sets bit 15 without one of bits 11-14 has no slot to put it in, and
+        // both sides read that as "off".
+        //
+        // It is **not** reserved against the gain the way the four-slot window is. The
+        // window is excluded because three of its four slots are empty on the lane that
+        // ships, and reserving them would move the first prediction of every input on a
+        // lane that sets no x86 bit at all; this slot is filled whenever the bit is set,
+        // so charging it is what an ordinary input costs - and it is what makes the
+        // measured -0.014 % the empty-slot control used to read exactly zero
+        // (the measurement log section 151.2).
+        let x86b_on = x86_on && p.exp4 & X86_SECOND != 0;
+        if x86b_on {
+            n_in += X86_SECOND_WINDOW;
+        }
         // The JSON member-value window sits past every window above it, two fixed slots. It
         // is charged to `gain` like the long-context window and unlike the x86 one: it is a
         // new kind of input, not a fourth opinion on a byte the model already has.
@@ -4539,7 +4795,8 @@ impl CmModel {
         let json_base = p.model.n_inputs()
             + if p.exp2 & (0x1f0 | 0x4000) != 0 { 10 } else { 0 }
             + if p.exp4 & EXP4_MASK != 0 { LONG_WINDOW } else { 0 }
-            + if x86_on { X86_WINDOW } else { 0 };
+            + if x86_on { X86_WINDOW } else { 0 }
+            + if x86b_on { X86_SECOND_WINDOW } else { 0 };
         if json_on {
             n_in += JSON_WINDOW;
         }
@@ -4671,14 +4928,20 @@ impl CmModel {
             h_word_ind: 0,
             h_long: [0; 2],
             x86: crate::x86ctx::State::new(),
-            h_x86: [0; 4],
-            x86_live: [false; 4],
             json_val: json_on,
             j_id: 0,
             j_pos: 0,
             j_hash: 0,
             h_json: [0; JSON_WINDOW],
             json_base,
+            h_x86: [0; 4 + X86_SECOND_WINDOW],
+            x86_live: [false; 4 + X86_SECOND_WINDOW],
+            x86b_kind: if x86b_on { p.x86b_kind } else { 0 },
+            btb: if x86b_on && p.x86b_kind == X86B_BTB {
+                vec![0u32; BTB_SLOTS]
+            } else {
+                Vec::new()
+            },
             h_wordpos: 0,
             word_pos: 0,
             h_skipgram: 0,
@@ -4876,6 +5139,15 @@ impl CmModel {
             if pos > 0 {
                 self.x86.step(data[pos - 1]);
             }
+            // The branch-target cache keeps the last target seen per call site, and a site
+            // is identified by the eight bytes in front of its `E8`/`E9` opcode - the
+            // fingerprint a real branch predictor gets from the source address's low bits,
+            // which this sweep does not have and does not need, because the bytes it reads
+            // are the ones the reader has too.
+            if self.x86b_kind == X86B_BTB && self.x86.call_done() && pos > 9 {
+                let key = call_site_key(data, pos - 5);
+                self.btb[key & (BTB_SLOTS - 1)] = self.x86.prev_target();
+            }
             let prev = if pos > 0 { data[pos - 1] } else { 0 };
             let role = self.x86.role() as u32;
             let col = self.x86.column() as u32;
@@ -4923,6 +5195,93 @@ impl CmModel {
                     ^ ((pl as u32) << 14))
                     .wrapping_mul(0x0100_0193))
                     ^ (prev as u32).wrapping_mul(0x3C6E_F372);
+            }
+            // Slot 4, the second-order context (`exp4` bit 15). One slot and a handful
+            // of candidates, priced one at a time: whichever the id names is the one this
+            // build computes, so a lane that names none codes a zero input and trains
+            // nothing.
+            self.x86_live[4] = false;
+            if self.x86b_kind != 0 {
+                let first = (self.x86.role() == crate::x86ctx::ROLE_START) as u32;
+                let bigram = x86b_bigram(
+                    self.x86.prev_op() as u32,
+                    self.x86.prev_op2() as u32,
+                    first,
+                    role,
+                    col,
+                    op,
+                );
+                let os = self.x86.opsize() as u32;
+                let oc = self.x86.op_class() as u32;
+                let opsize = x86b_opsize(os, role, col, op, oc);
+                let fs = self.x86.field_sign() as u32;
+                let kindf = match self.x86.role() {
+                    crate::x86ctx::ROLE_DISP => 1u32,
+                    crate::x86ctx::ROLE_IMM => 2,
+                    crate::x86ctx::ROLE_MODRM => 3,
+                    crate::x86ctx::ROLE_SIB => 4,
+                    _ => 0,
+                };
+                let field = x86b_field(fs, kindf, col, oc);
+                match self.x86b_kind {
+                    // (e) the opcode **bigram**: the previous instruction's opcode, as the
+                    // context for this byte. Available on an instruction's *first* byte,
+                    // which is the byte an opcode has to be predicted at.
+                    X86B_OPCODE_BIGRAM => {
+                        self.h_x86[4] = bigram;
+                        self.x86_live[4] = true;
+                    }
+                    // (f) the **operand size** the prefixes imply, crossed with the field.
+                    // `REX.W` and `0x66` decide whether a field is four bytes or eight
+                    // before its first byte arrives, and nothing on the lane can see them:
+                    // `prefixes()` is a count and orders 1-6 are the bytes themselves.
+                    X86B_OPSIZE => {
+                        self.h_x86[4] = opsize;
+                        self.x86_live[4] = true;
+                    }
+                    // (g) the **field shape**: which field this is, how far into it, and
+                    // whether the bytes so far are a sign extension - which is how an
+                    // address `BCJ` normalised and a constant `imm32` tell each other apart
+                    // once the displacement no longer looks like a relative offset.
+                    X86B_FIELD => {
+                        self.h_x86[4] = field;
+                        self.x86_live[4] = self.x86.in_operand_field();
+                    }
+                    // (h) the **branch-target cache**: the last target seen at a call site
+                    // with this fingerprint, read back column by column. The shipped
+                    // call-column context compares the operand with the target of the
+                    // *previous* site wherever it is; this one compares it with the target
+                    // of the *same* site the last time it was seen.
+                    X86B_BTB => {
+                        let cc = self.x86.call_col();
+                        if cc < 4 && pos > 5 {
+                            let key = call_site_key(data, pos - 1 - cc as usize);
+                            let t = self.btb[key & (BTB_SLOTS - 1)];
+                            self.x86_live[4] = t != 0;
+                            if self.x86_live[4] {
+                                let b = (t >> (8 * cc)) & 0xFF;
+                                self.h_x86[4] = x86b_btb(cc as u32, b, op, t >> 30);
+                            }
+                        }
+                    }
+                    // The same slot with two of the three carried at once, because the
+                    // word has one bit and not three: a hash of two contexts is still one
+                    // mixer input, and whether it reads better than its better half is a
+                    // measurement, not an argument.
+                    X86B_OPSIZE_BIGRAM => {
+                        self.h_x86[4] = x86b_mix2(opsize, bigram);
+                        self.x86_live[4] = true;
+                    }
+                    X86B_OPSIZE_FIELD => {
+                        self.h_x86[4] = x86b_mix2(opsize, field);
+                        self.x86_live[4] = self.x86.in_operand_field();
+                    }
+                    X86B_ALL_THREE => {
+                        self.h_x86[4] = x86b_mix3(opsize, bigram, field);
+                        self.x86_live[4] = self.x86.in_operand_field();
+                    }
+                    _ => {}
+                }
             }
         }
         for (i, &order) in self.model.orders().iter().enumerate() {
@@ -5357,7 +5716,7 @@ impl CmModel {
         }
         // The x86 window's four slots, in bit order.
         if self.exp4 & X86_MASK != 0 {
-            for k in 0..X86_WINDOW {
+            for k in 0..X86_WINDOW + X86_SECOND_WINDOW {
                 if self.exp4 & (X86_ROLE << k) != 0 && self.x86_live[k] {
                     push(
                         (self.h_x86[k] ^ c0.wrapping_mul(0x6B43_9E2D)) as usize & mask,
@@ -5573,7 +5932,7 @@ impl CmModel {
             // hold is written as zero and its weight is never touched.
             if self.exp4 & X86_MASK != 0 {
                 let bx = base4 + LONG_WINDOW;
-                for k in 0..X86_WINDOW {
+                for k in 0..X86_WINDOW + X86_SECOND_WINDOW {
                     if self.exp4 & (X86_ROLE << k) != 0 && self.x86_live[k] {
                         let i = (self.h_x86[k] ^ c0.wrapping_mul(0x6B43_9E2D)) as usize
                             & self.mask;
@@ -6139,7 +6498,7 @@ impl CmModel {
             // The x86 window, at the slots `feed` read: same hashes, same salt, same
             // `c0`. A slot whose precondition was false was never read, so writing it here
             // would train a counter on a byte it did not predict.
-            for k in 0..X86_WINDOW {
+            for k in 0..X86_WINDOW + X86_SECOND_WINDOW {
                 if self.exp4 & (X86_ROLE << k) != 0 && self.x86_live[k] {
                     let i = (self.h_x86[k] ^ self.c0.wrapping_mul(0x6B43_9E2D)) as usize
                         & self.mask;
@@ -7638,6 +7997,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28
         | METHOD_CM_COL_TS
         | METHOD_CM_JSON_KEYS => Model::V29,
@@ -7734,6 +8094,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28
+            | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE
             | METHOD_CM_LINE_PAIR_BM_BUCKET
             | METHOD_CM_LINE_PAIR_BUCKET
             | METHOD_CM_EXPERIMENT
@@ -7802,6 +8163,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_TABLE28
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_LR_TABLE28
+                | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE
                 | METHOD_CM_LINE_PAIR_BM_BUCKET
                 | METHOD_CM_LINE_PAIR_BUCKET
                 | METHOD_CM_EXPERIMENT
@@ -7982,7 +8344,7 @@ fn decode_inner(
             declared_mem,
             decoded_model,
             method_big_match(method),
-            extra_table_bytes(method_exp4(method)),
+            extra_table_bytes(method_exp4(method), method_x86b(method)),
             mem_ceiling_for_method(method),
         )
     };
@@ -8083,6 +8445,7 @@ fn decode_inner(
         exp2: 0,
         exp3: 0,
         exp4: 0,
+        x86b_kind: X86B_SHIPPED,
         adaptive: p.adaptive,
         sse_weights: p.sse_weights,
         match_conf: p.match_conf,
@@ -8151,6 +8514,9 @@ fn decode_inner(
         params.exp2 = exp2;
         params.exp3 = method_exp3(method);
         params.exp4 = method_exp4(method);
+        // Which second-order instruction context the slot behind bit 15 carries. The bit
+        // says "there is one"; the byte says which, so a payload carries no second switch.
+        params.x86b_kind = method_x86b(method);
         // The per-context rate schedule (method 88) travels with the method byte, not in
         // the payload, so the reader rebuilds it from the same one function the encoder's
         // builder calls.
@@ -8740,19 +9106,24 @@ mod tests {
         let mut out = Vec::new();
         let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
         assert!(format!("{err}").contains("experimental switches out of range"));
-        // A fourth word *above* its own mask is refused the same way: bit 15 is neither a
-        // long context, the agreement stage, one of the four finer layouts nor one of the
-        // four x86-structure slots, and a payload claiming it is not one this build wrote.
-        // (This slot has been re-pointed three times as bits were claimed - bit 6 until the
-        // agreement stage took it, bit 10 until the counter pair moved up to it, and bit 11
-        // until the x86 role context took that one. Bit 15 is the last bit of the word and
-        // nothing is left behind it.)
+        // A fourth word *above* its own mask is refused the same way, and the case has
+        // moved four times as bits were claimed - bit 6 until the agreement stage took it,
+        // bit 10 until the counter pair moved up to it, bit 11 until the x86 role context
+        // took that one, and now the whole sixteen-bit word, since method 101 claimed bit
+        // 15. So the refusal is *above* the word: `exp4 = 0x1_0000` (LEB128 0x80 0x80
+        // 0x04) is not one this build wrote, and a builder that read it as 0 would decode
+        // a stream it never coded.
         let payload = [
-            METHOD_CM_EXPERIMENT, 0, 0, 0x80, 0x80, 0x02, 0x80, 0x80, 0x02, 16, 0, 0, 0, 0, 0,
+            METHOD_CM_EXPERIMENT, 0, 0, 0x80, 0x80, 0x02, 0x80, 0x80, 0x04, 16, 0, 0, 0, 0, 0,
         ];
         let mut out = Vec::new();
         let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
         assert!(format!("{err}").contains("experimental switches out of range"));
+        // And the bit 101 claims is *accepted*, which is the other half of the claim: the
+        // word the previous assertion refuses is one bit wider than the one this build
+        // reads.
+        assert_eq!(X86_SECOND, 0x8000);
+        assert_ne!(X86_SECOND & EXP4_ASSIGNED, 0, "bit 15 is a slot now");
     }
 
     /// The promoted probe configuration must round-trip at `ultra`'s table size -
@@ -9278,7 +9649,8 @@ mod tests {
         let mut at = 1usize;
         let declared = crate::varint::read_varint(&enc, &mut at).expect("declared bytes");
         // Method 89 sets no `exp4` bit, so the constant term is zero: the fourth argument
-        // is the same `extra_table_bytes(method_exp4(..))` every caller passes.
+        // is the same `extra_table_bytes(method_exp4(..), method_x86b(..))` every caller
+        // passes.
         assert_eq!(
             mem_bits_from_declared(declared, Model::V29, false, 0),
             18
@@ -9430,7 +9802,7 @@ mod tests {
             "the second first-layer mixer must be in the declared memory"
         );
         assert_eq!(
-            mem_bits_from_declared(decoder_mem_bytes(&lane), lane.model, false, extra_table_bytes(lane.exp4)),
+            mem_bits_from_declared(decoder_mem_bytes(&lane), lane.model, false, extra_table_bytes(lane.exp4, X86B_SHIPPED)),
             27,
             "method 82 declares the pair slot, and the figure must recover 2^27"
         );
@@ -9600,7 +9972,7 @@ mod tests {
             "the two-byte indirect history must be in the declared memory"
         );
         assert_eq!(
-            mem_bits_from_declared(decoder_mem_bytes(&lane), lane.model, false, extra_table_bytes(lane.exp4)),
+            mem_bits_from_declared(decoder_mem_bytes(&lane), lane.model, false, extra_table_bytes(lane.exp4, X86B_SHIPPED)),
             20
         );
         let mut out = Vec::new();
@@ -9792,7 +10164,10 @@ mod tests {
             (LONG_SLOTS * 2) as u64,
             "the finer slot costs exactly one more 8 MiB"
         );
-        assert_eq!(extra_table_bytes(lane.exp4), LONG_TABLE_BYTES_FINE);
+        assert_eq!(
+            extra_table_bytes(lane.exp4, X86B_SHIPPED),
+            LONG_TABLE_BYTES_FINE
+        );
         // A block with repeats has to be worth the four bytes: the two ids must not agree.
         let m91 = encode_line_col_mm_wide_long_block(&data, &p);
         assert_ne!(
@@ -9886,6 +10261,167 @@ mod tests {
             decode_block(payload, &mut out, data.len(), &p).expect("probe payload decodes");
             assert_eq!(out, data, "probe payload must round-trip");
         }
+    }
+
+    /// Method 101 must be the *probe configuration its sweep priced*: 97's four switch
+    /// words with `exp4` bit 15 set and the operand-size context in the slot. The probe
+    /// writes the word into a payload; the shipped id derives it from the byte. If the two
+    /// disagree by one bit or by which context the slot carries, the sweep measured a
+    /// different lane from the one that ships - which is the failure this test exists for.
+    #[test]
+    fn method_101_codes_the_probe_configuration_its_sweep_measured() {
+        // A code-shaped block whose prefixes carry the signal: `REX.W` forms, `0x66`
+        // forms, a SIB with a displacement, a RIP-relative load, a `call rel32` and an
+        // `imm32`. Synthetic on purpose - a fixture that depends on a corpus is not a pin.
+        let mut data: Vec<u8> = Vec::new();
+        for i in 0..500u32 {
+            data.extend_from_slice(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+            data.extend_from_slice(&[0x66, 0x0F, 0xB6, 0xC0]); // movzx ax, al
+            data.extend_from_slice(&[0x8B, 0x84, 0x24, (i & 0x7f) as u8, 0x00, 0x00, 0x00]);
+            data.extend_from_slice(&[0x48, 0x8B, 0x05, (i >> 8) as u8, 0x01, 0x00, 0x00]);
+            data.extend_from_slice(&[0xE8, 0x10, 0x00, 0x00, 0x00]);
+            data.extend_from_slice(&[0xB8, (i >> 3) as u8, 0x02, 0x00, 0x00]);
+        }
+        let mem = CmParams::clamped(&CmParams {
+            mem_bits: 20,
+            ..CmParams::max()
+        });
+        let probe_p = adaptive_params(Model::V29, &mem);
+        assert_eq!(
+            probe_p.x86b_kind, X86B_SHIPPED,
+            "the probe's default kind is the one that ships, or the sweep priced another lane"
+        );
+        let probe = encode_experiment4(
+            &data,
+            &probe_p,
+            SELECTOR_EXP,
+            LINE_COL_MM_WIDE_EXP2,
+            MM_PROBE_V29 | MM_CONTINUE | MM_CONTINUE2,
+            LINE_COL_MM_WIDE_LONG_X86_OPSIZE_EXP4,
+        );
+        let enc = encode_line_col_mm_wide_long_x86_opsize_block(&data, &mem);
+        assert_eq!(enc[0], METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE);
+        assert_eq!(
+            coded_body(&enc, 1),
+            coded_body(&probe, 5),
+            "method 101 must code the body its sweep priced (exp4 {:#06x})",
+            LINE_COL_MM_WIDE_LONG_X86_OPSIZE_EXP4
+        );
+        // Every switch word but the one bit is 97's, the context is the id's, and the
+        // second-order slot has to *pay* on code or the id is not worth its pass.
+        assert_eq!(
+            method_exp4(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE) & !X86_SECOND,
+            method_exp4(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86),
+            "101 is 97's word plus one bit"
+        );
+        assert_eq!(
+            method_x86b(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE),
+            X86B_SHIPPED
+        );
+        assert_eq!(
+            method_switches(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE),
+            method_switches(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86),
+            "the first two words are 97's"
+        );
+        assert_eq!(
+            method_exp3(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE),
+            method_exp3(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86),
+            "the third word is 97's"
+        );
+        let m97 = encode_line_col_mm_wide_long_x86_block(&data, &mem);
+        assert_ne!(enc, m97, "101 must differ from 97");
+        assert!(
+            enc.len() < m97.len(),
+            "101 {} is not smaller than 97 {} on a code-shaped block",
+            enc.len(),
+            m97.len()
+        );
+        // The decoder rebuilds the same lane: the id's word, the id's context, the same
+        // table - so the payload round-trips through the container's own entry point.
+        let mut back = Vec::new();
+        decode_block(&enc, &mut back, data.len(), &mem).expect("101 decodes");
+        assert_eq!(back, data, "101 must round-trip");
+    }
+
+    /// The second-order slot with no context named is **exactly** 97's stream: the bit is
+    /// a *slot*, and a slot that names nothing codes a zero input without touching the
+    /// first layer's initial weight split.
+    ///
+    /// This is the pooled control this round's sweep reported as +0 B, as a unit test, and it
+    /// is the reason `n_in` grows by one when the bit is set instead of being reserved
+    /// against the gain: measured with the reservation, the empty slot read -267 B
+    /// (-0.014 %) instead of zero (`the measurement log` section 151.2).
+    #[test]
+    fn the_second_order_slot_with_no_context_named_codes_what_97_codes() {
+        let mut data: Vec<u8> = Vec::new();
+        for i in 0..300u32 {
+            data.extend_from_slice(&[0x48, 0x89, 0xE5]);
+            data.extend_from_slice(&[0x8B, 0x84, 0x24, (i & 0x7f) as u8, 0x00, 0x00, 0x00]);
+            data.extend_from_slice(&[0xE8, 0x10, 0x00, 0x00, 0x00]);
+        }
+        let mem = CmParams::clamped(&CmParams {
+            mem_bits: 20,
+            ..CmParams::max()
+        });
+        let mut p = adaptive_params(Model::V29, &mem);
+        p.sharp_apm = true;
+        p.exp = SELECTOR_EXP;
+        p.exp2 = LINE_COL_MM_WIDE_EXP2;
+        p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+        p.exp4 = LINE_COL_MM_WIDE_LONG_X86_OPSIZE_EXP4;
+        p.x86b_kind = 0;
+        let empty = encode_body(&data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE);
+        let m97 = encode_line_col_mm_wide_long_x86_block(&data, &mem);
+        assert_eq!(
+            coded_body(&empty, 1),
+            coded_body(&m97, 1),
+            "a reserved-but-empty slot must not move one byte"
+        );
+        // And with a context named it does move one, in the smaller direction.
+        p.x86b_kind = X86B_SHIPPED;
+        let named = encode_body(&data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE);
+        assert!(
+            named.len() < m97.len(),
+            "the operand-size context must pay on code: {} against {}",
+            named.len(),
+            m97.len()
+        );
+    }
+
+    /// What 101 costs the *reader*, in bytes: one mixer input, and no table.
+    #[test]
+    fn method_101_declares_97s_memory_and_prices_one_more_input() {
+        let mem = CmParams::clamped(&CmParams {
+            mem_bits: 27,
+            ..CmParams::max()
+        });
+        let m97 = encode_line_col_mm_wide_long_x86_block(&repeated_block(), &mem);
+        let m101 = encode_line_col_mm_wide_long_x86_opsize_block(&repeated_block(), &mem);
+        // The *declaration* - the figure inside the payload, from which the reader
+        // recovers the table size - is 97's to the byte, because 101 allocates no table.
+        let p97 = payload_params(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86, declared_memory(&m97))
+            .expect("97's lane");
+        let p101 =
+            payload_params(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86_OPSIZE, declared_memory(&m101))
+                .expect("101's lane");
+        assert_eq!(p97.mem_bits, mem.mem_bits, "the fixture's own table size");
+        assert_eq!(p97.mem_bits, p101.mem_bits, "101 recovers the same table size as 97");
+        assert_eq!(
+            decoder_mem_bytes(&p97),
+            decoder_mem_bytes(&p101),
+            "101 allocates no table, so it declares exactly what 97 declares"
+        );
+        // What the *reader* prices is one mixer input more, on 32,768 contexts.
+        assert_eq!(
+            declared_memory(&m101) - declared_memory(&m97),
+            (X86_SECOND_WINDOW * 32_768 * 4) as u64,
+            "one more mixer input, and not a table"
+        );
+        assert_eq!(
+            model_bytes(&p101) - model_bytes(&p97),
+            (X86_SECOND_WINDOW * 32_768 * 4) as u64,
+            "`model_bytes` is where the window is priced, and it agrees"
+        );
     }
 
     /// Method 92 must be the *probe configuration* its sweep measured - 91's lane plus
@@ -10158,7 +10694,7 @@ mod tests {
             0,
             "the two-way bucket (bit 13) is still probe-only: no id sets it"
         );
-        // exp4, the fourth word, exists because the first three are full. Four ids read
+        // exp4, the fourth word, exists because the first three are full. Five ids read
         // it. Method 91 sets 0 (order-8 through the shared table), 2 (the word prefix), 3
         // (the (2,4,8) skip-gram) and 4 (order-8 in the table of its own); method 92 adds
         // bit 6, the agreement stage; method 94 adds bit 7 instead - that dedicated
@@ -10170,7 +10706,9 @@ mod tests {
         // rejected in an earlier sweep, 119.5), 8, 9 and 10 - the other three layouts of the
         // dedicated slot, priced in an earlier sweep (123) and not shipped - and **13**, the
         // region class, which an earlier sweep priced at -0.121 % alone and -0.004 % on top of the
-        // three that ship.
+        // three that ship. Bit 15 - the last bit of the word - is method 101's
+        // second-order instruction slot, and it was the only unassigned bit left, which is
+        // why an earlier sweep had to choose one second-order context and could not ship four.
         assert_eq!(
             exp4,
             LONG_ORDER8
@@ -10181,17 +10719,37 @@ mod tests {
                 | LONG_FINE_COUNT
                 | X86_ROLE
                 | X86_CALLCOL
-                | X86_ALIGN,
+                | X86_ALIGN
+                | X86_SECOND,
             "the `exp4` bits a shipped byte sets"
         );
         assert_eq!(
+            EXP4_ASSIGNED, 0xffff,
+            "the fourth word is full: every bit is either a switch, a layout or the slot"
+        );
+        assert_eq!(
+            LINE_COL_MM_WIDE_LONG_X86_OPSIZE_EXP4 & !LINE_COL_MM_WIDE_LONG_X86_EXP4,
+            X86_SECOND,
+            "method 101 adds exactly the second-order slot to 97's word"
+        );
+        assert_eq!(
             exp4 & !LONG_FINE_COUNT,
-            LINE_COL_MM_WIDE_LONG_EXP4 | AGREE_APM | X86_ROLE | X86_CALLCOL | X86_ALIGN,
-            "methods 91 and 92 are the whole of what reaches the fourth word without a finer slot"
+            LINE_COL_MM_WIDE_LONG_EXP4
+                | AGREE_APM
+                | X86_ROLE
+                | X86_CALLCOL
+                | X86_ALIGN
+                | X86_SECOND,
+            "91/92 and then 101 are the whole of what reaches the fourth word without a finer slot"
         );
         assert_eq!(
             exp4 & !AGREE_APM,
-            LINE_COL_MM_WIDE_LONG_EXP4 | LONG_FINE_COUNT | X86_ROLE | X86_CALLCOL | X86_ALIGN,
+            LINE_COL_MM_WIDE_LONG_EXP4
+                | LONG_FINE_COUNT
+                | X86_ROLE
+                | X86_CALLCOL
+                | X86_ALIGN
+                | X86_SECOND,
             "method 94 is the finer layout and not the agreement stage"
         );
         assert_eq!(
@@ -10866,7 +11424,7 @@ mod tests {
             };
             let declared = decoder_mem_bytes(&params);
             assert_eq!(
-                mem_bits_from_declared(declared, params.model, params.big_match, extra_table_bytes(params.exp4)),
+                mem_bits_from_declared(declared, params.model, params.big_match, extra_table_bytes(params.exp4, params.x86b_kind)),
                 mem.mem_bits,
                 "{name} memory figure does not decode to its table size"
             );
@@ -11514,6 +12072,7 @@ mod tests {
             exp2: 0,
             exp3: 0,
             exp4: 0,
+            x86b_kind: X86B_SHIPPED,
             big_match: false,
             json_val: false,
         };
@@ -12535,7 +13094,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         // or the payload is not self-describing and no decoder can read it.
         if method != METHOD_CM_EXPERIMENT {
             assert_eq!(
-                mem_bits_from_declared(decoder_mem_bytes(&p), p.model, p.big_match, extra_table_bytes(p.exp4)),
+                mem_bits_from_declared(decoder_mem_bytes(&p), p.model, p.big_match, extra_table_bytes(p.exp4, p.x86b_kind)),
                 p.mem_bits,
                 "method {method}: the declared memory must recover the table size"
             );
@@ -12673,6 +13232,11 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (98, 228, 0xd7f0fbfddc04dba0),
         (99, 218, 0xf52b0d6e5de3eb72),
         (100, 194, 0x61f1a8785f53d7e5),
+        // 101 is 97's lane with the second-order instruction context, so its stream is not
+        // 97's and its payload is three bytes shorter on this fixture. The row is the
+        // statement that the lane is frozen: 97 re-reads as itself, every id below it
+        // re-reads as itself, and this one re-reads as the bytes it wrote.
+        (101, 215, 0x0904604b01dcfe85),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
