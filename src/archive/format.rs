@@ -1,4 +1,4 @@
-//! CAT format 1.12: header, footer, records, block headers.
+//! CAT format 1.13: header, footer, records, block headers.
 //!
 //! The layout is in `the format specification`; this module is the single place where its byte
 //! offsets live. Nothing here trusts a length or an offset it read: every field
@@ -79,6 +79,19 @@ pub const VERSION_MINOR_BCJ3: u16 = 11;
 /// filter in this build asks for one, so every archive this writer emits for a file is
 /// byte-identical to the 1.11 writer's (`the format specification` §11).
 pub const VERSION_MINOR_DEFLATE: u16 = 12;
+
+/// 1.13: a block may carry filter 12 (`TEXT`), the reversible dictionary transform in front
+/// of the ratio lane. Declared for the same reason as 1.10 and 1.11 and two ids further: a
+/// 1.12 reader that meets id 12 has no way to tell "a filter I cannot invert" from "a corrupt
+/// index", and would report corruption on a sound archive. Raised **where the bit is
+/// declared**, exactly like 1.12 above: only a block that actually carries the filter moves
+/// the minor, so an archive that never does keeps every byte it had (`the format specification` §11).
+///
+/// The filter's transformed length rides on the flag 1.12 added
+/// ([`BLOCK_FLAG_TRANSFORM_LEN`]), so a text-transform block declares both
+/// [`features::DEFLATE`] and [`features::TEXT`]: the first is what the flag bit is gated on
+/// by the reader, and the second is what names the filter.
+pub const VERSION_MINOR_TEXT: u16 = 13;
 
 /// 1.4: the metadata region may be a single `META_PACK` record whose body is one
 /// codec payload. A reader that does not know kind 6 stops (it is a *required*
@@ -202,6 +215,16 @@ pub mod features {
     /// Set only when a block actually sets the flag, so an archive that does not use it
     /// keeps the feature word (and the bytes) it has today.
     pub const DEFLATE: u32 = 1 << 13;
+    /// At least one block carries filter 12, the reversible text transform (minor 13).
+    /// Declared for the same reason as `BCJ2`, `BCJ3` and `DEFLATE`: an id a reader cannot
+    /// invert is otherwise indistinguishable from a corrupt index, so the reader must refuse
+    /// at the header and name the capability. Set only when a block actually chose the filter,
+    /// so an archive that does not use it keeps the feature word - and the bytes - it has.
+    ///
+    /// A block that carries it also sets [`BLOCK_FLAG_TRANSFORM_LEN`], and that flag is gated
+    /// on [`DEFLATE`], so the two bits travel together: `TEXT` names the filter, `DEFLATE`
+    /// covers the length declaration in front of its payload.
+    pub const TEXT: u32 = 1 << 14;
     pub const KNOWN: u32 = CDC
         | HISTORY
         | PQ
@@ -215,7 +238,8 @@ pub mod features {
         | FAST_LZ4
         | BCJ2
         | BCJ3
-        | DEFLATE;
+        | DEFLATE
+        | TEXT;
 }
 
 /// Record kinds. 0x00..0x7f are required: a reader that does not know one must
@@ -621,12 +645,13 @@ mod tests {
     #[test]
     fn a_1_10_reader_refuses_a_1_11_header_while_a_1_11_reader_reads_both() {
         /// The feature word a 1.10 build knows: `KNOWN` without the 1.11 arrival.
-        const KNOWN_1_10: u32 = features::KNOWN & !features::BCJ3;
+        const KNOWN_1_10: u32 = features::KNOWN
+            & !(features::BCJ3 | features::DEFLATE | features::TEXT);
         assert_eq!(
-            KNOWN_1_10 | features::BCJ3,
+            KNOWN_1_10 | features::BCJ3 | features::DEFLATE | features::TEXT,
             features::KNOWN,
-            "the only bit added after 1.10 is BCJ3; if that changes, this test's \
-             'the older reader' has to be rebuilt from the new bit"
+            "the bits added after 1.10 are BCJ3, DEFLATE and TEXT; if that changes, this \
+             test's 'the older reader' has to be rebuilt from the new bit"
         );
 
         // A 1.10 archive: nothing from 1.11 in it.
@@ -678,11 +703,11 @@ mod tests {
     #[test]
     fn a_1_11_reader_refuses_a_1_12_header_while_a_1_12_reader_reads_both() {
         /// The feature word a 1.11 build knows: `KNOWN` without the 1.12 arrival.
-        const KNOWN_1_11: u32 = features::KNOWN & !features::DEFLATE;
+        const KNOWN_1_11: u32 = features::KNOWN & !(features::DEFLATE | features::TEXT);
         assert_eq!(
-            KNOWN_1_11 | features::DEFLATE,
+            KNOWN_1_11 | features::DEFLATE | features::TEXT,
             features::KNOWN,
-            "the only bit added after 1.11 is DEFLATE; if that changes, this test's \
+            "the bits added after 1.11 are DEFLATE and TEXT; if that changes, this test's \
              'the older reader' has to be rebuilt from the new bit"
         );
 
@@ -732,6 +757,66 @@ mod tests {
         }
         // And the shipped reader's own gate is that same expression with today's word.
         assert_eq!(new.required_features & !features::KNOWN, 0);
+    }
+
+    /// A 1.12 reader refuses a 1.13 archive **at the header**, and a 1.13 reader reads both.
+    ///
+    /// The same claim one minor further, and written the same three ways: the fixture's own
+    /// honesty check (`KNOWN_1_12 | TEXT` must be `KNOWN`), the parser reading both, and the
+    /// older reader refusing the newer archive. A text-transform block declares `TEXT` for its
+    /// filter id and `DEFLATE` for the transformed length in front of its payload, so the
+    /// fixture carries both.
+    #[test]
+    fn a_1_12_reader_refuses_a_1_13_header_while_a_1_13_reader_reads_both() {
+        /// The feature word a 1.12 build knows: `KNOWN` without the 1.13 arrival.
+        const KNOWN_1_12: u32 = features::KNOWN & !features::TEXT;
+        assert_eq!(
+            KNOWN_1_12 | features::TEXT,
+            features::KNOWN,
+            "the only bit added after 1.12 is TEXT; if that changes, this test's \
+             'the older reader' has to be rebuilt from the new bit"
+        );
+
+        // A 1.12 archive: nothing from 1.13 in it.
+        let old = Header {
+            major: VERSION_MAJOR,
+            minor: VERSION_MINOR_DEFLATE,
+            required_features: features::BLOCK_DIGESTS
+                | features::DEDUP_BY_INDEX
+                | features::LEAN_BLOCKS
+                | features::SPAN_CONTINUATION
+                | features::BCJ2
+                | features::BCJ3
+                | features::DEFLATE,
+            header_bytes: HEADER_BYTES as u32,
+        };
+        // A 1.13 archive: the same archive whose block took filter 12 (the text transform).
+        let new = Header {
+            minor: VERSION_MINOR_TEXT,
+            required_features: old.required_features | features::TEXT,
+            ..old
+        };
+
+        // 1.13 reads both - through the shipped parser, not the predicate.
+        assert_eq!(Header::parse(&old.encode()).unwrap().minor, 12);
+        let read = Header::parse(&new.encode()).unwrap();
+        assert_eq!(read.minor, 13);
+        assert_ne!(read.required_features & features::TEXT, 0);
+
+        // A 1.12 reader reads the 1.12 archive and refuses the 1.13 one at the header.
+        assert_eq!(old.required_features & !KNOWN_1_12, 0, "1.12 must read 1.12");
+        assert_ne!(
+            new.required_features & !KNOWN_1_12,
+            0,
+            "a 1.12 reader must refuse a text-transform archive at the header"
+        );
+        // And the shipped reader's own gate is that same expression with today's word.
+        assert_eq!(new.required_features & !features::KNOWN, 0);
+        assert_eq!(
+            VERSION_MINOR_TEXT,
+            VERSION_MINOR_DEFLATE + 1,
+            "1.13 follows 1.12"
+        );
     }
 
     #[test]

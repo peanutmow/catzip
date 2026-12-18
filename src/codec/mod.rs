@@ -102,6 +102,23 @@ pub const FILTER_BCJ2: u8 = filters::FILTER_BCJ2;
 /// (the format specification §5.2) rather than mis-decoding it.
 pub const FILTER_BCJ3: u8 = filters::FILTER_BCJ3;
 
+/// The reversible text transform ([`crate::textdict`]): frequent words become short codes,
+/// the dictionary travels inside the block, and the digit and space folds ride on top of it.
+///
+/// It is the one id in this file that does not come from `filters.rs`, because
+/// `filters::FILTER_WORDS`/`FILTER_UP`/`FILTER_PREV` are the *payload-internal* numbering
+/// (2 = delta2, 3 = delta4, 4 = the LZ lanes' word stream), which disagrees with the
+/// container's at 2..5. Id 11 is the container replay filter's (the deflate re-coder), so
+/// this one takes the next free id.
+///
+/// Unlike every id before it, filter 12 **changes the length of the block**: the transformed
+/// stream is shorter than the block by construction, so the codec's output length cannot be
+/// derived from `raw_len` the way ids 7 and 8 derive theirs. That is what
+/// `format::BLOCK_FLAG_TRANSFORM_LEN` (1.12) is for: the transformed length travels in front
+/// of the codec payload as a varint, inside the block, and the reader hands it to the codec
+/// as the length to produce (`the format specification` §5.2.1).
+pub const FILTER_TEXT: u8 = 12;
+
 /// The same transform plus a per-column decimal delta (`filters::FILTER_COLUMN_DELTA`).
 /// Its payload is `raw_len + COLUMN_DELTA_HEADER`, fixed for the same reason id 7's is:
 /// the block header only carries `raw_len`, so the filter layer must be able to derive
@@ -113,7 +130,7 @@ pub const FILTER_COLUMN_DELTA: u8 = filters::FILTER_COLUMN_DELTA;
 /// is the bound a header is *checked* against, not the set this build inverts: ids 3, 4
 /// and 5 are inside it, are never emitted, and `decode_with_dict` refuses them as
 /// unsupported, which is what §5.2 asks of a filter this build cannot reproduce.
-pub const FILTER_MAX: u8 = FILTER_BCJ3;
+pub const FILTER_MAX: u8 = FILTER_TEXT;
 
 /// Per mille of sampled 24-byte runs a block must share with the previous block
 /// before the (expensive) sample encode is even tried. Measured long-match
@@ -364,6 +381,15 @@ impl Encoded {
         } else {
             &self.payload
         }
+    }
+
+    /// Bytes this block's record carries, which is what an archive saves or pays: the coded
+    /// payload, or the block itself when the codec is `CODEC_STORE` - a stored `Encoded`
+    /// keeps no payload at all (`stored_bytes` hands back `raw`), so `payload.len()` is zero
+    /// for it and comparing that against a coded arm would call the *largest* form the
+    /// smallest. Every filter vote compares this number and nothing else.
+    pub fn shipped_len(&self, raw: &[u8]) -> usize {
+        self.stored_bytes(raw).len()
     }
 }
 
@@ -760,6 +786,44 @@ fn column_delta_mask(data: &[u8]) -> u64 {
     mask
 }
 
+/// Apply filter 12 to a block: the text transform, self-verified.
+///
+/// There is deliberately **no size gate**: a transform that shrinks the stream is not the
+/// only one that can shrink the payload. The digit fold moves every run of digits into a
+/// stream of its own and writes a two-byte marker where each run stood, so it can make the
+/// block *larger* (measured: 1,048,576 -> 1,060,615 B on one 1 MiB enwik8 slice, +1.15 %)
+/// and still code 0.26-0.79 % smaller, because the text half keeps its contexts to itself.
+/// A gate on the transform's own size would have refused exactly the pass that won. What
+/// decides is the vote in [`encode_form`], which codes both forms and keeps the smaller
+/// payload - the same machinery ids 1, 9 and 10 are decided by.
+///
+/// The self-verify is a decode of the whole block, a few hundred MB/s against the CM lane's
+/// single digits: it costs nothing next to a lane pass, and it is what keeps a transform that
+/// cannot reproduce the block out of an archive (`the format specification` §5.2, "never partially applied").
+fn text_transform(data: &[u8]) -> Option<Vec<u8>> {
+    let t = crate::textdict::encode(data, &crate::textdict::SHIPPED);
+    if crate::textdict::decode(&t).as_deref() != Some(data) {
+        return None;
+    }
+    Some(t)
+}
+
+/// Frame a filter-12 payload: the transformed block's length, then the codec's stream.
+///
+/// The reader takes this varint (`format::BLOCK_FLAG_TRANSFORM_LEN`), asks the codec for
+/// exactly the length it names, and inverts the transform over the result. The value is the
+/// *transformed* length and not the payload's: the filter layer inverts what the codec
+/// decoded, so a payload length here produces an archive that decodes to the wrong number of
+/// bytes. Both sides go through this one helper's mirror image in the reader, so they cannot
+/// disagree (`the measurement log` §140.6 - the first end-to-end run of this id had exactly that
+/// defect, because the unit test had built the framing itself and agreed with the encoder).
+fn frame_text_payload(payload: Vec<u8>, transformed_len: usize) -> Vec<u8> {
+    let mut p = Vec::with_capacity(payload.len() + 4);
+    crate::varint::write_varint(&mut p, transformed_len as u64);
+    p.extend_from_slice(&payload);
+    p
+}
+
 /// Apply a filter, returning the filtered bytes. `None` means "do not use it".
 pub fn apply_filter(filter: u8, data: &[u8]) -> Option<Vec<u8>> {
     match filter {
@@ -833,6 +897,10 @@ pub fn apply_filter(filter: u8, data: &[u8]) -> Option<Vec<u8>> {
             }
             Some(t)
         }
+        // Id 12 is not chosen by `choose_filter`: it is offered only where the `ultra` vote
+        // codes it, and `text_transform` is the one gate it has to pass. It is routed through
+        // here anyway so the id has exactly one implementation on the encode side.
+        FILTER_TEXT => text_transform(data),
         _ => None,
     }
 }
@@ -1010,6 +1078,81 @@ pub fn encode_with_history(
     words: WordMode,
     knobs: Knobs,
 ) -> Encoded {
+    encode_form(data, profile, history, words, knobs, None)
+}
+
+/// The smallest block a *voted* form may be tried on: below this the ladder is cheap enough
+/// that a wrong vote costs less than the pass that would price it, and the blocks are small
+/// enough that the lane spread the vote can get wrong is a handful of bytes.
+const VOTE_MIN_BLOCK: usize = 1 << 20;
+/// One form of the block - a filter id and the bytes it transforms the block to.
+///
+/// The vote is only exact if every form it is *deciding between* is coded by the same
+/// machinery that would ship it, so a form here is not a price: it is the input to a whole
+/// [`encode_form`] pass, ladder included. See the earlier notes and
+/// [`encode_with_history`]'s vote sites.
+struct VotedForm {
+    filter: u8,
+    bytes: Vec<u8>,
+}
+
+/// Code every form of a voted block and return the one with the smallest **payload**.
+///
+/// This is the whole of the fix for the earlier notes: the vote used to
+/// compare `cm_primary_price` on one lane and hand the winner to a 22-lane ladder, which
+/// compares `P(A)` with `P(B)` where the archive is decided by `min(A)` against `min(B)`. Here
+/// both minima are computed, so the loser is measured instead of estimated and the vote cannot
+/// pick a form that ships more bytes than one it rejected.
+///
+/// The order is the caller's, and a form only replaces the incumbent when it is *strictly*
+/// smaller - so a tie keeps the form the sniff (or the caller's list order) preferred, and a
+/// block where the extra forms gain nothing writes exactly the archive it wrote before.
+fn encode_best_form(
+    data: &[u8],
+    profile: Profile,
+    history: Option<(u32, &[u8])>,
+    words: WordMode,
+    knobs: Knobs,
+    forms: Vec<VotedForm>,
+) -> Encoded {
+    // Two ids can produce the *same* bytes - `BCJ2` and `BCJ3` differ only in the
+    // `0F`-prefixed class, so on a block without one their streams are equal byte for byte,
+    // and a block where the ids coincide would otherwise pay a whole ladder pass for an
+    // identical answer that cannot win a tie. Dropping a duplicate form cannot change the
+    // outcome: the first form with those bytes is still coded, and a later one with equal
+    // bytes can only tie it.
+    let mut unique: Vec<VotedForm> = Vec::with_capacity(forms.len());
+    for form in forms {
+        if !unique.iter().any(|u| u.bytes == form.bytes) {
+            unique.push(form);
+        }
+    }
+    let mut best: Option<Encoded> = None;
+    for form in unique {
+        let arm = encode_form(data, profile, history, words, knobs, Some(form));
+        // `shipped_len`, not `payload.len()`: an arm the codec could not shrink is a *stored*
+        // block, whose payload is empty and whose record is the block itself. Comparing raw
+        // payload lengths would make that arm look free and store every block it was offered.
+        match &best {
+            Some(b) if arm.shipped_len(data) >= b.shipped_len(data) => {}
+            _ => best = Some(arm),
+        }
+    }
+    best.expect("a vote always has at least one form")
+}
+
+fn encode_form(
+    data: &[u8],
+    profile: Profile,
+    history: Option<(u32, &[u8])>,
+    words: WordMode,
+    knobs: Knobs,
+    // A form the caller has already decided on: the filter and the bytes it produces. `None`
+    // is the ordinary path, which sniffs a filter and, at `ultra`, *votes* between the forms
+    // by coding each of them (see the vote sites below). An arm never votes: it is one of
+    // the forms a vote is comparing, so a vote inside it would recurse.
+    forced: Option<VotedForm>,
+) -> Encoded {
     if data.len() < 64 {
         return Encoded::stored(data, Reason::StoredTiny);
     }
@@ -1147,45 +1290,97 @@ pub fn encode_with_history(
     // `FILTER_NONE` borrows the block: the old path copied every block - 32 MiB per block
     // at the ratio profiles, 1 MiB at `fast` - only to hand the copy to a codec that reads
     // it. A filter that is actually applied still owns its transformed copy.
-    let (mut filter, mut filtered, mut column_payload) = match column {
-        Some((id, v, coded)) => (id, std::borrow::Cow::Owned(v), coded),
-        None if base == FILTER_NONE => (FILTER_NONE, std::borrow::Cow::Borrowed(data), None),
-        None => match apply_filter(base, data) {
-            Some(v) => (base, std::borrow::Cow::Owned(v), None),
-            None => (FILTER_NONE, std::borrow::Cow::Borrowed(data), None),
+    // Read before the form is consumed: only the ordinary path votes, never an arm.
+    let vote_allowed = forced.is_none();
+    let (filter, mut filtered, mut column_payload) = match forced {
+        // A form the caller named: the bytes are the ones that form produces, and nothing
+        // here may transform them again.
+        Some(form) => (form.filter, std::borrow::Cow::Owned(form.bytes), None),
+        None => match column {
+            Some((id, v, coded)) => (id, std::borrow::Cow::Owned(v), coded),
+            None if base == FILTER_NONE => (FILTER_NONE, std::borrow::Cow::Borrowed(data), None),
+            None => match apply_filter(base, data) {
+                Some(v) => (base, std::borrow::Cow::Owned(v), None),
+                None => (FILTER_NONE, std::borrow::Cow::Borrowed(data), None),
+            },
         },
     };
-    // `ultra` prices the branch converters against the filter the sniff picked, because
-    // the three of them are *candidates* and the existing choice between them is a
-    // detector, not a measurement. Only a block that already ships BCJ reaches this, so
-    // nothing that is stored or plain today starts paying a model pass for a filter it
-    // does not use.
+    // `ultra` votes on the block filter *by coding every form*, because the choice between
+    // the branch converters is a measurement and not a detector, and a measurement of one
+    // lane is not the quantity the archive pays.
     //
-    // The vote is one CM pass over each form with the lane the block would ship as
-    // (`cm_primary_price`, the same choice `cm_dense_payload` makes for its first
-    // candidate). One pass rather than the whole ladder: on a 2 MiB slice of `cargo.exe`
-    // the V20-pair lane reads 562,646 B with BCJ and 508,627 B with BCJ2, so those two
-    // forms are 9.6 % apart and no lane ordering can leave them within a pass of each
-    // other. Filter 10 is a smaller step - 0.25 % to 0.50 % of the payload on the two
-    // `cargo.exe` slices where its extra class finds operands, and +0.18 % on the
-    // `bash.exe` slice where the same bytes are data - so it is compared and not assumed:
-    // a block keeps id 9 or id 1 unless id 10's payload is strictly smaller.
+    // This used to price each form with `cm_primary_price` - one lane of the ~22 the ladder
+    // runs - and hand the winner to the ladder. That compares `P(A)` with `P(B)` where the
+    // archive is decided by `min(A)` against `min(B)`, and the two forms' ladders collapse
+    // differently: on `enwik8`'s 8 MiB block the primary lane sits 2.62 % above the ladder's
+    // winner on the raw form and 2.06 % on the transformed one, so a vote that measured
+    // -1.450 % shipped -0.883 %. On `silesia` the sign was wrong and the block grew 4,347 B
+    // (the earlier notes §2, §3; `the measurement log` §140).
     //
-    // The step can only move an executable block *towards* the smaller payload: a filter
-    // stays whenever its price is not strictly larger.
-    if profile == Profile::Ultra && filter == FILTER_BCJ && data.len() >= (1 << 20) {
-        let mut best = cm_primary_price(profile, data, &filtered);
+    // So each form is now handed to a whole `encode_form` pass, ladder and all, and the
+    // smallest *payload* wins - the shape `FILTER_PREV` (id 6) already had, lifted from a
+    // pair of transforms to a set of them. A vote that prices a lane can be wrong by the
+    // lane's spread; this one cannot be wrong at all: the loser is coded and measured
+    // rather than estimated.
+    //
+    // What it costs is one whole pass per losing form, and it is paid only where a filter is
+    // actually offered: an executable block of `VOTE_MIN_BLOCK` bytes or more, at `ultra`,
+    // which is the ratio-only profile. Nothing stored, plain, fast or `max` reaches it.
+    if vote_allowed
+        && profile == Profile::Ultra
+        && filter == FILTER_BCJ
+        && data.len() >= VOTE_MIN_BLOCK
+    {
+        let base = std::mem::replace(&mut filtered, std::borrow::Cow::Borrowed(&[] as &[u8]));
+        let mut forms = vec![VotedForm {
+            filter: FILTER_BCJ,
+            bytes: base.into_owned(),
+        }];
         for (id, cand) in [
             (FILTER_BCJ2, bcj2_transform(data)),
             (FILTER_BCJ3, bcj3_transform(data)),
         ] {
-            let Some(v) = cand else { continue };
-            let price = cm_primary_price(profile, data, &v);
-            if price < best {
-                best = price;
-                filter = id;
-                filtered = std::borrow::Cow::Owned(v);
+            if let Some(bytes) = cand {
+                forms.push(VotedForm { filter: id, bytes });
             }
+        }
+        return encode_best_form(data, profile, history, words, knobs, forms);
+    }
+    // The same exact vote, one form further: `ultra` offers the reversible text transform
+    // (`FILTER_TEXT`, id 12) against the plain form, and *codes both* rather than pricing one
+    // lane of each.
+    //
+    // The gate is the wordiness sample the `fast` lane already uses to admit its word
+    // transform (`filters::WORDINESS_MIN`), so "is this text" has one definition in the tree
+    // rather than two, and a block that is not text - `binaries`, `media`, `random` - pays
+    // neither the transform nor the second pass. The id is offered against `FILTER_NONE` only:
+    // a block the branch vote reached is code, not text, and the two gates are exclusive.
+    //
+    // This is the gate `the measurement log` §140 wanted and could not have. With a one-lane vote
+    // it reached four blocks, approved the transformed form on `silesia`, and grew that corpus
+    // 4,347 B: the vote measured the *primary lane's* difference and the ladder shipped
+    // another. Coding both forms makes the vote exact, so the transform can be offered as a
+    // pure measurement - a block it wins ships, a block it loses keeps the bytes it had.
+    if vote_allowed
+        && profile == Profile::Ultra
+        && filter == FILTER_NONE
+        && data.len() >= VOTE_MIN_BLOCK
+        && filters::wordiness(&data[..data.len().min(filters::WORDINESS_SAMPLE)])
+            >= filters::WORDINESS_MIN
+    {
+        if let Some(transformed) = text_transform(data) {
+            let plain = std::mem::replace(&mut filtered, std::borrow::Cow::Borrowed(&[] as &[u8]));
+            let forms = vec![
+                VotedForm {
+                    filter: FILTER_NONE,
+                    bytes: plain.into_owned(),
+                },
+                VotedForm {
+                    filter: FILTER_TEXT,
+                    bytes: transformed,
+                },
+            ];
+            return encode_best_form(data, profile, history, words, knobs, forms);
         }
     }
 
@@ -1868,6 +2063,15 @@ pub fn encode_with_history(
             if best.payload.len() >= data.len() {
                 Encoded::stored(data, Reason::StoredIncompressible)
             } else {
+                // Filter 12's payload is the *transformed* block, which is shorter than the
+                // block, so the reader cannot derive the length to ask the codec for from
+                // `raw_len` the way ids 7 and 8 derive theirs. One varint in front of the
+                // payload states it, inside the block and inside `stored_len` (so the stored
+                // digest covers it); the writer sets `BLOCK_FLAG_TRANSFORM_LEN` for it. No
+                // other filter carries a prefix.
+                if best.filter == FILTER_TEXT && !best.payload.is_empty() {
+                    best.payload = frame_text_payload(best.payload, filtered.len());
+                }
                 best
             }
         }
@@ -3455,6 +3659,7 @@ fn check_filter(filter: u8) -> Result<()> {
         | FILTER_BCJ
         | FILTER_BCJ2
         | FILTER_BCJ3
+        | FILTER_TEXT
         | filters::FILTER_PREV
         | FILTER_COLUMN
         | FILTER_COLUMN_DELTA => Ok(()),
@@ -3480,6 +3685,14 @@ fn check_filter(filter: u8) -> Result<()> {
         )),
         5 => Err(Error::Corrupt(
             "block filter 5 (UP) is reserved: no writer emits it, so this is damage",
+        )),
+        // Id 11 is the deflate-stream re-encoder's (`the format specification` §5.2), which this build does
+        // not implement and no writer here emits. It is *inside* `FILTER_MAX` - the bound
+        // moved past it when the text transform took 12 - so the index gate no longer stops
+        // it and the refusal has to name it here, or an archive from a build that has that
+        // filter would be refused with a message about an id nobody can place.
+        11 => Err(Error::Corrupt(
+            "block filter 11 (the deflate re-encoder) is not implemented in this build",
         )),
         _ => Err(Error::Corrupt("unknown block filter id")),
     }
@@ -3553,6 +3766,15 @@ pub fn decode_with_dict(
     // must then land on `expected_len` (the `LengthMismatch` after the filter match).
     let transposed_len = match transformed_len {
         Some(n) => n,
+        // Filter 12's payload is shorter than the block, so its length is only knowable from
+        // the block's own declaration. Without one the codec would be asked for `raw_len`
+        // bytes it does not have - a length mismatch deep inside a decoder instead of the
+        // rule that failed - so the filter refuses here (`the format specification` §5.2.1).
+        None if filter == FILTER_TEXT => {
+            return Err(Error::Corrupt(
+                "text filter payload with no declared transformed length",
+            ))
+        }
         // The column filter's payload is the transposed stream, which is the block plus a
         // fixed nine-byte header - so the lane's output length is known before decoding
         // and no new block-header field is needed.
@@ -3634,6 +3856,15 @@ pub fn decode_with_dict(
                 filters::column_delta_decode(&out[start..])
             }
             .ok_or(Error::Corrupt("column filter payload is not a table"))?;
+            install_decoded(out, start, expected_len, decoded)?;
+        }
+        FILTER_TEXT => {
+            // The coder produced the *transformed* stream (the reader took the length from
+            // the block's own varint), so the inverse has to land the block's own length:
+            // `install_decoded` is what checks that it did, and it refuses a stream whose
+            // dictionary does not reproduce the block exactly.
+            let decoded = crate::textdict::decode(&out[start..])
+                .ok_or(Error::Corrupt("text transform payload is not a text stream"))?;
             install_decoded(out, start, expected_len, decoded)?;
         }
         other => {
@@ -4205,8 +4436,8 @@ mod tests {
         assert_eq!(out, data, "filter 9's inverse must reproduce the block");
 
         // An id above FILTER_MAX is corruption and leaves nothing behind - the rule
-        // `a regression test` pins end to end at the index. `FILTER_MAX` is filter 10
-        // since 1.11, so the smallest id the gate must refuse is 11.
+        // `a regression test` pins end to end at the index. `FILTER_MAX` is filter 12
+        // since 1.13, so the smallest id the gate must refuse is 13.
         let mut out = Vec::new();
         let err = decode(CODEC_FAST, FILTER_MAX + 1, &payload, &mut out, data.len());
         assert!(err.is_err(), "filter {} must not decode", FILTER_MAX + 1);
@@ -4215,6 +4446,170 @@ mod tests {
         // And `apply_filter` refuses a block whose inverse does not reproduce it: that is
         // what keeps a bad transform from ever reaching an archive.
         assert!(apply_filter(FILTER_BCJ2, b"short").is_none());
+    }
+
+    /// Filter 12 through the real encode/decode pair, including the transformed length in
+    /// front of the payload - the one structural difference the id adds.
+    ///
+    /// The first end-to-end build of this id wrote the *payload's* length there instead of
+    /// the transformed one, and the unit test agreed with it because it built the prefix
+    /// itself. This one is framed by the encoder's own helper, so the bytes under test are
+    /// the bytes it writes (`the measurement log` §140.6).
+    #[test]
+    fn the_text_filter_round_trips() {
+        let mut data = Vec::with_capacity(1 << 16);
+        let mut x: u32 = 0x1234_5678;
+        while data.len() < (1 << 16) {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            data.extend_from_slice(
+                format!(
+                    "The section {x} of the treaty was read again and again, in 1789 and 1914,                      over the same words. "
+                )
+                .as_bytes(),
+            );
+        }
+        let transformed = text_transform(&data).expect("prose must take the text transform");
+        assert_ne!(transformed, data, "the transform must change the block");
+        let payload = fast::encode_block(&transformed, &fast::FastParams::fast());
+        let framed = frame_text_payload(payload.clone(), transformed.len());
+        // What the reader does: strip the declaration, hand its value to the codec.
+        let mut skip = 0usize;
+        let declared = crate::varint::read_varint(&framed, &mut skip).unwrap() as usize;
+        assert_eq!(declared, transformed.len(), "the prefix is the transformed length");
+        let mut out = Vec::new();
+        decode_with_dict(
+            CODEC_FAST,
+            FILTER_TEXT,
+            &framed[skip..],
+            &mut out,
+            data.len(),
+            Some(declared),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out, data, "filter 12's inverse must reproduce the block");
+
+        // The declaration is not optional: a text payload without one would be asked of the
+        // codec at the block's own length, so the filter refuses it outright.
+        let mut out = Vec::new();
+        let err = decode_with_dict(
+            CODEC_FAST,
+            FILTER_TEXT,
+            &framed[skip..],
+            &mut out,
+            data.len(),
+            None,
+            None,
+        );
+        assert!(err.is_err(), "a text payload with no declared length must be refused");
+
+        // A payload whose declared transformed length is longer than the block is damage, and
+        // it must be refused before the codec is entered - never decoded into a longer block.
+        let mut out = Vec::new();
+        let err = decode_with_dict(
+            CODEC_FAST,
+            FILTER_TEXT,
+            &payload,
+            &mut out,
+            data.len(),
+            Some(data.len() + 1),
+            None,
+        );
+        assert!(err.is_err(), "a transform longer than the block must be refused");
+        assert!(out.is_empty(), "a refused transform left bytes behind");
+
+        // A truncated dictionary is corruption, not a panic and not a short block.
+        let short = [0x01u8, 0x01, 0x01, 0x01];
+        let mut out = Vec::new();
+        let err = decode_with_dict(
+            CODEC_FAST,
+            FILTER_TEXT,
+            &short,
+            &mut out,
+            data.len(),
+            Some(2),
+            None,
+        );
+        assert!(err.is_err(), "a malformed text stream must be refused");
+        assert!(out.is_empty(), "a malformed text stream left bytes behind");
+    }
+
+    /// The `ultra` filter vote is **exact**: every form a block filter could ship in is
+    /// coded by the whole ladder, and the smallest *payload* wins - not the smallest price on
+    /// one lane, which is what the vote used to compare and what let `silesia` grow 4,347 B
+    /// (the earlier notes).
+    ///
+    /// The instrument is `encode_best_form`, the one function both vote sites go through, so
+    /// this pins the machinery on forms whose answers a test can check by hand rather than on
+    /// a sniffed BCJ pair (whose gain gate needs real executable bytes). The forms here are
+    /// deliberately not transforms of each other: the point is which *payload* is kept, and
+    /// three inputs of very different compressibility make that unambiguous.
+    #[test]
+    fn the_filter_vote_codes_every_form_and_ships_the_smallest_payload() {
+        // Prose compresses, noise does not, and a copy of the prose ties the first form.
+        let mut prose = Vec::with_capacity(120 << 10);
+        let mut x: u32 = 0x1357_9BDF;
+        while prose.len() < (120 << 10) {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            prose.extend_from_slice(
+                format!("the treaty was read again in 1789 and 1914, article {x}. ").as_bytes(),
+            );
+        }
+        let mut noise = Vec::with_capacity(prose.len());
+        let mut y: u64 = 0x9E37_79B1_85EB_CA87;
+        while noise.len() < prose.len() {
+            y ^= y << 13;
+            y ^= y >> 7;
+            y ^= y << 17;
+            noise.extend_from_slice(&y.to_le_bytes());
+        }
+        let knobs = Knobs {
+            level: Some(1),
+            ..Knobs::default()
+        };
+        let best = encode_best_form(
+            &prose,
+            Profile::Ultra,
+            None,
+            WordMode::Auto,
+            knobs,
+            vec![
+                VotedForm { filter: FILTER_NONE, bytes: noise.clone() },
+                VotedForm { filter: FILTER_NONE, bytes: prose.clone() },
+            ],
+        );
+        let prose_only = encode_form(
+            &prose,
+            Profile::Ultra,
+            None,
+            WordMode::Auto,
+            knobs,
+            Some(VotedForm { filter: FILTER_NONE, bytes: prose.clone() }),
+        );
+        assert_eq!(
+            best.payload.len(),
+            prose_only.payload.len(),
+            "the vote must keep the form whose *payload* is smallest, not the first one offered"
+        );
+        assert!(
+            best.payload.len() < noise.len() / 2,
+            "and it must be the prose payload, not the noise"
+        );
+
+        // A tie keeps the incumbent: same bytes in, the same form out, so a block where the
+        // extra forms gain nothing writes exactly the archive it wrote before.
+        let tied = encode_best_form(
+            &prose,
+            Profile::Ultra,
+            None,
+            WordMode::Auto,
+            knobs,
+            vec![
+                VotedForm { filter: FILTER_NONE, bytes: prose.clone() },
+                VotedForm { filter: FILTER_NONE, bytes: prose.clone() },
+            ],
+        );
+        assert_eq!(tied.payload, prose_only.payload, "a tie must not move a byte");
     }
 
     /// `the format specification` §5.2: a filter the reader cannot invert is corruption, never "no

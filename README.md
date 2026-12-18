@@ -95,7 +95,7 @@ there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 830 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 832 tests: unit + round-trip + corruption + fuzz smoke
 
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 cargo test --release --features stats --test fast_work   # 1 more: counted work, not time
@@ -136,7 +136,7 @@ measured.
 
 ## Status, honestly
 
-This is a research-grade format, not a product. The container is at **1.12**: 1.0 plus
+This is a research-grade format, not a product. The container is at **1.13**: 1.0 plus
 cross-block history (1.1), the PAQ lane (1.2), front-coded metadata (1.3), a packed
 metadata region (1.4), the chunk map (1.5), anchor history (1.6), Windows device names
 (1.7), one digest per file member (1.8) and, at 1.9, one XXH64 per block over its
@@ -152,7 +152,12 @@ length the filter hands back, not the length the codec produces. `stored_len` in
 varint, so the framing and the stored digest are unchanged, and no filter in this build asks
 for the flag: every archive it writes is byte-identical to the 1.11 writer's, which is why
 1.12 is raised only where the bit is declared (a streamed `ultra`) and not stamped on
-everything the way 1.9-1.11 were. Each of those is declared in `required_features` or by a required
+everything the way 1.9-1.11 were. 1.13 is the flag's first user: filter 12 (`TEXT`) puts a
+reversible word-dictionary transform in front of the ratio lane, so its blocks set block
+flag bit2 and declare `TEXT` (and `DEFLATE`, which gates the flag) at the header. It is
+offered at `ultra` only, and only on a block whose wordiness sample says it is text, so
+nothing else in an archive moves - an archive that carries no text block is byte-identical
+to the 1.12 writer's. Each of those is declared in `required_features` or by a required
 record kind, so a reader that predates it refuses such an archive instead of misreading
 it — the cross-block history of 1.1 alone took the snapshot corpus from 27.554 to
 48.814. Payload *method* ids move without a version bump, because they are inside a block and

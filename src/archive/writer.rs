@@ -2549,6 +2549,9 @@ struct DataWriter<'a> {
     used_bcj2: bool,
     /// At least one block went out with filter 10, so the header must name `BCJ3` (1.11).
     used_bcj3: bool,
+    /// At least one block went out with filter 12, so the header must name `TEXT` (1.13) and
+    /// declare `DEFLATE` for the transformed length in front of that block's payload.
+    used_text: bool,
     /// At least one payload is codec 1's method 15, so the header must name `FAST_LZ4`.
     used_fast_lz4: bool,
     /// At least one payload - a block's or the packed metadata region's - took codec 1's
@@ -2584,6 +2587,7 @@ impl<'a> DataWriter<'a> {
             && !self.used_coded_model
             && !self.used_bcj2
             && !self.used_bcj3
+            && !self.used_text
             && !self.used_fast_lz4
         {
             return Ok(());
@@ -2615,6 +2619,13 @@ impl<'a> DataWriter<'a> {
         if self.used_bcj3 {
             required |= features::BCJ3;
             minor = minor.max(format::VERSION_MINOR_BCJ3);
+        }
+        if self.used_text {
+            // Both bits: `TEXT` names the filter, and `DEFLATE` is what the block's
+            // `BLOCK_FLAG_TRANSFORM_LEN` is gated on - a reader refuses that flag without it
+            // (`reader::checked_header`), so the two travel together.
+            required |= features::TEXT | features::DEFLATE;
+            minor = minor.max(format::VERSION_MINOR_TEXT);
         }
         if self.used_coded_model {
             // A capability, not a version: the minor stays where it is, because a 1.7
@@ -2833,14 +2844,26 @@ impl<'a> DataWriter<'a> {
                 // Which dictionary the payload actually used is the codec's answer, not the
                 // profile's: `max` offers both and keeps the smaller payload, so the header
                 // has to follow the winner.
-                flags: if enc.history {
-                    if enc.anchor {
-                        format::BLOCK_FLAG_HISTORY | format::BLOCK_FLAG_DICT_ANCHOR
+                flags: {
+                    let mut f = if enc.history {
+                        if enc.anchor {
+                            format::BLOCK_FLAG_HISTORY | format::BLOCK_FLAG_DICT_ANCHOR
+                        } else {
+                            format::BLOCK_FLAG_HISTORY
+                        }
                     } else {
-                        format::BLOCK_FLAG_HISTORY
+                        0
+                    };
+                    // Filter 12's payload is the *transformed* block: the coder separates
+                    // it from nothing, so the transformed length travels in front of the
+                    // payload as the varint `BLOCK_FLAG_TRANSFORM_LEN` (1.12) declares. The
+                    // varint is inside `stored_len` - it is `enc.payload`'s own first bytes,
+                    // so the stored digest above already covers it - and the reader strips it
+                    // before the codec rather than passing it on.
+                    if enc.filter == crate::codec::FILTER_TEXT {
+                        f |= format::BLOCK_FLAG_TRANSFORM_LEN;
                     }
-                } else {
-                    0
+                    f
                 },
                 stored_digest: stored_hash,
             };
@@ -2908,6 +2931,9 @@ impl<'a> DataWriter<'a> {
             }
             if enc.filter == crate::codec::FILTER_BCJ2 {
                 self.used_bcj2 = true;
+            }
+            if enc.filter == crate::codec::FILTER_TEXT {
+                self.used_text = true;
             }
             // Held only for the next window's history, so it outlives every read of
             // `raw` in this body and no longer keeps the block alive while it is written.
@@ -4312,6 +4338,11 @@ fn write_archive(
             // block actually sets the flag, which is why this change moves no archive's bytes.
             feats |= features::DEFLATE;
             minor = minor.max(format::VERSION_MINOR_DEFLATE);
+            // And the 1.13 arrival, on the same contract: `ultra` may put filter 12 on a
+            // block whose wordiness sample says it is text, and a stream cannot patch its
+            // header after the fact.
+            feats |= features::TEXT;
+            minor = minor.max(format::VERSION_MINOR_TEXT);
             // `fastest` is the config that emits method 15, and a stream cannot patch its
             // header, so the capability is declared before the first block.
             feats |= features::FAST_LZ4;
@@ -4522,6 +4553,7 @@ fn write_archive(
         used_coded_model: false,
         used_bcj2: false,
         used_bcj3: false,
+        used_text: false,
         used_fast_lz4: false,
         declared_features: head_features,
         declared_minor: head_minor,
@@ -5607,6 +5639,7 @@ mod header_patch_tests {
                 used_coded_model: false,
                 used_bcj2: bcj2,
                 used_bcj3: bcj3,
+                used_text: false,
                 used_fast_lz4: false,
                 declared_features: declared,
                 declared_minor,
