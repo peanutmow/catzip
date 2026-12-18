@@ -51,6 +51,14 @@ pub mod textdict;
 pub mod crc32;
 pub mod xxh64;
 
+/// The container replay: filter id 11's forward transform and its inverse.
+///
+/// It lives in the library, not in the measurement probes, because the archive *and* the probes must run
+/// one implementation: the filter is recorded on a block only where this module's inverse has
+/// already reproduced it, and a probe that restated the same file with a second copy could
+/// prove a container the writer does not actually write.
+pub mod replay;
+
 pub use archive::{
     create, create_stream, Archive, Entry, EntryKind, Options, RecoveryGroup, RepairReport, Summary,
 };

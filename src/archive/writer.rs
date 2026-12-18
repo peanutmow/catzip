@@ -2552,6 +2552,12 @@ struct DataWriter<'a> {
     /// At least one block went out with filter 12, so the header must name `TEXT` (1.13) and
     /// declare `DEFLATE` for the transformed length in front of that block's payload.
     used_text: bool,
+    /// At least one block went out with filter 11, so the header must name `DEFLATE` (1.12),
+    /// the bit its `BLOCK_FLAG_TRANSFORM_LEN` is gated on. Set from the block's filter id
+    /// (`codec::FILTER_REPLAY`) rather than from the flag word, so the two cannot disagree: the
+    /// codec is the only thing that may name filter 11, and it always frames the payload with
+    /// the declaration.
+    used_replay: bool,
     /// At least one payload is codec 1's method 15, so the header must name `FAST_LZ4`.
     used_fast_lz4: bool,
     /// At least one payload - a block's or the packed metadata region's - took codec 1's
@@ -2588,6 +2594,7 @@ impl<'a> DataWriter<'a> {
             && !self.used_bcj2
             && !self.used_bcj3
             && !self.used_text
+            && !self.used_replay
             && !self.used_fast_lz4
         {
             return Ok(());
@@ -2626,6 +2633,16 @@ impl<'a> DataWriter<'a> {
             // (`reader::checked_header`), so the two travel together.
             required |= features::TEXT | features::DEFLATE;
             minor = minor.max(format::VERSION_MINOR_TEXT);
+        }
+        if self.used_replay {
+            // One bit and 1.12: `DEFLATE` covers the declaration in front of a filter-11
+            // payload, and 1.12 is the minor that introduced both the bit and the flag. The
+            // filter's own id needs no bit - it is inside `FILTER_MAX` and the reader inverts
+            // it, and a reader that *predates* it refuses at the header on `DEFLATE`, which is
+            // the whole job of the bit. Raised only where a block actually took the filter, so
+            // an archive that does not keeps the minor (and the bytes) it had.
+            required |= features::DEFLATE;
+            minor = minor.max(format::VERSION_MINOR_DEFLATE);
         }
         if self.used_coded_model {
             // A capability, not a version: the minor stays where it is, because a 1.7
@@ -2854,13 +2871,14 @@ impl<'a> DataWriter<'a> {
                     } else {
                         0
                     };
-                    // Filter 12's payload is the *transformed* block: the coder separates
-                    // it from nothing, so the transformed length travels in front of the
-                    // payload as the varint `BLOCK_FLAG_TRANSFORM_LEN` (1.12) declares. The
-                    // varint is inside `stored_len` - it is `enc.payload`'s own first bytes,
-                    // so the stored digest above already covers it - and the reader strips it
-                    // before the codec rather than passing it on.
-                    if enc.filter == crate::codec::FILTER_TEXT {
+                    // A payload whose filter changed the block's length carries that length in
+                    // front of it (`codec::carries_transform_len`): both ids frame it the same
+                    // way - id 12's transformed block is shorter than the block, id 11's
+                    // container longer - and the varint is inside `stored_len`, because it is
+                    // `enc.payload`'s own first bytes, so the stored digest above already
+                    // covers it. The reader strips it before the codec rather than passing it
+                    // on.
+                    if crate::codec::carries_transform_len(enc.filter) {
                         f |= format::BLOCK_FLAG_TRANSFORM_LEN;
                     }
                     f
@@ -2883,11 +2901,27 @@ impl<'a> DataWriter<'a> {
             // Everything that reads the payload reads it before the buffer may leave this
             // thread: the parity XOR, and the two capability bits its first bytes decide.
             let close_group = self.parity_add(payload)?;
-            if enc.codec == crate::codec::CODEC_FAST && crate::fast::carries_lz4(payload) {
+            // The capability bits below read the payload's *method byte*, and a block that
+            // declared its transformed length keeps that byte behind the declaration
+            // (`format::BLOCK_FLAG_TRANSFORM_LEN`), so the reader of those bits has to skip it
+            // exactly as the archive's own decoder does - otherwise a method-15 or method-13
+            // payload behind a varint goes undeclared, and a reader that cannot decode it does
+            // not refuse at the header.
+            let coded = if crate::codec::carries_transform_len(enc.filter) {
+                let mut at = 0usize;
+                let _ = crate::varint::read_varint(payload, &mut at);
+                &payload[at..]
+            } else {
+                payload
+            };
+            if enc.codec == crate::codec::CODEC_FAST && crate::fast::carries_lz4(coded) {
                 self.used_fast_lz4 = true;
             }
-            if enc.codec == crate::codec::CODEC_FAST && crate::fast::carries_coded_model(payload) {
+            if enc.codec == crate::codec::CODEC_FAST && crate::fast::carries_coded_model(coded) {
                 self.used_coded_model = true;
+            }
+            if enc.filter == crate::codec::FILTER_REPLAY {
+                self.used_replay = true;
             }
             let queued = matches!(self.out, Emit::Queued(_));
             if queued {
@@ -4331,11 +4365,11 @@ fn write_archive(
             // And once more for 1.12: a block may declare the length its payload is
             // transformed to (`format::BLOCK_FLAG_TRANSFORM_LEN`), which an ultra archive is
             // the one that may set, and a stream has to promise the capability before the
-            // first block. No filter in this build asks for the flag, so a streamed ultra
-            // archive carries the bit and 1.12 without using either - the same "may carry it"
-            // contract `BCJ2`, `BCJ3`, `PQ` and `FAST_LZ4` are declared under. A *file* keeps
-            // the 1.11 floor at the bottom of this function and is raised to 1.12 only when a
-            // block actually sets the flag, which is why this change moves no archive's bytes.
+            // first block. `ultra` is where both length-changing filters live (ids 11 and 12),
+            // so the bit and the minor are promised here and a *file* is raised to them at the
+            // bottom of this function only when a block actually carries one - which is why
+            // this moves no file archive's bytes. The same "may carry it" contract as `BCJ2`,
+            // `BCJ3`, `PQ` and `FAST_LZ4` above.
             feats |= features::DEFLATE;
             minor = minor.max(format::VERSION_MINOR_DEFLATE);
             // And the 1.13 arrival, on the same contract: `ultra` may put filter 12 on a
@@ -4554,6 +4588,7 @@ fn write_archive(
         used_bcj2: false,
         used_bcj3: false,
         used_text: false,
+        used_replay: false,
         used_fast_lz4: false,
         declared_features: head_features,
         declared_minor: head_minor,
@@ -5640,6 +5675,7 @@ mod header_patch_tests {
                 used_bcj2: bcj2,
                 used_bcj3: bcj3,
                 used_text: false,
+                used_replay: false,
                 used_fast_lz4: false,
                 declared_features: declared,
                 declared_minor,

@@ -125,11 +125,33 @@ pub const FILTER_TEXT: u8 = 12;
 /// the coded length from the id alone.
 pub const FILTER_COLUMN_DELTA: u8 = filters::FILTER_COLUMN_DELTA;
 
+/// The container replay: filter **11**, `the format specification` §5.2. Every deflate stream in the block (a
+/// zip member, a PNG's IDAT runs, a gzip body) and every GIF's LZW code stream is restated as
+/// its symbols and pixels inside one container (`crate::replay`), so the codec sees what the
+/// entropy stage behind it already spent instead of the bytes it spent.
+///
+/// **The one filter whose payload is a container of its own length**, which is why it is the
+/// flag `format::BLOCK_FLAG_TRANSFORM_LEN` exists for: `raw_len` is the length the filter hands
+/// *back*, and the container is 1.16x a mixed media file, so the codec's output length cannot
+/// be derived from the block header the way ids 7 and 8 derive theirs. The flag carries the
+/// coded length and is gated on `features::DEFLATE` (minor 12), which is what a reader that
+/// predates this id refuses at the header instead of calling a sound archive corrupt.
+///
+/// It is offered by a *vote*, not by a detector: `ultra` codes the block raw and replayed and
+/// keeps this id only where the shipped payload is strictly smaller. A filter whose transform
+/// expands - and this one always expands - can only be justified by the measurement of what
+/// the codec does with it, so there is no other rule that would do.
+pub const FILTER_REPLAY: u8 = 11;
+
 /// Highest filter id `the format specification` §5.2 defines. Anything above it is damage or a hostile
 /// archive, not a filter from a newer build - the same argument as `CODEC_MAX`. Note this
 /// is the bound a header is *checked* against, not the set this build inverts: ids 3, 4
 /// and 5 are inside it, are never emitted, and `decode_with_dict` refuses them as
 /// unsupported, which is what §5.2 asks of a filter this build cannot reproduce.
+///
+/// Ids 0..=12 are all named in this build now that 11 is `FILTER_REPLAY`, so the bound
+/// itself does not move: 12 stays the highest id §5.2 defines and every gap below it is a
+/// reserved id rather than an undefined one, which is exactly what §5.2's table says.
 pub const FILTER_MAX: u8 = FILTER_TEXT;
 
 /// Per mille of sampled 24-byte runs a block must share with the previous block
@@ -808,20 +830,37 @@ fn text_transform(data: &[u8]) -> Option<Vec<u8>> {
     Some(t)
 }
 
-/// Frame a filter-12 payload: the transformed block's length, then the codec's stream.
+/// Frame a payload of a filter that declared its transformed length: that length, then the
+/// codec's stream.
 ///
 /// The reader takes this varint (`format::BLOCK_FLAG_TRANSFORM_LEN`), asks the codec for
-/// exactly the length it names, and inverts the transform over the result. The value is the
+/// exactly the length it names, and inverts the filter over the result. The value is the
 /// *transformed* length and not the payload's: the filter layer inverts what the codec
 /// decoded, so a payload length here produces an archive that decodes to the wrong number of
 /// bytes. Both sides go through this one helper's mirror image in the reader, so they cannot
-/// disagree (`the measurement log` §140.6 - the first end-to-end run of this id had exactly that
+/// disagree (`the measurement log` §140.6 - the first end-to-end run of id 12 had exactly that
 /// defect, because the unit test had built the framing itself and agreed with the encoder).
-fn frame_text_payload(payload: Vec<u8>, transformed_len: usize) -> Vec<u8> {
+///
+/// Two ids use it and they use it for opposite reasons: id 12's transform is shorter than the
+/// block (so `raw_len` over-states what the codec produces) and id 11's container is longer
+/// (so `raw_len` under-states it). One field holds both because what it states is the codec's
+/// output length, not a delta.
+fn frame_transformed_payload(payload: Vec<u8>, transformed_len: usize) -> Vec<u8> {
     let mut p = Vec::with_capacity(payload.len() + 4);
     crate::varint::write_varint(&mut p, transformed_len as u64);
     p.extend_from_slice(&payload);
     p
+}
+
+/// Does a block that names this filter declare its transformed length in front of the payload
+/// (`format::BLOCK_FLAG_TRANSFORM_LEN`)?
+///
+/// The writer reads it to set the flag and to find the codec's method byte behind the varint
+/// (the two capability probes that decide `FAST_LZ4` and `FAST_SPLIT_CODED`), and the reader's
+/// `declared_transform_len` is the other half of the same rule. One predicate, so a third
+/// length-changing id cannot be taught to one of those three and forgotten in the others.
+pub fn carries_transform_len(filter: u8) -> bool {
+    matches!(filter, FILTER_REPLAY | FILTER_TEXT)
 }
 
 /// Apply a filter, returning the filtered bytes. `None` means "do not use it".
@@ -901,6 +940,20 @@ pub fn apply_filter(filter: u8, data: &[u8]) -> Option<Vec<u8>> {
         // codes it, and `text_transform` is the one gate it has to pass. It is routed through
         // here anyway so the id has exactly one implementation on the encode side.
         FILTER_TEXT => text_transform(data),
+        // The container replay (id 11). `crate::replay::apply` runs the inverse and compares
+        // before it answers, so a container this build cannot put back together is refused
+        // here and never discovered at extraction - the same contract ids 1, 9 and 10 keep.
+        //
+        // There is deliberately no gain gate of the shape ids 1/9/10 use: the container is
+        // *larger* than the block (1.16x on `media`), so a fast-lane sample of the two forms
+        // would reject it everywhere, and the point of the filter is that a model codes the
+        // restated symbols better than the bytes they came from. What decides is the vote in
+        // [`encode_form`], which measures the payload that actually ships.
+        //
+        // `None` covers both halves of the error discipline: a block with no container this
+        // build understands (no zip, no PNG IDAT, no GIF - never guessed at) and one whose
+        // container does not rebuild it.
+        FILTER_REPLAY => crate::replay::apply(data),
         _ => None,
     }
 }
@@ -1361,27 +1414,64 @@ fn encode_form(
     // 4,347 B: the vote measured the *primary lane's* difference and the ladder shipped
     // another. Coding both forms makes the vote exact, so the transform can be offered as a
     // pure measurement - a block it wins ships, a block it loses keeps the bytes it had.
-    if vote_allowed
+    //
+    // Both length-changing ids are offered here, in one list, because the rule is the same one
+    // and the two proposals cannot both ship: a block carries one id, so a block that happens
+    // to be both text and a container would otherwise be decided by whichever gate was written
+    // first. Each keeps its own admission test - wordiness for id 12, a magic scan plus a walk
+    // that rebuilds for id 11 - and a form that is not admitted is simply not in the list, so a
+    // block that passes neither pays nothing and keeps the payload it had.
+    //
+    // # Filter 11, the container replay
+    //
+    // Its transform *always* expands (the container is 1.16x the file on `media`), so no cheap
+    // sample can price it and it can only be justified by coding both forms. The gate is
+    // `looks_replayable` - the magics the parsers in `crate::replay` require - so a block with
+    // no zip, no PNG IDAT and no GIF pays one scan and nothing else; `apply_filter` then has to
+    // find a container it can walk *and rebuild*, so a block that carries a magic but no
+    // complete container costs a parse and no model pass. `apply` runs the inverse and compares
+    // before it answers, which is the writer's self-check for this id: the id is recorded only
+    // where the container has already reproduced the block.
+    //
+    // Order matters only for ties, and the order is the existing one: a tie keeps the earliest
+    // form, so text (the narrower gate, and the id that shipped first) wins a tie against the
+    // container. Both are strictly-smaller-wins, so a form that pays nothing moves no byte.
+    let text_form = if vote_allowed
         && profile == Profile::Ultra
         && filter == FILTER_NONE
         && data.len() >= VOTE_MIN_BLOCK
         && filters::wordiness(&data[..data.len().min(filters::WORDINESS_SAMPLE)])
             >= filters::WORDINESS_MIN
     {
-        if let Some(transformed) = text_transform(data) {
-            let plain = std::mem::replace(&mut filtered, std::borrow::Cow::Borrowed(&[] as &[u8]));
-            let forms = vec![
-                VotedForm {
-                    filter: FILTER_NONE,
-                    bytes: plain.into_owned(),
-                },
-                VotedForm {
-                    filter: FILTER_TEXT,
-                    bytes: transformed,
-                },
-            ];
-            return encode_best_form(data, profile, history, words, knobs, forms);
-        }
+        text_transform(data).map(|t| VotedForm {
+            filter: FILTER_TEXT,
+            bytes: t,
+        })
+    } else {
+        None
+    };
+    let replay_form = if vote_allowed
+        && profile == Profile::Ultra
+        && filter == FILTER_NONE
+        && data.len() >= VOTE_MIN_BLOCK
+        && crate::replay::looks_replayable(data)
+    {
+        crate::replay::apply(data).map(|c| VotedForm {
+            filter: FILTER_REPLAY,
+            bytes: c,
+        })
+    } else {
+        None
+    };
+    if text_form.is_some() || replay_form.is_some() {
+        let plain = std::mem::replace(&mut filtered, std::borrow::Cow::Borrowed(&[] as &[u8]));
+        let mut forms = vec![VotedForm {
+            filter,
+            bytes: plain.into_owned(),
+        }];
+        forms.extend(text_form);
+        forms.extend(replay_form);
+        return encode_best_form(data, profile, history, words, knobs, forms);
     }
 
     // The word transform, when the caller asked for it (`--words`): replacing each
@@ -2063,14 +2153,16 @@ fn encode_form(
             if best.payload.len() >= data.len() {
                 Encoded::stored(data, Reason::StoredIncompressible)
             } else {
-                // Filter 12's payload is the *transformed* block, which is shorter than the
-                // block, so the reader cannot derive the length to ask the codec for from
-                // `raw_len` the way ids 7 and 8 derive theirs. One varint in front of the
-                // payload states it, inside the block and inside `stored_len` (so the stored
-                // digest covers it); the writer sets `BLOCK_FLAG_TRANSFORM_LEN` for it. No
-                // other filter carries a prefix.
-                if best.filter == FILTER_TEXT && !best.payload.is_empty() {
-                    best.payload = frame_text_payload(best.payload, filtered.len());
+                // A payload whose filter changed the block's length declares what the codec
+                // *produced*, which the reader cannot derive from `raw_len` the way ids 7 and 8
+                // derive theirs. One varint in front of the payload states it, inside the block
+                // and inside `stored_len` (so the stored digest covers it), and the writer sets
+                // `BLOCK_FLAG_TRANSFORM_LEN` for exactly these ids. No other filter carries a
+                // prefix. The two ids are on opposite sides of `raw_len` - id 12's transformed
+                // block is shorter, id 11's container longer - and the field states the length,
+                // not a delta, so one arm covers both.
+                if carries_transform_len(best.filter) && !best.payload.is_empty() {
+                    best.payload = frame_transformed_payload(best.payload, filtered.len());
                 }
                 best
             }
@@ -3674,9 +3766,9 @@ pub fn cm_candidate(data: &[u8]) -> bool {
 
 /// Refuse a container filter this build cannot invert, before any payload is decoded.
 ///
-/// `the format specification` §5.2 freezes eleven ids. Seven are inverted by [`decode_with_dict`]: NONE,
-/// BCJ, BCJ2, BCJ3, DELTA_PREV, COLUMN and COLUMN_DELTA. DELTA2, DELTA4 and `UP` are
-/// reserved: no conforming writer emits them, so an archive that declares itself
+/// `the format specification` §5.2 freezes twelve ids. Nine are inverted by [`decode_with_dict`]: NONE,
+/// BCJ, BCJ2, BCJ3, REPLAY, DELTA_PREV, COLUMN, COLUMN_DELTA and TEXT. DELTA2, DELTA4 and
+/// `UP` are reserved: no conforming writer emits them, so an archive that declares itself
 /// readable and then carries one is damaged, and the three are `Corrupt` - the same
 /// verdict as an id above [`FILTER_MAX`], and the rule `a regression test` pins end
 /// to end.
@@ -3698,6 +3790,7 @@ fn check_filter(filter: u8) -> Result<()> {
         | FILTER_BCJ2
         | FILTER_BCJ3
         | FILTER_TEXT
+        | FILTER_REPLAY
         | filters::FILTER_PREV
         | FILTER_COLUMN
         | FILTER_COLUMN_DELTA => Ok(()),
@@ -3724,14 +3817,11 @@ fn check_filter(filter: u8) -> Result<()> {
         5 => Err(Error::Corrupt(
             "block filter 5 (UP) is reserved: no writer emits it, so this is damage",
         )),
-        // Id 11 is the deflate-stream re-encoder's (`the format specification` §5.2), which this build does
-        // not implement and no writer here emits. It is *inside* `FILTER_MAX` - the bound
-        // moved past it when the text transform took 12 - so the index gate no longer stops
-        // it and the refusal has to name it here, or an archive from a build that has that
-        // filter would be refused with a message about an id nobody can place.
-        11 => Err(Error::Corrupt(
-            "block filter 11 (the deflate re-encoder) is not implemented in this build",
-        )),
+        // Id 11 used to be refused here, by name, while this build had no container replay.
+        // It is `FILTER_REPLAY` now and is inverted above with every other implemented id, so
+        // the only ids this arm still names are the reserved ones - and the next free id is
+        // only free until a filter takes it, which is why the refusal is a `_` and the table
+        // in `the format specification` §5.2, not this match, is what says which ids exist.
         _ => Err(Error::Corrupt("unknown block filter id")),
     }
 }
@@ -3811,6 +3901,17 @@ pub fn decode_with_dict(
         None if filter == FILTER_TEXT => {
             return Err(Error::Corrupt(
                 "text filter payload with no declared transformed length",
+            ))
+        }
+        // Filter 11's container is a property of the streams inside the block, so its length
+        // cannot be derived from `raw_len` either - the block is 1.16x the container on
+        // `media`, and the direction of the difference is not even fixed. A block that names
+        // id 11 without declaring that length is damage, and it is refused here rather than
+        // handed to the codec as `raw_len` bytes, which would decode the wrong number of bytes
+        // and only fail later, at the block digest.
+        None if filter == FILTER_REPLAY => {
+            return Err(Error::Corrupt(
+                "replay filter payload with no declared transformed length",
             ))
         }
         // The column filter's payload is the transposed stream, which is the block plus a
@@ -3903,6 +4004,16 @@ pub fn decode_with_dict(
             // dictionary does not reproduce the block exactly.
             let decoded = crate::textdict::decode(&out[start..])
                 .ok_or(Error::Corrupt("text transform payload is not a text stream"))?;
+            install_decoded(out, start, expected_len, decoded)?;
+        }
+        FILTER_REPLAY => {
+            // `crate::replay::invert` rebuilds exactly the file the container came from, and
+            // it refuses a container that declares anything but `expected_len` - which is the
+            // only number this arm has to hand it, and the check that keeps it from allocating
+            // a buffer the payload does not carry.
+            let decoded = crate::replay::invert(&out[start..], expected_len).map_err(|_| {
+                Error::Corrupt("replay filter payload is not a container for this block")
+            })?;
             install_decoded(out, start, expected_len, decoded)?;
         }
         other => {
@@ -4535,7 +4646,7 @@ mod tests {
         let transformed = text_transform(&data).expect("prose must take the text transform");
         assert_ne!(transformed, data, "the transform must change the block");
         let payload = fast::encode_block(&transformed, &fast::FastParams::fast());
-        let framed = frame_text_payload(payload.clone(), transformed.len());
+        let framed = frame_transformed_payload(payload.clone(), transformed.len());
         // What the reader does: strip the declaration, hand its value to the codec.
         let mut skip = 0usize;
         let declared = crate::varint::read_varint(&framed, &mut skip).unwrap() as usize;
