@@ -1321,6 +1321,73 @@ const LINE_COL_MM_WIDE_LONG_X86_EXP4: u16 =
 /// the body itself - one block's worth of bytes, held for the length of the pass.
 pub const METHOD_CM_COL_TS: u8 = 95;
 
+/// The widest counter table any payload of a *shipped* id may declare, in bits: 2^27
+/// slots, which is what `ultra` has used since an earlier sweep.
+///
+/// It is a ceiling and not a size: every CM payload carries its own table size in the
+/// `uvar mem` the encoder writes from `decoder_mem_bytes`, and the decoder recovers it
+/// with `mem_bits_from_declared`, clamped to this. A crafted header cannot make a reader
+/// allocate more than 2^27 slots x the model's slot width for a block.
+const MEM_BITS_SHIPPED_MAX: u32 = 27;
+
+/// The widest counter table a payload may declare *at all*: 2^28 slots, which only
+/// [`METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28`] may name.
+///
+/// Why this is a method byte and not a raised constant: the declared figure is inside the
+/// payload, so a 2^28 pair lane declares ~1.09 GiB of decoder memory, which a 1.10 reader
+/// - whose `mem_bits_from_declared` stops at 2^27 - reads back as 2^27, builds a counter
+/// table half the size, and decodes into rubbish that fails the block digest as
+/// "compressed stream truncated". A build that does not know the *id* refuses the block by
+/// name instead, which is the difference between a format change and a constant change.
+const MEM_BITS_MAX: u32 = 28;
+
+/// The largest counter table a payload of `method` may declare.
+///
+/// The one id whose entire purpose is the wider table is 98; every other id keeps the
+/// 2^27 ceiling it was shipped with, byte for byte, so no archive written yesterday
+/// changes what it decodes to.
+fn mem_ceiling_for_method(method: u8) -> u32 {
+    if method == METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28 {
+        MEM_BITS_MAX
+    } else {
+        MEM_BITS_SHIPPED_MAX
+    }
+}
+
+/// Method 92's lane with the counter table at **2^28 slots** instead of 2^27 (id 98).
+///
+/// This is the largest ratio lever this project has left on the table, and the one a
+/// *constant* change could not ship. The counter table is 2^27 slots of four bytes on
+/// every pair lane and the long-context family reads it twenty-two times a bit; one more
+/// bit of it is worth **0.19-0.33 %** on a 1 MiB block (`a measurement probe`, the three
+/// long-context lanes, three corpora) and **-0.315 %** on the whole `canterbury` corpus
+/// with every lane raised (`the measurement log` §139.1b).
+///
+/// What does *not* work is raising the constant: `mem_bits_from_declared` stops at 2^27,
+/// so a 1.10 reader handed a payload that declares 2^28's 1,090,584,576 B rebuilds a 2^27
+/// table and decodes to the wrong bytes - measured, not predicted: `cat test` on such an
+/// archive returns rc=2 "compressed stream truncated" from every earlier build while the
+/// raised build returns "ok, 13 entries". An id the reader does not implement is refused
+/// by name instead, which is what makes this the same trade as every other method byte in
+/// this table rather than a format break (`the measurement log` §139.4 has both runs).
+///
+/// The lane is 92's exactly - V29, the long-context word, the agreement stage - and the
+/// only thing the id adds is the ceiling on the figure the payload declares. The table
+/// size itself still travels in the payload, as it does for every CM id, so a payload that
+/// declares 2^27 decodes at 2^27 and the id is not a second spelling of "28".
+///
+/// Cost: one more full CM pass per admitted block, at 1,156 MiB of charge against a pair
+/// lane's 644 - which is what `codec::plan_pool` prices, and what makes the pool hold six
+/// concurrent passes instead of seven. `the measurement log` §139.3 has the peak working set
+/// (unchanged), the pack wall cost and the reader's 1.29 GiB.
+pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28: u8 = 98;
+
+/// The fourth switch word method 98 is: 92's, unchanged.
+///
+/// The wide table is not a model switch - it is the size of the table the existing
+/// switches already read - so the word, the third word, `exp` and `exp2` are all 92's.
+const LINE_COL_MM_WIDE_LONG_TABLE28_EXP4: u16 = LINE_COL_MM_WIDE_LONG_AGREE_EXP4;
+
 /// The columnar form of a dated table (method 95). Declines - returns a stored payload -
 /// when the block is not a comma table with a monotone date column.
 pub fn encode_column_ts_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
@@ -1968,6 +2035,26 @@ pub fn encode_line_col_mm_wide_long_agree_block(data: &[u8], mem: &CmParams) -> 
     p.exp3 = MM_CONTINUE | MM_CONTINUE2;
     p.exp4 = LINE_COL_MM_WIDE_LONG_AGREE_EXP4;
     encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE)
+}
+
+/// Method 92's lane with the counter table at 2^28 slots (method 98), see
+/// [`METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28`].
+///
+/// Two things, and only two, differ from [`encode_line_col_mm_wide_long_agree_block`]:
+/// the id in the payload and `mem_bits`, which is 2^28 here whatever the caller holds
+/// (the caller's `mem` supplies the rates, the match model and the record length as
+/// usual). The declared figure then follows from `decoder_mem_bytes`, which is the whole
+/// mechanism: a reader that implements the id reconstructs 2^28 from it, and a reader
+/// that does not refuses the block by name.
+pub fn encode_line_col_mm_wide_long_table28_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = LINE_COL_MM_WIDE_EXP2;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+    p.exp4 = LINE_COL_MM_WIDE_LONG_TABLE28_EXP4;
+    p.mem_bits = MEM_BITS_MAX;
+    encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28)
 }
 
 /// Method 84's lane with the per-context mixer learning rate (method 88), see
@@ -3247,7 +3334,7 @@ pub fn decoder_mem_bytes(p: &CmParams) -> u64 {
     // `mem_bits_from_declared` allows, so an unclamped declaration is a payload that
     // does not round-trip.
     let slots: u64 = if p.big_match { 1 << 24 } else { 1 << 20 };
-    (1u64 << p.mem_bits.clamp(16, 27)) * p.model.slot_bytes()
+    (1u64 << p.mem_bits.clamp(16, MEM_BITS_MAX)) * p.model.slot_bytes()
         + slots * 4 * p.model.match_tables()
         + 64 * 1024
         + extra_table_bytes(p.exp4)
@@ -3291,6 +3378,8 @@ fn method_exp3(method: u8) -> u16 {
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
         | METHOD_CM_JSON_KEYS => LINE_COL_MM_WIDE_EXP3,
+        | METHOD_CM_JSON_KEYS
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28 => LINE_COL_MM_WIDE_EXP3,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => {
             MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET
         }
@@ -3310,6 +3399,7 @@ fn method_exp4(method: u8) -> u16 {
             LINE_COL_MM_WIDE_LONG_FINE_EXP4
         }
         METHOD_CM_LINE_COL_MM_WIDE_LONG_X86 => LINE_COL_MM_WIDE_LONG_X86_EXP4,
+        METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28 => LINE_COL_MM_WIDE_LONG_TABLE28_EXP4,
         _ => 0,
     }
 }
@@ -3322,17 +3412,39 @@ fn method_exp4(method: u8) -> u16 {
 /// clamped to `16..=27` bits: a hostile header cannot make the decoder allocate more
 /// than 256 MiB of counters, and a truncated one cannot make it allocate nothing.
 fn mem_bits_from_declared(declared: u64, model: Model, big_match: bool, extra: u64) -> u32 {
+    // The ceiling every id but 98 has: the one this function was written with, kept as
+    // its own name so a caller that cannot see a method byte (a test, a probe) asks for
+    // exactly what it always did.
+    mem_bits_from_declared_up_to(declared, model, big_match, extra, MEM_BITS_SHIPPED_MAX)
+}
+
+/// [`mem_bits_from_declared`] with the ceiling spelled out, because one id (98) declares a
+/// table one bit wider than every other one.
+///
+/// The ceiling is `mem_ceiling_for_method`'s, applied by both callers that hold a method
+/// byte (`decode_inner` and `payload_params`), so the figure a payload declares and the
+/// table the decoder builds cannot disagree about which ids may reach 2^28.
+fn mem_bits_from_declared_up_to(
+    declared: u64,
+    model: Model,
+    big_match: bool,
+    extra: u64,
+    ceiling: u32,
+) -> u32 {
     let slots: u64 = if big_match { 1 << 24 } else { 1 << 20 };
     let fixed: u64 = slots * 4 * model.match_tables() + 64 * 1024 + extra;
     let per = declared.saturating_sub(fixed) / model.slot_bytes();
     let bits = 63 - per.max(1).leading_zeros();
-    // 2^27 is the ceiling: a 32 MiB block puts two input bytes in every slot of a
-    // 2^26 table and measured +1.2 % from doubling it (the measurement log §22), so the
-    // larger table has to be expressible. The worst case a crafted header can ask
-    // for is 256 MiB of counters plus 8 MiB of match tables per block, which the
-    // reader turns into a concurrency limit through `declared_memory` - the clamp
-    // alone would not bound a 24-thread extraction.
-    bits.clamp(16, 27)
+    // 2^27 is the ceiling for every id but 98: a 32 MiB block puts two input bytes in
+    // every slot of a 2^26 table and measured +1.2 % from doubling it (the measurement log
+    // §22), so the larger table has to be expressible. The worst case a crafted header
+    // can ask for is 256 MiB of counters plus 8 MiB of match tables per block, which the
+    // reader turns into a concurrency limit through `declared_memory` - the clamp alone
+    // would not bound a 24-thread extraction. Method 98's ceiling is 2^28 (1 GiB of
+    // counters, 1.09 GiB of declared memory per block), which is why it is a method byte
+    // of its own: a reader that does not know the id refuses it by name rather than
+    // rebuilding a table half the size and mis-decoding the block.
+    bits.clamp(16, ceiling)
 }
 
 /// The `exp`/`exp2` feature words a method byte *is*, for the lanes that carry their
@@ -3378,6 +3490,10 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
         | METHOD_CM_JSON_KEYS => Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2)),
+        | METHOD_CM_JSON_KEYS
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28 => {
+            Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2))
+        }
         _ => None,
     }
 }
@@ -3394,7 +3510,13 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
 /// Counting what is allocated, in one place, is the only version of this that cannot
 /// drift from `CmModel::new`.
 fn model_bytes(p: &CmParams) -> u64 {
-    let p = p.clamped();
+    // The widest table any id may name, not `clamped()`'s shipped 2^27: this is a
+    // *pricing* function, and method 98's 2^28 pass is 1.09 GiB. Pricing it at 2^27
+    // would hand the reader more concurrent 2^28 blocks than the budget allows, which is
+    // the over-commit the pool exists to stop.
+    let mut wide = *p;
+    wide.mem_bits = wide.mem_bits.clamp(16, MEM_BITS_MAX);
+    let p = &wide;
     let size = 1u64 << p.mem_bits;
     let state_mode = p.model.state_counters() || p.exp & 16 != 0;
     let pair_mode = p.model.pair_counters() || (state_mode && p.exp & 64 != 0);
@@ -3548,7 +3670,13 @@ fn payload_params(method: u8, declared: u64) -> Option<CmParams> {
     let mut p = params_for_method(method).unwrap_or_else(CmParams::max);
     p.model = model;
     p.big_match = big_match;
-    p.mem_bits = mem_bits_from_declared(declared, model, big_match, extra_table_bytes(method_exp4(method)));
+    p.mem_bits = mem_bits_from_declared_up_to(
+        declared,
+        model,
+        big_match,
+        extra_table_bytes(method_exp4(method)),
+        mem_ceiling_for_method(method),
+    );
     if let Some((exp, exp2)) = method_switches(method) {
         p.exp = exp;
         p.exp2 = exp2;
@@ -4173,12 +4301,12 @@ impl CmModel {
         // which rebuilds `mem_bits` from the declared memory, clamped the same way -
         // built 2^16 and 2^14. Different model, same output length, `Ok`.
         let mut clamped = *p;
-        clamped.mem_bits = p.mem_bits.clamp(16, 27);
+        clamped.mem_bits = p.mem_bits.clamp(16, MEM_BITS_MAX);
         let p = &clamped;
-        // The ceiling is `mem_bits_from_declared`'s, so a model built by an encoder
+        // The ceiling is `mem_bits_from_declared_up_to`'s, so a model built by an encoder
         // always matches the model the decoder rebuilds from the payload. Every encoder
         // path gets this, including the ones that write their own header.
-        let size = 1usize << p.mem_bits.clamp(16, 27);
+        let size = 1usize << p.mem_bits.clamp(16, MEM_BITS_MAX);
         let match_bits = match_bits_for(p);
         let mixer_ctxs = if p.exp & 32 != 0 {
             32768
@@ -7095,11 +7223,15 @@ fn encode_body(data: &[u8], p: &CmParams, method: u8) -> Vec<u8> {
         "the probe lane writes its own header: use `encode_experiment3`"
     );
     // The payload declares `decoder_mem_bytes(p)` and the decoder recovers the table
-    // size from that figure, clamped to 16..=27. Encoding above the ceiling therefore
-    // used to build a larger model than the one the decoder could reconstruct, and the
-    // payload did not round-trip (found by probing `kennedy.xls` at 2^28, which
-    // reported MISMATCH). Clamping here keeps the declaration and the model in step.
-    let p = &p.clamped();
+    // size from that figure, clamped to 16..=27 - or 16..=28 for method 96, the one id
+    // that may name the wider table. Encoding above the ceiling therefore used to build
+    // a larger model than the one the decoder could reconstruct, and the payload did not
+    // round-trip (found by probing `kennedy.xls` at 2^28, which reported MISMATCH).
+    // Clamping here, to the *method's* ceiling, keeps the declaration and the model in
+    // step for both.
+    let mut within = *p;
+    within.mem_bits = within.mem_bits.clamp(16, mem_ceiling_for_method(method));
+    let p = &within;
     if data.len() < 32 {
         let mut out = Vec::with_capacity(data.len() + 1);
         out.push(crate::lz::METHOD_STORED);
@@ -7264,6 +7396,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
         | METHOD_CM_COL_TS
         | METHOD_CM_JSON_KEYS => Model::V29,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => Model::V29,
@@ -7356,6 +7489,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
+            | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
             | METHOD_CM_LINE_PAIR_BM_BUCKET
             | METHOD_CM_LINE_PAIR_BUCKET
             | METHOD_CM_EXPERIMENT
@@ -7421,6 +7555,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
+                | METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28
                 | METHOD_CM_LINE_PAIR_BM_BUCKET
                 | METHOD_CM_LINE_PAIR_BUCKET
                 | METHOD_CM_EXPERIMENT
@@ -7591,11 +7726,12 @@ fn decode_inner(
         }
         declared_mem as u32
     } else {
-        mem_bits_from_declared(
+        mem_bits_from_declared_up_to(
             declared_mem,
             decoded_model,
             method_big_match(method),
             extra_table_bytes(method_exp4(method)),
+            mem_ceiling_for_method(method),
         )
     };
     // The record length is part of the model, so it sits in the payload ahead of
@@ -11692,6 +11828,88 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         assert_eq!(lane.exp4, LINE_COL_MM_WIDE_LONG_FINE_EXP4, "94's fourth word");
     }
 
+    /// Method 98 is the only id whose payload may declare a 2^28 counter table, and the
+    /// figure it declares has to be the memory the reader will allocate for it.
+    ///
+    /// Three things are asserted, and each of them is a way the id could be half-shipped:
+    ///
+    /// 1. a 98 payload at 2^28 round-trips through the *container's* base parameters, so
+    ///    the lane decodes without the caller's `CmParams` agreeing with it;
+    /// 2. its declared figure is `model_bytes` of what it allocates - the same number
+    ///    `declared_memory` divides the reader's budget by, so a 2^28 block cannot be
+    ///    admitted at the concurrency of a 2^27 one;
+    /// 3. the same declared figure under any *other* id recovers 2^27, because their
+    ///    ceiling did not move. That is what makes this an id and not a constant: a 1.10
+    ///    reader refuses the block by name instead of rebuilding a table half the size.
+    #[test]
+    fn the_2p28_lane_is_the_one_the_reader_prices() {
+        // 32 KiB is small enough that the model is cold for its whole length and large
+        // enough that the encoder does not fall back to a stored payload.
+        let data: Vec<u8> = (0..(32usize << 10))
+            .map(|i| (b"the counter table is the model, one slot at a time"[i % 46]).wrapping_add((i % 7) as u8))
+            .collect();
+        let mem = CmParams::max();
+        let payload = encode_line_col_mm_wide_long_table28_block(&data, &mem);
+        assert_eq!(payload[0], METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28);
+        let mut out = Vec::new();
+        decode_block_with_dicts(&payload, &mut out, data.len(), &CmParams::wide(), &|_| None)
+            .expect("a 98 payload must decode through the container's base parameters");
+        assert_eq!(out, data, "method 98: decoded bytes");
+        // The declared figure, and the table size it recovers.
+        let mut hpos = 1usize;
+        let declared = crate::varint::read_varint(&payload, &mut hpos).expect("declared memory");
+        let lane = payload_params(METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28, declared)
+            .expect("method 98 names a parameter record");
+        assert_eq!(lane.mem_bits, 28, "98 recovers the table it declared");
+        // What the *reader* divides its budget by is `declared_memory`, which prices the
+        // larger of the payload's figure and the model it will build - the pair table and
+        // the mixer are priced there and not in the declaration, which is why the two
+        // figures differ by ~7.6 MiB and why the budget follows the larger one.
+        assert_eq!(
+            declared_memory(&payload),
+            model_bytes(&lane),
+            "the reader prices what it allocates, not the smaller declaration"
+        );
+        assert!(
+            model_bytes(&lane) > declared,
+            "the model is larger than the figure it declares, so the budget follows it"
+        );
+        assert_eq!(
+            declared,
+            1_090_584_576,
+            "2^28 four-byte slots (1 GiB) + 2 x 4 B x 2^20 match slots + 64 KiB + 8 MiB t_long"
+        );
+        // ... and no other id may reach it, even from the same figure.
+        assert_eq!(
+            mem_bits_from_declared(declared, Model::V29, false, LONG_TABLE_BYTES),
+            27,
+            "every other id clamps the same declaration back to 2^27"
+        );
+        assert_eq!(
+            mem_ceiling_for_method(METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE),
+            27,
+            "92 keeps the ceiling it shipped with"
+        );
+        assert_eq!(mem_ceiling_for_method(METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28), 28);
+        // The encoder forces the size rather than taking the caller's: 98 *is* the 2^28
+        // lane, and a caller holding a smaller table must not be able to write a 98 payload
+        // that is 92's with a different byte. (The pin module's header writes 2^18 on
+        // purpose and decodes there - a payload is self-describing under every CM id - but
+        // no lane encoder can reach that state.)
+        let small = {
+            let mut p = CmParams::max();
+            p.mem_bits = 20;
+            encode_line_col_mm_wide_long_table28_block(&data, &p)
+        };
+        let mut hpos = 1usize;
+        let d2 = crate::varint::read_varint(&small, &mut hpos).expect("declared memory");
+        assert_eq!(d2, declared, "98 declares 2^28 whatever the caller holds");
+        assert_eq!(
+            payload_params(METHOD_CM_LINE_COL_MM_WIDE_LONG_TABLE28, d2).map(|p| p.mem_bits),
+            Some(28)
+        );
+    }
+
     fn build(method: u8, data: &[u8]) -> Vec<u8> {
         let p = params(method);
         assert_eq!(p.model, model_for_method(method).unwrap(), "method {method}");
@@ -11927,6 +12145,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (95, 162, 0x992c98b271e29010),
         (96, 860, 0xd32770a1c8a16629),
         (97, 218, 0x912fb276e2f78661),
+        (98, 228, 0xd7f0fbfddc04dba0),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
