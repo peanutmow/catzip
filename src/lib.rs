@@ -35,6 +35,18 @@ pub mod records;
 pub mod scratch;
 pub mod stats;
 
+/// A reversible text transform: a cost-gated word dictionary plus optional case, digit and
+/// space folds, self-inverting, with the dictionary carried in the stream.
+///
+/// It is **inert**: nothing in the crate calls it, it carries no filter id, no feature bit
+/// and no format version, and it cannot change an archive byte. It exists because the
+/// measured evaluation of a text transform in front of the `ultra` lane
+/// (`the measurement log` §140, the earlier notes) is only reproducible
+/// with the transform itself in the tree; the id it would have needed is taken. The module's
+/// own unit tests pin the round trip on adversarial bytes, which is the property any future
+/// user of it needs first.
+pub mod textdict;
+
 pub mod crc32;
 pub mod xxh64;
 
