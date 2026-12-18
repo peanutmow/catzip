@@ -100,6 +100,17 @@ pub(crate) mod extract_prof {
     pub(crate) static READ_NS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static WRITE_NS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static JOIN_NS: AtomicU64 = AtomicU64::new(0);
+    /// The part of `join` that the decode had already finished for.
+    ///
+    /// `JOIN_NS` says how long the write's thread waited for the next chunk's decode, and
+    /// it cannot say whether that wait was the decode or the *handoff*: a thread that has
+    /// finished its work still has to be joined, and on a contended box that is where the
+    /// scheduler's latency is paid. So the worker clocks itself the instant its decode
+    /// returns and that instant comes back with the result; `LATE_NS` is the part of the
+    /// span after it. `late` near `join` means the wait was the handoff and not the work -
+    /// the measurement that separates "the producer is starving the consumer" from "the
+    /// handoff is a barrier where it should be a queue".
+    pub(crate) static LATE_NS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static OPEN_NS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static OPEN_N: AtomicU64 = AtomicU64::new(0);
     pub(crate) static CREATE_NS: AtomicU64 = AtomicU64::new(0);
@@ -147,7 +158,7 @@ pub(crate) mod extract_prof {
         let n = members.max(1) as f64;
         format!(
             "extract prof: wall={:.1}ms threads={} members={} | decode={:.1} (read={:.1}) \
-write={:.1} join={:.1} | open={:.1}/{:.0} create={:.1}/{:.0} io={:.1}/{:.0} \
+write={:.1} join={:.1} late={:.1} | open={:.1}/{:.0} create={:.1}/{:.0} io={:.1}/{:.0} \
 seek={:.1}/{:.0} stamp={:.1}/{:.0} | bytes={} | per member: open={:.3}ms create={:.3}ms \
 io={:.3}ms",
             wall_s * 1e3,
@@ -157,6 +168,7 @@ io={:.3}ms",
             ms(&READ_NS),
             ms(&WRITE_NS),
             ms(&JOIN_NS),
+            ms(&LATE_NS),
             ms(&OPEN_NS),
             OPEN_N.load(Ordering::Relaxed) as f64,
             ms(&CREATE_NS),

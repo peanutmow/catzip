@@ -3467,6 +3467,65 @@ impl Archive {
             // comes from; the pipeline below is what moves a chunk's buffers from
             // `cur_raw` into `spare` and then into the next-but-one decode.
             let mut spare: Vec<Block> = Vec::with_capacity(window);
+            // The pipeline's carrier: **one thread for the whole walk**, not one per
+            // chunk.
+            //
+            // The overlap itself - chunk N+1 decoded while chunk N is written - is the
+            // shape an earlier sweep measured and kept, and creating the thread that carries it
+            // was how it was written: a scoped spawn before the write and a `join` after
+            // it, once per chunk. That is 7 spawn-and-join pairs for the 8 chunks of a
+            // 60-block archive at `-T 8`, and what it costs is not the decode - it is the
+            // scheduler. `a measurement probe floor` prices one scoped spawn-and-join at
+            // 53 us on an idle box and 82,466 us in the starved window an earlier sweep sampled,
+            // and `CAT_EXTRACT_PROF`'s `late=` reports exactly the part of the wait that
+            // the decode had already finished for: on `bigrand` at `-T 8` it is the whole
+            // of `join`, so the handoff is a barrier here where it should be a queue.
+            //
+            // So it is a queue. One channel message carries a chunk to a thread that
+            // already exists, and the result comes back the same way, which is 2 us
+            // against a spawn's 53 (`t1probe floor`, `chan_msg_256k_us`). A thread is
+            // created only where it buys parallelism, which is an earlier sweep's rule for the
+            // walk applied to the one handoff that still spawned per unit of work.
+            //
+            // Nothing about *which* bytes are written by *which* thread changes: the
+            // carrier only ever decodes, exactly the chunks the spawn used to decode, in
+            // exactly that order, so no archive byte and no member byte depends on this.
+            let (job_tx, job_rx) = std::sync::mpsc::channel::<(Vec<usize>, Vec<Block>)>();
+            let (done_tx, done_rx) =
+                std::sync::mpsc::channel::<(Result<Vec<Block>>, Vec<Block>, std::time::Instant)>();
+            let pipe = if pipeline_decode && wanted.len() > window {
+                let crew = crew.clone();
+                crate::archive::spawn_trace::note("xpipe");
+                Some(scope.spawn(move || {
+                    let crew_ref = crew.as_deref();
+                    let prof = crate::archive::extract_prof::on();
+                    while let Ok((mine, mut lend)) = job_rx.recv() {
+                        let t_prof = std::time::Instant::now();
+                        let got = self.read_blocks_parallel(
+                            &mine,
+                            threads,
+                            self.budget.0,
+                            pool,
+                            crew_ref,
+                            &mut lend,
+                        );
+                        if prof {
+                            crate::archive::extract_prof::span(
+                                &crate::archive::extract_prof::DECODE_NS,
+                                t_prof.elapsed(),
+                            );
+                        }
+                        // The instant the work was done, carried back so the caller can
+                        // tell its wait for the decode from its wait for the handoff.
+                        let at = std::time::Instant::now();
+                        if done_tx.send((got, lend, at)).is_err() {
+                            break;
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
             let prof_d = crate::archive::extract_prof::on();
             let t_dec0 = std::time::Instant::now();
             let mut cur_raw =
@@ -3494,38 +3553,17 @@ impl Archive {
                     }
                 }
                 idx += window;
-                // Launch the next chunk's decode *before* writing this one. Its buffers
-                // are the ones the chunk before last has finished with: the chunk being
-                // written right now is still in use.
+                // Hand the next chunk's decode to the carrier *before* writing this one.
+                // Its buffers are the ones the chunk before last has finished with: the
+                // chunk being written right now is still in use.
                 let more = idx < wanted.len();
-                let inflight = if more && pipeline_decode {
+                let pending = if more && pipe.is_some() {
                     let next = chunk_at(idx);
-                    let mine = next.clone();
                     let lend = std::mem::take(&mut spare);
-                    let crew = crew.clone();
-                    crate::archive::spawn_trace::note("xpipe");
-                    Some((next, scope.spawn(move || {
-                        let crew_ref = crew.as_deref();
-                        let mut lend = lend;
-                        let prof = crate::archive::extract_prof::on();
-                        let t_prof = std::time::Instant::now();
-                        let got =
-                            self.read_blocks_parallel(
-                                &mine,
-                                threads,
-                                self.budget.0,
-                                pool,
-                                crew_ref,
-                                &mut lend,
-                            );
-                        if prof {
-                            crate::archive::extract_prof::span(
-                                &crate::archive::extract_prof::DECODE_NS,
-                                t_prof.elapsed(),
-                            );
-                        }
-                        (got, lend)
-                    })))
+                    job_tx
+                        .send((next.clone(), lend))
+                        .map_err(|_| Error::io_text("decode worker vanished"))?;
+                    Some(next)
                 } else {
                     None
                 };
@@ -3709,17 +3747,26 @@ impl Archive {
                         t_write.elapsed(),
                     );
                 }
-                match inflight {
-                    Some((chunk, handle)) => {
+                match pending {
+                    Some(chunk) => {
                         let t_prof = std::time::Instant::now();
-                        let (got, lend) = handle
-                            .join()
-                            .map_err(|_| Error::io_text("decode worker panicked"))?;
+                        let (got, lend, done_at) = done_rx
+                            .recv()
+                            .map_err(|_| Error::io_text("decode worker vanished"))?;
                         if prof_w {
+                            let now = std::time::Instant::now();
                             crate::archive::extract_prof::span(
                                 &crate::archive::extract_prof::JOIN_NS,
-                                t_prof.elapsed(),
+                                now.duration_since(t_prof),
                             );
+                            // The part of that span the decode was already finished for.
+                            let after = done_at.max(t_prof);
+                            if now > after {
+                                crate::archive::extract_prof::span(
+                                    &crate::archive::extract_prof::LATE_NS,
+                                    now.duration_since(after),
+                                );
+                            }
                         }
                         let next_raw = got?;
                         // The chunk just written is finished with, so its buffers are
