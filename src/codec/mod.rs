@@ -2018,7 +2018,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// table because no other id may declare one.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 25,
+        Profile::Ultra => 26,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
