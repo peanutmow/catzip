@@ -76,7 +76,7 @@ there still resolves nothing.
 | Container | 24-byte header, metadata before data, 32-byte block headers, footer index (72 bytes), the notes |
 | Integrity | XXH64 of every block's **stored** bytes, checked before decode; XXH64 per entry; CRC32C on every header/footer; XXH64 over metadata and index |
 | Codecs | 0 store, 1 fast token stream, 2 LZ77 + optimal parse + range coder, 3 context mixing (`mid`, `max` and `ultra`), 4 PAQ-class model (`ultra` on every block of 4 MiB or more, and `max` on a line-dense text trial) |
-| Filters | x86 BCJ (self-verified, sample-gated), `BCJ2` (id 9) and `BCJ3` (id 10) — the x86-64 displacement converters, which `ultra` prices against each other on executable blocks — plus the snapshot XOR (id 6) on near-copy blocks at every ratio profile and the CSV columnar transform (id 7) on tabular blocks at `fast`/`balanced`; delta-2/4 and `up` are implemented and gated but no probe selects them |
+| Filters | x86 BCJ (self-verified, sample-gated), `BCJ2` (id 9) and `BCJ3` (id 10) — the x86-64 displacement converters, which `ultra` prices against each other on executable blocks — plus the snapshot XOR (id 6) on near-copy blocks at every ratio profile, the CSV columnar transform (id 7) on tabular blocks at `fast`/`balanced`, the reversible text transform (id 12) on text blocks and the container replay (id 11) on blocks that carry a deflate stream or a GIF, both of which `ultra` codes both ways and keeps only where the payload is smaller; delta-2/4 and `up` are implemented and gated but no probe selects them |
 | Filters | x86 BCJ (self-verified, sample-gated) and the snapshot XOR (id 6) on near-copy blocks at every ratio profile; the CSV columnar transform (id 7) on tabular blocks at `fast`/`balanced`; delta-2/4 and `up` are implemented and gated but no probe selects them |
 | Dedupe | whole-file, by size + XXH64; content-defined chunk dedupe (`--dedupe-chunks`, format 1.5) stores each repeated stretch once and is **on by default at `balanced` and at `ultra`** (`--no-dedupe-chunks` turns it off, `--dedupe-chunks` forces it on in every profile) — re-measured against the coders that ship now: an eight-version series the coder cannot compress itself is −50.96 % at `balanced` and −50.97 % at `ultra`; a *compressible* eight-version text series is +165 B at `balanced` (LZ was already coding the repeats) but **−24.46 %** at `ultra`, where the CM lane does not reach long-range repeats, which is why round 22 put `ultra` on the same gate; on the bench corpora it removes 0.00–1.10 % of the stream and is declined, so every one of them packs byte-identically with and without it (GOAL_LOG round 22) |
 | History | ratio profiles (`mid`, `max`, `ultra`): a block may decode against its predecessor as a dictionary (format 1.1, `HISTORY` feature); blocks that do not pay stay independent |
@@ -95,7 +95,7 @@ there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 833 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 842 tests: unit + round-trip + corruption + fuzz smoke
 
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 cargo test --release --features stats --test fast_work   # 1 more: counted work, not time
@@ -147,14 +147,19 @@ class; an `ultra` archive declares whichever of the two a block took with the `B
 or `BCJ3` feature bit. 1.12 adds a *container* field rather than a filter: block flag
 bit2 (`DEFLATE`) says the block's stored bytes start with an LEB128 varint giving the
 length its payload is *transformed* to, which is what a filter that changes the payload's
-length needs - the deflate-stream re-encoder of filter id 11 - because `raw_len` is the
-length the filter hands back, not the length the codec produces. `stored_len` includes the
-varint, so the framing and the stored digest are unchanged, and no filter in this build asks
-for the flag: every archive it writes is byte-identical to the 1.11 writer's, which is why
-1.12 is raised only where the bit is declared (a streamed `ultra`) and not stamped on
-everything the way 1.9-1.11 were. 1.13 is the flag's first user: filter 12 (`TEXT`) puts a
-reversible word-dictionary transform in front of the ratio lane, so its blocks set block
-flag bit2 and declare `TEXT` (and `DEFLATE`, which gates the flag) at the header. It is
+length needs, because `raw_len` is the length the filter hands back, not the length the codec
+produces. `stored_len` includes the varint, so the framing and the stored digest are
+unchanged, and 1.12 is raised only where the bit is declared (a streamed `ultra`, or a block
+that carries the filter) instead of being stamped on everything the way 1.9-1.11 were. Its
+own user is filter 11 (`REPLAY`), the container replay: one walk restates every deflate stream
+in a block (zip members, a PNG's `IDAT` runs, a gzip body) and every GIF LZW code stream as
+symbols and pixels in one container, the inverse rebuilds the block from it byte for byte, and
+`ultra` codes both forms with the whole ladder and keeps the id only where the shipped payload
+is strictly smaller - `media` 10,150,592 -> 9,890,536 B (-2.56 %), every other corpus
+byte-identical. 1.13 is the same flag's second user, on the other side of `raw_len`: filter 12
+(`TEXT`) puts a reversible word-dictionary transform in front of the ratio lane, so its
+blocks set block flag bit2 and declare `TEXT` (and `DEFLATE`, which gates the flag) at the
+header. It is
 offered at `ultra` only, and only on a block whose wordiness sample says it is text, so
 nothing else in an archive moves - an archive that carries no text block is byte-identical
 to the 1.12 writer's. Each of those is declared in `required_features` or by a required
