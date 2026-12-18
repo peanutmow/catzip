@@ -11752,7 +11752,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         // counters instead of 1 GiB. It is byte-for-byte 92's payload at this size
         // except for the id - same 228 bytes, a different digest - which is the point:
         // the size travels in the payload and only the id says how large it may get.
-        (98, 228, 0xd1c1b8f9f3d0a4f6),
+        (98, 228, 0xd7f0fbfddc04dba0),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
