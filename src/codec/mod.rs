@@ -1903,6 +1903,18 @@ fn cm_primary_price(profile: Profile, data: &[u8], bytes: &[u8]) -> usize {
     }
 }
 
+/// One model pass on `bytes`, exposed so the measurement probes in the measurement probes can price a
+/// candidate transform with the same lane the `ultra` filter votes compare on.
+///
+/// It is [`cm_primary_price`] and nothing else: no path in the crate calls it, so it cannot
+/// change an archive byte. The probes that use it are `a measurement probe` (any file or
+/// slice through every candidate a vote considers), `a measurement probe` (a transform's
+/// configurations against the raw block) and `a measurement probe` (whether a block can
+/// reach a vote at all, which is a different question from whether the vote would accept it).
+pub fn price_primary(profile: Profile, data: &[u8], bytes: &[u8]) -> usize {
+    cm_primary_price(profile, data, bytes)
+}
+
 /// The dense (CM) candidate for one block: the text lane on text-like blocks, the wider
 /// binary tournament otherwise.
 ///
