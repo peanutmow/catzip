@@ -34,6 +34,7 @@ pub mod rectab;
 pub mod records;
 pub mod scratch;
 pub mod stats;
+pub mod x86ctx;
 
 pub mod crc32;
 pub mod xxh64;
