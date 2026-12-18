@@ -2284,20 +2284,18 @@ fn keeps_history(profile: Profile, series_plan: bool) -> bool {
 
 /// How deep the writer thread's queue is, or `None` to keep every write on the caller.
 ///
-/// Four things have to hold, and each of them is a correctness rule rather than a tuning
+/// Three things have to hold, and each of them is a correctness rule rather than a tuning
 /// choice except the last:
 ///
 /// - the sink is a **file**: a stream is not seekable, so the header patch could not reach
 ///   it and the archive would come out wrong rather than slow;
 /// - the profile does not **keep history** (`keeps_history`): the raw block is the next
 ///   window's dictionary, so that buffer cannot leave the emit loop;
-/// - the plan has more than one block, or there is nothing to run behind;
-/// - the caller asked for **fewer threads than the machine has** (`spare_core`). This one
-///   is the read pipeline's rule (`CAT_PIPE`), and it is the one a measurement could
-///   overturn: the write has to happen anyway and its thread is mostly in the kernel, so it
-///   may be free even when the pool holds every core. Until a measurement says otherwise,
-///   the pool keeps its cores; `an earlier benchmark --threads 24 --a CAT_EMIT=0 --b
-///   CAT_EMIT=1` is what would answer it, and `an earlier benchmark` is the run.
+/// - the plan has more than one block, or there is nothing to run behind - `worth_a_thread`
+///   is the caller's answer to "is this pack long enough to hide a write behind", and it is
+///   now a question about the plan rather than about core count (see the call site: the
+///   third of the four rules it replaced was measured neutral at 10-63 MB and worth 1.8-8.7 %
+///   at 60-412 MB, which is a difference in the plan and not in the machine).
 ///
 /// The depth is one window: a window's writes have to be able to run under the next
 /// window's encode, and one window of payloads is memory the pass already holds.
@@ -2305,7 +2303,7 @@ fn keeps_history(profile: Profile, series_plan: bool) -> bool {
 fn emit_queue_depth(
     seam: Option<u32>,
     file_backed: bool,
-    spare_core: bool,
+    worth_a_thread: bool,
     blocks: usize,
     profile: Profile,
     series_plan: bool,
@@ -2318,7 +2316,7 @@ fn emit_queue_depth(
         Some(0) => None,
         Some(1) => Some(window.max(2)),
         _ => {
-            let worth_it = spare_core && blocks > 1 && !keeps_history(profile, series_plan);
+            let worth_it = worth_a_thread && blocks > 1 && !keeps_history(profile, series_plan);
             if worth_it {
                 Some(window.max(2))
             } else {
@@ -4632,16 +4630,33 @@ fn write_archive(
     // anyway - the stage to hide behind a write is the read, which is the one with no
     // dependency on it.
     //
-    // The reader needs a core, and that is the rule this follows: it runs when the caller
-    // asked for fewer threads than the machine has, and not when the pool already holds
-    // every core - a prefetch thread there is a `-T 24` run with 25 runnable threads.
+    // The reader needs a core, and that used to be the rule this followed: it ran when the
+    // caller asked for fewer threads than the machine has, and not when the pool already
+    // held every core - "a prefetch thread there is a `-T 24` run with 25 runnable threads".
     //
-    // Measured both ways on the tuning corpora (`an earlier benchmark`, `phases.log`,
-    // paired, alternating, under the harness lock): at `-T 1` the overlap is a win - data
-    // phase of the 63 MB stored corpus 75.0 -> 57.1 ms, pack pooled **+7 %** (median +0.1,
-    // mean +6.0, stderr 4.9) and **+13.8 % +- 6.0** on that corpus alone - while at `-T 24`,
-    // where the reader has to take a core from the pool, two windows read it as -1.8 % +- 2.0
-    // and +3.1 % +- 6.7: the sign is not resolvable, so the pool keeps its cores.
+    // An earlier sweep re-measured the rule and it is the wrong question. What decides whether the
+    // overlap pays is not how many cores were asked for but whether the stages are long
+    // enough to hide behind each other, and that is a property of the plan. On the 412 MB
+    // `media` corpus at `-T 24` the pack's data phase is **271.9 ms** of which `feed` (the
+    // read, on this thread) is **102.6 ms**, `enc` is 157.5 and `emit` 94.5 - three stages
+    // that add up (102.6 + 157.5 = 260.1) rather than overlap, while `CAT_POOL_TRACE` puts
+    // the pool's worker-busy at **52.4 %**. The cores were never the constraint; the
+    // schedule was. Overlapping the read alone is worth **-4.5 %** of the pack there,
+    // `-6.4 %` on `silesia`, `-2.2 %` on `enwik8` (`an earlier benchmark`, 9 paired reps against
+    // this box's 1.9-3.1 % control band, `-T 24`).
+    //
+    // So the rule is the plan's size: a helper thread runs when there is more than one
+    // window of work, which is the smallest plan where a stage can run *ahead* of another
+    // instead of merely beside it. Everything below that keeps the schedule it had - the
+    // same cells the old rule covered - and the depth bound below still keeps a ratio lane
+    // with no spare memory on the schedule it was measured on.
+    //
+    // The earlier neutral reading (`an earlier benchmark`: -1.8 % +- 2.0 and +3.1 % +- 6.7
+    // at `-T 24`) was taken on corpora of 10-60 MB, where the three stages are a few
+    // milliseconds each and the spawn costs as much as the overlap; `an earlier benchmark`
+    // reproduces that on the same sizes (six corpora 10-53 MB, -3.9 % to +2.9 %) and finds
+    // the effect on the 100-412 MB ones. Both readings are right; only one of them was
+    // measured on a corpus big enough to see the schedule.
     //
     // `CAT_PIPE` is the seam: `0` runs the same code on the calling thread, `1` forces the
     // thread on at any width. An unset or unknown value is the shipped policy.
@@ -4649,10 +4664,15 @@ fn write_archive(
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(threads);
+    // More than one window of work: the read can run a window ahead, and (below) the write
+    // can lag a window behind. `window` is already clamped to the plan's block count, so
+    // `blocks > window` is exactly "the plan is not one window long".
+    let overlap = block_raw.len() > window;
+    let worth_a_thread = threads < cores || overlap;
     let pipe_on = match pipe {
         Some(0) => false,
         Some(1) => true,
-        _ => threads < cores,
+        _ => worth_a_thread,
     };
     let spare = by_memory.saturating_sub(window);
     let stages = stage_trace();
@@ -4678,9 +4698,13 @@ fn write_archive(
     // the raw block is the next window's dictionary, so for those profiles the buffer does
     // not leave the emit loop at all. A stream is excluded because it is not seekable: it
     // cannot be patched, so it stays on the calling thread where the header patch can reach
-    // it. At or above the machine's core count the threading is off as well - `encode_window`
-    // is already streaming the emit there, and one more runnable thread measured neutral
-    // (`-T 24`: bigrand 1.000, media 1.052).
+    // it. And the schedule: the third exclusion used to be "at or above the machine's core
+    // count", on a measurement taken at 10-63 MB (`-T 24`: bigrand 1.000, media 1.052) where
+    // the write is a few milliseconds. Re-measured on the corpora where the stage is long
+    // enough to matter (`an earlier benchmark`, 9 paired reps, `-T 24`), the write behind the
+    // encode is worth **-8.7 %** of the pack on `media`, **-6.7 %** on `silesia`, `-1.8 %`
+    // on `enwik8` and `-2.4 %` on `bigrand`, against this box's 0.4-3.1 % control band, so the
+    // line is drawn where the read's is: more than one window of work, not core count.
     //
     // `CAT_EMIT` is the seam: `0` keeps every write on the calling thread, `1` forces the
     // thread at any width. Unset or unknown is the shipped policy.
@@ -4688,7 +4712,7 @@ fn write_archive(
     let emit_depth = emit_queue_depth(
         std::env::var("CAT_EMIT").ok().and_then(|v| v.parse::<u32>().ok()),
         file_backed,
-        threads < cores,
+        worth_a_thread,
         block_raw.len(),
         opts.profile,
         dw.series_plan,
@@ -5232,10 +5256,14 @@ mod emit_tests {
     }
 
     #[test]
-    fn the_policy_needs_a_file_and_a_core_to_spare() {
+    fn the_policy_needs_a_file_and_work_to_run_behind() {
         let (p, w) = (Profile::Fastest, 4);
         assert_eq!(emit_queue_depth(None, false, true, 8, p, false, w), None, "stream sink");
-        assert_eq!(emit_queue_depth(None, true, false, 8, p, false, w), None, "no spare core");
+        // The third rule is the caller's "is there work to hide a write behind", and the
+        // caller now answers it from the plan (more than one window) rather than from core
+        // count - see `write_archive`. `false` still has to mean no thread.
+        assert_eq!(emit_queue_depth(None, true, false, 8, p, false, w), None,
+                   "nothing to overlap");
         assert_eq!(emit_queue_depth(None, true, true, 1, p, false, w), None, "one block");
         assert_eq!(emit_queue_depth(Some(0), true, true, 8, p, false, w), None, "seam off");
         assert_eq!(emit_queue_depth(None, true, true, 8, p, false, w), Some(w));
