@@ -474,6 +474,32 @@ const X86_WINDOW: usize = 4;
 /// Every x86-structure bit: the window is allocated once when any is set.
 pub const X86_MASK: u16 = X86_ROLE | X86_CALLCOL | X86_REGION | X86_ALIGN;
 
+// ------------------------------------------- the JSON member-value window
+//
+// `json`'s payload is its values: 82 % of method 96's 363,973 B body is the bytes between a
+// member name's `:` and the end of that member's value (probe, `a measurement probe`, the
+// `vals0` arm). The name-id transform already hands the model a one-byte identity for each
+// member - `ids1` prices that identity at 526 B on a 1 MiB slice - but the id is only within
+// the model's order-6 reach for the first few bytes of its value, and the values that are
+// longer than that are exactly the ones a byte model can say nothing about: by the tenth
+// byte of a 42-byte `notes` string the id is eight bytes behind it.
+//
+// So this window is keyed the way the x86 one is, on structure instead of code: two fixed
+// slots whose hashes are functions of the *current member's id* and of how far into that
+// member's value the byte being coded is. Causal by construction - the id and the value's
+// prefix are bytes the reader has already decoded - so encoder and decoder compute the same
+// thing from the same archive.
+//
+// It has **no switch bit**, and that is not an oversight: `exp` and `exp2` are full,
+// `exp3` spends its last free bit on the fourth-word marker, and `exp4` is full to bit 15.
+// So it is a `CmParams` field with the same standing as `sharp_apm` - probe-only through
+// `CM_PROBE_JSONVAL` (see `probe_overrides`), and a *shipped* id would imply it the way
+// method 97 implies its three x86 bits.
+
+/// Slots the JSON value window claims, and the only two it will ever need: how far into the
+/// value, and which value prefix.
+const JSON_WINDOW: usize = 2;
+
 /// Weight the stage's term carries in the first layer's weighted sum - `apm3`'s own
 /// (`CmParams::BLEND[3]`), because it is the same kind of term: a calibration of the
 /// match state that the mixer's linear confidence input cannot express.
@@ -2445,6 +2471,12 @@ fn probe_overrides(p: &mut CmParams) {
     if let Some(v) = probe_env("CM_PROBE_LR_WARM") {
         p.lr_warm_step = v.clamp(1, 3);
     }
+    // The JSON member-value window has no bit in any switch word (`JSON_WINDOW` says why), so
+    // the probe's environment is the whole of what turns it on. Both arms of the A/B are the
+    // same build; the arms differ by this variable.
+    if probe_env("CM_PROBE_JSONVAL").unwrap_or(0) != 0 {
+        p.json_val = true;
+    }
 }
 
 /// One `u32` probe override, or `None` when unset or unparseable.
@@ -3248,6 +3280,11 @@ pub struct CmParams {
     /// fixed term that `mem_bits_from_declared` subtracts to recover the counter size,
     /// so the table size has to be part of the method, which both sides already share.
     pub big_match: bool,
+    /// The JSON member-value window (see [`JSON_WINDOW`]): two mixer inputs keyed on the
+    /// member id of the JSON body being coded and on how far into that member's value the
+    /// byte is. Probe-only, through `CM_PROBE_JSONVAL`, because every switch word is full -
+    /// a shipped id would set this the way method 97's byte sets its three x86 bits.
+    pub json_val: bool,
 }
 
 impl CmParams {
@@ -3286,6 +3323,7 @@ impl CmParams {
             exp3: 0,
             exp4: 0,
             big_match: false,
+            json_val: false,
         }
     }
     pub fn balanced() -> Self {
@@ -3309,6 +3347,7 @@ impl CmParams {
             exp3: 0,
             exp4: 0,
             big_match: false,
+            json_val: false,
         }
     }
     pub fn small() -> Self {
@@ -3332,6 +3371,7 @@ impl CmParams {
             exp3: 0,
             exp4: 0,
             big_match: false,
+            json_val: false,
         }
     }
 
@@ -3369,6 +3409,7 @@ impl CmParams {
             exp3: 0,
             exp4: 0,
             big_match: false,
+            json_val: false,
         }
     }
 
@@ -3397,6 +3438,7 @@ impl CmParams {
             exp3: 0,
             exp4: 0,
             big_match: false,
+            json_val: false,
         }
     }
 
@@ -3421,6 +3463,7 @@ impl CmParams {
             exp3: 0,
             exp4: 0,
             big_match: false,
+            json_val: false,
         }
     }
 }
@@ -4212,6 +4255,17 @@ pub struct CmModel {
     x86: crate::x86ctx::State,
     h_x86: [u32; 4],
     x86_live: [bool; 4],
+    /// The JSON member-value window ([`JSON_WINDOW`]): whether it is on, the last member id
+    /// seen, how far into that member's value the reader is, a rolling hash of the value's
+    /// own bytes, and the two slot hashes they produce.
+    json_val: bool,
+    j_id: u32,
+    j_pos: u32,
+    j_hash: u32,
+    h_json: [u32; JSON_WINDOW],
+    /// First mixer input of the window, resolved once in `new` so the bit loop never has to
+    /// re-derive which windows are allocated ahead of it.
+    json_base: usize,
     /// Word-prefix context (`exp4` bit 2): the current alphanumeric run joined with
     /// how many bytes into it the model already is.
     h_wordpos: u32,
@@ -4478,6 +4532,17 @@ impl CmModel {
         if x86_on {
             n_in += X86_WINDOW;
         }
+        // The JSON member-value window sits past every window above it, two fixed slots. It
+        // is charged to `gain` like the long-context window and unlike the x86 one: it is a
+        // new kind of input, not a fourth opinion on a byte the model already has.
+        let json_on = p.json_val;
+        let json_base = p.model.n_inputs()
+            + if p.exp2 & (0x1f0 | 0x4000) != 0 { 10 } else { 0 }
+            + if p.exp4 & EXP4_MASK != 0 { LONG_WINDOW } else { 0 }
+            + if x86_on { X86_WINDOW } else { 0 };
+        if json_on {
+            n_in += JSON_WINDOW;
+        }
         // The dedicated table's layout, and the schedule offset the deeper count shares
         // with `adapt_recip` (the model's own shift plus the probe channel's), resolved
         // once here because the bit loop must not re-derive either.
@@ -4608,6 +4673,12 @@ impl CmModel {
             x86: crate::x86ctx::State::new(),
             h_x86: [0; 4],
             x86_live: [false; 4],
+            json_val: json_on,
+            j_id: 0,
+            j_pos: 0,
+            j_hash: 0,
+            h_json: [0; JSON_WINDOW],
+            json_base,
             h_wordpos: 0,
             word_pos: 0,
             h_skipgram: 0,
@@ -4892,6 +4963,31 @@ impl CmModel {
                 .word_hash
                 .wrapping_mul(0x2545_F491)
                 .wrapping_add(self.word_pos.wrapping_mul(0x85EB_CA6B) + 1);
+        }
+        if self.json_val {
+            // The member-value window (`json_val`). A byte at or above `0x80` is a member
+            // id - every structural byte of JSON is ASCII - so it opens a new member: the id
+            // is remembered and the value's own position and prefix restart there.
+            // Everything else advances the position and folds itself into the prefix, so the
+            // second slot says *which value* is being read and the first says how far in.
+            if pos > 0 {
+                let b = data[pos - 1];
+                if b >= 0x80 {
+                    self.j_id = b as u32;
+                    self.j_pos = 0;
+                    self.j_hash = 0x9E37_79B1 ^ (b as u32).wrapping_mul(0x85EB_CA6B);
+                } else {
+                    // Clipped at 63: a value forty bytes long and one a hundred long want
+                    // the same context near their end, and the clip keeps the position
+                    // inside one byte's worth of hash.
+                    self.j_pos = (self.j_pos + 1).min(63);
+                    self.j_hash = (self.j_hash ^ b as u32).wrapping_mul(0x0100_0193);
+                }
+            }
+            self.h_json[0] = (0x2545_F491 ^ self.j_id.wrapping_mul(0x9E37_79B1))
+                .wrapping_add(self.j_pos.wrapping_mul(0x85EB_CA6B));
+            self.h_json[1] =
+                (0x4F1B_BCD3 ^ self.j_id.wrapping_mul(0x3C6E_F372)).wrapping_add(self.j_hash);
         }
         if self.exp2 & 0x4000 != 0 {
             // The slot recorded under the *previous* byte's word gets the byte that
@@ -5270,6 +5366,15 @@ impl CmModel {
                 }
             }
         }
+        // The JSON member-value window, past all of them.
+        if self.json_val {
+            for k in 0..JSON_WINDOW {
+                push(
+                    (self.h_json[k] ^ c0.wrapping_mul(0x7FEB_352D)) as usize & mask,
+                    &mut n,
+                );
+            }
+        }
         n
     }
 
@@ -5490,6 +5595,16 @@ impl CmModel {
                     let v = self.tb.stretch(self.long_p(i));
                     self.mixer.inputs[base4 + 4 + k] = v;
                 }
+            }
+        }
+        // The JSON member-value window (`exp3` bit 12): two inputs through the model's own
+        // counter table, at fixed slots past every other window.
+        if self.json_val {
+            for k in 0..JSON_WINDOW {
+                let i = (self.h_json[k] ^ c0.wrapping_mul(0x7FEB_352D)) as usize & self.mask;
+                let group = (self.json_base + k) & (SM_GROUPS - 1);
+                let v = self.tb.stretch(R::read(self, i, group));
+                self.mixer.inputs[self.json_base + k] = v;
             }
         }
         let mp = self.match_prediction();
@@ -6373,7 +6488,11 @@ pub use variant::set_variant;
 /// Measurement only: the value is `Mixer::new`'s argument and nothing else reads it.
 #[cfg(feature = "cm-ablate")]
 pub fn probe_n_inputs(p: &CmParams) -> usize {
-    p.model.n_inputs() + if p.exp2 & (0x1f0 | 0x4000) != 0 { 10 } else { 0 }
+    p.model.n_inputs()
+        + if p.exp2 & (0x1f0 | 0x4000) != 0 { 10 } else { 0 }
+        + if p.exp4 & EXP4_MASK != 0 { LONG_WINDOW } else { 0 }
+        + if p.exp4 & X86_MASK != 0 { X86_WINDOW } else { 0 }
+        + if p.json_val { JSON_WINDOW } else { 0 }
 }
 
 #[cfg(not(feature = "cm-ablate"))]
@@ -7970,6 +8089,7 @@ fn decode_inner(
         apm_rate: p.apm_rate,
         exp: p.exp,
         big_match: p.big_match,
+        json_val: false,
         mem_bits,
         rate: p.rate,
         mixer_lr: p.mixer_lr,
@@ -11395,6 +11515,7 @@ mod tests {
             exp3: 0,
             exp4: 0,
             big_match: false,
+            json_val: false,
         };
         let enc = encode_block(&data, &p);
         for cut in [0usize, 1, 2, enc.len() / 2, enc.len() - 1] {
