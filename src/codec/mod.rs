@@ -2009,7 +2009,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// twice, and not once per id.
 fn cm_candidate_count(profile: Profile) -> usize {
     match profile {
-        Profile::Ultra => 24,
+        Profile::Ultra => 25,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
     }
@@ -2030,9 +2030,11 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
         // (79), the delta lane (90) and 90's lane over a template model of its body (93),
         // the same line-column lane with the agreement stage (92), again under a finer slot
         // in the table its dedicated context reads (94), and the columnar dated-table lane
-        // (95), which is 82's model and 82's switches over a different body, and the JSON
+        // (95), which is 82's model and 82's switches over a different body, the JSON
         // name-id lane (96), which is 94's model and 94's switches over a body whose member
-        // names are one byte each.
+        // names are one byte each, and the x86-role lane (97), which is 94's lane again
+        // with the causal instruction sweep as one more context. 97 holds no table of its
+        // own: its four slots read the counter table every candidate already allocates.
         // Twenty-one hold the 32-bit pair slot; the three plain-table lanes are V11,
         // line-indirect and the column lane, and the gated lanes run only where their trial
         // fires - charged here as if they always did, which is the conservative side of a
@@ -2043,6 +2045,11 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
         // table is charged once and at the wider 16 MiB: a block that ends up on 91, 92 or 95
         // is priced as if it held 94's table, which is the conservative side, and 94 and 96,
         // which share it, are priced at what they really allocate.
+        25 => {
+            22 * cm::candidate_bytes(bits, big, true)
+                + 3 * cm::candidate_bytes(bits, big, false)
+                + cm::LONG_TABLE_BYTES_FINE
+        }
         24 => {
             21 * cm::candidate_bytes(bits, big, true)
                 + 3 * cm::candidate_bytes(bits, big, false)
@@ -2641,6 +2648,17 @@ fn cm_dense_payload(
     // does not win keeps the earlier payload byte for byte. Ungated for the same reason 91
     // is: the 64 KiB sample is not a predictor for this family.
     let lc_mm_long_fine_job = || cm::encode_line_col_mm_wide_long_fine_block(filtered, cmp);
+    // Method 97: 94's lane plus a *causal x86-64 length sweep* as one more mixer input -
+    // the role of the byte (prefix / opcode / ModRM / SIB / displacement / immediate),
+    // crossed with the instruction's opcode, the field's column and the previous byte. It
+    // is derived from the bytes the decoder already has, so nothing travels in the payload
+    // and a block that is not code gives the sweep stable, uninformative roles that the
+    // mixer learns to ignore. Offered immediately after 94 and compared by size like every
+    // other candidate, so a block where it does not win keeps the payload 94 wrote. Ungated
+    // for the same reason 91/94 are: the 64 KiB sample is not a predictor for this family -
+    // and on `binaries` the sweep needs a megabyte to fill its roles, so a cheap gate would
+    // measure the cold start rather than the feature.
+    let lc_mm_long_x86_job = || cm::encode_line_col_mm_wide_long_x86_block(filtered, cmp);
     let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(22);
     jobs.push(&here_job);
     if effort >= 2 {
@@ -2667,6 +2685,7 @@ fn cm_dense_payload(
             jobs.push(&lc_mm_long_job);
             jobs.push(&lc_mm_long_agree_job);
             jobs.push(&lc_mm_long_fine_job);
+            jobs.push(&lc_mm_long_x86_job);
         }
     }
     if column_worth {
@@ -2712,6 +2731,8 @@ fn cm_dense_payload(
         lcol_worth.then(|| results.next().expect("line col, wider, long contexts, agreement"));
     let lc_mm_long_fine =
         lcol_worth.then(|| results.next().expect("line col, wider, long contexts, finer state"));
+    let lc_mm_long_x86 =
+        lcol_worth.then(|| results.next().expect("line col, wider, long contexts, x86 roles"));
     let col = column_worth.then(|| results.next().expect("column lane"));
     let ts = ts_worth.then(|| results.next().expect("line timestamp"));
     let ts_lane = ts_worth.then(|| results.next().expect("line timestamp lane"));
@@ -2833,6 +2854,12 @@ fn cm_dense_payload(
     // already enough keeps 91's payload and a block the agreement stage still wins keeps
     // 92's - the finer state is only ever *offered*, never imposed.
     best = match lc_mm_long_fine {
+        Some(d) if d.len() < best.len() => d,
+        _ => best,
+    };
+    // Method 97: 94's lane plus the causal x86-64 role context. Last of the long-context
+    // family and by the same rule, so a block where it does not win keeps 91/92/94's bytes.
+    best = match lc_mm_long_x86 {
         Some(d) if d.len() < best.len() => d,
         _ => best,
     };
@@ -3922,11 +3949,14 @@ mod tests {
         let bits = cm_mem_bits(Profile::Ultra, block);
         let pair = cm::candidate_bytes(bits, false, true);
         let single = cm::candidate_bytes(bits, false, false);
-        assert_eq!(cm_candidate_count(Profile::Ultra), 24, "ultra's candidate set");
+        assert_eq!(cm_candidate_count(Profile::Ultra), 25, "ultra's candidate set");
+        // Twenty-two pair lanes since method 97: it is 94's lane plus three probe-only
+        // inputs, so it holds the pair slot and shares `t_long` with 91/92/94 - which is
+        // why the table is still charged *once*, at 16 MiB, and not once per id.
         assert_eq!(
             cm_wave_bytes(Profile::Ultra, block),
-            21 * pair + 3 * single + cm::LONG_TABLE_BYTES_FINE,
-            "twenty-one pair lanes, three plain ones, and the long table once at 16 MiB"
+            22 * pair + 3 * single + cm::LONG_TABLE_BYTES_FINE,
+            "twenty-two pair lanes, three plain ones, and the long table once at 16 MiB"
         );
         assert_eq!(
             cm::LONG_TABLE_BYTES_FINE,
@@ -3937,7 +3967,7 @@ mod tests {
         // `LONG_TABLE_BYTES + LONG_TABLE_BYTES_FINE` would have cost.
         assert!(
             cm_wave_bytes(Profile::Ultra, block)
-                < 21 * pair + 3 * single + cm::LONG_TABLE_BYTES + cm::LONG_TABLE_BYTES_FINE,
+                < 22 * pair + 3 * single + cm::LONG_TABLE_BYTES + cm::LONG_TABLE_BYTES_FINE,
             "the shared table is charged at its width, not once per id that holds it"
         );
     }

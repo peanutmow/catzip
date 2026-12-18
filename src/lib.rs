@@ -34,6 +34,7 @@ pub mod rectab;
 pub mod records;
 pub mod scratch;
 pub mod stats;
+pub mod x86ctx;
 
 /// A reversible text transform: a cost-gated word dictionary plus optional case, digit and
 /// space folds, self-inverting, with the dictionary carried in the stream.

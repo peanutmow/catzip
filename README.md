@@ -95,7 +95,7 @@ there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 817 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 833 tests: unit + round-trip + corruption + fuzz smoke
 
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 cargo test --release --features stats --test fast_work   # 1 more: counted work, not time
@@ -108,6 +108,16 @@ for a decoder: a mutated archive opens and verifies, or fails with an error — 
 a panic, a hang, or wrong bytes that pass the digest.
 
 ## What the recent rounds changed
+
+Round 23's ratio lane is `binaries`: after filter 10 the CM coder saw the post-BCJ3 bytes as an
+undifferentiated stream, and **method 97** gives it a *causal x86-64 length sweep* as one more
+context - eight instruction roles (prefix / opcode / ModRM / SIB / displacement / immediate)
+derived from the bytes the decoder already has, so nothing travels in the archive and a block
+that is not code pays nothing. On seven 1 MiB slices of `cargo.exe` the three inputs that ship
+are worth **-2.852 %** pooled; the fourth, a section-boundary class, is **-0.121 %** alone and
+**-0.004 %** on top of them and is refused with that number. `the measurement log` §139 has the
+series, including the 0.247 % -> 0.011 % defect in the sweep itself that was worth a third of
+the feature's measured value.
 
 Round 88 audited the ratio lane end to end: on the seven benchmark corpora **every `ultra`
 archive is byte-for-byte what it was**, and the seven packs together go **2,132.3 s -> 1,243.2 s
@@ -145,7 +155,10 @@ for the flag: every archive it writes is byte-identical to the 1.11 writer's, wh
 everything the way 1.9-1.11 were. Each of those is declared in `required_features` or by a required
 record kind, so a reader that predates it refuses such an archive instead of misreading
 it — the cross-block history of 1.1 alone took the snapshot corpus from 27.554 to
-48.814. There is no encryption and no in-place update.
+48.814. Payload *method* ids move without a version bump, because they are inside a block and
+a reader that predates one refuses that block ("unknown cm method byte") rather than
+mis-decoding it: method 97 (`the measurement log` §139) is the newest. There is no encryption and
+no in-place update.
 The codec engines are adapted from the original engine (see the notes). The fast
 profile is the competitive lane: it is the fastest compressing tool on 8 of 12
 benchmark corpora and the fastest extractor on 10. `--profile max` is the ratio

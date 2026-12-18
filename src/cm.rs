@@ -410,12 +410,69 @@ pub const AGREE_APM: u16 = 0x0040;
 /// finer slot touches - the stage is an APM, not a mixer input, and the slot keeps its
 /// index either way. [`long_layout`] reads [`LONG_FINE`] out of this word, so every bit
 /// listed here is load-bearing twice.
-const EXP4_ASSIGNED: u16 = EXP4_MASK | AGREE_APM | LONG_FINE;
+const EXP4_ASSIGNED: u16 = EXP4_MASK | AGREE_APM | LONG_FINE | X86_MASK;
 
 /// Cells of [`AGREE_APM`]: the three agreement codes crossed with the partial byte - no
 /// match, agree, disagree. 768 cells of 33 two-byte buckets is 50,688 B, a third of what
 /// `apm4` holds and an eighty-fifth of the 4.3 MiB `apm1` allocates under `sharp_apm`.
 const AGREE_CTXS: usize = 3 * 256;
+
+// ------------------------------------------- the x86-structure window (`exp4` 11-14)
+//
+// `binaries` is the largest non-media pot in the corpus set and the one place where the
+// model codes bytes whose structure it knows nothing about. Four contexts derived from
+// [`crate::x86ctx`] - a causal x86-64 length sweep over the bytes themselves, so a reader
+// computes the same thing from the same archive and a block that is not code pays nothing
+// it was not already paying - are offered here, one `exp4` bit each, and none of them has
+// a method byte. They are *candidates*: the ladder compares payloads by length, and a
+// block where one of them loses keeps the payload it already had.
+//
+// All four sit in one fixed four-slot window past the long-context window, so any
+// combination costs the same layout and a sweep compares like with like. A slot whose
+// precondition does not hold (there is no previous instruction yet; the byte is not inside
+// a call operand) is written as **zero**, which is what the match-model and record slots
+// already do - a zero input contributes nothing to the first layer's sum and leaves its
+// weight untouched, where a stale or constant value would train it on noise.
+
+/// `exp4` bit 11: the **instruction-role** context (candidate a).
+///
+/// `(role, column in the field, prefixes read, opcode byte)` hashed with the previous
+/// byte. This is the one context on the lane that can tell a displacement from an opcode:
+/// orders 1-6 see "the last six bytes", and a `mov`'s `disp32` and a `push`'s `imm32` are
+/// the same bytes to them.
+pub const X86_ROLE: u16 = 0x0800;
+
+/// `exp4` bit 12: the **call-operand column** (candidate b).
+///
+/// Inside the four bytes after an `E8`/`E9`, the position in that operand crossed with the
+/// byte at the same position of the *previous* site's operand. `BCJ` rewrote both into
+/// absolute targets, whose four bytes are four different distributions, and the distance
+/// back to the previous call is not a fixed offset, so no order-k context can see it.
+pub const X86_CALLCOL: u16 = 0x1000;
+
+/// `exp4` bit 13: the **region class** (candidate c).
+///
+/// The sweep's own leaky integral of bytes it could not place - an unassigned opcode, or a
+/// run past the 15-byte instruction limit - bucketed into four classes and crossed with
+/// the previous byte. Compiler output holds it at zero; data drives it up. That is the
+/// section-boundary signal, and it is what a block that crosses out of `.text` into
+/// resources needs.
+pub const X86_REGION: u16 = 0x2000;
+
+/// `exp4` bit 14: the **previous-instruction column** (candidate d).
+///
+/// The byte at `pos - prev_instruction_length`, crossed with this byte's role and the
+/// previous byte. For two identical instruction sequences this offset is the *same* column
+/// of the same instruction two or three instructions back, at a distance no fixed-lag
+/// context in the model can express - the idea the column transform applies to a table,
+/// applied to code.
+pub const X86_ALIGN: u16 = 0x4000;
+
+/// Slots the x86 window claims, one per bit, in bit order.
+const X86_WINDOW: usize = 4;
+
+/// Every x86-structure bit: the window is allocated once when any is set.
+pub const X86_MASK: u16 = X86_ROLE | X86_CALLCOL | X86_REGION | X86_ALIGN;
 
 /// Weight the stage's term carries in the first layer's weighted sum - `apm3`'s own
 /// (`CmParams::BLEND[3]`), because it is the same kind of term: a calibration of the
@@ -1208,6 +1265,26 @@ pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE: u8 = 94;
 /// table they read (`exp4` bit 7, which neither 92's agreement stage nor 93's body template
 /// touches).
 const LINE_COL_MM_WIDE_LONG_FINE_EXP4: u16 = LINE_COL_MM_WIDE_LONG_EXP4 | LONG_FINE_COUNT;
+
+/// The switches method 97 implies: **method 92's** fourth word plus **three** of the four
+/// x86-structure inputs - the instruction role (bit 11), the call-operand column (bit 12)
+/// and the previous-instruction column (bit 14).
+///
+/// It is 92's word and not 94's because the agreement stage **stacks** with the window:
+/// `94 + x86` reads -2.795 % pooled on the seven slices and `92 + x86` reads **-2.852 %**,
+/// 1,119 B better and smaller on six of the seven. That also matters for the ladder rather
+/// than only for the arithmetic - `blockdump` says the block `binaries` ships is method 92,
+/// so a 97 built on 94's word would have to out-gain the agreement stage before it could
+/// win anything at all.
+///
+/// The fourth x86 input, the region class (bit 13), is priced and **not** shipped. Alone it
+/// is worth -0.121 % pooled on the seven slices, which is above the bar; on top of the other
+/// three it is worth **-0.004 %** (93 B in 1,881,371) and it is *larger* on both `.rdata`
+/// slices, so it would pay a counter read per bit to duplicate what the three already say.
+/// The bit stays probe-only so a later round can price it against a different lane without a
+/// rebuild, which is what the spare bits of this word are for.
+const LINE_COL_MM_WIDE_LONG_X86_EXP4: u16 =
+    LINE_COL_MM_WIDE_LONG_AGREE_EXP4 | X86_ROLE | X86_CALLCOL | X86_ALIGN;
 /// Method 82's lane over the columnar body of a dated table (method 95).
 ///
 /// The two transforms this tree already had each solve half of a CSV and neither meets the
@@ -1301,6 +1378,51 @@ pub fn encode_column_ts_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 /// Cost: one more pair lane per block the gate admits, sharing 94's table (so no new table),
 /// plus the transform's own two passes over the block. `the measurement log` §133.
 pub const METHOD_CM_JSON_KEYS: u8 = 96;
+
+/// Method 92's lane - the long contexts, the finer `t_long` slot *and* the agreement stage -
+/// plus a **causal x86-64 instruction sweep** as one more context (method 97): the bytes
+/// decide for themselves which field of which instruction they are, and that role is crossed
+/// with the opcode, the field's column and the previous byte.
+///
+/// `binaries` is 15,174,110 B of x86-64 executables - after filter 10 has rewritten the
+/// call and `0F`-class operands into absolute targets, one `ultra` block of 15.17 MB - and
+/// it is the corpus where every context on this lane is blind in the same way: orders 1-6
+/// see "the last six bytes", the sparse and word contexts see shapes of bytes, and the
+/// match model sees a repeat. None of them can tell a `mov`'s `disp32` from a `push`'s
+/// `imm32`, and those two are the same bytes. [`crate::x86ctx`] is a linear sweep over
+/// bytes the decoder already has: it costs nothing on data that is not code, because a
+/// sweep over `.rdata` produces roles that are stable and uninformative and the mixer gives
+/// the input no weight.
+///
+/// Measured on seven 1 MiB middle slices of `cargo.exe` at 2^27 counter tables, each slice
+/// put through filter 10 first (so the bytes are the ones the CM lane codes), pooled
+/// against method 94's lane coded by the probe channel, `exp4` 0x9d against 0x589d:
+///
+/// | | base | 97's lane | delta |
+/// |---|---:|---:|---:|
+/// | five `.text`-heavy slices | 1,339,547 | 1,280,469 | **-4.412 %** |
+/// | two `.rdata` slices | 595,911 | 596,214 | +0.051 % |
+/// | **pooled, seven** | **1,935,458** | **1,882,291** | **-2.852 %** |
+///
+/// and its three parts on their own, same slices: the instruction role **-2.034 %**, the
+/// call-operand column **-0.133 %**, the previous-instruction column **-1.364 %**. The
+/// agreement stage **stacks** with the window rather than competing with it: `94 + x86` is
+/// -2.795 % and 92's word with the same three bits is **-2.852 %** (-5.037 % on the
+/// densest `.text` slice), 1,119 B better and smaller on six of the seven. The two `.rdata`
+/// slices are where the sweep has no structure to find, and there the lane is 273 B larger
+/// over 596 kB - which the ladder absorbs, because it keeps the smaller payload.
+///
+/// The container is the only measurement that ships: a block where 97 is not smaller keeps
+/// the payload it already had, so no corpus can grow. `the measurement log` §139 has the
+/// series.
+///
+/// Cost: one pair-lane pass per block the line-column trial admits, and no table of its
+/// own - the three x86 slots read the model's own counter table - and the agreement stage is
+/// 92's 50,688-byte APM, inside the 4 MiB `MIXER_BYTES_MAX` ceiling, so `declared_memory` is
+/// still 91/92/94's figure. New since method 94: `exp4` bits 11-14 are one window of four
+/// fixed slots, of which this id sets 11, 12 and 14; bit 13 (the region class) is probe-only
+/// and set by no shipped byte.
+pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_X86: u8 = 97;
 
 /// The JSON name-id lane (method 96): 94's model over a body whose member names are one-byte
 /// ids. Declines - returns a stored payload - when the block is not JSON this transform can
@@ -1805,6 +1927,20 @@ pub fn encode_line_col_mm_wide_long_block(data: &[u8], mem: &CmParams) -> Vec<u8
     p.exp3 = MM_CONTINUE | MM_CONTINUE2;
     p.exp4 = LINE_COL_MM_WIDE_LONG_EXP4;
     encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG)
+}
+
+/// Method 94's lane plus the causal x86-64 role context (method 97), see
+/// [`METHOD_CM_LINE_COL_MM_WIDE_LONG_X86`]. Every switch is 94's except the one more
+/// `exp4` bit that turns the sweep on, which the decoder derives from the id - so a
+/// payload and its reader cannot disagree about whether the input is in the window.
+pub fn encode_line_col_mm_wide_long_x86_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V29, mem);
+    p.sharp_apm = true;
+    p.exp = SELECTOR_EXP;
+    p.exp2 = LINE_COL_MM_WIDE_EXP2;
+    p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+    p.exp4 = LINE_COL_MM_WIDE_LONG_X86_EXP4;
+    encode_body(data, &p, METHOD_CM_LINE_COL_MM_WIDE_LONG_X86)
 }
 
 /// Method 91's lane with its dedicated table's state made finer (method 94), see
@@ -3153,6 +3289,7 @@ fn method_exp3(method: u8) -> u16 {
         METHOD_CM_LINE_COL_MM_WIDE_LONG
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
         | METHOD_CM_JSON_KEYS => LINE_COL_MM_WIDE_EXP3,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => {
             MM_CONTINUE | MM_CONTINUE2 | MM_BUCKET
@@ -3172,6 +3309,7 @@ fn method_exp4(method: u8) -> u16 {
         METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE | METHOD_CM_JSON_KEYS => {
             LINE_COL_MM_WIDE_LONG_FINE_EXP4
         }
+        METHOD_CM_LINE_COL_MM_WIDE_LONG_X86 => LINE_COL_MM_WIDE_LONG_X86_EXP4,
         _ => 0,
     }
 }
@@ -3238,6 +3376,7 @@ fn method_switches(method: u8) -> Option<(u16, u16)> {
         METHOD_CM_LINE_COL_MM_WIDE_LONG
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
         | METHOD_CM_JSON_KEYS => Some((SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2)),
         _ => None,
     }
@@ -3309,7 +3448,10 @@ fn model_bytes(p: &CmParams) -> u64 {
         } else {
             512
         };
-        let n_in = p.model.n_inputs() as u64 + if p.exp2 & (0x1f0 | 0x4000) != 0 { 10 } else { 0 };
+        let n_in = p.model.n_inputs() as u64
+            + if p.exp2 & (0x1f0 | 0x4000) != 0 { 10 } else { 0 }
+            + if p.exp4 & EXP4_MASK != 0 { LONG_WINDOW as u64 } else { 0 }
+            + if p.exp4 & X86_MASK != 0 { X86_WINDOW as u64 } else { 0 };
         bytes += ctxs * n_in * 4;
     }
     // Both match tables are allocated unconditionally, and `match_bits_for` follows the
@@ -3563,9 +3705,20 @@ impl Mixer {
     /// `n` is the number of live inputs, so the weight vector stride follows the
     /// model: V1/V2 use 10, V3 uses 11.
     fn new(contexts: usize, n: usize) -> Self {
-        // Initial weights split unit gain across the inputs (lpaq1 does the
-        // same); a larger start saturates squash and destabilises learning.
-        let w0 = (1 << 16) / n as i32;
+        Self::new_gain(contexts, n, n)
+    }
+
+    /// The same, with the initial weight set from a **gain** rather than from the stride.
+    ///
+    /// The initial weight splits unit gain across the inputs (lpaq1 does the same), so it
+    /// is `1/n`; a probe window that reserves slots it may not fill would therefore move
+    /// the first prediction of *every* input, which is a change to the model rather than to
+    /// the feature. `gain` is the number of inputs the split is taken over - the stride
+    /// minus the reserved-but-empty slots - so a lane that sets no x86 bit gets exactly the
+    /// weight it had, and a lane that sets one gets that same weight for the inputs it
+    /// already had.
+    fn new_gain(contexts: usize, n: usize, gain: usize) -> Self {
+        let w0 = (1 << 16) / gain.max(1) as i32;
         Self {
             w: vec![w0; contexts * n],
             n,
@@ -3804,6 +3957,12 @@ pub struct CmModel {
     /// Long-context hashes (`exp4` bits 0 and 1): an order-8 and an order-12 context,
     /// hashed into the counter table the six short orders share.
     h_long: [u32; 2],
+    /// The causal x86-64 sweep the four `exp4` bits 11-14 read, and the slot hashes it
+    /// produced for the byte about to be coded. `x86_live[k]` is false where slot `k`'s
+    /// precondition does not hold, which makes the input zero instead of a constant.
+    x86: crate::x86ctx::State,
+    h_x86: [u32; 4],
+    x86_live: [bool; 4],
     /// Word-prefix context (`exp4` bit 2): the current alphanumeric run joined with
     /// how many bytes into it the model already is.
     h_wordpos: u32,
@@ -4062,6 +4221,14 @@ impl CmModel {
         if p.exp4 & EXP4_MASK != 0 {
             n_in += LONG_WINDOW;
         }
+        // The x86 window: four fixed slots past the long-context one, allocated once for
+        // whichever of the four bits are set, and *not* charged to the initial weight
+        // split - see `Mixer::new_gain`.
+        let x86_on = p.exp4 & X86_MASK != 0;
+        let gain = n_in - if x86_on { X86_WINDOW } else { 0 };
+        if x86_on {
+            n_in += X86_WINDOW;
+        }
         // The dedicated table's layout, and the schedule offset the deeper count shares
         // with `adapt_recip` (the model's own shift plus the probe channel's), resolved
         // once here because the bit loop must not re-derive either.
@@ -4180,7 +4347,7 @@ impl CmModel {
             seen: 0,
             prev_byte: 0,
             c0: 1,
-            mixer: Mixer::new(mixer_ctxs, n_in),
+            mixer: Mixer::new_gain(mixer_ctxs, n_in, gain),
             ind_word: if p.exp2 & 0x4000 != 0 {
                 vec![0u8; 1 << 16]
             } else {
@@ -4189,6 +4356,9 @@ impl CmModel {
             ind_word_pending: 0,
             h_word_ind: 0,
             h_long: [0; 2],
+            x86: crate::x86ctx::State::new(),
+            h_x86: [0; 4],
+            x86_live: [false; 4],
             h_wordpos: 0,
             word_pos: 0,
             h_skipgram: 0,
@@ -4218,10 +4388,11 @@ impl CmModel {
                 Vec::new()
             },
             sm_match_idx: 0,
-            mixer_b: Mixer::new(
-                if p.exp2 & 0x1000 != 0 { 512 } else { 1 },
-                if p.exp2 & 0x1000 != 0 { n_in } else { 1 },
-            ),
+            mixer_b: if p.exp2 & 0x1000 != 0 {
+                Mixer::new_gain(512, n_in, gain)
+            } else {
+                Mixer::new(1, 1)
+            },
             apm1: Apm::new(
                 tables(),
                 if p.sharp_apm { 1 << 16 } else { 256 },
@@ -4376,6 +4547,63 @@ impl CmModel {
                 }
             }
             self.h_skipgram = hg;
+        }
+        // The x86 sweep (`exp4` bits 11-14): step it with the byte that just ended, then
+        // take the four slot hashes for the byte about to be coded. Causality is the whole
+        // contract - the role of byte `pos` is a function of bytes `0..pos`, which is what a
+        // reader has when it decodes the same byte.
+        if self.exp4 & X86_MASK != 0 {
+            if pos > 0 {
+                self.x86.step(data[pos - 1]);
+            }
+            let prev = if pos > 0 { data[pos - 1] } else { 0 };
+            let role = self.x86.role() as u32;
+            let col = self.x86.column() as u32;
+            let pfx = self.x86.prefixes() as u32;
+            let op = self.x86.op() as u32;
+            // (a) role / column / prefixes / opcode, against the previous byte.
+            self.h_x86[0] = ((0x9E37_79B1 ^ role ^ (col << 3) ^ (pfx << 6) ^ (op << 8))
+                .wrapping_mul(0x0100_0193))
+                ^ (prev as u32).wrapping_mul(0x2545_F491);
+            self.x86_live[0] = true;
+            // (b) the call-operand column: only live inside a site's four bytes, because
+            // outside them the context says nothing a constant would not.
+            let cc = self.x86.call_col();
+            self.x86_live[1] = cc < 4;
+            if self.x86_live[1] {
+                self.h_x86[1] = ((0x51ED_2701
+                    ^ (cc as u32)
+                    ^ ((self.x86.prev_target_col(cc) as u32) << 3)
+                    ^ ((self.x86.prev_target_col(cc + 1) as u32) << 11))
+                    .wrapping_mul(0x0100_0193))
+                    ^ (prev as u32).wrapping_mul(0x85EB_CA6B);
+            }
+            // (c) the region class, crossed with the previous byte and nothing else.
+            //
+            // It carried `role` in its first draft, which made it a role context with the
+            // region folded in - and it measured -1.78 % on the same slices as (a), i.e.
+            // most of (a)'s gain arriving through a context documented as something else.
+            // A context has to be priced as the thing its name says, so the role came out:
+            // what is left is the section-boundary signal and the order-1 byte around it.
+            self.h_x86[2] = (0x2545_F491
+                ^ ((self.x86.region() as u32) << 1)
+                ^ ((self.x86.bad_score() as u32) << 5)
+                ^ ((prev as u32) << 13))
+                .wrapping_mul(0x0100_0193);
+            self.x86_live[2] = true;
+            // (d) the byte at the same offset in the previous instruction - live only once
+            // there is a previous instruction, and only when it is behind us.
+            let pl = self.x86.prev_len() as usize;
+            self.x86_live[3] = pl > 0 && pos >= pl;
+            if self.x86_live[3] {
+                let aligned = data[pos - pl] as u32;
+                self.h_x86[3] = ((0x4F1B_BCD3
+                    ^ (aligned << 3)
+                    ^ (role << 11)
+                    ^ ((pl as u32) << 14))
+                    .wrapping_mul(0x0100_0193))
+                    ^ (prev as u32).wrapping_mul(0x3C6E_F372);
+            }
         }
         for (i, &order) in self.model.orders().iter().enumerate() {
             self.h[i] = hash_history(data, pos, order, 0x9E37_79B1u32.wrapping_mul(i as u32 + 1));
@@ -4782,6 +5010,17 @@ impl CmModel {
                 }
             }
         }
+        // The x86 window's four slots, in bit order.
+        if self.exp4 & X86_MASK != 0 {
+            for k in 0..X86_WINDOW {
+                if self.exp4 & (X86_ROLE << k) != 0 && self.x86_live[k] {
+                    push(
+                        (self.h_x86[k] ^ c0.wrapping_mul(0x6B43_9E2D)) as usize & mask,
+                        &mut n,
+                    );
+                }
+            }
+        }
         n
     }
 
@@ -4974,6 +5213,22 @@ impl CmModel {
                 let i = (self.h_skipgram ^ c0.wrapping_mul(0x4F1B_BCD3)) as usize & self.mask;
                 let v = self.tb.stretch(R::read(self, i, (base4 + 3) & (SM_GROUPS - 1)));
                 self.mixer.inputs[base4 + 3] = v;
+            }
+            // The x86 window sits past the long-context window, one fixed slot per bit,
+            // through the model's own counter table. A slot whose precondition does not
+            // hold is written as zero and its weight is never touched.
+            if self.exp4 & X86_MASK != 0 {
+                let bx = base4 + LONG_WINDOW;
+                for k in 0..X86_WINDOW {
+                    if self.exp4 & (X86_ROLE << k) != 0 && self.x86_live[k] {
+                        let i = (self.h_x86[k] ^ c0.wrapping_mul(0x6B43_9E2D)) as usize
+                            & self.mask;
+                        let v = self.tb.stretch(R::read(self, i, (bx + k) & (SM_GROUPS - 1)));
+                        self.mixer.inputs[bx + k] = v;
+                    } else {
+                        self.mixer.inputs[bx + k] = 0;
+                    }
+                }
             }
             // The dedicated table keeps its own slot space, so these two touch no
             // context group and `sm`/`w_isse` stay the size every lane has.
@@ -5515,6 +5770,16 @@ impl CmModel {
                 if self.exp4 & b != 0 {
                     let i = self.long_idx[k];
                     self.bump_long(i, bit);
+                }
+            }
+            // The x86 window, at the slots `feed` read: same hashes, same salt, same
+            // `c0`. A slot whose precondition was false was never read, so writing it here
+            // would train a counter on a byte it did not predict.
+            for k in 0..X86_WINDOW {
+                if self.exp4 & (X86_ROLE << k) != 0 && self.x86_live[k] {
+                    let i = (self.h_x86[k] ^ self.c0.wrapping_mul(0x6B43_9E2D)) as usize
+                        & self.mask;
+                    W::write(self, i, bit, (base4 + LONG_WINDOW + k) & (SM_GROUPS - 1));
                 }
             }
         }
@@ -6998,6 +7263,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_LINE_COL_MM_WIDE_LONG
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
         | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
+        | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
         | METHOD_CM_COL_TS
         | METHOD_CM_JSON_KEYS => Model::V29,
         METHOD_CM_LINE_PAIR_BM_BUCKET | METHOD_CM_LINE_PAIR_BUCKET => Model::V29,
@@ -7089,6 +7355,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             | METHOD_CM_LINE_COL_MM_WIDE_LONG
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
             | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
+            | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
             | METHOD_CM_LINE_PAIR_BM_BUCKET
             | METHOD_CM_LINE_PAIR_BUCKET
             | METHOD_CM_EXPERIMENT
@@ -7153,6 +7420,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE
                 | METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE
+                | METHOD_CM_LINE_COL_MM_WIDE_LONG_X86
                 | METHOD_CM_LINE_PAIR_BM_BUCKET
                 | METHOD_CM_LINE_PAIR_BUCKET
                 | METHOD_CM_EXPERIMENT
@@ -8083,13 +8351,15 @@ mod tests {
         let mut out = Vec::new();
         let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
         assert!(format!("{err}").contains("experimental switches out of range"));
-        // A fourth word *above* its own mask is refused the same way: bit 11 is neither a
-        // long context, the agreement stage, nor one of the four finer layouts, and a
-        // payload claiming it is not one this build wrote. (Bit 6 stood here until the
-        // agreement stage claimed it, and bit 10 until the counter pair moved up to it.)
+        // A fourth word *above* its own mask is refused the same way: bit 15 is neither a
+        // long context, the agreement stage, one of the four finer layouts nor one of the
+        // four x86-structure slots, and a payload claiming it is not one this build wrote.
+        // (This slot has been re-pointed three times as bits were claimed - bit 6 until the
+        // agreement stage took it, bit 10 until the counter pair moved up to it, and bit 11
+        // until the x86 role context took that one. Bit 15 is the last bit of the word and
+        // nothing is left behind it.)
         let payload = [
-            METHOD_CM_EXPERIMENT, 0, 0, 0x80, 0x80, 0x02, 0x80, 0x10, 16, 0, 0, 0, 0, 0, 0, 0,
-
+            METHOD_CM_EXPERIMENT, 0, 0, 0x80, 0x80, 0x02, 0x80, 0x80, 0x02, 16, 0, 0, 0, 0, 0,
         ];
         let mut out = Vec::new();
         let err = decode_block(&payload, &mut out, data.len(), &p).unwrap_err();
@@ -9232,6 +9502,111 @@ mod tests {
     /// Method 92 must be the *probe configuration* its sweep measured - 91's lane plus
     /// `AGREE_APM` and nothing else - and its 49 KiB stage must not move the declared
     /// memory: it is an APM, and `model_bytes` charges that family a ceiling.
+    /// Method 97 *is* the probe configuration its slice sweep priced: same `V29` model,
+    /// same four switch words with `exp4` bit 11 set, and no extra header. The probe
+    /// writes the switch words into the payload; the shipped id derives them from the
+    /// byte. If the two disagree by one bit, the sweep measured a different lane from the
+    /// one that ships - which is the failure this test exists for.
+    #[test]
+    fn method_97_codes_the_probe_configuration_its_sweep_measured() {
+        // A block with genuine x86 structure in it: two-byte and three-byte opcodes, a
+        // REX prefix, a SIB with a displacement, and a `call rel32` to make the sweep
+        // leave `START`. Synthetic on purpose - a fixture that depends on a corpus is not
+        // a pin.
+        let mut data: Vec<u8> = Vec::new();
+        for i in 0..600u32 {
+            data.extend_from_slice(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+            data.extend_from_slice(&[0x8B, 0x84, 0x24, (i & 0x7f) as u8, 0x00, 0x00, 0x00]);
+            data.extend_from_slice(&[0x0F, 0xB6, 0xC0]); // movzx eax, al
+            data.extend_from_slice(&[0xE8, 0x10, 0x00, 0x00, 0x00]);
+            data.extend_from_slice(&[0x05, (i >> 8) as u8, 0x01, 0x00, 0x00]);
+        }
+        let mem = CmParams::clamped(&CmParams {
+            mem_bits: 20,
+            ..CmParams::max()
+        });
+        let probe_p = adaptive_params(Model::V29, &mem);
+        let probe = encode_experiment4(
+            &data,
+            &probe_p,
+            SELECTOR_EXP,
+            LINE_COL_MM_WIDE_EXP2,
+            MM_PROBE_V29 | MM_CONTINUE | MM_CONTINUE2,
+            LINE_COL_MM_WIDE_LONG_X86_EXP4,
+        );
+        let enc = encode_line_col_mm_wide_long_x86_block(&data, &mem);
+        assert_eq!(enc[0], METHOD_CM_LINE_COL_MM_WIDE_LONG_X86);
+        assert_eq!(
+            coded_body(&enc, 1),
+            coded_body(&probe, 5),
+            "method 97 must code the body its sweep priced (exp4 {:#06x})",
+            LINE_COL_MM_WIDE_LONG_X86_EXP4
+        );
+        // The x86 window apart from 92's lane, and it has to move bytes on code - and be
+        // *smaller*, or the id is not worth its pass.
+        let m92 = encode_line_col_mm_wide_long_agree_block(&data, &mem);
+        assert_ne!(m92, enc, "method 97 must differ from 92");
+        assert!(
+            enc.len() < m92.len(),
+            "97 {} is not smaller than 92 {} on a code-shaped block",
+            enc.len(),
+            m92.len()
+        );
+        // The byte is the whole switch set: the decoder derives `exp4` from it, so a
+        // payload and its reader cannot disagree about whether the window is on.
+        assert_eq!(
+            method_exp4(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86),
+            LINE_COL_MM_WIDE_LONG_X86_EXP4
+        );
+        assert_eq!(
+            method_exp4(METHOD_CM_LINE_COL_MM_WIDE_LONG_X86)
+                & !method_exp4(METHOD_CM_LINE_COL_MM_WIDE_LONG_FINE),
+            AGREE_APM | X86_ROLE | X86_CALLCOL | X86_ALIGN,
+            "97 is 94's word plus the agreement stage and exactly the three x86 bits it ships"
+        );
+        // Round-trip through the container's own entry point.
+        let mut back = Vec::new();
+        decode_block(&enc, &mut back, data.len(), &mem).expect("97 decodes");
+        assert_eq!(back, data, "method 97 round-trips");
+    }
+
+    /// The window is inert on a lane that sets none of its bits - the gain fix exists for
+    /// exactly this and it is the property that lets a probe exist in a shipped file at all.
+    #[test]
+    fn a_lane_without_an_x86_bit_codes_exactly_what_it_coded_before() {
+        let data = repeated_block();
+        let mem = CmParams::clamped(&CmParams {
+            mem_bits: 18,
+            ..CmParams::max()
+        });
+        // The same lane through the probe channel with and without `X86_MASK` in
+        // `EXP4_ASSIGNED`'s masking path: `encode_experiment3` writes no fourth word, so
+        // it is the shape a payload written before the window existed has.
+        let p = adaptive_params(Model::V29, &mem);
+        let three = encode_experiment3(
+            &data,
+            &p,
+            p.exp,
+            LINE_COL_MM_WIDE_EXP2,
+            MM_PROBE_V29 | MM_CONTINUE | MM_CONTINUE2,
+        );
+        let four = encode_experiment4(
+            &data,
+            &p,
+            p.exp,
+            LINE_COL_MM_WIDE_EXP2,
+            MM_PROBE_V29 | MM_CONTINUE | MM_CONTINUE2,
+            0,
+        );
+        assert_eq!(three, four, "a zero fourth word is not written at all");
+        // And `exp4` may not carry a bit the decoder does not accept.
+        assert_eq!(
+            X86_MASK & !EXP4_ASSIGNED,
+            0,
+            "every x86 bit has to be inside the word the decoder accepts"
+        );
+    }
+
     #[test]
     fn method_92_codes_the_probe_configuration_its_sweep_measured() {
         let data = repeated_block();
@@ -9394,30 +9769,51 @@ mod tests {
             0,
             "the two-way bucket (bit 13) is still probe-only: no id sets it"
         );
-        // exp4, the fourth word, exists because the first three are full. Three ids read
+        // exp4, the fourth word, exists because the first three are full. Four ids read
         // it. Method 91 sets 0 (order-8 through the shared table), 2 (the word prefix), 3
         // (the (2,4,8) skip-gram) and 4 (order-8 in the table of its own); method 92 adds
         // bit 6, the agreement stage; method 94 adds bit 7 instead - that dedicated
-        // table's slot grown from two bytes to four, with a 20-bit count. (93, the
-        // log-template lane, replaces the coded body and sets no fourth-word bit at all.)
-        // The rest stay probe-only: 1 and 5 (order-12 through the shared table and in the
-        // dedicated one - both measured and rejected in an earlier sweep, 119.5), and 8, 9 and 10
-        // - the other three layouts of the dedicated slot, priced in an earlier sweep (123) and
-        // not shipped.
+        // table's slot grown from two bytes to four, with a 20-bit count; method 97 adds
+        // bits 11, 12 and 14 - the causal x86-64 role context, the call-operand column and
+        // the previous-instruction column. (93, the log-template lane, replaces the coded
+        // body and sets no fourth-word bit at all.) The rest stay probe-only: 1 and 5
+        // (order-12 through the shared table and in the dedicated one - both measured and
+        // rejected in an earlier sweep, 119.5), 8, 9 and 10 - the other three layouts of the
+        // dedicated slot, priced in an earlier sweep (123) and not shipped - and **13**, the
+        // region class, which an earlier sweep priced at -0.121 % alone and -0.004 % on top of the
+        // three that ship.
         assert_eq!(
             exp4,
-            LONG_ORDER8 | WORD_POS | SKIP_248 | LONG_DED8 | AGREE_APM | LONG_FINE_COUNT,
+            LONG_ORDER8
+                | WORD_POS
+                | SKIP_248
+                | LONG_DED8
+                | AGREE_APM
+                | LONG_FINE_COUNT
+                | X86_ROLE
+                | X86_CALLCOL
+                | X86_ALIGN,
             "the `exp4` bits a shipped byte sets"
         );
         assert_eq!(
             exp4 & !LONG_FINE_COUNT,
-            LINE_COL_MM_WIDE_LONG_EXP4 | AGREE_APM,
+            LINE_COL_MM_WIDE_LONG_EXP4 | AGREE_APM | X86_ROLE | X86_CALLCOL | X86_ALIGN,
             "methods 91 and 92 are the whole of what reaches the fourth word without a finer slot"
         );
         assert_eq!(
             exp4 & !AGREE_APM,
-            LINE_COL_MM_WIDE_LONG_EXP4 | LONG_FINE_COUNT,
+            LINE_COL_MM_WIDE_LONG_EXP4 | LONG_FINE_COUNT | X86_ROLE | X86_CALLCOL | X86_ALIGN,
             "method 94 is the finer layout and not the agreement stage"
+        );
+        assert_eq!(
+            LINE_COL_MM_WIDE_LONG_X86_EXP4 & !LINE_COL_MM_WIDE_LONG_FINE_EXP4,
+            AGREE_APM | X86_ROLE | X86_CALLCOL | X86_ALIGN,
+            "method 97 is 94's word plus the agreement stage and the three x86 slots that ship"
+        );
+        assert_eq!(
+            X86_REGION & exp4,
+            0,
+            "the region class (bit 13) is probe-only: no id sets it"
         );
         assert_eq!(
             LINE_COL_MM_WIDE_LONG_FINE_EXP4 & !LINE_COL_MM_WIDE_LONG_EXP4,
@@ -11530,6 +11926,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         (94, 228, 0x391ee763318f1c99),
         (95, 162, 0x992c98b271e29010),
         (96, 860, 0xd32770a1c8a16629),
+        (97, 218, 0x912fb276e2f78661),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
@@ -11812,7 +12209,65 @@ mod adversarial_round9 {
         assert!(checked > 10_000);
     }
 
-    /// A block's counter layout is fixed by `CmModel::new` from that block's own payload, so
+    /// The x86 window's four slots: `feed` must read exactly what `next_slots` prefetched,
+    /// **including the two slots whose precondition can be false**. The big sweep above
+    /// cannot check that - it never steps the model, so `x86_live` is all-false there and
+    /// the live case is untested. This drives `new_byte` over a real instruction stream
+    /// first, so slot 12 (`call_col`) is live on some bytes and dead on others, and slot 14
+    /// (`prev_len`) is dead only until the first instruction completes.
+    #[test]
+    fn the_x86_window_prefetches_exactly_the_slots_it_reads_when_they_are_live() {
+        // `mov rbp,rsp` / `mov eax,[rsp+d]` / `call rel32` / `ret`, over and over, with the
+        // displacement varying so the bytes are not one repeated string.
+        let mut data = Vec::new();
+        for i in 0..64u32 {
+            data.extend_from_slice(&[0x48, 0x89, 0xE5]);
+            data.extend_from_slice(&[0x8B, 0x84, 0x24, (i & 0x3f) as u8, 0, 0, 0]);
+            data.extend_from_slice(&[0xE8, 0x10, 0x00, 0x00, 0x00, 0xC3]);
+        }
+        let mut p = params(Model::V29, SELECTOR_EXP, LINE_COL_MM_WIDE_EXP2, 0);
+        p.exp3 = MM_CONTINUE | MM_CONTINUE2;
+        p.exp4 = X86_ROLE | X86_CALLCOL | X86_REGION | X86_ALIGN;
+        let m = CmModel::new(&p);
+        let table_len = m.t_pair.len();
+        let nord = Model::V29.orders().len();
+        let mut probe = CmModel::new(&p);
+        let mut live = [0usize; 4];
+        for pos in 0..data.len() {
+            probe.new_byte(&data, pos);
+            for (k, n) in live.iter_mut().enumerate() {
+                if probe.x86_live[k] {
+                    *n += 1;
+                }
+            }
+            for c0 in [1u32, 0b101_1010, 511] {
+                let mut out = [0usize; MAXINPUTS];
+                let n = probe.next_slots(c0, &mut out);
+                assert!(n <= MAXINPUTS);
+                for &i in &out[..n] {
+                    assert!(i < table_len, "slot {i} outside the {table_len}-slot table");
+                }
+                SEEN.with(|s| s.borrow_mut().clear());
+                let _ = probe.feed::<RecordRead>(c0, nord);
+                let read: Vec<usize> =
+                    SEEN.with(|s| s.borrow().iter().map(|&(i, _)| i).collect());
+                assert_eq!(
+                    &out[..n],
+                    &read[..],
+                    "pos {pos} c0 {c0}: prefetch asked for {:?}, feed read {read:?}",
+                    &out[..n]
+                );
+            }
+        }
+        // Every slot has to have been live at least once, or the test proves nothing about
+        // it: 11 and 13 are unconditional, 12 is live inside a call operand, 14 once an
+        // instruction has completed.
+        for (k, n) in live.iter().enumerate() {
+            assert!(*n > 0, "x86 slot {k} was never live over {} bytes", data.len());
+        }
+    }
+
+        /// A block's counter layout is fixed by `CmModel::new` from that block's own payload, so
     /// a payload cannot switch layouts *mid-block* - and the next block must not inherit one.
     /// Six probe payloads with different `exp`/`exp2`, decoded forwards and then backwards in
     /// one process: a layout that leaked or a table that was sized for the wrong mode shows
