@@ -1228,7 +1228,10 @@ fn encode_form(
         Some((_, h)) => long_match_coverage(data, h),
         None => 0,
     };
-    if looks_incompressible(data) && coverage < HISTORY_STRONG_PM {
+    // Hoisted so the C2 fast-lane gate below can reuse the verdict instead of
+    // paying for a second entropy sample + duplicate probe per block.
+    let incompressible = looks_incompressible(data);
+    if incompressible && coverage < HISTORY_STRONG_PM {
         return Encoded::stored(data, Reason::StoredIncompressible);
     }
 
@@ -1580,7 +1583,20 @@ fn encode_form(
             }
         }
     }
-    let fast_payload = {
+    // an earlier sweep track A, candidate C2: at `balanced` the fast lane is paid on
+    // every block and wins none of them - a `cat info` survey of all eleven
+    // baseline archives shows fast 0 blocks on every pooled corpus (only media
+    // ships fast 1 / store 7). The lane's payload feeds only the `Balanced`
+    // arm's decision below, so skipping it there is byte-identical wherever
+    // the lane would not have won. The `incompressible` exception keeps the
+    // lane on blocks the store return above cannot fire on; at `balanced`
+    // that return always fires first (coverage is 0 - the writer never hands
+    // this profile history, see `writer::encode_window`'s `history_for`), so
+    // the exception is inert today and the gate is simply "not balanced".
+    // Every other profile keeps the lane: `fastest` archives stay
+    // byte-identical.
+    let fast_lane = profile != Profile::Balanced || incompressible;
+    let fast_payload = if fast_lane {
         // `fastest` asks for the token lane and nothing else: no column trial, no word
         // stream, no second candidate to compare against, so the shared block below -
         // which exists to arbitrate between them - is skipped whole. `filtered` borrows
@@ -1662,8 +1678,12 @@ fn encode_form(
         // 2 %); that is a margin plumbed out of the gate, not an unconditional encode.
         best
         } // end of the arbitration between candidates: `fastest` returned before it
+    } else {
+        // C2: the fast lane is skipped - no payload, and `fast_wins` below
+        // stays false so no arm can ship an empty fast payload.
+        Vec::new()
     };
-    let fast_wins = fast_payload.len() + 1 < data.len();
+    let fast_wins = fast_lane && fast_payload.len() + 1 < data.len();
 
     match profile {
         Profile::Fastest => {
@@ -1816,9 +1836,13 @@ fn encode_form(
                     lz_payload
                 }
             };
+            // C2: with the fast lane skipped the decision is LZ against the raw
+            // block only; with the lane run it is the original three-way choice
+            // (`fast_wins` is false when the lane is skipped, so the `else if`
+            // cannot ship an empty payload).
             if !lz_payload.is_empty()
-                && lz_payload.len() < fast_payload.len()
                 && lz_payload.len() < data.len()
+                && (!fast_lane || lz_payload.len() < fast_payload.len())
             {
                 Encoded {
                     codec: CODEC_LZ,
