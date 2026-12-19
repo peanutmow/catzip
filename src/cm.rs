@@ -165,6 +165,30 @@ pub const METHOD_CM_TUNED_V5_APM: u8 = 34;
 pub const METHOD_CM_RECORD_V10_APM: u8 = 35;
 /// Model V6 with the sharpened first SSE stage: `[36][uvar mem][stream]`.
 pub const METHOD_CM_WIDE_V6_APM: u8 = 36;
+/// Method 36's lane with the **APM/SSE adaptation shift at 7** instead of 6, the one
+/// adaptation constant a sweep of eleven corpora turned out to disagree about:
+/// `[102][uvar mem][stream]`.
+///
+/// `CmParams::apm_rate` has been frozen at 6 since the sweep that set it - "text best at
+/// 6, `x-ray` 0.03 % better at 7, everything else worse" - and no id has carried a second
+/// value, because it is decoder behaviour and therefore needs a byte rather than a switch
+/// bit. This round priced the four adaptation constants a per-block choice could carry
+/// (`the measurement log` §152): of them, only the APM rate has a *stable* per-corpus winner,
+/// and on the corpus where method 36 codes the block it is 7:
+///
+/// * `media`, whole 10,678,530 B block behind filter 11, lane 36, 2^27: **9,929,616 ->
+///   9,921,659 B of body, -7,957 (-0.080 %)**, and the same direction on the raw block
+///   (-8,305) and on the line-column lane (-8,689) - three instruments, one sign. At the
+///   container, `-p ultra -b 16M`, the archive is **9,929,842 -> 9,921,885 B**.
+/// * `silesia` and `enwik8` want 7 as well, but their blocks are coded by method 100 and
+///   not by this lane, so this id cannot serve them.
+///
+/// On every other corpus the constant is either worse or noise, and it costs a block
+/// nothing to decline it: `encode_wide_best` codes the block under both constants and keeps
+/// the smaller, so this id is a candidate the ladder compares by length like any other.
+/// Nothing in any payload written before it existed changes meaning: the id was free (101
+/// was the highest in use) and no switch word, filter id or minor moves.
+pub const METHOD_CM_WIDE_V6_APM7: u8 = 102;
 /// Model V7 with the sharpened first SSE stage: `[37][uvar mem][stream]`.
 pub const METHOD_CM_WIDE_V7_APM: u8 = 37;
 /// Model V11 (V5 with the six-bucket match SSE): `[38][uvar mem][stream]`.
@@ -817,6 +841,19 @@ pub fn encode_wide_v6_apm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     let mut p = adaptive_params(Model::V6, mem);
     p.sharp_apm = true;
     encode_body(data, &p, METHOD_CM_WIDE_V6_APM)
+}
+
+/// Method 36's lane with the APM/SSE adaptation shift at 7 (method 102), see
+/// [`METHOD_CM_WIDE_V6_APM7`].
+///
+/// One field differs from [`encode_wide_v6_apm_block`]. The method byte is the parameter
+/// set - `params_for_method` rebuilds the same 7 from the id on the decode side - so the
+/// payload has no field for it and every other byte of the stream comes from the same code.
+pub fn encode_wide_v6_apm7_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
+    let mut p = adaptive_params(Model::V6, mem);
+    p.sharp_apm = true;
+    p.apm_rate = 7;
+    encode_body(data, &p, METHOD_CM_WIDE_V6_APM7)
 }
 
 /// Encode with model V7 and the sharpened first SSE stage (method 37).
@@ -2763,6 +2800,63 @@ pub fn encode_experiment4(
     out
 }
 
+/// Measurement-only: the probe channel's payload on an **explicitly given** parameter
+/// set, so one process can price a grid over the model's *constants*.
+///
+/// [`encode_experiment4`] derives its parameters from the switch words - it builds
+/// `adaptive_params(model, mem)`, folds the `exp3` rate word in and then runs
+/// `probe_overrides` - which is exactly what makes it a probe of the *switches*. The
+/// constants a per-block search would carry (the mixer's learning-rate shift, the
+/// counter-rate offset, the APM/SSE rate, the initial mixer gain) are not switch bits, so
+/// pricing them there would need one rebuild or one environment variable per cell. This
+/// entry point takes the [`CmParams`] whole and codes from it verbatim.
+///
+/// Three things it does *not* take from the caller, because they are lane identity rather
+/// than constants, and it applies them the way `encode_experiment4` does so a body measured
+/// here is comparable with `cmgrid`'s to the byte: the switch words are masked to what
+/// `decode_block` accepts, `LR_CTX` implies [`LR_CTX_SCHED`] ([`apply_lr_ctx_sched`]), and
+/// `MM_PROBE_BIG` sets `big_match`.
+///
+/// The header is the probe's, field for field: `[41][uvar exp][uvar exp2][uvar
+/// exp3][uvar exp4][uvar mem_bits][stream]`. It writes no shipped id, nothing in an
+/// archive calls it, and one field of `CmParams` it honours is carried by no payload -
+/// [`CmParams::mix_gain`] - so a body it codes with a nonzero gain does **not** decode
+/// back to its input. Every call that leaves that figure at zero round-trips.
+pub fn encode_probe_set(
+    data: &[u8],
+    p: &CmParams,
+    exp: u16,
+    exp2: u16,
+    exp3: u16,
+    exp4: u16,
+) -> Vec<u8> {
+    let exp = exp & 0x7fff;
+    let exp2 = exp2 & 0x7fff;
+    let exp4 = exp4 & EXP4_ASSIGNED;
+    let exp3 = (exp3 & 0x7fff) | if exp4 != 0 { EXP3_HAS_EXP4 } else { 0 };
+    let mut q = *p;
+    q.exp = exp;
+    q.exp2 = exp2;
+    q.exp3 = exp3;
+    q.exp4 = exp4;
+    q.mem_bits = q.mem_bits.clamp(16, 27);
+    apply_lr_ctx_sched(&mut q, exp & LR_CTX != 0);
+    if exp3 & MM_PROBE_BIG != 0 {
+        q.big_match = true;
+    }
+    let mut out = Vec::with_capacity(data.len() / 3 + 32);
+    out.push(METHOD_CM_EXPERIMENT);
+    crate::varint::write_varint(&mut out, exp as u64);
+    crate::varint::write_varint(&mut out, exp2 as u64);
+    crate::varint::write_varint(&mut out, exp3 as u64);
+    if exp4 != 0 {
+        crate::varint::write_varint(&mut out, exp4 as u64);
+    }
+    crate::varint::write_varint(&mut out, q.mem_bits as u64);
+    encode_stream(data, &q, &mut out);
+    out
+}
+
 /// Encode with model V11: V5 contexts, the six-bucket match SSE stage, adaptive
 /// counters and the sharpened first SSE stage (method 38).
 pub fn encode_tuned_v11_apm_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
@@ -3339,7 +3433,7 @@ impl Model {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CmParams {
     // Declared-memory ceiling, see `encode_body`; `mem_bits` above this would not
     // round-trip because the decoder clamps the reconstructed size.
@@ -3474,6 +3568,18 @@ pub struct CmParams {
     /// because `CmModel` has to read the same value on both sides. Zero is "none", which
     /// is what a lane without the bit gets.
     pub x86b_kind: u8,
+    /// Divisor of the mixer's **initial weight**, i.e. the gain the unit split is taken
+    /// over: `w0 = 65536 / mix_gain`, where `0` means "the shipped value" (`n_in`, minus
+    /// the x86 window - see [`Mixer::new_gain`]). A smaller figure is a *larger* initial
+    /// weight.
+    ///
+    /// Measurement-only and carried by no payload bit: the probe header does not write it,
+    /// so a probe payload coded with a nonzero value here does not decode back to its
+    /// input. It exists because "is the initial gain worth a per-block constant" is a
+    /// question about the *model*, not about a switch, and answering it must not need a
+    /// method byte first. Zero everywhere a shipped lane or a shipped decoder builds
+    /// parameters, which is what keeps every payload byte-identical.
+    pub mix_gain: u32,
 }
 
 impl CmParams {
@@ -3512,6 +3618,7 @@ impl CmParams {
             exp3: 0,
             exp4: 0,
             x86b_kind: X86B_SHIPPED,
+            mix_gain: 0,
             big_match: false,
             json_val: false,
         }
@@ -3537,6 +3644,7 @@ impl CmParams {
             exp3: 0,
             exp4: 0,
             x86b_kind: X86B_SHIPPED,
+            mix_gain: 0,
             big_match: false,
             json_val: false,
         }
@@ -3562,6 +3670,7 @@ impl CmParams {
             exp3: 0,
             exp4: 0,
             x86b_kind: X86B_SHIPPED,
+            mix_gain: 0,
             big_match: false,
             json_val: false,
         }
@@ -3601,6 +3710,7 @@ impl CmParams {
             exp3: 0,
             exp4: 0,
             x86b_kind: X86B_SHIPPED,
+            mix_gain: 0,
             big_match: false,
             json_val: false,
         }
@@ -3631,6 +3741,7 @@ impl CmParams {
             exp3: 0,
             exp4: 0,
             x86b_kind: X86B_SHIPPED,
+            mix_gain: 0,
             big_match: false,
             json_val: false,
         }
@@ -3657,6 +3768,7 @@ impl CmParams {
             exp3: 0,
             exp4: 0,
             x86b_kind: X86B_SHIPPED,
+            mix_gain: 0,
             big_match: false,
             json_val: false,
         }
@@ -4769,9 +4881,16 @@ impl CmModel {
         // whichever of the four bits are set, and *not* charged to the initial weight
         // split - see `Mixer::new_gain`.
         let x86_on = p.exp4 & X86_MASK != 0;
-        let gain = n_in - if x86_on { X86_WINDOW } else { 0 };
+        let mut gain = n_in - if x86_on { X86_WINDOW } else { 0 };
         if x86_on {
             n_in += X86_WINDOW;
+        }
+        // The probe's initial-gain override ([`CmParams::mix_gain`]), `0` on every shipped
+        // lane and every decoder: the split then stays exactly the figure above, so no
+        // payload byte can move. Read here rather than in `Mixer` because the shipped value
+        // is a property of which windows this lane allocated.
+        if p.mix_gain > 0 {
+            gain = p.mix_gain as usize;
         }
         // The second-order slot past them (`exp4` bit 15), gated on the window it sits in:
         // a lane that sets bit 15 without one of bits 11-14 has no slot to put it in, and
@@ -7659,7 +7778,12 @@ fn keep_smallest(best: usize, choice: u8, size: usize, cand: u8) -> (usize, u8) 
 /// what the ratio profiles buy: `detect_record` returns 0 on every corpus file, so the
 /// three record contexts - worth 9.2 % on `kennedy.xls` - were unreachable in the
 /// container without hand-set stride. The trial costs eight 64 KiB sample encodes.
-pub fn encode_wide_best(data: &[u8], mem: &CmParams, stride_trial: bool) -> Vec<u8> {
+pub fn encode_wide_best(
+    data: &[u8],
+    mem: &CmParams,
+    stride_trial: bool,
+    sse_trial: bool,
+) -> Vec<u8> {
     const SAMPLE: usize = 64 << 10;
     // The record length is detected once, for the block, and reused by both the
     // sample and the full pass: a sample is too short to detect it reliably.
@@ -7731,6 +7855,21 @@ pub fn encode_wide_best(data: &[u8], mem: &CmParams, stride_trial: bool) -> Vec<
                     choice = 21;
                 }
             }
+        }
+        // The APM/SSE rate ([`METHOD_CM_WIDE_V6_APM7`]) is the one constant the sample
+        // tournament above cannot price: a 64 KiB window under-reads it, and the corpus it
+        // is worth 0.08 % on is 10 MB. So the tournament is left exactly as it was - not one
+        // of its comparisons moves - and the constant is decided on the *whole block*
+        // instead, by the rule every candidate in this file is compared by: code both, keep
+        // the smaller. A tie keeps 36, so a block keeps the payload it had.
+        //
+        // `sse_trial` is the profile flag for that second pass: `ultra` passes it, `max` and
+        // `mid` do not, and neither can then write 102 at all - which is what keeps a `max`
+        // archive byte-identical across this change rather than merely no larger.
+        if sse_trial && choice == 6 {
+            let six = encode_wide_v6_apm_block(data, mem);
+            let seven = encode_wide_v6_apm7_block(data, mem);
+            return if seven.len() < six.len() { seven } else { six };
         }
     }
     encode_choice(data, mem, choice, record)
@@ -7970,6 +8109,7 @@ fn model_for_method(method: u8) -> Result<Model> {
         METHOD_CM_TUNED_V5_APM => Model::V5,
         METHOD_CM_RECORD_V10_APM => Model::V10,
         METHOD_CM_WIDE_V6_APM => Model::V6,
+        METHOD_CM_WIDE_V6_APM7 => Model::V6,
         METHOD_CM_WIDE_V7_APM => Model::V7,
         METHOD_CM_TUNED_V11_APM => Model::V11,
         METHOD_CM_RECORD_V14_APM => Model::V14,
@@ -8047,6 +8187,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             | METHOD_CM_TUNED_V5_APM
             | METHOD_CM_RECORD_V10_APM
             | METHOD_CM_WIDE_V6_APM
+            | METHOD_CM_WIDE_V6_APM7
             | METHOD_CM_WIDE_V7_APM
             | METHOD_CM_TUNED_V11_APM
             | METHOD_CM_RECORD_V14_APM
@@ -8116,6 +8257,7 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
             METHOD_CM_TUNED_V5_APM
                 | METHOD_CM_RECORD_V10_APM
                 | METHOD_CM_WIDE_V6_APM
+                | METHOD_CM_WIDE_V6_APM7
                 | METHOD_CM_WIDE_V7_APM
                 | METHOD_CM_TUNED_V11_APM
                 | METHOD_CM_RECORD_V14_APM
@@ -8171,6 +8313,11 @@ fn params_for_method_inner(method: u8) -> Option<CmParams> {
         );
         t.mixer_lr = 12;
         t.sse_weights = CmParams::BLEND;
+        // The one adaptation constant a shipped id other than 36 sets (see
+        // `METHOD_CM_WIDE_V6_APM7`). Every other id keeps the 6 its sweep gave it.
+        if method == METHOD_CM_WIDE_V6_APM7 {
+            t.apm_rate = 7;
+        }
         Some(t)
     } else if blend_method {
         let mut t = if method == METHOD_CM_TUNED_V4_BLEND {
@@ -8446,6 +8593,7 @@ fn decode_inner(
         exp3: 0,
         exp4: 0,
         x86b_kind: X86B_SHIPPED,
+        mix_gain: 0,
         adaptive: p.adaptive,
         sse_weights: p.sse_weights,
         match_conf: p.match_conf,
@@ -11509,7 +11657,7 @@ mod tests {
             ("second layer", encode_second_layer_block(&data, &mem, false)),
             ("line ind", encode_line_ind_block(&data, &mem)),
             ("pair layer", encode_pair_layer_block(&data, &mem)),
-            ("wide", encode_wide_best(&data, &mem, true)),
+            ("wide", encode_wide_best(&data, &mem, true, true)),
             // Method 91 allocates a table of its own (`t_long`) on top of the counter
             // table, so it is the case that would catch a term priced on one side only.
             ("line col wide long", encode_line_col_mm_wide_long_block(&data, &mem)),
@@ -11579,7 +11727,7 @@ mod tests {
             for (name, enc) in [
                 ("v11", encode_tuned_v11_apm_block(&data, &mem)),
                 ("v16", encode_record_v16_apm_with(&data, &mem, 17)),
-                ("wide", encode_wide_best(&data, &mem, true)),
+                ("wide", encode_wide_best(&data, &mem, true, true)),
             ] {
                 let declared = declared_memory(&enc);
                 let mut params = mem;
@@ -12073,6 +12221,7 @@ mod tests {
             exp3: 0,
             exp4: 0,
             x86b_kind: X86B_SHIPPED,
+            mix_gain: 0,
             big_match: false,
             json_val: false,
         };
@@ -12857,6 +13006,72 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
     ///    and it is applied *because* of the `exp` bit, so the same body cannot be read
     ///    without it;
     /// 3. the ceiling is 2^28 and the payload declares 98's figure byte for byte, while 92
+    /// Method 102 is method 36 with the APM/SSE adaptation shift moved from 6 to 7, and
+    /// with nothing else moved.
+    ///
+    /// This is the narrowest difference between two ids in this table, so it is the one
+    /// that most needs an assertion rather than a comment: the constant is decoder
+    /// behaviour that no payload field carries, which is why a reader that does not know
+    /// the id has to refuse the block by name. Four things are checked.
+    ///
+    /// 1. the parameter records differ in exactly one field, `apm_rate`;
+    /// 2. the model and the switch words are 36's, so 102 allocates nothing 36 does not;
+    /// 3. the body differs from 36's on both a text-shaped and a binary-shaped block, so
+    ///    the constant is live arithmetic and not a comment - and it is *larger* on the
+    ///    text fixture, which is why 36 keeps every corpus that prefers 6;
+    /// 4. it round-trips through the container's entry point, with the caller's base
+    ///    parameters the method byte has to override.
+    #[test]
+    fn method_102_is_method_36_with_the_apm_rate_at_seven() {
+        let a = params_for_method(METHOD_CM_WIDE_V6_APM).expect("36's record");
+        let b = params_for_method(METHOD_CM_WIDE_V6_APM7).expect("102's record");
+        assert_eq!(a.apm_rate, 6, "36 is the shipped rate");
+        assert_eq!(b.apm_rate, 7, "102 halves the APM's learning rate");
+        let mut moved = a;
+        moved.apm_rate = 7;
+        assert_eq!(moved, b, "102 is 36 with one field moved and nothing else");
+        assert_eq!(model_for_method(METHOD_CM_WIDE_V6_APM7), Ok(Model::V6));
+        assert_eq!(method_switches(METHOD_CM_WIDE_V6_APM7), method_switches(36));
+        assert_eq!(method_exp3(METHOD_CM_WIDE_V6_APM7), 0);
+        assert_eq!(method_exp4(METHOD_CM_WIDE_V6_APM7), 0);
+        assert_eq!(
+            mem_ceiling_for_method(METHOD_CM_WIDE_V6_APM7),
+            mem_ceiling_for_method(METHOD_CM_WIDE_V6_APM),
+            "the constant is not a table size: both declare 2^27 at most"
+        );
+        assert_eq!(
+            decoder_mem_bytes(&b),
+            decoder_mem_bytes(&a),
+            "a reader prices the same memory, so the pool charge cannot move"
+        );
+        let mut text = Vec::new();
+        for _ in 0..120u32 {
+            text.extend_from_slice(b"the quick brown fox jumps over the lazy dog; and then.
+
+");
+        }
+        let mut bin: Vec<u8> = Vec::new();
+        for i in 0..1500u32 {
+            bin.extend_from_slice(&[0x48, 0x89, 0xE5, 0x8B, 0x84, 0x24, (i & 0x7f) as u8]);
+            bin.extend_from_slice(&[0x0F, 0xB6, 0xC0, 0xE8, (i & 0xff) as u8, 0x00, 0x00, 0x00]);
+        }
+        let mem = CmParams::max();
+        for data in [&text, &bin] {
+            let six = encode_wide_v6_apm_block(data, &mem);
+            let seven = encode_wide_v6_apm7_block(data, &mem);
+            assert_eq!(seven[0], METHOD_CM_WIDE_V6_APM7);
+            assert_ne!(
+                six[1..],
+                seven[1..],
+                "the constant changes the coded bytes, so it is not a comment"
+            );
+            let mut back = Vec::new();
+            decode_block_with_dicts(&seven, &mut back, data.len(), &mem, &|_| None)
+                .expect("102 round-trips");
+            assert_eq!(&back, data, "102 decodes to its input");
+        }
+    }
+
     ///    handed the same figure reads back 2^27 - which is what makes the id load-bearing;
     /// 4. it round-trips through the container's entry point with the *caller's* base
     ///    parameters, and the body differs from 98's, so the pin cannot pass by accident.
@@ -13237,6 +13452,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
         // statement that the lane is frozen: 97 re-reads as itself, every id below it
         // re-reads as itself, and this one re-reads as the bytes it wrote.
         (101, 215, 0x0904604b01dcfe85),
+        (102, 252, 0x4340c402cddbb411),
     ];
 
     /// The digest of [`fixture`]: what every one of the pins has to decode to.
