@@ -2594,6 +2594,21 @@ fn mid_effort_hook(profile: Profile) -> Option<u8> {
         .map(|v| v.clamp(1, 3))
 }
 
+/// Measurement hook (`CAT_MID_ALT=gated`): run `mid`'s alternative CM pass only when one
+/// of the two slice trials fires (`second_kind` or `column_worth`). When both trials are
+/// false the shipped code falls through to `third_sel` — the state-pair lane — and runs a
+/// full CM pass that the trials just said is not worth it. Gated skips that pass.
+///
+/// Read only for `Profile::Mid`; unset is the shipped behavior (alt runs whenever
+/// `effort >= 2`). Like every candidate skip it changes which payload wins a block, never
+/// a payload's bytes — both lanes are unmodified encoders compared by length — so a hooked
+/// archive decodes with the shipped decoder. An earlier sweep track B prices what the
+/// always-on `third_sel` fallback buys on blocks where neither trial fires.
+fn mid_alt_gated(profile: Profile) -> bool {
+    profile == Profile::Mid
+        && std::env::var("CAT_MID_ALT").map(|v| v == "gated").unwrap_or(false)
+}
+
 /// Run candidate closures in batches of `allow` (`0` = all at once) and return their
 /// outputs **in the order given**.
 ///
@@ -2843,16 +2858,20 @@ fn cm_dense_payload(
         // Same batched runner as the five-candidate wave above: two passes on two threads
         // when the budget allows it, two in series when it does not, and the same bytes
         // either way.
+        // CAT_MID_ALT=gated: skip the alt pass when both slice trials are false (the
+        // shipped fallback would run third_sel — a full CM pass the trials just rejected).
+        let run_alt = effort >= 2
+            && !(mid_alt_gated(profile) && !second_kind && !column_worth);
         let here_job = || primary(filtered, dense_text);
         let alt_job = || alt(filtered);
         let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(2);
         jobs.push(&here_job);
-        if effort >= 2 {
+        if run_alt {
             jobs.push(&alt_job);
         }
         let mut results = run_wave(&jobs, cm_tables).into_iter();
         let cold = results.next().expect("primary lane");
-        let second = (effort >= 2).then(|| results.next().expect("alternative lane"));
+        let second = run_alt.then(|| results.next().expect("alternative lane"));
         // `ultra` primes unconditionally: it exists to spend whatever a ratio point costs.
         // `max` primes only once a block is big enough that an archive cannot be a long
         // chain of them. Measured at `max`'s 8 MiB default on 100 MB of enwik8, priming is
