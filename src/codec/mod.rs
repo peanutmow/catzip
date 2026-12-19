@@ -2016,8 +2016,10 @@ fn encode_form(
                     if greedy.len().saturating_mul(20) > data.len() {
                         let mut cmp = cm::CmParams::max();
                         cmp.mem_bits = cm_mem_bits(profile, data.len());
-                        let (cm_try, cm_warm, cm_anch) =
-                            cm_dense_payload(profile, data, &filtered, &cmp, history, knobs.level, knobs.cm_tables);
+                        let (cm_try, cm_warm, cm_anch) = cm_dense_payload(
+                            profile, data, &filtered, &cmp, filter, history, knobs.level,
+                            knobs.cm_tables,
+                        );
                         cm_primed |= cm_warm;
                         // CM has to be ahead by more than the DP parse can recover
                         // (the same 10 % the greedy pre-pass is built around, plus a
@@ -2113,8 +2115,9 @@ fn encode_form(
                 // The trade stays available through `CAT_CM_BITS=27`.
                 let mut cmp = cm::CmParams::max();
                 cmp.mem_bits = cm_mem_bits(profile, data.len());
-                let (try_payload, try_warm, try_anch) =
-                    cm_dense_payload(profile, data, &filtered, &cmp, history, knobs.level, knobs.cm_tables);
+                let (try_payload, try_warm, try_anch) = cm_dense_payload(
+                    profile, data, &filtered, &cmp, filter, history, knobs.level, knobs.cm_tables,
+                );
                 cm_primed |= try_warm;
                 cm_anchor = try_anch;
                 cm_payload = Some(try_payload);
@@ -2616,6 +2619,10 @@ fn cm_dense_payload(
     data: &[u8],
     filtered: &[u8],
     cmp: &cm::CmParams,
+    // The filter the block was coded behind. It is not a tie-breaker: the early return
+    // below is refused on a container (see it), and a container is the one thing a
+    // payload share cannot describe.
+    filter: u8,
     dict: Option<(u32, &[u8])>,
     level: Option<u32>,
     cm_tables: usize,
@@ -2664,7 +2671,43 @@ fn cm_dense_payload(
         // `binaries`, against 95 % on `media` and 100 % on `random`. A block the wide model
         // could not shrink to three quarters is not going to be won by six more passes, so
         // the ladder is offered only where that number is informative.
+        //
+        // ... except on a **container**. The premise is about raw bytes: a share of the
+        // block is a share of the data. Filter 11 restates the block as a container - a
+        // length table, a literal blob and one payload per re-inflated stream - and the
+        // container is *larger* than the block it came from (1.16x on `media`), so the
+        // share measures the container's own overhead and not the data's compressibility.
+        // On `media`'s 12,402,057 B container the wide lane reaches 80 %, and the pair
+        // ladder still beats it by 21,569 B: measured on the real archive block, one block,
+        // 2^27/2^28, `an earlier benchmark*.csv` -
+        //
+        //   method 102 (what shipped)  9,921,659
+        //   method 78, 2^27            9,914,806
+        //   method 100, 2^28           9,900,090
+        //
+        // so the early return is refused there.
+        //
+        // Which lane to offer instead is not a guess. The whole ladder was run on that
+        // container once, all 28 candidates (`an earlier benchmark`), and its
+        // winner was **method 81** - the second mixer layer over the line-pair lane with the
+        // continuing match model, a *narrow* pair lane, not the wide one - at 9,891,481 B
+        // stored, archive **9,891,697 B** against 9,921,885 B for the tree without this
+        // change: **-30,188 B** on `media`, -0.30 % of its archive and -0.12 % of the
+        // thirteen-corpus total. So one lane is offered by name rather than 28 by the
+        // ladder: 81 is already in the `ultra` candidate set (the wave and
+        // `cm_candidate_count` do not move, and no id, filter or bit is new), the ladder
+        // itself offers it exactly when `big_match` holds, so the direct call mirrors that
+        // gate, and it costs one pass instead of 28 - the two forms write the same payload
+        // byte for byte (`an earlier benchmark`), and §153.5 of the measurement log
+        // prices the pass. The wide lane is still a candidate compared by size, so a
+        // container the lane does not win keeps the payload it had.
         if w.len() * 4 >= filtered.len() * 3 {
+            if filter == FILTER_REPLAY && data.len() >= (8 << 20) {
+                let mm_bm = cm::encode_second_layer_mm_block(filtered, cmp);
+                if mm_bm.len() < w.len() {
+                    return (mm_bm, false, false);
+                }
+            }
             return (w, false, false);
         }
         Some(w)

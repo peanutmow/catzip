@@ -2839,7 +2839,17 @@ pub fn encode_probe_set(
     q.exp2 = exp2;
     q.exp3 = exp3;
     q.exp4 = exp4;
-    q.mem_bits = q.mem_bits.clamp(16, 27);
+    // The clamp is the probe decoder's ceiling (27). A measurement that has to price a
+    // lane at the width only a *shipped* id may declare - 98/99/100/102's neighbours at
+    // 2^28 - lifts it through `CMC_ALLOW28`, which no archive and no decoder reads: the
+    // body is still comparable, because the table size is the caller's figure and the
+    // payload this writes is the probe's.
+    let ceiling = if std::env::var("CMC_ALLOW28").map(|v| v == "1").unwrap_or(false) {
+        28
+    } else {
+        27
+    };
+    q.mem_bits = q.mem_bits.clamp(16, ceiling);
     apply_lr_ctx_sched(&mut q, exp & LR_CTX != 0);
     if exp3 & MM_PROBE_BIG != 0 {
         q.big_match = true;
