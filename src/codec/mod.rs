@@ -2034,13 +2034,13 @@ fn encode_form(
                         } else if decided {
                             (Some(greedy), false)
                         } else {
-                            (Some(lz::encode_block(&filtered, &lz_max())), false)
+                            (Some(lz_ratio_parse(profile, &filtered)), false)
                         }
                     } else {
-                        (Some(lz::encode_block(&filtered, &lz_max())), false)
+                        (Some(lz_ratio_parse(profile, &filtered)), false)
                     }
                 }
-                None => (Some(lz::encode_block(&filtered, &lz_max())), false),
+                None => (Some(lz_ratio_parse(profile, &filtered)), false),
             };
                 let pqv = pq_join.and_then(|j| j.join().ok()).flatten();
                 (lz, hist, pqv)
@@ -2574,6 +2574,26 @@ fn cm_effort(level: Option<u32>) -> u8 {
     }
 }
 
+/// Measurement hook (`CAT_MID_EFFORT=<1|2|3>`): pin `mid`'s CM candidate effort - how
+/// many model passes a block runs - the same way `CAT_CM_BITS` pins the table size and
+/// `CAT_PQ_ALL` forces the PAQ lane. Unset is the shipped rule (`cm_effort`); the hook is
+/// read only for `Profile::Mid`, so `fastest`/`fast`/`balanced`/`max`/`ultra` are inert
+/// whether or not the variable is set, and no archive changes unless it is set.
+///
+/// Skipping a candidate cannot change any payload's bytes: every payload that reaches the
+/// comparison is still produced by an unmodified encoder and compared by length, so a
+/// hooked archive decodes with the shipped decoder. What the hook prices is the ratio
+/// cost of the passes it removes - an earlier sweep track B.
+fn mid_effort_hook(profile: Profile) -> Option<u8> {
+    if profile != Profile::Mid {
+        return None;
+    }
+    std::env::var("CAT_MID_EFFORT")
+        .ok()
+        .and_then(|v| v.parse::<u8>().ok())
+        .map(|v| v.clamp(1, 3))
+}
+
 /// Run candidate closures in batches of `allow` (`0` = all at once) and return their
 /// outputs **in the order given**.
 ///
@@ -2777,7 +2797,7 @@ fn cm_dense_payload(
         // are read nowhere else (both readers sit inside `if let Some(second)`, which is
         // `None` at effort 1). So at `-l <= 4` this was 0.05-0.2 s per block spent choosing
         // a payload that was then discarded.
-        let effort = cm_effort(level);
+        let effort = mid_effort_hook(profile).unwrap_or_else(|| cm_effort(level));
         let (second_kind, column_worth) = if effort >= 2 {
             std::thread::scope(|s| {
                 let line = s.spawn(|| line_trial_worth_it(filtered));
@@ -3802,6 +3822,21 @@ fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
             return v.clamp(16, 30);
         }
     }
+    // Measurement hook (`CAT_MID_BITS=<16..26>`): lower `mid`'s table *cap* only,
+    // keeping the block-size-aware sizing below intact, so a small block keeps the
+    // small table it would have had and only the blocks that sat at the cap move.
+    // (`CAT_CM_BITS` pins every block outright, which would confound the measurement
+    // on corpora with small blocks.) Read only for `Profile::Mid`; unset is the
+    // shipped cap. An earlier sweep track B.
+    let cap = if profile == Profile::Mid {
+        std::env::var("CAT_MID_BITS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| cap.min(v.clamp(16, 26)))
+            .unwrap_or(cap)
+    } else {
+        cap
+    };
     // Size the table to the block, not to the profile. The CM lane feeds 22
     // context inputs into this one table on every bit - about 176 probes per
     // byte - so a block wants slots roughly proportional to its own length.
@@ -4322,6 +4357,24 @@ pub fn lz_max() -> lz::LzParams {
     p.lit_sse = true;
     p.dp_slots = 3;
     p
+}
+
+/// The full LZ pass of the ratio ladder, with a measurement hook
+/// (`CAT_MID_LZ=greedy`): `mid` uses the greedy parse instead of the DP parse
+/// (`lz_max`). Unset is the shipped `lz_max`; the hook is read only for
+/// `Profile::Mid`, so every other profile is inert whether or not the variable is
+/// set. Like every candidate skip it changes which payload wins a block, never a
+/// payload's bytes - both parses are unmodified encoders and the smaller payload
+/// still wins - so a hooked archive decodes with the shipped decoder. An earlier sweep
+/// track B prices what the DP parse buys at `mid`.
+fn lz_ratio_parse(profile: Profile, filtered: &[u8]) -> Vec<u8> {
+    if profile == Profile::Mid
+        && std::env::var("CAT_MID_LZ").map(|v| v == "greedy").unwrap_or(false)
+    {
+        lz::encode_block(filtered, &lz::LzParams::greedy())
+    } else {
+        lz::encode_block(filtered, &lz_max())
+    }
 }
 
 /// The stored-byte checksum used by the container.
