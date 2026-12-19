@@ -2184,7 +2184,8 @@ fn cm_primary_price(profile: Profile, data: &[u8], bytes: &[u8]) -> usize {
     if !cm_candidate(data) {
         let mut wide = cm::CmParams::wide();
         wide.mem_bits = cmp.mem_bits;
-        return cm::encode_wide_best(bytes, &wide, profile == Profile::Ultra).len();
+        return cm::encode_wide_best(bytes, &wide, profile == Profile::Ultra, profile == Profile::Ultra)
+            .len();
     }
     let dense_text = matches!(profile, Profile::Max | Profile::Ultra) && digit_pct(data) <= 5;
     let big_match = data.len() >= (8 << 20);
@@ -2636,7 +2637,12 @@ fn cm_dense_payload(
         let mut wide = cm::CmParams::wide();
         wide.mem_bits = cmp.mem_bits;
         return (
-            cm::encode_wide_best(filtered, &wide, profile == Profile::Ultra),
+            cm::encode_wide_best(
+                filtered,
+                &wide,
+                profile == Profile::Ultra,
+                profile == Profile::Ultra,
+            ),
             false,
             false,
         );
@@ -2646,7 +2652,10 @@ fn cm_dense_payload(
     } else {
         let mut wide = cm::CmParams::wide();
         wide.mem_bits = cmp.mem_bits;
-        let w = cm::encode_wide_best(filtered, &wide, true);
+        // The stride trial is `max`'s too (it is what `max` bought in an earlier sweep); the
+        // APM/SSE comparison is not - `sse_trial` follows the profile, so `max` and `mid`
+        // never write method 102 and their archives stay byte-identical.
+        let w = cm::encode_wide_best(filtered, &wide, true, profile == Profile::Ultra);
         // What the gate's population actually looks like is not the printable fraction -
         // `canterbury` (50 %), `media` (37 %), `random` (38 %) and `binaries` (36 %) all
         // sit on the same side of 60 %, so that number cannot tell a mixed text block from
