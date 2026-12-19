@@ -3868,7 +3868,16 @@ fn write_archive(
         // pays that twice as often. Reverted (the gate with it); the idea belongs to
         // `fastest`, whose ratio is free and whose payload has no model setup to pay.
         Profile::Fast => 1 << 20,
-        Profile::Balanced => 2 << 20,
+        // an earlier sweep track A, candidate C3: 1 MiB, down from 2 MiB. At 2 MiB the
+        // small pooled corpora cannot fill the 24-wide pool (canterbury packs
+        // as ONE block - one worker at -T 24; csv/logs/smallfiles get 5-10
+        // blocks), so balanced runs at a fraction of the machine. The floor
+        // only binds where total/24 < floor, i.e. corpora under ~24-48 MiB;
+        // tree/enwik8 already plan 24 blocks and are unchanged. Ratio cost is
+        // measured per corpus in an earlier benchmark before any
+        // timed window; versioned is a version_series and never reads this
+        // floor. Other profiles keep their own floors.
+        Profile::Balanced => 1 << 20,
         // `mid` and `max` run two candidate passes per block, so the pool fills at half the
         // thread count and a block per thread oversubscribes it: `tree` at `-T 24` packs in
         // 8 MiB blocks in 49.8 s, in 4 MiB blocks in 49.6 s and in 2 MiB blocks in 71.5 s
@@ -3911,10 +3920,18 @@ fn write_archive(
     // fill"), and `fastest` is the profile where that stopped being true: its per-block
     // cost is a memset and its corpora are the small ones. So the speed lane is sized from
     // 64 KiB up, and the floor above is what keeps a tiny corpus on its old geometry.
+    // an earlier sweep track A, candidate C3: the 2 MiB gate is `balanced`-only, so
+    // `fast`/`mid`/`max` keep the shared 8 MiB gate and their geometry (and
+    // archives) are untouched; `fastest` keeps its own clause. At balanced the
+    // gate now lets corpora from 2 MiB up take the thread-sized plan (canterbury
+    // 2.8 MB goes from 1 block to ~3), where before everything under 8 MiB
+    // packed as a single block on one worker.
     let thread_sized = if auto_block
         && !version_series
         && speed_floor != usize::MAX
-        && (total_bytes >= (8 << 20) || opts.profile == Profile::Fastest)
+        && (total_bytes >= (8 << 20)
+            || opts.profile == Profile::Fastest
+            || (opts.profile == Profile::Balanced && total_bytes >= (2 << 20)))
     {
         thread_sized_block(total_bytes, opts.profile, plan_threads(), speed_floor)
     } else {
