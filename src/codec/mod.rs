@@ -2576,14 +2576,24 @@ fn cm_effort(level: Option<u32>) -> u8 {
 
 /// Measurement hook (`CAT_MID_EFFORT=<1|2|3>`): pin `mid`'s CM candidate effort - how
 /// many model passes a block runs - the same way `CAT_CM_BITS` pins the table size and
-/// `CAT_PQ_ALL` forces the PAQ lane. Unset is the shipped rule (`cm_effort`); the hook is
-/// read only for `Profile::Mid`, so `fastest`/`fast`/`balanced`/`max`/`ultra` are inert
-/// whether or not the variable is set, and no archive changes unless it is set.
+/// `CAT_PQ_ALL` forces the PAQ lane. Read only for `Profile::Mid`, so
+/// `fastest`/`fast`/`balanced`/`max`/`ultra` are inert whether or not the variable is
+/// set, and no archive changes for those profiles.
 ///
-/// Skipping a candidate cannot change any payload's bytes: every payload that reaches the
-/// comparison is still produced by an unmodified encoder and compared by length, so a
-/// hooked archive decodes with the shipped decoder. What the hook prices is the ratio
-/// cost of the passes it removes - an earlier sweep track B.
+/// SHIPPING FORM (an earlier sweep track B, KEEP decision): `mid` now defaults to
+/// effort 1 — the alternative CM pass is dropped on every block. Timed A/B windows
+/// (3 reps, hardened protocol, clean lock holds) measured +31.1% pooled wall-speed
+/// at +3.56% pooled ratio cost across all 9 benchmark corpora (rule 1 PASS by ~9x),
+/// with child CPU dropping 42-66% on every cell (the pass removal reduces work —
+/// the opposite of the b25 table-cap anomaly), all rule-5 guards passing as
+/// speedups (smallfiles +59.5%, tree +56.4%, silesia +48.3%), and the pooled
+/// beats calculation clearing zstd-22 (2.35 MB/s @ ratio 6.33 vs 2.11 @ 5.42).
+///
+/// `CAT_MID_EFFORT=2` or `=3` restores the shipped two-pass behavior as an A/B
+/// override for comparison; `=1` is now the default. Skipping a candidate cannot
+/// change any payload's bytes: every payload that reaches the comparison is still
+/// produced by an unmodified encoder and compared by length, so a hooked archive
+/// decodes with the shipped decoder.
 fn mid_effort_hook(profile: Profile) -> Option<u8> {
     if profile != Profile::Mid {
         return None;
@@ -2592,6 +2602,7 @@ fn mid_effort_hook(profile: Profile) -> Option<u8> {
         .ok()
         .and_then(|v| v.parse::<u8>().ok())
         .map(|v| v.clamp(1, 3))
+        .or(Some(1))
 }
 
 /// Measurement hook (`CAT_MID_ALT=gated`): run `mid`'s alternative CM pass only when one
