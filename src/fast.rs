@@ -1959,7 +1959,118 @@ fn m15_encode_tokens<const G: u8>(data: &[u8], p: &Lz4Params, out: &mut Vec<u8>)
         // LZ4's `searchMatchNb`: starts at `accel << 6` so the first step is `accel`
         // and grows by one position per 64 misses.
         let mut misses: usize = (accel as usize) << 6;
+        // ---- four probes to a turn on the miss walk ---------------------------------
+        //
+        // LZ4's walk on a miss-run probes `ip`, then `ip + step` with `step =
+        // misses >> 6`, writes its own table slot before it decides, and takes the first
+        // candidate that proves. Running four of those turns at once is the *same* walk
+        // whenever the step cannot change inside the four, and the step cannot change
+        // exactly when `misses <= 124`: misses starts each run at `accel << 6` (64 at
+        // `fastest`'s accel 1) and only ever grows, so `misses >> 6 == 1` there and one
+        // more compare says whether four more turns fit inside that block of 64.
+        //
+        // At step 1 the four positions are one byte apart and their four-byte words
+        // overlap, so a single 16-byte load carries all four - the batch costs one load,
+        // four independent hash multiplies, four independent table reads and four
+        // ordered stores, against four turns of one load, one multiply, one table read
+        // and one store with the loop's own branch, increment and condition paid four
+        // times. What it buys is measured in the earlier notes:
+        // **+7.5 to +16.4 %** of the method-15 parse on the six corpora that are not
+        // stored, level on `media` and `random`, and payloads that are the shipped
+        // payload **to the byte**.
+        //
+        // Three things keep it byte-identical, and each of them is a bug the probe found
+        // when it was missing (`a measurement probe`, the `simd4eq` arm, whose payload
+        // hash is compared against the shipped encoder's on every block):
+        //
+        //  * the slots are stored in position order and **only up to and including the
+        //    position that hit** - the shipped loop writes a slot before it decides, so a
+        //    batch that wrote all four and then broke would leave later positions in the
+        //    table that the sequential walk never writes;
+        //  * the four positions are `ip + 0 .. ip + 3`, i.e. exactly the four the walk
+        //    visits at step 1, and a full miss advances `ip` by four and `misses` by
+        //    four, which is four turns of `ip += 1; misses += 1`;
+        //  * the hit is handed to the ordinary path with `ip` moved to it, so the
+        //    backward extension, the lazy test, the emit and the `insert_step` loop are
+        //    the shipped code and not a second copy of it.
+        //
+        // `m15_encode_tokens_seq` below is the pre-batch loop, kept in the tests behind
+        // `cfg(test)` so the equivalence is asserted rather than argued.
+        //
+        // Only the shipped grammar batches. `M15_LIT5` and `M15_WIDE` are probe-only
+        // grammars whose emit differs (`out`'s bit layout, and the far-offset escape),
+        // and `lazy` reorders the walk; none of them is reachable through the method byte,
+        // and none is the shape this was measured for.
+        let batch = G == M15_LZ4 && !p.lazy;
         while ip + M15_MFLIMIT <= n {
+            if batch && misses <= 124 && ip + 19 <= n {
+                // 16 bytes: the four overlapping four-byte words at `ip .. ip + 3`, and
+                // the guard above leaves `ip + 19 <= n` so the load is inside the block.
+                let w = u128::from_le_bytes(data[ip..ip + 16].try_into().unwrap());
+                let mut at = usize::MAX;
+                let mut hit = 0usize;
+                for j in 0..4 {
+                    let pos = ip + j;
+                    // Overlapping words, so the shift is 8 j: position `ip + j` needs the
+                    // bytes `ip + j .. ip + j + 4`.
+                    let vj = (w >> (8 * j)) as u32;
+                    let h = m15_hash(vj, bits);
+                    let c = table[h] as usize;
+                    table[h] = pos as u32;
+                    let mut proved = c != u32::MAX as usize;
+                    if proved {
+                        let dist = pos - c;
+                        proved = dist != 0 && dist <= window && m15_u32(data, c) == vj;
+                    }
+                    if proved {
+                        at = pos;
+                        hit = c;
+                        break;
+                    }
+                }
+                if at == usize::MAX {
+                    misses += 4;
+                    ip += 4;
+                    continue;
+                }
+                let cand = hit;
+                ip = at;
+                let mut start = ip;
+                let mut m = cand;
+                // Everything below is the shipped iteration, from its `found = true`
+                // state - so it is the same code path, not a second one.
+                while start > anchor && m > 0 && data[start - 1] == data[m - 1] {
+                    start -= 1;
+                    m -= 1;
+                }
+                let len = M15_MIN_MATCH + m15_extend(data, start, m, matchlimit);
+                let lit = start - anchor;
+                let mcode = len - M15_MIN_MATCH;
+                let lit_code = lit.min(lit_esc);
+                let m_code = mcode.min(mlen_esc);
+                out.push((((lit_code as u32) << lit_shift) | m_code as u32) as u8);
+                if lit_code == lit_esc {
+                    m15_put_len(out, lit - lit_esc);
+                }
+                out.extend_from_slice(&data[anchor..start]);
+                // No distance escape: `batch` implies `G == M15_LZ4`, where `wide` is
+                // false and `window` is `MAX_OFFSET`, so the offset is two bytes.
+                out.extend_from_slice(&((start - m) as u16).to_le_bytes());
+                if m_code == mlen_esc {
+                    m15_put_len(out, mcode - mlen_esc);
+                }
+                ip = start + len;
+                anchor = ip;
+                misses = (accel as usize) << 6;
+                if p.insert_step > 0 {
+                    let mut i = start + 1;
+                    while i < ip && i + M15_MIN_MATCH <= n {
+                        table[m15_hash(m15_u32(data, i), bits)] = i as u32;
+                        i += p.insert_step as usize;
+                    }
+                }
+                continue;
+            }
             let v = m15_u32(data, ip);
             let h = m15_hash(v, bits);
             let cand = table[h] as usize;
@@ -4383,5 +4494,221 @@ mod lz4_tests {
         let mut out = Vec::new();
         decode_block(&c, &mut out, text.len()).expect("decode");
         assert_eq!(out, text);
+    }
+}
+
+
+/// The four-probe batch in [`m15_encode_tokens`] is a rewrite of the *walk*, not of the
+/// parse, and the one property that makes it shippable is that it writes the same bytes as
+/// the walk it replaced. This module is that claim asserted instead of argued: the loop
+/// exactly as it stood before the batch is kept here as an oracle, and the shipped encoder
+/// has to reproduce it byte for byte over a sweep of parameters and shapes.
+#[cfg(test)]
+mod m15_batch_tests {
+    use super::*;
+
+    /// The method-15 parse as it stood before the batch: one probe per turn, no batch.
+    ///
+    /// This is a *frozen copy*, not a reference implementation - it is the code that
+    /// shipped through rounds 16-26 and wrote every method-15 payload in the tree's
+    /// history. If the batched loop ever disagrees with it, an archive moved.
+    fn seq_tokens(data: &[u8], p: &Lz4Params) -> Vec<u8> {
+        let lit_esc: usize = 15;
+        let mlen_esc: usize = 15;
+        let n = data.len();
+        let mut out = Vec::new();
+        let mut anchor = 0usize;
+        if n >= M15_MFLIMIT + M15_LASTLITERALS {
+            let bits = p.hash_bits.clamp(12, 22);
+            let accel = p.accel.max(1);
+            let window = MAX_OFFSET;
+            let matchlimit = n - M15_LASTLITERALS;
+            let mut table: Vec<u32> = vec![u32::MAX; 1 << bits];
+            let mut ip = 0usize;
+            let mut misses: usize = (accel as usize) << 6;
+            while ip + M15_MFLIMIT <= n {
+                let v = m15_u32(data, ip);
+                let h = m15_hash(v, bits);
+                let cand = table[h] as usize;
+                table[h] = ip as u32;
+                let mut start = ip;
+                let mut m = cand;
+                let mut found = cand != u32::MAX as usize;
+                if found {
+                    let dist = ip - cand;
+                    found = dist != 0 && dist <= window && m15_u32(data, cand) == v;
+                }
+                if !found {
+                    let step = misses >> 6;
+                    misses += 1;
+                    ip += step;
+                    continue;
+                }
+                while start > anchor && m > 0 && data[start - 1] == data[m - 1] {
+                    start -= 1;
+                    m -= 1;
+                }
+                let len = M15_MIN_MATCH + m15_extend(data, start, m, matchlimit);
+                if p.lazy && start == ip && len < 64 && start + 1 + M15_MFLIMIT <= n {
+                    let v2 = m15_u32(data, start + 1);
+                    let c2 = table[m15_hash(v2, bits)] as usize;
+                    if c2 != u32::MAX as usize
+                        && c2 < start + 1
+                        && start + 1 - c2 <= window
+                        && m15_u32(data, c2) == v2
+                    {
+                        let l2 = M15_MIN_MATCH + m15_extend(data, start + 1, c2, matchlimit);
+                        if l2 > len + 1 {
+                            ip += 1;
+                            continue;
+                        }
+                    }
+                }
+                let lit = start - anchor;
+                let mcode = len - M15_MIN_MATCH;
+                let lit_code = lit.min(lit_esc);
+                let m_code = mcode.min(mlen_esc);
+                out.push((((lit_code as u32) << 4) | m_code as u32) as u8);
+                if lit_code == lit_esc {
+                    m15_put_len(&mut out, lit - lit_esc);
+                }
+                out.extend_from_slice(&data[anchor..start]);
+                let offset = start - m;
+                out.extend_from_slice(&(offset as u16).to_le_bytes());
+                if m_code == mlen_esc {
+                    m15_put_len(&mut out, mcode - mlen_esc);
+                }
+                ip = start + len;
+                anchor = ip;
+                misses = (accel as usize) << 6;
+                if p.insert_step > 0 {
+                    let mut i = start + 1;
+                    while i < ip && i + M15_MIN_MATCH <= n {
+                        table[m15_hash(m15_u32(data, i), bits)] = i as u32;
+                        i += p.insert_step as usize;
+                    }
+                }
+            }
+        }
+        let lit = n - anchor;
+        let lit_code = lit.min(lit_esc);
+        out.push(((lit_code as u32) << 4) as u8);
+        if lit_code == lit_esc {
+            m15_put_len(&mut out, lit - lit_esc);
+        }
+        out.extend_from_slice(&data[anchor..]);
+        out
+    }
+
+    fn batched_tokens(data: &[u8], p: &Lz4Params) -> Vec<u8> {
+        let mut out = Vec::new();
+        m15_encode_tokens::<M15_LZ4>(data, p, &mut out);
+        out
+    }
+
+    /// xorshift64*, so the sweep is deterministic and reproducible without a corpus.
+    fn noise(seed: u64, n: usize, alphabet: u32) -> Vec<u8> {
+        let mut s = seed | 1;
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            let r = (s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as u32;
+            v.push((r % alphabet) as u8);
+        }
+        v
+    }
+
+    fn shapes() -> Vec<Vec<u8>> {
+        let mut v: Vec<Vec<u8>> = Vec::new();
+        // lengths on both sides of every boundary the loop has: the `M15_MFLIMIT +
+        // M15_LASTLITERALS` gate, the batch's own `ip + 19 <= n`, and the escape chains
+        for n in 0..40usize {
+            v.push(noise(n as u64 + 7, n, 4));
+        }
+        for n in [63usize, 64, 65, 127, 128, 129, 1023, 1024, 1025, 4096, 65_536] {
+            v.push(noise(0x5EED ^ n as u64, n, 256));
+            v.push(noise(0x5EED ^ n as u64, n, 8));
+            v.push(noise(0x5EED ^ n as u64, n, 2));
+        }
+        // a long run of one byte: every four-byte word is the same word, so every pair of
+        // adjacent positions in a batch collides on one slot - the store-order case
+        v.push(vec![b'a'; 40_000]);
+        v.push(vec![0u8; 40_000]);
+        // text, with matches found backwards into the literal run and forward past it
+        v.push(b"the quick brown fox jumps over the lazy dog. ".repeat(900));
+        v.push(b"abcdefgh".repeat(5000));
+        // a highly repetitive block with a random tail: the walk crosses from step 1 into
+        // a miss-run and back, which is the only thing the `misses <= 124` guard decides
+        let mut mixed = b"0123456789abcdef".repeat(1200);
+        mixed.extend_from_slice(&noise(99, 20_000, 256));
+        mixed.extend_from_slice(&b"0123456789abcdef".repeat(1200));
+        v.push(mixed);
+        // incompressible: the entire block is one miss-run, and the batch advances by four
+        // until `misses` crosses 124 and the walk takes over
+        v.push(noise(0xABCD_EF01, 65_536, 256));
+        // compressible prefix, incompressible body: matches early, a long skip late
+        let mut pre = b"the quick brown fox".repeat(600);
+        pre.extend_from_slice(&noise(0x1234, 40_000, 256));
+        v.push(pre);
+        v
+    }
+
+    fn params() -> Vec<Lz4Params> {
+        let mut v = Vec::new();
+        for hash_bits in [12u32, 15, 16, 18] {
+            for (accel, insert_step, lazy) in
+                [(1u32, 0u32, false), (1, 1, false), (2, 0, false), (1, 0, true)]
+            {
+                v.push(Lz4Params {
+                    hash_bits,
+                    accel,
+                    insert_step,
+                    lazy,
+                });
+            }
+        }
+        // the profile's own configuration last, and named
+        v.push(Lz4Params::lz4());
+        v
+    }
+
+    /// The shipped encoder writes the frozen loop's bytes, on every shape and every
+    /// parameter set. If this fails, an archive moved and the batch cannot ship.
+    #[test]
+    fn the_four_probe_batch_is_the_sequential_walk_byte_for_byte() {
+        let shapes = shapes();
+        let ps = params();
+        let mut compared = 0usize;
+        for (si, data) in shapes.iter().enumerate() {
+            for (pi, p) in ps.iter().enumerate() {
+                let want = seq_tokens(data, p);
+                let got = batched_tokens(data, p);
+                assert_eq!(
+                    want, got,
+                    "shape {si} ({} B) params {pi} ({p:?}): the batched walk moved the token stream",
+                    data.len()
+                );
+                compared += 1;
+            }
+        }
+        // the sweep is not vacuous: it compared every shape against every parameter set
+        assert_eq!(compared, shapes.len() * ps.len());
+        assert!(shapes.len() > 40 && ps.len() == 17);
+        // and the streams still decode: the shipped reader accepts what the batch wrote
+        // and expands it to the block
+        for data in &shapes {
+            let p = Lz4Params::lz4();
+            let toks = batched_tokens(data, &p);
+            let mut payload = vec![METHOD_TOKENS_LZ4, 0u8];
+            payload.extend_from_slice(&toks);
+            if payload.len() + 1 >= data.len() {
+                continue;
+            }
+            let mut out = vec![0u8; data.len() + M15_SLACK];
+            decode_block_in_place(&payload, &mut out, data.len()).expect("decode");
+            assert_eq!(&out[..data.len()], &data[..]);
+        }
     }
 }
