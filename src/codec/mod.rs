@@ -2058,13 +2058,13 @@ fn encode_form(
                         } else if decided {
                             (Some(greedy), false)
                         } else {
-                            (Some(lz::encode_block(&filtered, &lz_max())), false)
+                            (Some(lz_ratio_parse(profile, &filtered)), false)
                         }
                     } else {
-                        (Some(lz::encode_block(&filtered, &lz_max())), false)
+                        (Some(lz_ratio_parse(profile, &filtered)), false)
                     }
                 }
-                None => (Some(lz::encode_block(&filtered, &lz_max())), false),
+                None => (Some(lz_ratio_parse(profile, &filtered)), false),
             };
                 let pqv = pq_join.and_then(|j| j.join().ok()).flatten();
                 (lz, hist, pqv)
@@ -2598,6 +2598,52 @@ fn cm_effort(level: Option<u32>) -> u8 {
     }
 }
 
+/// Measurement hook (`CAT_MID_EFFORT=<1|2|3>`): pin `mid`'s CM candidate effort - how
+/// many model passes a block runs - the same way `CAT_CM_BITS` pins the table size and
+/// `CAT_PQ_ALL` forces the PAQ lane. Read only for `Profile::Mid`, so
+/// `fastest`/`fast`/`balanced`/`max`/`ultra` are inert whether or not the variable is
+/// set, and no archive changes for those profiles.
+///
+/// SHIPPING FORM (an earlier sweep track B, KEEP decision): `mid` now defaults to
+/// effort 1 — the alternative CM pass is dropped on every block. Timed A/B windows
+/// (3 reps, hardened protocol, clean lock holds) measured +31.1% pooled wall-speed
+/// at +3.56% pooled ratio cost across all 9 benchmark corpora (rule 1 PASS by ~9x),
+/// with child CPU dropping 42-66% on every cell (the pass removal reduces work —
+/// the opposite of the b25 table-cap anomaly), all rule-5 guards passing as
+/// speedups (smallfiles +59.5%, tree +56.4%, silesia +48.3%), and the pooled
+/// beats calculation clearing zstd-22 (2.35 MB/s @ ratio 6.33 vs 2.11 @ 5.42).
+///
+/// `CAT_MID_EFFORT=2` or `=3` restores the shipped two-pass behavior as an A/B
+/// override for comparison; `=1` is now the default. Skipping a candidate cannot
+/// change any payload's bytes: every payload that reaches the comparison is still
+/// produced by an unmodified encoder and compared by length, so a hooked archive
+/// decodes with the shipped decoder.
+fn mid_effort_hook(profile: Profile) -> Option<u8> {
+    if profile != Profile::Mid {
+        return None;
+    }
+    std::env::var("CAT_MID_EFFORT")
+        .ok()
+        .and_then(|v| v.parse::<u8>().ok())
+        .map(|v| v.clamp(1, 3))
+        .or(Some(1))
+}
+
+/// Measurement hook (`CAT_MID_ALT=gated`): run `mid`'s alternative CM pass only when one
+/// of the two slice trials fires (`second_kind` or `column_worth`). When both trials are
+/// false the shipped code falls through to `third_sel` — the state-pair lane — and runs a
+/// full CM pass that the trials just said is not worth it. Gated skips that pass.
+///
+/// Read only for `Profile::Mid`; unset is the shipped behavior (alt runs whenever
+/// `effort >= 2`). Like every candidate skip it changes which payload wins a block, never
+/// a payload's bytes — both lanes are unmodified encoders compared by length — so a hooked
+/// archive decodes with the shipped decoder. An earlier sweep track B prices what the
+/// always-on `third_sel` fallback buys on blocks where neither trial fires.
+fn mid_alt_gated(profile: Profile) -> bool {
+    profile == Profile::Mid
+        && std::env::var("CAT_MID_ALT").map(|v| v == "gated").unwrap_or(false)
+}
+
 /// Run candidate closures in batches of `allow` (`0` = all at once) and return their
 /// outputs **in the order given**.
 ///
@@ -2801,7 +2847,7 @@ fn cm_dense_payload(
         // are read nowhere else (both readers sit inside `if let Some(second)`, which is
         // `None` at effort 1). So at `-l <= 4` this was 0.05-0.2 s per block spent choosing
         // a payload that was then discarded.
-        let effort = cm_effort(level);
+        let effort = mid_effort_hook(profile).unwrap_or_else(|| cm_effort(level));
         let (second_kind, column_worth) = if effort >= 2 {
             std::thread::scope(|s| {
                 let line = s.spawn(|| line_trial_worth_it(filtered));
@@ -2847,16 +2893,20 @@ fn cm_dense_payload(
         // Same batched runner as the five-candidate wave above: two passes on two threads
         // when the budget allows it, two in series when it does not, and the same bytes
         // either way.
+        // CAT_MID_ALT=gated: skip the alt pass when both slice trials are false (the
+        // shipped fallback would run third_sel — a full CM pass the trials just rejected).
+        let run_alt = effort >= 2
+            && !(mid_alt_gated(profile) && !second_kind && !column_worth);
         let here_job = || primary(filtered, dense_text);
         let alt_job = || alt(filtered);
         let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(2);
         jobs.push(&here_job);
-        if effort >= 2 {
+        if run_alt {
             jobs.push(&alt_job);
         }
         let mut results = run_wave(&jobs, cm_tables).into_iter();
         let cold = results.next().expect("primary lane");
-        let second = (effort >= 2).then(|| results.next().expect("alternative lane"));
+        let second = run_alt.then(|| results.next().expect("alternative lane"));
         // `ultra` primes unconditionally: it exists to spend whatever a ratio point costs.
         // `max` primes only once a block is big enough that an archive cannot be a long
         // chain of them. Measured at `max`'s 8 MiB default on 100 MB of enwik8, priming is
@@ -3826,6 +3876,21 @@ fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
             return v.clamp(16, 30);
         }
     }
+    // Measurement hook (`CAT_MID_BITS=<16..26>`): lower `mid`'s table *cap* only,
+    // keeping the block-size-aware sizing below intact, so a small block keeps the
+    // small table it would have had and only the blocks that sat at the cap move.
+    // (`CAT_CM_BITS` pins every block outright, which would confound the measurement
+    // on corpora with small blocks.) Read only for `Profile::Mid`; unset is the
+    // shipped cap. An earlier sweep track B.
+    let cap = if profile == Profile::Mid {
+        std::env::var("CAT_MID_BITS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| cap.min(v.clamp(16, 26)))
+            .unwrap_or(cap)
+    } else {
+        cap
+    };
     // Size the table to the block, not to the profile. The CM lane feeds 22
     // context inputs into this one table on every bit - about 176 probes per
     // byte - so a block wants slots roughly proportional to its own length.
@@ -4346,6 +4411,24 @@ pub fn lz_max() -> lz::LzParams {
     p.lit_sse = true;
     p.dp_slots = 3;
     p
+}
+
+/// The full LZ pass of the ratio ladder, with a measurement hook
+/// (`CAT_MID_LZ=greedy`): `mid` uses the greedy parse instead of the DP parse
+/// (`lz_max`). Unset is the shipped `lz_max`; the hook is read only for
+/// `Profile::Mid`, so every other profile is inert whether or not the variable is
+/// set. Like every candidate skip it changes which payload wins a block, never a
+/// payload's bytes - both parses are unmodified encoders and the smaller payload
+/// still wins - so a hooked archive decodes with the shipped decoder. An earlier sweep
+/// track B prices what the DP parse buys at `mid`.
+fn lz_ratio_parse(profile: Profile, filtered: &[u8]) -> Vec<u8> {
+    if profile == Profile::Mid
+        && std::env::var("CAT_MID_LZ").map(|v| v == "greedy").unwrap_or(false)
+    {
+        lz::encode_block(filtered, &lz::LzParams::greedy())
+    } else {
+        lz::encode_block(filtered, &lz_max())
+    }
 }
 
 /// The stored-byte checksum used by the container.
