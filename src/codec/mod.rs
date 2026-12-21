@@ -4254,6 +4254,15 @@ pub fn decode_with_dict(
         None if filter == FILTER_COLUMN_DELTA => expected_len + filters::COLUMN_DELTA_HEADER,
         None => expected_len,
     };
+    // `CAT_DEC_PROFILE`: which codec family spent the block's time. The split is taken
+    // here because `decode_with_dict` is the one function every block payload goes
+    // through, whatever the profile, so a stage table taken here covers `mid` and `max`
+    // (whose blocks are CM) and every other lane beside them without a second instrument.
+    let prof_c = if crate::archive::dec_prof::on() {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
     let res = match codec {
         CODEC_STORE => {
             if payload.len() != transposed_len {
@@ -4279,6 +4288,16 @@ pub fn decode_with_dict(
             _ => "unknown block codec",
         })),
     };
+    if let Some(t) = prof_c {
+        let ns = match codec {
+            CODEC_CM => &crate::archive::dec_prof::CM_NS,
+            CODEC_LZ => &crate::archive::dec_prof::LZ_NS,
+            CODEC_FAST => &crate::archive::dec_prof::FAST_NS,
+            CODEC_PQ => &crate::archive::dec_prof::PQ_NS,
+            _ => &crate::archive::dec_prof::OTHER_NS,
+        };
+        crate::archive::dec_prof::span(ns, t.elapsed());
+    }
     if let Err(e) = res {
         out.truncate(start);
         return Err(e);
@@ -4296,6 +4315,11 @@ pub fn decode_with_dict(
             actual: produced,
         });
     }
+    let prof_f = if crate::archive::dec_prof::on() {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
     match filter {
         FILTER_NONE => {}
         FILTER_BCJ | FILTER_BCJ2 | FILTER_BCJ3 => undo_filter(filter, &mut out[start..]),
@@ -4359,6 +4383,9 @@ pub fn decode_with_dict(
                 "unknown block filter id"
             }));
         }
+    }
+    if let Some(t) = prof_f {
+        crate::archive::dec_prof::span(&crate::archive::dec_prof::FILTER_NS, t.elapsed());
     }
     // Whatever the filter did, the block is `expected_len` bytes. A declared transformed
     // length says what the *codec* produced, not what the reader hands on, so a block whose

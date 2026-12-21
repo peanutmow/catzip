@@ -187,6 +187,126 @@ io={:.3}ms",
     }
 }
 
+/// `CAT_DEC_PROFILE=1`: where a decode's nanoseconds went, split by the stage that spent
+/// them, so a decode change can be aimed before it is written.
+///
+/// `CAT_EXTRACT_PROF` says how much of an extraction was decode; this says what the decode
+/// itself was made of, which is the question that decides whether a decode speedup is even
+/// available. It is the decode-side counterpart of `CAT_PHASE_TRACE`, and its buckets are
+/// the stages of `codec::decode_with_dict`, the one function every block's payload goes
+/// through (see that function for why the split lands there and not in the reader).
+///
+/// The counters are nanoseconds **summed across the threads that spend them**, so at
+/// `-T > 1` they exceed the wall clock and at `-T 1` they are that thread's time. The
+/// shares below are therefore ratios of summed thread time to summed thread time - which
+/// is what makes them independent of the width and of the box's load.
+///
+/// `TOTAL_NS` spans the whole of `decode_payload_into` (fill excluded - the read has its
+/// own counter in `extract_prof`) plus the inverse filters, so `rest` is the part no
+/// bucket claims: the header walk, `declared_transform_len`, the output buffer's
+/// allocation, and the block digests. Diagnostic only and off by default: every site is
+/// one relaxed load of `on()` in front of a pair of `Instant::now` calls, and it is
+/// compiled into every build rather than behind a feature, the way `extract_prof` is.
+/// Nothing here is read by the decoder, so no archive byte and no member byte depends
+/// on it.
+pub(crate) mod dec_prof {
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
+    /// `CM` decode: `cm::decode_block*` including its model priming.
+    pub(crate) static CM_NS: AtomicU64 = AtomicU64::new(0);
+    /// `LZ` decode: the match copy.
+    pub(crate) static LZ_NS: AtomicU64 = AtomicU64::new(0);
+    /// `fast` (method 15) decode.
+    pub(crate) static FAST_NS: AtomicU64 = AtomicU64::new(0);
+    /// PQ decode.
+    pub(crate) static PQ_NS: AtomicU64 = AtomicU64::new(0);
+    /// Every codec the three above do not name (store and the entropy lanes).
+    pub(crate) static OTHER_NS: AtomicU64 = AtomicU64::new(0);
+    /// The inverse filter, measured where it runs: inside `decode_with_dict`, after the
+    /// codec, over the block it just produced.
+    pub(crate) static FILTER_NS: AtomicU64 = AtomicU64::new(0);
+    /// The stored-payload digest (`xxh64` over `stored_len`), the one full pass over a
+    /// block's *compressed* bytes that every decode pays before any codec runs.
+    pub(crate) static DIGEST_NS: AtomicU64 = AtomicU64::new(0);
+    /// The whole of `decode_payload_into` after the fill: the denominator of every share
+    /// below.
+    pub(crate) static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+    /// Blocks decoded, and the bytes they produced, so a per-stage ns/byte is available.
+    pub(crate) static BLOCKS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static OUT_BYTES: AtomicU64 = AtomicU64::new(0);
+    static ON: AtomicU8 = AtomicU8::new(0);
+
+    /// Whether `CAT_DEC_PROFILE` asked for the split, read once.
+    #[inline]
+    pub(crate) fn on() -> bool {
+        match ON.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let v = std::env::var_os("CAT_DEC_PROFILE").is_some();
+                ON.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+                v
+            }
+        }
+    }
+
+    /// Add one elapsed span to a counter.
+    #[inline]
+    pub(crate) fn span(ns: &AtomicU64, d: std::time::Duration) {
+        ns.fetch_add(d.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// The whole split as one line per stage, `rest` last so the column adds to 100 %.
+    pub(crate) fn table() -> String {
+        let total = TOTAL_NS.load(Ordering::Relaxed);
+        let cm = CM_NS.load(Ordering::Relaxed);
+        let lz = LZ_NS.load(Ordering::Relaxed);
+        let fast = FAST_NS.load(Ordering::Relaxed);
+        let pq = PQ_NS.load(Ordering::Relaxed);
+        let other = OTHER_NS.load(Ordering::Relaxed);
+        let filter = FILTER_NS.load(Ordering::Relaxed);
+        let digest = DIGEST_NS.load(Ordering::Relaxed);
+        let claimed = cm + lz + fast + pq + other + filter + digest;
+        let rest = total.saturating_sub(claimed);
+        let blocks = BLOCKS.load(Ordering::Relaxed);
+        let bytes = OUT_BYTES.load(Ordering::Relaxed);
+        let mut s = format!(
+            "decode prof: total={:.1}ms blocks={} out={}B ({:.3} MB/s of summed thread time)\n",
+            total as f64 / 1e6,
+            blocks,
+            bytes,
+            if total == 0 {
+                0.0
+            } else {
+                bytes as f64 / 1e6 / (total as f64 / 1e9)
+            }
+        );
+        for (name, v) in [
+            ("cm", cm),
+            ("  lz", lz),
+            ("  fast", fast),
+            ("  pq", pq),
+            ("  other", other),
+            ("filter", filter),
+            ("digest", digest),
+            ("rest", rest),
+        ] {
+            let p = if total == 0 {
+                0.0
+            } else {
+                100.0 * v as f64 / total as f64
+            };
+            s.push_str(&format!(
+                "  {:<8} {:>10.1}ms {:>6.1}%\n",
+                name,
+                v as f64 / 1e6,
+                p
+            ));
+        }
+        s
+    }
+}
+
 /// `FILE_SHARE_READ`, the value `winnt.h` gives it. Spelled out because this crate takes
 /// no dependencies, and used by [`take_staging`].
 #[cfg(windows)]
