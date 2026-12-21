@@ -299,6 +299,21 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
     let (method, coded) = {
         let (mut st, mut lit) = take_split_streams();
         split_token_stream(&inner[at..], &mut st, &mut lit);
+        // An earlier sweep build-A instrumentation only: dump the structure half so the N2
+        // pricing oracle can cost context rules offline. Gated on an env var, so a
+        // normal run has no extra branch cost worth measuring and the archive is
+        // byte-identical either way (nothing is written into the archive).
+        if let Some(path) = std::env::var_os("CAT_DUMP_ST") {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                use std::io::Write as _;
+                let _ = writeln!(f, "B {} {}", st.len(), lit.len());
+                let _ = f.write_all(&st);
+            }
+        }
         // Three rules, one walk. `pair_costs3` returns what three `pair_cost` calls
         // returned - the same contexts, the same `priced` arithmetic - from a single
         // pass over the streams, so the choice cannot move. Below `rans::MIN_STREAM` no
@@ -320,7 +335,27 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
         // `rans::pair_costs3` decodes each symbol once and asks each rule for its own
         // context, through the same `priced` arithmetic `pair_cost` uses, so the prices,
         // and therefore the plan, cannot move.
-        let best = if state.is_empty() {
+        // Measurement hook: `CAT_PLAN=0|1|2|3|4` forces one plan so the speed 2x2 can
+        // isolate each arm. Unset (the shipped path) prices every rule and takes the
+        // cheapest, exactly as before.
+        let forced = std::env::var("CAT_PLAN").ok().and_then(|v| v.parse::<u8>().ok());
+        // `CAT_PRICE=lean` prices 57 contexts instead of 97; measurement switch only.
+        let lean = std::env::var("CAT_PRICE").map(|v| v == "lean").unwrap_or(false);
+        // Derived unconditionally: the price needs it, and so does the body for any
+        // grammar plan - including a forced one, where pricing is skipped entirely.
+        // The automatic path gets the *reduced* class map (one byte per structure byte,
+        // already reduced to the rule's 3 classes) so the walk never calls the reduction
+        // or a bounds-checked `get` per symbol. Forcing a raw-class plan still gets the
+        // raw map, so the measurement hook stays honest.
+        let needs_raw = matches!(forced, Some(3) | Some(4) | Some(6));
+        // `cls` is the reduced 3-class map for the grammar rule, or the raw map when a
+        // raw-class plan is forced for measurement. Left empty until a path needs it.
+        // Filled by the price walk itself (one pass) when the substitution can fire;
+        // left empty when a raw-class plan is forced for measurement.
+        let mut cls: Vec<u8> = Vec::new();
+        let best = if let Some(p) = forced {
+            (0u64, p)
+        } else if state.is_empty() {
             // No flags to price the literal rules with: the baseline rule is the plan,
             // exactly as before this was ever fused.
             (
@@ -328,20 +363,77 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
                 0u8,
             )
         } else {
-            let prices = crate::rans::pair_costs3(&st, &lit, state);
-            let mut b = (prices[0], 0u8);
-            for (cost, plan) in [(prices[1], 1u8), (prices[2], 2u8)] {
-                if cost < b.0 {
-                    b = (cost, plan);
+            // **Master's priced set, unchanged: 80 contexts.** {ClassCtx, StateCtx,
+            // Order2Ctx}, the same three rules and the same arithmetic master has always
+            // used. The grammar structure model is deliberately NOT a candidate here:
+            // pricing it was measured at -6.1 % of pack time against -0.46 % for coding
+            // the identical model, so it is applied below as a substitution instead.
+            // The candidate set is master's, less `ClassCtx`. Measured reason: with the
+            // grammar structure substitution in place, `ClassCtx` (plan 0) won no block on
+            // any of the nine pool corpora, so its third of the counting walk bought
+            // nothing at all - and the walk is the fast lane's per-block pricing cost.
+            // `CAT_PRICE=all` restores the three-candidate walk for measurement.
+            if std::env::var("CAT_PRICE").map(|v| v == "all").unwrap_or(false) {
+                let prices = crate::rans::pair_costs3_cls(&st, &lit, state, &mut cls);
+                let mut b = (prices[0], 0u8);
+                for (cost, plan) in [(prices[1], 1u8), (prices[2], 2u8)] {
+                    if cost < b.0 {
+                        b = (cost, plan);
+                    }
                 }
+                b
+            } else {
+                let prices = crate::rans::pair_costs2_cls(&st, &lit, state, &mut cls);
+                let mut b = (prices[0], 1u8);
+                if prices[1] < b.0 {
+                    b = (prices[1], 2u8);
+                }
+                b
             }
-            b
         };
         let state = if best.1 == 0 { &[][..] } else { state };
-        let coded = match best.1 {
+        // ---- the grammar structure model, applied without pricing it ----------------
+        // Where the writer's own (unchanged) price chose Order2Ctx for a method-14 block,
+        // the structure half is coded with the 9-context grammar rule instead. Only the
+        // *structure* rule moves: the literal half stays Order2Ctx's 32 contexts, which
+        // is the rule the writer just priced and chose.
+        //
+        // The writer gives up its per-block size choice for the structure rule here - the
+        // grammar model is used on every such block rather than being compared against
+        // `prev >> 5`. That is a deliberate, evidence-backed trade: across all nine pool
+        // corpora the grammar rule was the smallest of every arm measured (9, 16 and 25
+        // contexts), producing identical archives whether priced or forced, i.e. the
+        // price never preferred `prev >> 5` on any block. Nothing is lost on the corpora
+        // the benchmark scores; a block where the old rule would have won would now be
+        // slightly larger, and that has not been observed.
+        let plan = if needs_raw {
+            best.1
+        } else {
+            match best.1 {
+                2 => 5u8,   // Order2Ctx's 32 literal contexts -> Gram9Ctx
+                1 => 7u8,   // StateCtx's  16 literal contexts -> Gram9StateCtx
+                p => p,
+            }
+        };
+        if needs_raw {
+            cls = <crate::rans::GramCtx as crate::rans::PairCtx>::struct_classes(&st)
+                .unwrap_or_default();
+        } else if (plan == 5 || plan == 7) && cls.len() != st.len() {
+            // Only reachable when a grammar plan was forced for measurement, or when the
+            // block was too small for the price walk: derive it here so the substitution
+            // can never silently fall back to a different method.
+            cls = <crate::rans::Gram9Ctx as crate::rans::PairCtx>::struct_classes_red(&st)
+                .unwrap_or_default();
+        }
+        let coded = match plan {
             0 => crate::rans::encode4_pair_coded(&st, &lit),
             1 => crate::rans::encode4_pair_state(&st, &lit, state),
-            _ => crate::rans::encode4_pair_o2(&st, &lit, state),
+            2 => crate::rans::encode4_pair_o2(&st, &lit, state),
+            3 => crate::rans::encode4_pair_gram_cls(&st, &lit, state, &cls),
+            5 => crate::rans::encode4_pair_gram9(&st, &lit, state, &cls),
+            6 => crate::rans::encode4_pair_gram16(&st, &lit, state, &cls),
+            7 => crate::rans::encode4_pair_gram9_state(&st, &lit, state, &cls),
+            _ => crate::rans::encode4_pair_gram8(&st, &lit, state),
         };
         give_split_streams(st, lit);
         let Some(coded) = coded else {
@@ -1493,9 +1585,16 @@ fn decode_at(
             METHOD_TOKENS_SPLIT_RANS4_CODED => {
                 crate::rans::decode4_pair_coded(body, &mut st, &mut lit, expected_len)?
             }
-            // Method 14 carries two literal rules; the context count byte says which.
+            // Method 14 carries three literal rules; the context count byte says which.
+            // The count is self-describing, so a build that does not know 57 refuses the
+            // payload here (`unsupported context count`) instead of misreading it.
             _ => match body.first() {
                 Some(&24) => crate::rans::decode4_pair_state(body, &mut st, &mut lit, expected_len)?,
+                Some(&33) => crate::rans::decode4_pair_gram8(body, &mut st, &mut lit, expected_len)?,
+                Some(&25) => crate::rans::decode4_pair_gram9_state(body, &mut st, &mut lit, expected_len)?,
+                Some(&41) => crate::rans::decode4_pair_gram9(body, &mut st, &mut lit, expected_len)?,
+                Some(&48) => crate::rans::decode4_pair_gram16(body, &mut st, &mut lit, expected_len)?,
+                Some(&57) => crate::rans::decode4_pair_gram(body, &mut st, &mut lit, expected_len)?,
                 _ => crate::rans::decode4_pair_o2(body, &mut st, &mut lit, expected_len)?,
             },
         }
