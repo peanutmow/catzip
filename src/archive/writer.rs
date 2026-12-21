@@ -1535,6 +1535,24 @@ fn encode_and_digest(
 /// they were handed in, which is what keeps the archive identical; the order they are
 /// *encoded* in never mattered (`encode_with_history` is a pure function of the block,
 /// its history and the knobs).
+
+/// Which cross-block window the `balanced` lane uses, read once (an earlier sweep).
+///
+/// The default is `""`: `balanced` blocks stay independent and the archive is
+/// byte-identical to the pre-an earlier sweep build. `chain` (an earlier sweep's measured arm) primes block *i* with
+/// the raw previous block - the contract `mid` and `max` already use (`BLOCK_FLAG_HISTORY`,
+/// decoded in order) - and `anchor` primes every block with the archive's first block
+/// (the `ultra` contract, which still decodes in parallel).
+///
+/// It stays off because the an earlier sweep measurement priced the chain at +1.14 % of pooled ratio
+/// for -47 % pack on enwik8 and -77 % extract (the earlier notes): the decode has to
+/// walk the window in order, which costs 20x the decode budget. `anchor` keeps decode
+/// parallel and buys +0.80 %, under the round's own 1 % gate.
+fn xwin_mode() -> &'static str {
+    static M: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    M.get_or_init(|| std::env::var("CAT_XWIN").unwrap_or_default())
+}
+
 fn encode_window<F>(
     blocks: &[(u32, std::sync::Arc<Vec<u8>>)],
     first_index: u32,
@@ -1581,16 +1599,19 @@ where
     // inside a detected version series, where the blocks are whole versions and the
     // predecessor is the version before. Off a series the fast lane keeps its independent
     // blocks, so no other corpus can change a byte.
+    let xwin = xwin_mode();
+    let xwin_bal = profile == Profile::Balanced && !xwin.is_empty() && xwin != "off";
     let history_for = |i: usize| -> Option<(u32, &[u8])> {
         if !(matches!(profile, Profile::Max | Profile::Mid | Profile::Ultra)
-            || (series && profile == Profile::Fast))
+            || (series && profile == Profile::Fast)
+            || xwin_bal)
         {
             return None;
         }
         // `ultra` primes every block from one anchor: same prefix for all of them, so the
         // decoder resolves the anchor once and then decodes the rest in parallel. The
         // first block of the archive has no anchor to use and stays cold.
-        if profile == Profile::Ultra {
+        if profile == Profile::Ultra || (xwin_bal && xwin == "anchor") {
             return match anchor {
                 Some((id, bytes)) if first_index + i as u32 > 0 && !bytes.is_empty() => {
                     Some((id, bytes))
@@ -2806,7 +2827,8 @@ impl<'a> DataWriter<'a> {
         // because the write loop below re-captures it.
         let mut anchor_buf: Option<Vec<u8>> = self.anchor_tail.take();
         let anchor_from_items: Option<&[u8]> = if anchor_buf.is_none()
-            && opts.profile == Profile::Ultra
+            && (opts.profile == Profile::Ultra
+                || (opts.profile == Profile::Balanced && xwin_mode() == "anchor"))
             && first_index == 0
         {
             items.first().map(|(_, b)| {

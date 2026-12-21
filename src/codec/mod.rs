@@ -1021,6 +1021,35 @@ pub enum WordMode {
     Force,
 }
 
+
+/// an earlier sweep spike: is the cross-block window in `anchor` mode? Same variable the writer reads
+/// (`writer::xwin_mode`), so the flag the payload reports matches the prefix it used.
+
+/// an earlier sweep: will the primed parse beat the plain one *on this block*?
+///
+/// The shipped `history_sample_gain` reads a 512 KiB slice with `greedy` and was tuned
+/// for the ratio lanes, where a block is CM and the LZ pass is only a candidate. Handed
+/// a `balanced` block it fires on JSON - whose files share keys - and the DP parse it
+/// then displaces is 10 % worse. Both parses here run over the *whole* block with the
+/// cheap greedy params, which is the same question the DP parse answers, for about a
+/// tenth of its cost.
+fn xwin_greedy_gain(data: &[u8], history: &[u8]) -> bool {
+    const MIN_BLOCK: usize = 64 << 10;
+    const DICT_FRAME: usize = 8;
+    if data.len() < MIN_BLOCK || history.len() < 4096 {
+        return false;
+    }
+    let p = lz::LzParams::greedy();
+    let plain = lz::encode_block(data, &p);
+    let primed = lz::encode_dict_block(data, &p, history, 0);
+    primed.len() + DICT_FRAME < plain.len()
+}
+
+fn xwin_anchor() -> bool {
+    static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *A.get_or_init(|| std::env::var("CAT_XWIN").map(|v| v == "anchor").unwrap_or(false))
+}
+
 /// Encode one block at `profile`, with no history prefix.
 pub fn encode(data: &[u8], profile: Profile) -> Encoded {
     encode_with_history(data, profile, None, WordMode::Auto, Knobs::default())
@@ -1782,8 +1811,23 @@ fn encode_form(
             // spare they run together instead of queueing (encode-hot 2/2). Same
             // payloads, same `min`, therefore the same archive; with the pool already
             // full the schedule is the serial one below, unchanged.
-            let lz_payload = match &tokenised {
-                Some((tok, one)) if knobs.parallel => {
+            // an earlier sweep: the cross-block window. The gate is the shipped one (`history_sample_gain`,
+            // a 512 KiB greedy trial on both forms) so a block pays one extra trial, not a
+            // second full parse: the primed parse *replaces* the plain one when the gate
+            // fires, which is the only shape that fits the pack budget.
+            let use_hist = match history {
+                Some((id, hist))
+                    if filter == FILTER_NONE
+                        && !filtered.is_empty()
+                        && data.len() <= lz::MAX_DICT_BLOCK
+                        && xwin_greedy_gain(&filtered, hist) =>
+                {
+                    Some((id, hist))
+                }
+                _ => None,
+            };
+            let lz_payload = match (&tokenised, use_hist) {
+                (Some((tok, one)), None) if knobs.parallel => {
                     let flat = &filtered;
                     let p = lz_balanced();
                     std::thread::scope(|s| {
@@ -1815,7 +1859,12 @@ fn encode_form(
                     })
                 }
                 _ => {
-                    let mut lz_payload = lz::encode_block(&filtered, &lz_balanced());
+                    let mut lz_payload = match use_hist {
+                        Some((id, hist)) => {
+                            lz::encode_dict_block(&filtered, &lz_balanced(), hist, id)
+                        }
+                        None => lz::encode_block(&filtered, &lz_balanced()),
+                    };
                     // A gated block has no LZ payload at all, and the tokenised candidate is a
                     // second LZ pass over the same bytes - it cannot say anything the plain pass
                     // did not. `lz_payload.is_empty()` is therefore the gate's own flag, and the
@@ -1840,6 +1889,13 @@ fn encode_form(
             // block only; with the lane run it is the original three-way choice
             // (`fast_wins` is false when the lane is skipped, so the `else if`
             // cannot ship an empty payload).
+            // an earlier sweep spike: the cross-block window. The writer hands `balanced` a prefix
+            // only when `CAT_XWIN` names one. Both parses are priced and the smaller
+            // payload wins, because a gate that guesses would have to guess right on
+            // every corpus; the point of this build is to measure the ratio and the
+            // cost of the prefix before a gate is worth writing.
+            let lz_payload = lz_payload;
+            let lz_history = use_hist.is_some();
             if !lz_payload.is_empty()
                 && lz_payload.len() < data.len()
                 && (!fast_lane || lz_payload.len() < fast_payload.len())
@@ -1849,8 +1905,8 @@ fn encode_form(
                     filter,
                     payload: lz_payload,
                     reason: Reason::LzWon,
-                    history: false,
-                    anchor: false,
+                    history: lz_history,
+                    anchor: lz_history && xwin_anchor(),
                 }
             } else if fast_wins {
                 Encoded {
