@@ -4384,7 +4384,22 @@ fn write_archive(
         // so it promises the capability whenever the profile may choose one - the same
         // rule as `HISTORY` just above, and the reason a streamed archive may declare a
         // bit whose methods it did not end up using.
-        if matches!(opts.profile, Profile::Fast | Profile::Balanced | Profile::Mid) {
+        //
+        // `balanced` is not such a profile, and promising for it was the bug: a file
+        // archive at that profile declares the bit only when a payload took 13/14, and none
+        // ever can. `codec::encode_form` stores an incompressible block before the lane is
+        // reached (`src/codec/mod.rs:1264`) and skips the lane for every other block
+        // (`fast_lane = profile != Profile::Balanced`, `:1627`), so no `balanced` block is
+        // codec 1 at all - the profile's only producer is the packed metadata region, which
+        // is decided below, before this header, and covered by `meta_coded` for both sinks.
+        // Promising the capability anyway made a streamed archive differ from the file's in
+        // this word (offset 12) and in the header CRC that covers it, which is what
+        // `streaming_writes_the_same_archive_a_file_would` reports (`a regression test`).
+        // The one way the lane can reach `balanced` is the `CAT_XWIN` seam, which hands it
+        // a history prefix; the block still has to look incompressible for the lane to be
+        // offered, so this holds for every shipped configuration and `Profile::Balanced`
+        // belongs back in this list only if that seam ships.
+        if matches!(opts.profile, Profile::Fast | Profile::Mid) {
             feats |= features::FAST_SPLIT_CODED;
         }
         if matches!(opts.profile, Profile::Ultra) {
