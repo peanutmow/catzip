@@ -1214,7 +1214,7 @@ fn per_block_bytes(profile: Profile, block_size: usize) -> usize {
         // 14 of a 24-thread pool on any corpus above 192 MB - and to 3 blocks, 2 in
         // flight, on a version series, which is the one shape `balanced` gives a 32 MiB
         // block (measured with `CAT_POOL_TRACE=1`: versioned, -T 24, 2 workers of 24).
-        Profile::Balanced => (32 << 20) + block_size * 13,
+        Profile::Balanced | Profile::FastPlus => (32 << 20) + block_size * 13,
         // `Ultra` also pays the PAQ lane's charge per block, only for the blocks that will
         // actually run it (`codec::pq_block_memory`, below). Charging 1 GiB to every block
         // of the profile instead would size this window at one and run silesia - where the
@@ -3899,7 +3899,10 @@ fn write_archive(
         // measured per corpus in an earlier benchmark before any
         // timed window; versioned is a version_series and never reads this
         // floor. Other profiles keep their own floors.
-        Profile::Balanced => 1 << 20,
+        // `fastplus` is the same lane at a cheaper parse, so it takes the same floor:
+        // the floor exists to fill the pool on corpora under ~24-48 MiB, which is a
+        // property of the pool, not of the parse.
+        Profile::Balanced | Profile::FastPlus => 1 << 20,
         // `mid` and `max` run two candidate passes per block, so the pool fills at half the
         // thread count and a block per thread oversubscribes it: `tree` at `-T 24` packs in
         // 8 MiB blocks in 49.8 s, in 4 MiB blocks in 49.6 s and in 2 MiB blocks in 71.5 s
@@ -3953,7 +3956,8 @@ fn write_archive(
         && speed_floor != usize::MAX
         && (total_bytes >= (8 << 20)
             || opts.profile == Profile::Fastest
-            || (opts.profile == Profile::Balanced && total_bytes >= (2 << 20)))
+            || (matches!(opts.profile, Profile::Balanced | Profile::FastPlus)
+                && total_bytes >= (2 << 20)))
     {
         thread_sized_block(total_bytes, opts.profile, plan_threads(), speed_floor)
     } else {
@@ -4050,7 +4054,10 @@ fn write_archive(
         && (opts.block_size.is_none() || opts.series_align)
         && opts.blocks.is_none()
         && opts.level.is_none()
-        && !matches!(opts.profile, Profile::Balanced | Profile::Fastest);
+        && !matches!(
+            opts.profile,
+            Profile::Balanced | Profile::FastPlus | Profile::Fastest
+        );
     // `ultra`'s pinned 64 MiB is the wrong shape for a series: six near-identical versions
     // inside one block leave the matcher and the model far less than one version at a time.
     // Measured on `versioned`: 64 MiB 2,276,680 B, 16 MiB 914,316 B, 8 MiB 941,387 B, so the
@@ -4080,7 +4087,7 @@ fn write_archive(
     // corpus this is for. 32 MiB rather than 64 because the ratio difference is 1.7 % and
     // the encoder holds a 64 MiB window per block.
     if series_len >= 2
-        && opts.profile == Profile::Balanced
+        && matches!(opts.profile, Profile::Balanced | Profile::FastPlus)
         && opts.block_size.is_none()
         && opts.blocks.is_none()
         && opts.level.is_none()
@@ -4217,8 +4224,10 @@ fn write_archive(
     // bench declines the stage at the shipping geometry (0.00-1.10 % removed), so the
     // gate is free there: `versioned`, `media` and `tree` pack to 555,482 / 10,150,592 /
     // 452,165 B with the stage on or off, sha256-identical.
-    let cdc_default = matches!(opts.profile, Profile::Balanced | Profile::Ultra)
-        && input_bytes > 0
+    let cdc_default = matches!(
+        opts.profile,
+        Profile::Balanced | Profile::FastPlus | Profile::Ultra
+    ) && input_bytes > 0
         && input_bytes <= opts.memory / 4;
     // `--dedupe-chunks` used to override the gate above outright, and the stage holds
     // the whole unique stream, so a 40 GiB input against a 4 GiB budget asked the
@@ -4242,7 +4251,10 @@ fn write_archive(
         && !opts.no_dedupe_chunks
         && !opts.dedupe_chunks
         && !streaming
-        && matches!(opts.profile, Profile::Balanced | Profile::Ultra)
+        && matches!(
+            opts.profile,
+            Profile::Balanced | Profile::FastPlus | Profile::Ultra
+        )
         && input_bytes > 0
     {
         declined.push((

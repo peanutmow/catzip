@@ -197,6 +197,25 @@ pub enum Profile {
     /// Store, or the token lane. For backups of already-compressed data and for
     /// the fastest interactive use.
     Fast,
+    /// The speed band between `fast` and `balanced`: `balanced`'s LZ lane, coder,
+    /// filters and geometry, with a cheap one-step-lazy hash-chain parse instead of the
+    /// price-weighted DP.
+    ///
+    /// It exists because the preset ladder skipped the band the mainstream tools
+    /// occupy: `brotli -6` is 4.472 at 36.15 MB/s and `bzip2 -9` 4.463 at 16.83, and
+    /// until an earlier sweep no CAT point was both smaller and faster than either. The lane is
+    /// priced rather than tuned - the earlier notes §3 has both arms: the parse is
+    /// 5.2527 at 12.14 MB/s against 4.6948 at 37.90 MB/s for the chain walk (the parse
+    /// *is* this profile's pack time), the word transform's second coder pass is 1.30 %
+    /// of bytes for 8.6 % of wall (0.15×, so the round's 2× rule refuses it and this
+    /// profile does not take that pass), and the chain depth is free - 4, 8, 16 and 32
+    /// nodes all produce the same archive on all nine corpora.
+    ///
+    /// **No format change.** The payload is codec 2, method 1/3, exactly the bytes
+    /// `balanced` writes: the parse is encoder-only and the coder states its own
+    /// `params_byte`, so every build since 1.0 reads a `fastplus` archive, and the only
+    /// thing a reader can observe is the smaller size.
+    FastPlus,
     /// Fast lane vs LZ, smaller wins. The default.
     Balanced,
     /// LZ vs context mixing, smaller wins, CM only where it pays.
@@ -237,6 +256,7 @@ impl Profile {
         match self {
             Profile::Fastest => "fastest",
             Profile::Fast => "fast",
+            Profile::FastPlus => "fastplus",
             Profile::Balanced => "balanced",
             Profile::Max => "max",
             Profile::Mid => "mid",
@@ -309,7 +329,12 @@ impl Profile {
             // the CM trial gate is 4 MiB and the parse changes class between them - the
             // ladder is a threshold, not a slope, so it is stepped at 8.
             // `fast` stays the speed profile and `-b 4M` restores the old geometry.
-            Profile::Balanced => 8 << 20,
+            //
+            // `fastplus` takes `balanced`'s figure because it is `balanced`'s lane: this
+            // constant is a cap the writer's thread-sized planner works under, and the
+            // round-36 arm was measured through `-p balanced`, i.e. under that planner.
+            // Any other number here would move the lane and the measurement with it.
+            Profile::Balanced | Profile::FastPlus => 8 << 20,
             // Max keeps 32 MiB as its documented ceiling, but the writer's speed
             // floor holds it at 8 MiB in practice, and a twelve-corpus sweep says
             // that is right: 16 MiB and 32 MiB both win on homogeneous data (enwik8
@@ -1367,7 +1392,7 @@ fn encode_form(
     let column = match profile {
         Profile::Fast if base == FILTER_NONE && tabular_sniff(data) => column_choice(data, &fp)
             .map(|(id, v, coded)| (id, v, Some(coded))),
-        Profile::Balanced if base == FILTER_NONE && tabular_sniff(data) => {
+        Profile::Balanced | Profile::FastPlus if base == FILTER_NONE && tabular_sniff(data) => {
             column_choice_margins(data).map(|(id, v)| (id, v, None))
         }
         _ => None,
@@ -1592,6 +1617,10 @@ fn encode_form(
         // stays at 80 % for the speed profiles and moves to 95 % only here. `mid` and above
         // do not read this gate at all: their CM lane wins those blocks with or without the
         // transform (measured: `mid --words` is byte-identical on every corpus).
+        // `fastplus` never reaches this line: `tries_words` above is false for it, because
+        // the second coder pass is 8.6 % of that lane's wall for 1.30 % of its bytes
+        // (the earlier notes §3) - a trade the round's 2× rule refuses. `--words` still
+        // forces the candidate there, which is how the arm was measured.
         let gate = if profile == Profile::Balanced { 95 } else { 80 };
         let collapsed = (one.len() as u64) * 100 <= (filtered.len() as u64) * gate;
         if forced || collapsed {
@@ -1624,7 +1653,7 @@ fn encode_form(
     // the exception is inert today and the gate is simply "not balanced".
     // Every other profile keeps the lane: `fastest` archives stay
     // byte-identical.
-    let fast_lane = profile != Profile::Balanced || incompressible;
+    let fast_lane = !matches!(profile, Profile::Balanced | Profile::FastPlus) || incompressible;
     let fast_payload = if fast_lane {
         // `fastest` asks for the token lane and nothing else: no column trial, no word
         // stream, no second candidate to compare against, so the shared block below -
@@ -1793,7 +1822,16 @@ fn encode_form(
                 Encoded::stored(data, Reason::StoredIncompressible)
             }
         }
-        Profile::Balanced => {
+        Profile::Balanced | Profile::FastPlus => {
+            // The parse: `balanced` prices the DP, `fastplus` walks a short hash chain.
+            // Everything else in this arm - the tokenised-words candidate, the store rules,
+            // the coder - is shared, and `lz_fastplus` differs from `lz_balanced` only in
+            // the fields the parser reads (`optimal`, `depth`, `long_depth`, `nice_len`,
+            // `skip_len`), so both profiles write the same codec 2 payload shape.
+            let lp = || match profile {
+                Profile::FastPlus => lz_fastplus(),
+                _ => lz_balanced(),
+            };
             // The token lane is the cheap one and it runs first, so its answer is
             // already in hand: when it had to *store* the block, no LZ parse has ever
             // found anything in it either, and the two-slot optimal parse is the most
@@ -1817,7 +1855,12 @@ fn encode_form(
             // fires, which is the only shape that fits the pack budget.
             let use_hist = match history {
                 Some((id, hist))
-                    if filter == FILTER_NONE
+                    // The cross-block window stays a `balanced` measurement arm (an earlier sweep): the
+                    // speed-band lane never takes one, because the ratio it buys is paid in
+                    // decode (BLOCK_FLAG_HISTORY chains the decode), which is the resource
+                    // this profile is selling.
+                    if profile == Profile::Balanced
+                        && filter == FILTER_NONE
                         && !filtered.is_empty()
                         && data.len() <= lz::MAX_DICT_BLOCK
                         && xwin_greedy_gain(&filtered, hist) =>
@@ -1829,7 +1872,7 @@ fn encode_form(
             let lz_payload = match (&tokenised, use_hist) {
                 (Some((tok, one)), None) if knobs.parallel => {
                     let flat = &filtered;
-                    let p = lz_balanced();
+                    let p = lp();
                     std::thread::scope(|s| {
                         let tok_h = s.spawn(|| {
                             let t = if *one {
@@ -1861,9 +1904,9 @@ fn encode_form(
                 _ => {
                     let mut lz_payload = match use_hist {
                         Some((id, hist)) => {
-                            lz::encode_dict_block(&filtered, &lz_balanced(), hist, id)
+                            lz::encode_dict_block(&filtered, &lp(), hist, id)
                         }
-                        None => lz::encode_block(&filtered, &lz_balanced()),
+                        None => lz::encode_block(&filtered, &lp()),
                     };
                     // A gated block has no LZ payload at all, and the tokenised candidate is a
                     // second LZ pass over the same bytes - it cannot say anything the plain pass
@@ -1873,9 +1916,9 @@ fn encode_form(
                     if let Some((tok, one)) = &tokenised {
                         if !lz_payload.is_empty() {
                             let t = if *one {
-                                lz::encode_tokenised_words_block_1b(tok, filtered.len(), &lz_balanced())
+                                lz::encode_tokenised_words_block_1b(tok, filtered.len(), &lp())
                             } else {
-                                lz::encode_tokenised_words_block(tok, filtered.len(), &lz_balanced())
+                                lz::encode_tokenised_words_block(tok, filtered.len(), &lp())
                             };
                             if !t.is_empty() && t.len() < lz_payload.len() {
                                 lz_payload = t;
@@ -4584,7 +4627,70 @@ pub fn lz_balanced() -> lz::LzParams {
     // pointer chases, and the parse is what `balanced`'s pack time is made of (on an
     // 8 MiB block the price snapshot is 0.2 % and the range coder 0.9 % of 29.8 s).
     p.h4_dist = 64 << 10;
+    lz_parse_hook(p)
+}
+
+/// Measurement hook (an earlier sweep): replace the DP parse with a cheap one, at the same coder.
+/// Encoder-only, so no archive's *decoder* depends on it.
+///
+/// The doc above says the parse is what `balanced`'s pack time is made of (the price
+/// snapshot 0.2 % and the range coder 0.9 % of an 8 MiB block's 29.8 s), and the round-36
+/// question is exactly what a cheaper parse costs in bytes and buys in seconds. `CAT_LZP`
+/// names the arm:
+///
+/// * unset / `dp` - shipped: `lz_balanced()`'s DP parse, unchanged;
+/// * `greedy` - [`greedy_parse`] at depth 32, the point `fastplus` ships;
+/// * `g4` / `g8` / `g16` - the same at depth 4 / 8 / 16, the cheap end of the curve;
+/// * `dp8` / `dp16` - the shipped DP parse with `depth` cut and the sparse chain dropped,
+///   which prices the candidate walk rather than the DP itself.
+fn lz_parse_hook(p: lz::LzParams) -> lz::LzParams {
+    // Read once per process, like every other hook in this file (`xwin_mode`, `mid_s2`):
+    // the function runs per block, and an environment read per block is a lock and an
+    // allocation on a path that is otherwise arithmetic.
+    static ARM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let arm = ARM.get_or_init(|| std::env::var("CAT_LZP").unwrap_or_default());
+    match arm.as_str() {
+        "greedy" => greedy_parse(p, 32),
+        "g4" => greedy_parse(p, 4),
+        "g8" => greedy_parse(p, 8),
+        "g16" => greedy_parse(p, 16),
+        "dp8" | "dp16" => {
+            let mut p = p;
+            p.depth = if arm == "dp8" { 8 } else { 16 };
+            p.long_depth = None;
+            p
+        }
+        _ => p,
+    }
+}
+
+/// `p` with the price-weighted DP parse replaced by the one-step-lazy hash-chain parse at
+/// `depth` 4-byte chain steps, and **nothing else touched**.
+///
+/// The coder is untouched, which is the point: `lit_mix`, `lit_sse`, the length model and
+/// the price pair stay at whatever the caller's operating point set them to, so this
+/// function's byte delta is the parse's alone. `long_depth` goes to `None` because the
+/// sparse 8-byte chain exists to feed DP frontiers; on a greedy walk it was measured at
+/// depth 8 and 16 for less than the chain's time is worth (the earlier notes §3).
+fn greedy_parse(mut p: lz::LzParams, depth: u32) -> lz::LzParams {
+    p.optimal = false;
+    p.long_depth = None;
+    p.nice_len = 32;
+    p.skip_len = 8;
+    p.depth = depth;
     p
+}
+
+/// The `fastplus` operating point: `lz_balanced`'s coder, filters and 64 MiB window, with
+/// the cheap parse instead of the DP.
+///
+/// Why the parse is the knob: on an 8 MiB block the price snapshot is 0.2 % and the range
+/// coder 0.9 % of `balanced`'s 29.8 s (`lz_balanced`'s own note), so the parse *is* the
+/// profile's pack time. Measured on the nine-corpora pool, 3 reps, medians, one queue:
+/// 5.2527 at 12.14 MB/s for the DP, 4.6948 at 37.90 MB/s for this parse, 4.5631 at
+/// 50.17 MB/s once the word pass is behind the 80 % gate (the earlier notes §3).
+pub fn lz_fastplus() -> lz::LzParams {
+    greedy_parse(lz_balanced(), 32)
 }
 
 /// The max LZ operating point: the strong parse, but not the original engine's 1024-deep walk.
