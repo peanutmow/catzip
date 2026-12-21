@@ -36,6 +36,13 @@ include = [
     "/the earlier notes**",
 ]
 
+# `a measurement probe` needs the ablation masks (`src/cm.rs::ablate`), which only exist
+# behind the `cm-ablate` feature. Without this entry `cargo test` builds the example and
+# fails on the unresolved import, which took the whole suite down once.
+[[example]]
+name = "deccm"
+required-features = ["cm-ablate"]
+
 [dependencies]
 
 [features]
