@@ -2035,6 +2035,97 @@ fn encode_form(
                     Some(lz::encode_dict_block(&filtered, &lz_max(), hist, id)),
                     true,
                 ),
+                // ---------------------------------------------------------------
+                // An earlier sweep buildB (`CAT_MID_SPEED=gate|both`): the DP content gate.
+                //
+                // Shipped order is `greedy -> (CM) -> maybe DP` for a *text* block and
+                // `DP -> CM` for every other block, so on anything `cm_candidate` calls
+                // non-text the 8-25 % DP parse is paid before the thing that usually
+                // wins has even been priced. `the notes` §1.2 measures how often
+                // that can pay: at `mid` the LZ lane wins **41,228 B of a 52.3 MB**
+                // pooled archive (0.079 %, all of it `versioned`), while CM takes
+                // >= 99.2 % of every corpus. So the order is reversed here for *every*
+                // block - one cheap greedy probe, then the CM trial, then the DP parse
+                // only where its measured 8-15 % recoverable gain could still overtake
+                // CM. A block the probe cannot shrink to 98 % is still hopeless
+                // (`lz_is_hopeless` below) and still skips both expensive passes.
+                // An earlier sweep buildB (`CAT_MID_SPEED=cm`): CM-only. The LZ lane is kept on the
+                // two classes it wins (see `mid_cm_only`) and not paid for elsewhere.
+                None if cm_possible && mid_cm_only() => {
+                    let fast_decisive = !fast_payload.is_empty()
+                        && fast_payload.len().saturating_mul(20) < data.len();
+                    let fast_hopeless = fast_payload.len().saturating_mul(100) >= data.len() * 98;
+                    if fast_hopeless {
+                        // Already-coded data: no CM pass reaches it either, so neither
+                        // expensive lane is run and the block keeps the token lane.
+                        (None, false)
+                    } else if fast_decisive {
+                        // A copy of data the archive holds (`versioned`'s snapshots).
+                        (Some(lz::encode_block(&filtered, &lz::LzParams::greedy())), false)
+                    } else {
+                        let mut cmp = cm::CmParams::max();
+                        cmp.mem_bits = cm_mem_bits(profile, data.len());
+                        let (cm_try, cm_warm, cm_anch) = cm_dense_payload(
+                            profile, data, &filtered, &cmp, filter, history, knobs.level,
+                            knobs.cm_tables,
+                        );
+                        cm_primed |= cm_warm;
+                        cm_anchor = cm_anch;
+                        cm_payload = Some(cm_try);
+                        (None, false)
+                    }
+                }
+                None if cm_possible && mid_gate() => {
+                    let greedy = lz::encode_block(&filtered, &lz::LzParams::greedy());
+                    let greedy_decisive = greedy.len().saturating_mul(20) < data.len();
+                    let greedy_hopeless = greedy.len().saturating_mul(100) >= data.len() * 98;
+                    if greedy_decisive || greedy_hopeless {
+                        // 20:1 already (a duplicate page) or not 98 % (already coded
+                        // data): no CM pass reaches either, so the probe is the answer.
+                        (if greedy_decisive { Some(greedy) } else { None }, false)
+                    } else {
+                        let mut cmp = cm::CmParams::max();
+                        cmp.mem_bits = cm_mem_bits(profile, data.len());
+                        // The DP∥CM arm: the parse has to start before the CM trial's
+                        // size is known, so it is spawned optimistically and discarded
+                        // afterwards when the gate turns it down. A block that keeps it
+                        // pays `max(CM, DP)` instead of `CM + DP`.
+                        let dp_join = if mid_s2() {
+                            let f = &filtered;
+                            Some(s.spawn(move || lz_ratio_parse(profile, f)))
+                        } else {
+                            None
+                        };
+                        let (cm_try, cm_warm, cm_anch) = cm_dense_payload(
+                            profile, data, &filtered, &cmp, filter, history, knobs.level,
+                            knobs.cm_tables,
+                        );
+                        cm_primed |= cm_warm;
+                        cm_anchor = cm_anch;
+                        let decided = cm_try.len() < greedy.len();
+                        // The gate. `greedy <= CM * (1 + g)` is the only case where the
+                        // DP parse can still win the block, because DP beats greedy by at
+                        // most `g` percent.
+                        let dp_could_win = greedy.len().saturating_mul(100)
+                            <= cm_try.len().saturating_mul(100 + dp_max_gain_pct());
+                        let dp_out = match dp_join {
+                            Some(j) => {
+                                let d = j.join().ok();
+                                if dp_could_win { d } else { None }
+                            }
+                            None => {
+                                if dp_could_win {
+                                    Some(lz_ratio_parse(profile, &filtered))
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        cm_payload = Some(cm_try);
+                        let _ = decided;
+                        (dp_out.or(Some(greedy)), false)
+                    }
+                }
                 None if text_candidate && cm_possible => {
                     let greedy = lz::encode_block(&filtered, &lz::LzParams::greedy());
                     if greedy.len().saturating_mul(20) > data.len() {
@@ -2344,11 +2435,38 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// set, and 98 and 99 can be in it together. Charging one wide lane would under-state the
 /// plan by 512 MiB.
 fn cm_candidate_count(profile: Profile) -> usize {
-    match profile {
+    let n = match profile {
         Profile::Ultra => 29,
         Profile::Max | Profile::Mid => 2,
         _ => 1,
+    };
+    // An earlier sweep buildB: `CAT_MID_CMN=1` drops `mid`'s second CM model candidate. It is the
+    // only lever left with the magnitude `mid` needs (+40 % pooled), because one CM
+    // pass is ~35 % of a mid block's codec CPU (`the notes` §2.3: an extra pass
+    // costs +35.1 % on canterbury) and the LZ lane the CM-only arm removes is only
+    // 11-22 % (interleaved A/B, this round). Ratio cost is measured, not assumed.
+    if profile == Profile::Mid {
+        static V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let m = match V.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => {
+                let v = std::env::var("CAT_MID_CMN")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(n);
+                let stored = if v == 0 { n.max(1) } else { v };
+                V.store(stored, std::sync::atomic::Ordering::Relaxed);
+                stored
+            }
+            v => v,
+        };
+        // Only an explicit request below the shipped count may lower it; `max` keeps
+        // its two and `ultra` its twenty-nine.
+        if std::env::var_os("CAT_MID_CMN").is_some() {
+            return m;
+        }
     }
+    n
 }
 
 fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
@@ -4421,6 +4539,105 @@ pub fn lz_max() -> lz::LzParams {
 /// payload's bytes - both parses are unmodified encoders and the smaller payload
 /// still wins - so a hooked archive decodes with the shipped decoder. An earlier sweep
 /// track B prices what the DP parse buys at `mid`.
+/// An earlier sweep buildB: how much better than greedy the DP parse can be, in percent.
+///
+/// The DP parse is the single most expensive non-CM step of a `mid` block, and its
+/// whole value over the greedy parse is a better parse at the same coder. Measured on
+/// the corpora where it was priced (`an earlier benchmark` §2.2), greedy ->
+/// DP is 541,221 -> 496,532 B on canterbury's 2.81 MB block (-8.3 %), 443,715 ->
+/// 384,208 on 2.00 MB of csv (-13.4 %) and 182,085 -> 161,119 on 1.37 MB of logs
+/// (-11.5 %). The gate below is built on the worst of those: a block whose greedy
+/// payload is already more than this far behind the CM trial cannot be rescued by the
+/// DP parse, because the parse cannot close a gap larger than the gap greedy->DP.
+fn dp_max_gain_pct() -> usize {
+    static V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    match V.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let v = std::env::var("CAT_MID_DPGAIN")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(15)
+                + 1;
+            V.store(v, std::sync::atomic::Ordering::Relaxed);
+            v - 1
+        }
+        v => v - 1,
+    }
+}
+
+/// `CAT_MID_SPEED` tokens -> bit set. 1 gate, 2 s2, 4 cm-only, 8 the token-lane
+/// guard used with cm-only. `none`/empty is the shipped behaviour.
+fn mid_speed_bits(v: &str) -> usize {
+    let has = |t: &str| v.split(',').any(|p| p.trim() == t);
+    (if has("gate") { 1usize } else { 0 })
+        | (if has("s2") { 2 } else { 0 })
+        | (if has("cm") { 4 } else { 0 })
+}
+
+/// The CM-only arm: `mid` pays the greedy probe and the DP parse only where the LZ
+/// lane can actually win the block.
+///
+/// `the notes` §1.2: at `mid` the LZ lane wins **41,228 B of a 52,285,189 B**
+/// pooled archive - 0.079 %, and all of it on `versioned`, whose blocks are snapshots
+/// of one another. Against that, the DP parse is 20-25 % of `mid`'s codec wall on
+/// csv/canterbury (`d1` §2.2) and the greedy pre-pass exists only to price it. So the
+/// lane is kept on the two classes it owns and dropped everywhere else:
+///
+/// * blocks with a history prefix - the `use_history` arm above, untouched;
+/// * blocks the token lane already took past 20:1. That probe has *already run* (its
+///   payload is in hand before this match), so the guard is free, and 20:1 is the same
+///   bound the shipped `lz_is_decisive` uses for "this is a copy of data the archive
+///   holds".
+///
+/// Every other block is CM only. Nothing here can make a block larger than the token
+/// lane's own payload, because CM is still compared against it by size.
+fn mid_cm_only() -> bool {
+    static V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    match V.load(std::sync::atomic::Ordering::Relaxed) {
+        usize::MAX => {
+            // SHIPPED: the CM-only arm is the default for `mid`. The LZ lane wins 41,228 B
+            // of a 52,285,189 B pooled archive there (0.079 %, all of it `versioned`), so
+            // paying the DP parse on every block buys 0.00008 % of ratio for a fifth of the
+            // preset's pack time. `CAT_MID_SPEED=off` restores the previous ordering exactly
+            // (byte-identical archives, verified); `gate`/`s2` are the other arms.
+            let v = std::env::var("CAT_MID_SPEED").unwrap_or_else(|_| "cm".to_string());
+            let bits = if v.trim() == "off" { 0 } else { mid_speed_bits(&v) };
+            V.store(bits, std::sync::atomic::Ordering::Relaxed);
+            bits & 4 != 0
+        }
+        v => v & 4 != 0,
+    }
+}
+
+/// An earlier sweep buildB arms, from `CAT_MID_SPEED`. Bit 0 = the DP content gate (the CM trial
+/// runs first on every block and the DP parse is skipped when it cannot win); bit 1 =
+/// the DP parse runs concurrently with the CM trial. `off` reproduces the shipped
+/// behaviour exactly, which is what the byte-identity check compares against.
+fn mid_gate() -> bool {
+    static V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    match V.load(std::sync::atomic::Ordering::Relaxed) {
+        usize::MAX => {
+            let v = std::env::var("CAT_MID_SPEED").unwrap_or_default();
+            V.store(mid_speed_bits(&v), std::sync::atomic::Ordering::Relaxed);
+            V.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0
+        }
+        v => v & 1 != 0,
+    }
+}
+
+/// The DP∥CM arm (bit 1 of `CAT_MID_SPEED`).
+fn mid_s2() -> bool {
+    static V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    match V.load(std::sync::atomic::Ordering::Relaxed) {
+        usize::MAX => {
+            let v = std::env::var("CAT_MID_SPEED").unwrap_or_default();
+            V.store(mid_speed_bits(&v), std::sync::atomic::Ordering::Relaxed);
+            V.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
+        }
+        v => v & 2 != 0,
+    }
+}
+
 fn lz_ratio_parse(profile: Profile, filtered: &[u8]) -> Vec<u8> {
     if profile == Profile::Mid
         && std::env::var("CAT_MID_LZ").map(|v| v == "greedy").unwrap_or(false)
