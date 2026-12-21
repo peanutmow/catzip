@@ -4477,7 +4477,6 @@ pub fn lz_balanced() -> lz::LzParams {
     p.skip_len = 32;
     p.optimal = true;
     p.price_refresh = 1 << 13;
-    p.parse_alts = [None, None];
     // The sparse 8-byte chain at 32 nodes, not 64. An earlier sweep priced this point in work
     // rather than in time - 99,566,272 nodes against 130,469,955 on a 4 MiB enwik8 block,
     // i.e. **-24 %** of the walk an earlier sweep identified as the whole cost of the parse - and
@@ -4603,7 +4602,6 @@ pub fn lz_max() -> lz::LzParams {
     p.skip_len = 16;
     p.optimal = true;
     p.price_refresh = 1 << 13;
-    p.parse_alts = [None, None];
     p.use_bt = false;
     p.fast_lengths = false;
     p.lit_ctx_bits = 6;

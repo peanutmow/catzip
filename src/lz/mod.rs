@@ -236,16 +236,6 @@ pub fn min_len_for_dist(dist1: u32) -> usize {
 }
 pub const MAX_MATCH: usize = MATCH_LEN_MAX;
 
-/// One alternate parse for [`LzParams::parse_alts`]: fields left `None` keep the
-/// profile's value.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ParseAlt {
-    /// Price-refresh chunk size; see [`LzParams::price_refresh`].
-    pub price_refresh: Option<usize>,
-    /// `(depth, long_depth)` for the match finder.
-    pub finder: Option<(u32, Option<u32>)>,
-}
-
 /// Operating point for the LZ codec.
 #[derive(Debug, Clone, Copy)]
 pub struct LzParams {
@@ -326,7 +316,11 @@ pub struct LzParams {
     /// price refresh beats 8192 by 8,162 B at `balanced` while on a source-only
     /// tree it loses 1,273 B, and the deep dense walk that wins on text costs
     /// 0.28% on `GodotSharp.dll` (the original engine's `notes`, an earlier sweep).
-    pub parse_alts: [Option<ParseAlt>; 2],
+    ///
+    /// Removed in an earlier sweep: this field had **no consumer** anywhere in the encode path - the
+    /// an earlier sweep sweep proved it by moving it and measuring zero bytes - so `max`'s alternate
+    /// parse has been dead weight since it was written. The note above stays because it
+    /// records what the sweep found; the field does not.
     /// Depth of the sparse 8-byte chain, or `None` for the historical
     /// `(depth / 4).clamp(8, 64)`.
     ///
@@ -450,9 +444,7 @@ impl LzParams {
             // 2048-byte price refresh and keep the smaller result; after the DP went
             // to three slots and the sparse chain to 128 steps it never won on the
             // tree, the 21.4 MB file, or any of the six classes (identical bytes on
-            // both headline shapes), and it cost a quarter of the parse. `max` keeps
-            // its own alternate.
-            parse_alts: [None, None],
+            // both headline shapes), and it cost a quarter of the parse.
             // The binary tree, with the splice insert and the 2-byte table, is
             // faster *and* smaller than the chains on the tree: 8,095,990 B in
             // 11,775 ms against 8,099,486 in 14,050 ms at 16 MiB blocks, one
@@ -519,13 +511,6 @@ impl LzParams {
             // 1 MiB blocks, `nci` -0.80%, `dickens` -0.31%, `samba` -0.31%,
             // `xml` -0.13%, with encode time within 1.3% (the measurement log).
             price_refresh: 1 << 13,
-            parse_alts: [
-                Some(ParseAlt {
-                    price_refresh: Some(1 << 10),
-                    finder: None,
-                }),
-                None,
-            ],
             long_depth: None,
             use_bt: false,
             fast_lengths: false,
@@ -552,7 +537,6 @@ impl LzParams {
             skip_len: 32,
             optimal: false,
             price_refresh: 0,
-            parse_alts: [None, None],
             long_depth: None,
             use_bt: false,
             fast_lengths: false,
@@ -819,12 +803,10 @@ fn lz_method(p: &LzParams) -> u8 {
 /// | `CAT_LZ_LONG` | [`LzParams::long_depth`] (0 = chains only) | profile value |
 /// | `CAT_LZ_PRICE` | [`LzParams::price_refresh`] | profile value |
 /// | `CAT_LZ_DP` | [`LzParams::dp_slots`] | profile value |
-/// | `CAT_LZ_ALTS` | `parse_alts[0].price_refresh` (0 = off) | profile value |
 ///
-/// `CAT_LZ_ALTS` is wired but inert as of this commit: `parse_alts` has no
-/// consumer anywhere in the encode path (`grep parse_alts src/` finds only the
-/// field and the constructors that clear it), so no value of it can move a
-/// byte. It is kept so the question stays answerable without a patch.
+/// `CAT_LZ_ALTS` used to be here. The an earlier sweep sweep moved it and no byte moved: the
+/// alternate-parse field it wrote had no consumer in the encode path at all, so the
+/// field, its struct and its three constructor writes were deleted in an earlier sweep.
 ///
 /// Gating at the encode entry rather than in the constructors is deliberate:
 /// `codec::lz_balanced()` builds its point from `LzParams::max()` and then
@@ -838,7 +820,6 @@ struct ParseEnvOverrides {
     long_depth: Option<Option<u32>>,
     price_refresh: Option<usize>,
     dp_slots: Option<u8>,
-    alt_price_refresh: Option<usize>,
 }
 
 fn env_num(name: &str) -> Option<u64> {
@@ -854,7 +835,6 @@ fn read_parse_env() -> ParseEnvOverrides {
         long_depth: env_num("CAT_LZ_LONG").map(|v| if v == 0 { None } else { Some(v as u32) }),
         price_refresh: env_num("CAT_LZ_PRICE").map(|v| v as usize),
         dp_slots: env_num("CAT_LZ_DP").map(|v| v as u8),
-        alt_price_refresh: env_num("CAT_LZ_ALTS").map(|v| v as usize),
     }
 }
 
@@ -885,16 +865,6 @@ fn with_env_overrides(p: &LzParams) -> LzParams {
     }
     if let Some(v) = e.dp_slots {
         q.dp_slots = v;
-    }
-    if let Some(v) = e.alt_price_refresh {
-        q.parse_alts[0] = if v == 0 {
-            None
-        } else {
-            Some(ParseAlt {
-                price_refresh: Some(v),
-                finder: None,
-            })
-        };
     }
     q
 }
