@@ -2051,7 +2051,7 @@ fn encode_form(
                 // (`lz_is_hopeless` below) and still skips both expensive passes.
                 // An earlier sweep buildB (`CAT_MID_SPEED=cm`): CM-only. The LZ lane is kept on the
                 // two classes it wins (see `mid_cm_only`) and not paid for elsewhere.
-                None if cm_possible && mid_cm_only() => {
+                None if cm_possible && profile == Profile::Mid && mid_cm_only() => {
                     let fast_decisive = !fast_payload.is_empty()
                         && fast_payload.len().saturating_mul(20) < data.len();
                     let fast_hopeless = fast_payload.len().saturating_mul(100) >= data.len() * 98;
@@ -2075,7 +2075,7 @@ fn encode_form(
                         (None, false)
                     }
                 }
-                None if cm_possible && mid_gate() => {
+                None if cm_possible && profile == Profile::Mid && mid_gate() => {
                     let greedy = lz::encode_block(&filtered, &lz::LzParams::greedy());
                     let greedy_decisive = greedy.len().saturating_mul(20) < data.len();
                     let greedy_hopeless = greedy.len().saturating_mul(100) >= data.len() * 98;
