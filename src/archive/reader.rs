@@ -2055,8 +2055,16 @@ impl Archive {
                 t.elapsed(),
             );
         }
+        // `CAT_DEC_PROFILE`: the span of this block's decode, and the one full pass over
+        // the block's *compressed* bytes that every decode pays before a codec runs.
+        let dec_on = crate::archive::dec_prof::on();
+        let t_dec = dec_on.then(std::time::Instant::now);
+        let t_dig = dec_on.then(std::time::Instant::now);
         if codec::stored_digest(payload) != h.stored_digest {
             return Err(Error::Corrupt("block payload checksum mismatch"));
+        }
+        if let Some(t) = t_dig {
+            crate::archive::dec_prof::span(&crate::archive::dec_prof::DIGEST_NS, t.elapsed());
         }
         // A block that declared its transformed length keeps it in the first bytes of its
         // *stored* payload: an unsigned LEB128 varint, then the codec payload. `stored_len`
@@ -2093,6 +2101,17 @@ impl Archive {
             // digest is refused here exactly as before.
             self.check_block_digest_known(h, h.stored_digest)?;
             dst.set_owned(raw);
+            if let Some(t) = t_dec {
+                crate::archive::dec_prof::span(
+                    &crate::archive::dec_prof::TOTAL_NS,
+                    t.elapsed(),
+                );
+                crate::archive::dec_prof::BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::archive::dec_prof::OUT_BYTES.fetch_add(
+                    u64::from(h.raw_len),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             return Ok(());
         }
         let raw_len = h.raw_len as usize;
@@ -2140,6 +2159,12 @@ impl Archive {
             dst.set_owned(out);
         }
         self.check_block_digest(h, dst.bytes())?;
+        if let Some(t) = t_dec {
+            crate::archive::dec_prof::span(&crate::archive::dec_prof::TOTAL_NS, t.elapsed());
+            crate::archive::dec_prof::BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::archive::dec_prof::OUT_BYTES
+                .fetch_add(u64::from(h.raw_len), std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -3877,6 +3902,9 @@ impl Archive {
                 xpipe,
                 crate::archive::spawn_trace::total(),
             );
+        }
+        if crate::archive::dec_prof::on() {
+            eprint!("{}", crate::archive::dec_prof::table());
         }
         if crate::archive::extract_prof::on() {
             eprintln!(
