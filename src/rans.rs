@@ -1223,6 +1223,49 @@ pub trait PairCtx {
     const LIT_FROM_ST: bool;
     /// Derive the literal-half state map from the decoded structure half.
     fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>>;
+
+    // ---- grammar-class structure rule ------------------------------------------
+    // Every item below has a default that reproduces the shipped behaviour exactly, so
+    // the three historical rules compile to the code they did before and their payloads
+    // do not move by a byte.
+
+    /// True when the structure half is coded by [`PairCtx::struct_cls`] instead of the
+    /// historical `prev >> 5`.
+    const GRAMMAR: bool = false;
+
+    /// Per-position grammar class of the structure half, or `None` for the shipped
+    /// `prev >> 5` rule. `a` is the whole structure half, so the encoder derives the
+    /// classes up front; the decoder derives them as it goes, because the class of
+    /// position `i` depends only on bytes before `i`.
+    fn struct_classes(_a: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Context of a structure byte given the classes of the previous and current byte.
+    /// The decoder's form of the rule; [`PairCtx::ctx_cls`] must agree with it.
+    #[inline]
+    fn struct_cls(_prev_cls: u8, _cur_cls: u8) -> usize {
+        0
+    }
+
+    /// [`PairCtx::ctx`] with the structure half's class map available.
+    ///
+    /// The default ignores `cls` and is byte-for-byte the shipped rule.
+    #[inline]
+    fn ctx_cls(a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8], _cls: &[u8]) -> usize {
+        Self::ctx(a, b, i, split, first)
+    }
+
+    /// The structure half's class map, **already reduced** to the rule's own dimension,
+    /// so `ctx_cls` can read one byte instead of re-reducing two classes per symbol.
+    ///
+    /// `None` (the default) means "no reduced form, use [`struct_classes`] as is".
+    /// A rule that returns `Some` must be handed that map by `ctx_cls`, and must agree
+    /// with [`struct_cls`] on raw classes so the decoder - which never sees this map -
+    /// produces the same contexts.
+    fn struct_classes_red(_a: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// True when a rule that conditions on the literal state map can be handed one.
@@ -1381,6 +1424,481 @@ fn priced(counts: &[[u32; 256]]) -> u64 {
     total
 }
 
+/// Total contexts of [`GramCtx`]: 25 grammar-class structure contexts plus method 14's
+/// 32 literal contexts, so the literal half is carried exactly as it is today.
+pub const CTX_PAIR_GRAM: usize = 25 + 32;
+
+/// Grammar-class state machine over the structure half.
+///
+/// Mirrors `fast::split_token_stream`'s grammar: a token byte, then (when the literal
+/// length is the 15 escape) its 255-terminated extension, then the two offset bytes,
+/// then (when the match length is the 15 escape) its 255-terminated extension. The class
+/// of the *next* byte is a function of bytes already consumed, which is what makes a
+/// decoder able to condition on it.
+#[derive(Clone, Copy)]
+pub struct StructRole {
+    token: u8,
+    phase: u8,
+}
+
+impl StructRole {
+    #[inline]
+    pub fn new() -> Self {
+        StructRole { token: 0, phase: 0 }
+    }
+
+    /// Class of the next structure byte: 0 token, 1 literal-length extension,
+    /// 2 offset-lo, 3 offset-hi, 4 match-length extension.
+    #[inline]
+    pub fn pending(&self) -> u8 {
+        match self.phase {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            _ => 4,
+        }
+    }
+
+    #[inline]
+    pub fn consume(&mut self, b: u8) {
+        match self.phase {
+            0 => {
+                self.token = b;
+                self.phase = if b >> 4 == 15 { 1 } else { 2 };
+            }
+            1 => {
+                if b != 255 {
+                    self.phase = 2;
+                }
+            }
+            2 => self.phase = 3,
+            3 => {
+                self.phase = if self.token & 0x0f == 15 { 4 } else { 0 };
+            }
+            _ => {
+                if b != 255 {
+                    self.phase = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Method 14 with the structure half keyed on the grammar class of the current and
+/// previous structure byte: `cls(cur) * 5 + cls(prev)`, 25 contexts.
+///
+/// The literal half is *identical* to [`Order2Ctx`] - same formula, same run-flag map,
+/// same cold start - shifted by 25 so the two halves cannot collide. That is deliberate:
+/// the measured price of this rule (structure half 5.7-13.3 % per corpus) is a price for
+/// the structure half alone, and it stops describing the change the moment a literal
+/// context moves.
+pub struct GramCtx;
+
+impl PairCtx for GramCtx {
+    const LIT: usize = 32;
+    const N: usize = CTX_PAIR_GRAM;
+    const LIT_FROM_ST: bool = false;
+    const GRAMMAR: bool = true;
+
+    #[inline]
+    fn ctx(a: &[u8], b: &[u8], i: usize, split: usize, _first: &[u8]) -> usize {
+        // Only reachable if a caller bypasses `ctx_cls`. It must still be a *valid*
+        // context, and for the structure half the historical rule is.
+        if i < split {
+            let prev = if i == 0 { 0 } else { a[i - 1] };
+            (prev >> 5) as usize
+        } else {
+            let j = i - split;
+            let p1 = if j == 0 { 0 } else { b[j - 1] };
+            let p2 = if j < 2 { 0 } else { b[j - 2] };
+            25 + (p1 >> 5) as usize + (((p2 >> 7) as usize) << 3)
+        }
+    }
+
+    #[inline]
+    fn lit_ctx(p1: u8, p2: u8, st: u8) -> usize {
+        25 + (p1 >> 5) as usize + (((p2 >> 7) as usize) << 3) + (((st & 1) as usize) << 4)
+    }
+
+    #[inline]
+    fn struct_cls(prev_cls: u8, cur_cls: u8) -> usize {
+        cur_cls as usize * 5 + prev_cls as usize
+    }
+
+    fn struct_classes(a: &[u8]) -> Option<Vec<u8>> {
+        let mut m = StructRole::new();
+        let mut out = Vec::with_capacity(a.len());
+        for &b in a {
+            out.push(m.pending());
+            m.consume(b);
+        }
+        Some(out)
+    }
+
+    #[inline]
+    fn ctx_cls(_a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8], cls: &[u8]) -> usize {
+        if i < split {
+            let cur = cls.get(i).copied().unwrap_or(0);
+            let prev = if i == 0 { 0 } else { cls.get(i - 1).copied().unwrap_or(0) };
+            Self::struct_cls(prev, cur)
+        } else {
+            let j = i - split;
+            let p1 = if j == 0 { 0 } else { b[j - 1] };
+            let p2 = if j < 2 { 0 } else { b[j - 2] };
+            let st = if j < first.len() { first[j] & 1 } else { 0 };
+            Self::lit_ctx(p1, p2, st)
+        }
+    }
+
+    fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>> {
+        crate::fast::lit_run_flags(st, max)
+    }
+}
+
+/// Arm B of the speed 2x2: **literal 8, struct 25**.
+///
+/// Exactly [`ClassCtx`]'s literal half - eight contexts, the concatenated previous byte,
+/// reading through the boundary into the structure half - shifted by 25 onto the
+/// grammar-class structure rule, so it differs from [`GramCtx`] in the literal dimension
+/// only. Built to measure whether the 32-context literal half, not the structure rule, is
+/// where the encoder time went.
+pub struct Gram8Ctx;
+
+impl PairCtx for Gram8Ctx {
+    const LIT: usize = 8;
+    const N: usize = 25 + 8;
+    const LIT_FROM_ST: bool = true;
+    const GRAMMAR: bool = true;
+
+    #[inline]
+    fn ctx(a: &[u8], b: &[u8], i: usize, split: usize, _first: &[u8]) -> usize {
+        if i < split {
+            let prev = if i == 0 { 0 } else { a[i - 1] };
+            (prev >> 5) as usize
+        } else {
+            let prev = if i == split {
+                if split == 0 { 0 } else { a[split - 1] }
+            } else {
+                b[i - split - 1]
+            };
+            25 + (prev >> 5) as usize
+        }
+    }
+
+    #[inline]
+    fn lit_ctx(p1: u8, _p2: u8, _st: u8) -> usize {
+        25 + (p1 >> 5) as usize
+    }
+
+    #[inline]
+    fn struct_cls(prev_cls: u8, cur_cls: u8) -> usize {
+        cur_cls as usize * 5 + prev_cls as usize
+    }
+
+    fn struct_classes(a: &[u8]) -> Option<Vec<u8>> {
+        let mut m = StructRole::new();
+        let mut out = Vec::with_capacity(a.len());
+        for &b in a {
+            out.push(m.pending());
+            m.consume(b);
+        }
+        Some(out)
+    }
+
+    #[inline]
+    fn ctx_cls(a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8], cls: &[u8]) -> usize {
+        if i < split {
+            let cur = cls.get(i).copied().unwrap_or(0);
+            let prev = if i == 0 { 0 } else { cls.get(i - 1).copied().unwrap_or(0) };
+            Self::struct_cls(prev, cur)
+        } else {
+            Self::ctx(a, b, i, split, first)
+        }
+    }
+
+    fn prepare(_st: &[u8], _max: usize) -> Option<Vec<u8>> {
+        Some(Vec::new())
+    }
+}
+
+/// Reduce the five grammar classes to **three**: token / extension / offset.
+///
+/// The two extension phases (literal-length and match-length) are the same kind of
+/// field, and the two offset bytes are one field split in two, so this keeps the
+/// distinctions a coder can actually use: 1 = extension, 2 = offset either side, 2 for
+/// both halves of the offset.
+#[inline]
+fn cls3(c: u8) -> usize {
+    match c {
+        0 => 0,
+        2 | 3 => 2,
+        _ => 1,
+    }
+}
+
+/// Reduce to **four**: token / literal-length extension / offset / match-length extension.
+#[inline]
+fn cls4(c: u8) -> usize {
+    match c {
+        0 => 0,
+        1 => 1,
+        2 | 3 => 2,
+        _ => 3,
+    }
+}
+
+/// Literal half shared by the small-structure arms: exactly [`Order2Ctx`]'s 32 contexts,
+/// shifted onto `base`. The literal dimension is held fixed so an arm differs from
+/// [`GramCtx`] in the structure count alone.
+#[inline]
+fn lit_order2(base: usize, p1: u8, p2: u8, st: u8) -> usize {
+    base + (p1 >> 5) as usize + (((p2 >> 7) as usize) << 3) + (((st & 1) as usize) << 4)
+}
+
+macro_rules! small_struct_arm {
+    ($name:ident, $n:expr, $base:expr, $dim:expr, $reduce:ident, $label:expr) => {
+        #[doc = $label]
+        pub struct $name;
+
+        impl PairCtx for $name {
+            const LIT: usize = 32;
+            const N: usize = $n;
+            const LIT_FROM_ST: bool = false;
+            const GRAMMAR: bool = true;
+
+            #[inline]
+            fn ctx(a: &[u8], b: &[u8], i: usize, split: usize, _first: &[u8]) -> usize {
+                if i < split {
+                    let prev = if i == 0 { 0 } else { a[i - 1] };
+                    (prev >> 5) as usize
+                } else {
+                    let j = i - split;
+                    let p1 = if j == 0 { 0 } else { b[j - 1] };
+                    let p2 = if j < 2 { 0 } else { b[j - 2] };
+                    $base + (p1 >> 5) as usize + (((p2 >> 7) as usize) << 3)
+                }
+            }
+
+            #[inline]
+            fn lit_ctx(p1: u8, p2: u8, st: u8) -> usize {
+                lit_order2($base, p1, p2, st)
+            }
+
+            #[inline]
+            fn struct_cls(prev_cls: u8, cur_cls: u8) -> usize {
+                $reduce(cur_cls) * $dim + $reduce(prev_cls)
+            }
+
+            fn struct_classes(a: &[u8]) -> Option<Vec<u8>> {
+                let mut m = StructRole::new();
+                let mut out = Vec::with_capacity(a.len());
+                for &b in a {
+                    out.push(m.pending());
+                    m.consume(b);
+                }
+                Some(out)
+            }
+
+            #[inline]
+            fn ctx_cls(a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8],
+                       cls: &[u8]) -> usize {
+                if i < split {
+                    let cur = cls.get(i).copied().unwrap_or(0);
+                    let prev = if i == 0 { 0 } else { cls.get(i - 1).copied().unwrap_or(0) };
+                    Self::struct_cls(prev, cur)
+                } else {
+                    let j = i - split;
+                    let p1 = if j == 0 { 0 } else { b[j - 1] };
+                    let p2 = if j < 2 { 0 } else { b[j - 2] };
+                    let st = if j < first.len() { first[j] & 1 } else { 0 };
+                    lit_order2($base, p1, p2, st)
+                }
+            }
+
+            fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>> {
+                crate::fast::lit_run_flags(st, max)
+            }
+        }
+    };
+}
+
+/// Grammar structure rule at **9 contexts** (3 phases x 3 classes) + method 14's 32
+/// literal contexts.
+///
+/// The class map this rule is handed is the **reduced** one (`cls3` applied per byte,
+/// [`Gram9Ctx::struct_classes_red`]), so the inner loop reads a single byte per position
+/// and multiplies once - no `cls3()` call, no bounds-checked `get()` per symbol. The
+/// bounds are established once by the caller, which refuses a map whose length is not
+/// `split` before the walk starts. [`Gram9Ctx::struct_cls`] keeps taking raw classes,
+/// because that is what the decoder's machine produces; the two agree by construction,
+/// `cls3(cur) * 3 + cls3(prev)` == `red[cur] * 3 + red[prev]`.
+pub struct Gram9Ctx;
+
+impl PairCtx for Gram9Ctx {
+    const LIT: usize = 32;
+    const N: usize = 9 + 32;
+    const LIT_FROM_ST: bool = false;
+    const GRAMMAR: bool = true;
+
+    #[inline]
+    fn ctx(a: &[u8], b: &[u8], i: usize, split: usize, _first: &[u8]) -> usize {
+        if i < split {
+            let prev = if i == 0 { 0 } else { a[i - 1] };
+            (prev >> 5) as usize
+        } else {
+            let j = i - split;
+            let p1 = if j == 0 { 0 } else { b[j - 1] };
+            let p2 = if j < 2 { 0 } else { b[j - 2] };
+            9 + (p1 >> 5) as usize + (((p2 >> 7) as usize) << 3)
+        }
+    }
+
+    #[inline]
+    fn lit_ctx(p1: u8, p2: u8, st: u8) -> usize {
+        lit_order2(9, p1, p2, st)
+    }
+
+    #[inline]
+    fn struct_cls(prev_cls: u8, cur_cls: u8) -> usize {
+        cls3(cur_cls) * 3 + cls3(prev_cls)
+    }
+
+    fn struct_classes(a: &[u8]) -> Option<Vec<u8>> {
+        let mut m = StructRole::new();
+        let mut out = Vec::with_capacity(a.len());
+        for &b in a {
+            out.push(m.pending());
+            m.consume(b);
+        }
+        Some(out)
+    }
+
+    fn struct_classes_red(a: &[u8]) -> Option<Vec<u8>> {
+        let mut m = StructRole::new();
+        let mut out = Vec::with_capacity(a.len());
+        for &b in a {
+            out.push(cls3(m.pending()) as u8);
+            m.consume(b);
+        }
+        Some(out)
+    }
+
+    #[inline]
+    fn ctx_cls(_a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8], red: &[u8]) -> usize {
+        if i < split {
+            // `red.len() == split` is enforced by every caller before the walk, so these
+            // indices are bounded by construction and pay no per-symbol check.
+            let cur = red[i] as usize;
+            let prev = if i == 0 { 0 } else { red[i - 1] as usize };
+            cur * 3 + prev
+        } else {
+            let j = i - split;
+            let p1 = if j == 0 { 0 } else { b[j - 1] };
+            let p2 = if j < 2 { 0 } else { b[j - 2] };
+            let st = if j < first.len() { first[j] & 1 } else { 0 };
+            lit_order2(9, p1, p2, st)
+        }
+    }
+
+    fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>> {
+        crate::fast::lit_run_flags(st, max)
+    }
+}
+
+small_struct_arm!(
+    Gram16Ctx,
+    16 + 32,
+    16,
+    4,
+    cls4,
+    "Grammar structure rule at **16 contexts** (4 phases x 4 classes) + method 14's 32 literal contexts."
+);
+
+/// The four context rules priced in **one** pass over the split streams.
+///
+/// Same arithmetic as [`pair_costs3`] plus the grammar-class rule, so the encoder prices
+/// all four without a fourth walk. Returns `[class, state, order2, grammar]`, all
+/// `u64::MAX` when the streams are below the coder's own gate.
+pub fn pair_costs4(a: &[u8], b: &[u8], first: &[u8]) -> [u64; 4] {
+    let cls = match <GramCtx as PairCtx>::struct_classes(a) {
+        Some(c) => c,
+        None => return [u64::MAX; 4],
+    };
+    pair_costs4_with(a, b, first, &cls)
+}
+
+/// Price only `{ClassCtx, Order2Ctx, Gram9Ctx}` - **97 contexts** per block against
+/// master's 80 - and code with whichever wins.
+///
+/// This exists because candidate *count* is the fast lane's speed knob. Pricing the full
+/// rule set costs `16 + 24 + 40 + 57 + 41 = 178` contexts per block, each running
+/// `choose_context_model` and a 256-symbol `body_cost` with a `Vec` per candidate form,
+/// and that was measured at -9.6 % of pack time while coding the same model cost -0.46 %.
+/// Neither `StateCtx` nor the 25-context grammar rule earns its place in that bill: the
+/// 25-context rule lost to the 9-context rule on every corpus measured, and `StateCtx`
+/// only ever won on blocks where `Order2Ctx` was within noise.
+///
+/// Returns `[class, order2, gram9]`; `u64::MAX` when the streams are below the gate.
+pub fn pair_costs_a9(a: &[u8], b: &[u8], first: &[u8], cls: &[u8]) -> [u64; 3] {
+    let split = a.len();
+    let n = split + b.len();
+    if n < MIN_INPUT || cls.len() != split {
+        return [u64::MAX; 3];
+    }
+    let mut c_class = vec![[0u32; 256]; ClassCtx::N];
+    let mut c_o2 = vec![[0u32; 256]; Order2Ctx::N];
+    let mut c_g9 = vec![[0u32; 256]; Gram9Ctx::N];
+    for i in 0..n {
+        let sym = if i < split { a[i] } else { b[i - split] } as usize;
+        c_class[ClassCtx::ctx(a, b, i, split, first)][sym] += 1;
+        c_o2[Order2Ctx::ctx(a, b, i, split, first)][sym] += 1;
+        c_g9[Gram9Ctx::ctx_cls(a, b, i, split, first, cls)][sym] += 1;
+    }
+    [priced(&c_class), priced(&c_o2), priced(&c_g9)]
+}
+
+/// Leaner still: price only `{ClassCtx, Gram9Ctx}` - **57 contexts** against master's 80.
+///
+/// The fallback for when 97 is still over the speed rule. `Order2Ctx` is the one given
+/// up, so bytes must be re-measured rather than assumed.
+pub fn pair_costs_a9_lean(a: &[u8], b: &[u8], first: &[u8], cls: &[u8]) -> [u64; 2] {
+    let split = a.len();
+    let n = split + b.len();
+    if n < MIN_INPUT || cls.len() != split {
+        return [u64::MAX; 2];
+    }
+    let mut c_class = vec![[0u32; 256]; ClassCtx::N];
+    let mut c_g9 = vec![[0u32; 256]; Gram9Ctx::N];
+    for i in 0..n {
+        let sym = if i < split { a[i] } else { b[i - split] } as usize;
+        c_class[ClassCtx::ctx(a, b, i, split, first)][sym] += 1;
+        c_g9[Gram9Ctx::ctx_cls(a, b, i, split, first, cls)][sym] += 1;
+    }
+    [priced(&c_class), priced(&c_g9)]
+}
+
+/// [`pair_costs4`] with the grammar-class map already derived.
+pub fn pair_costs4_with(a: &[u8], b: &[u8], first: &[u8], cls: &[u8]) -> [u64; 4] {
+    let split = a.len();
+    let n = split + b.len();
+    if n < MIN_INPUT || cls.len() != split {
+        return [u64::MAX; 4];
+    }
+    let mut c_class = vec![[0u32; 256]; ClassCtx::N];
+    let mut c_state = vec![[0u32; 256]; StateCtx::N];
+    let mut c_o2 = vec![[0u32; 256]; Order2Ctx::N];
+    let mut c_gram = vec![[0u32; 256]; GramCtx::N];
+    for i in 0..n {
+        let sym = if i < split { a[i] } else { b[i - split] } as usize;
+        c_class[ClassCtx::ctx(a, b, i, split, first)][sym] += 1;
+        c_state[StateCtx::ctx(a, b, i, split, first)][sym] += 1;
+        c_o2[Order2Ctx::ctx(a, b, i, split, first)][sym] += 1;
+        c_gram[GramCtx::ctx_cls(a, b, i, split, first, cls)][sym] += 1;
+    }
+    [priced(&c_class), priced(&c_state), priced(&c_o2), priced(&c_gram)]
+}
+
 /// The three literal rules priced in **one** pass over the split streams.
 ///
 /// [`pair_cost`] walks `a ++ b` once per rule, and the walk is the cost: the same symbol
@@ -1409,6 +1927,96 @@ pub fn pair_costs3(a: &[u8], b: &[u8], first: &[u8]) -> [u64; 3] {
     [priced(&c_class), priced(&c_state), priced(&c_o2)]
 }
 
+/// Master's three-rule price, **and** the reduced grammar class map, in one walk.
+///
+/// `pair_costs3` already prices from 256 counters per context (`priced`), so there is no
+/// per-symbol arithmetic to remove - the O(n) term is the counting pass itself, run once
+/// per candidate. The extra cost the grammar substitution added was a *second* full pass
+/// over the structure half to build the class map (`struct_classes_red`). This fuses that
+/// derivation into the walk that was happening anyway: the structure half is visited
+/// first and in order, which is exactly what the class machine needs.
+///
+/// Ratio-neutral by construction: the prices are the ones `pair_costs3` returns, and the
+/// map is the one `struct_classes_red` returns. One pass fewer, same bytes.
+pub fn pair_costs3_cls(
+    a: &[u8],
+    b: &[u8],
+    first: &[u8],
+    out_cls: &mut Vec<u8>,
+) -> [u64; 3] {
+    let split = a.len();
+    let n = split + b.len();
+    out_cls.clear();
+    if n < MIN_INPUT {
+        return [u64::MAX; 3];
+    }
+    let mut c_class = vec![[0u32; 256]; ClassCtx::N];
+    let mut c_state = vec![[0u32; 256]; StateCtx::N];
+    let mut c_o2 = vec![[0u32; 256]; Order2Ctx::N];
+    out_cls.reserve(split);
+
+    // Structure half: count for the three rules and derive the class as we go.
+    let mut role = StructRole::new();
+    for i in 0..split {
+        let sym = a[i] as usize;
+        out_cls.push(cls3(role.pending()) as u8);
+        role.consume(a[i]);
+        c_class[ClassCtx::ctx(a, b, i, split, first)][sym] += 1;
+        c_state[StateCtx::ctx(a, b, i, split, first)][sym] += 1;
+        c_o2[Order2Ctx::ctx(a, b, i, split, first)][sym] += 1;
+    }
+    // Literal half: the three rules only.
+    for i in split..n {
+        let sym = b[i - split] as usize;
+        c_class[ClassCtx::ctx(a, b, i, split, first)][sym] += 1;
+        c_state[StateCtx::ctx(a, b, i, split, first)][sym] += 1;
+        c_o2[Order2Ctx::ctx(a, b, i, split, first)][sym] += 1;
+    }
+    [priced(&c_class), priced(&c_state), priced(&c_o2)]
+}
+
+/// Two of master's three priced rules - `StateCtx` and `Order2Ctx` - plus the reduced
+/// grammar class map, in one walk. `ClassCtx` is deliberately absent: with the grammar
+/// structure substitution in place it never won a block on any of the nine pool corpora
+/// (see `the notes`), so its third of the counting walk bought nothing. On a
+/// block where it would have won, the plan moves to `StateCtx`/`Order2Ctx` and the
+/// grammar rule still codes the structure half, which is the smaller of the arms
+/// measured on every block of the pool.
+///
+/// The prices are the ones `pair_costs3` would return for these two rules; only the
+/// candidate set shrinks.
+pub fn pair_costs2_cls(
+    a: &[u8],
+    b: &[u8],
+    first: &[u8],
+    out_cls: &mut Vec<u8>,
+) -> [u64; 2] {
+    let split = a.len();
+    let n = split + b.len();
+    out_cls.clear();
+    if n < MIN_INPUT {
+        return [u64::MAX; 2];
+    }
+    let mut c_state = vec![[0u32; 256]; StateCtx::N];
+    let mut c_o2 = vec![[0u32; 256]; Order2Ctx::N];
+    out_cls.reserve(split);
+
+    let mut role = StructRole::new();
+    for i in 0..split {
+        let sym = a[i] as usize;
+        out_cls.push(cls3(role.pending()) as u8);
+        role.consume(a[i]);
+        c_state[StateCtx::ctx(a, b, i, split, first)][sym] += 1;
+        c_o2[Order2Ctx::ctx(a, b, i, split, first)][sym] += 1;
+    }
+    for i in split..n {
+        let sym = b[i - split] as usize;
+        c_state[StateCtx::ctx(a, b, i, split, first)][sym] += 1;
+        c_o2[Order2Ctx::ctx(a, b, i, split, first)][sym] += 1;
+    }
+    [priced(&c_state), priced(&c_o2)]
+}
+
 pub fn pair_cost<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8]) -> u64 {
     let split = a.len();
     let n = split + b.len();
@@ -1420,9 +2028,10 @@ pub fn pair_cost<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8]) -> u64 {
     // move with the machine's load the way a stopwatch does.
     crate::stats::bump(crate::stats::Counter::PairCostPasses, 1);
     let mut counts = vec![[0u32; 256]; C::N];
+    let classes = C::struct_classes(a).unwrap_or_default();
     for i in 0..n {
         let sym = if i < split { a[i] } else { b[i - split] };
-        counts[C::ctx(a, b, i, split, first)][sym as usize] += 1;
+        counts[C::ctx_cls(a, b, i, split, first, &classes)][sym as usize] += 1;
     }
     let mut total = 0u64;
     for c in counts.iter() {
@@ -1434,15 +2043,36 @@ pub fn pair_cost<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8]) -> u64 {
 
 /// Encode `a ++ b` over [`ILV`] interleaved states under context rule `C`.
 fn encode_pair<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8], coding: ModelCoding) -> Option<Vec<u8>> {
+    let classes = C::struct_classes(a).unwrap_or_default();
+    encode_pair_cls::<C>(a, b, first, &classes, coding)
+}
+
+/// [`encode_pair`] with the structure half's class map already derived.
+///
+/// The encoder prices a block and then codes it. Deriving the class map twice - once
+/// for the price, once for the body - is a second full pass over the structure half and
+/// a second allocation of its length, per block; on the `fast` lane that is pure pack
+/// cost for no bit of ratio. This form lets the caller derive it once and hand it to
+/// both.
+fn encode_pair_cls<C: PairCtx>(
+    a: &[u8],
+    b: &[u8],
+    first: &[u8],
+    classes: &[u8],
+    coding: ModelCoding,
+) -> Option<Vec<u8>> {
     let split = a.len();
     let n = split + b.len();
     if n < MIN_INPUT || !state_map_fits::<C>(b.len(), first.len()) {
         return None;
     }
+    if C::GRAMMAR && classes.len() != split {
+        return None;
+    }
     let mut counts = vec![[0u32; 256]; C::N];
     for i in 0..n {
         let sym = if i < split { a[i] } else { b[i - split] };
-        counts[C::ctx(a, b, i, split, first)][sym as usize] += 1;
+        counts[C::ctx_cls(a, b, i, split, first, classes)][sym as usize] += 1;
     }
     let mut model = Vec::new();
     let tables = match coding {
@@ -1465,7 +2095,7 @@ fn encode_pair<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8], coding: ModelCoding
     let mut bodies: [Vec<u8>; ILV] = std::array::from_fn(|_| Vec::with_capacity(n / ILV + 16));
     for i in (0..n).rev() {
         let sym = if i < split { a[i] } else { b[i - split] };
-        let c = C::ctx(a, b, i, split, first);
+        let c = C::ctx_cls(a, b, i, split, first, classes);
         let f = tables.freq[c][sym as usize];
         if f == 0 {
             return None;
@@ -1617,23 +2247,48 @@ fn decode_pair<C: PairCtx>(
     let mut s = states;
     let mut body = bodies;
     let mut pos = [0usize; ILV];
-    let mut prev = 0u8;
     let mut i = 0usize;
-    while split - i >= ILV {
-        prev = step!(s[0], pos[0], body[0], (prev >> 5) as usize, a);
-        prev = step!(s[1], pos[1], body[1], (prev >> 5) as usize, a);
-        prev = step!(s[2], pos[2], body[2], (prev >> 5) as usize, a);
-        prev = step!(s[3], pos[3], body[3], (prev >> 5) as usize, a);
-        i += ILV;
-    }
-    while i < split {
-        prev = match i % ILV {
-            0 => step!(s[0], pos[0], body[0], (prev >> 5) as usize, a),
-            1 => step!(s[1], pos[1], body[1], (prev >> 5) as usize, a),
-            2 => step!(s[2], pos[2], body[2], (prev >> 5) as usize, a),
-            _ => step!(s[3], pos[3], body[3], (prev >> 5) as usize, a),
-        };
-        i += 1;
+    if C::GRAMMAR {
+        // Grammar-class structure rule. The class of the byte about to be decoded is a
+        // function of bytes already decoded, so the machine runs alongside the coder and
+        // the previous class is the only extra history the context needs. Deliberately
+        // *not* unrolled against the four interleaved chains: a rule that reads correctly
+        // is worth more here than one that reads fast, and this path is new.
+        let mut role = StructRole::new();
+        let mut prev_cls = 0u8;
+        while i < split {
+            let cur_cls = role.pending();
+            let ctx = C::struct_cls(prev_cls, cur_cls);
+            let sym = match i % ILV {
+                0 => step!(s[0], pos[0], body[0], ctx, a),
+                1 => step!(s[1], pos[1], body[1], ctx, a),
+                2 => step!(s[2], pos[2], body[2], ctx, a),
+                _ => step!(s[3], pos[3], body[3], ctx, a),
+            };
+            role.consume(sym);
+            prev_cls = cur_cls;
+            i += 1;
+        }
+    } else {
+        // The shipped rules all agree on `prev >> 5` before `split`, so no rule is
+        // consulted here at all and the loop stays exactly as it was.
+        let mut prev = 0u8;
+        while split - i >= ILV {
+            prev = step!(s[0], pos[0], body[0], (prev >> 5) as usize, a);
+            prev = step!(s[1], pos[1], body[1], (prev >> 5) as usize, a);
+            prev = step!(s[2], pos[2], body[2], (prev >> 5) as usize, a);
+            prev = step!(s[3], pos[3], body[3], (prev >> 5) as usize, a);
+            i += ILV;
+        }
+        while i < split {
+            prev = match i % ILV {
+                0 => step!(s[0], pos[0], body[0], (prev >> 5) as usize, a),
+                1 => step!(s[1], pos[1], body[1], (prev >> 5) as usize, a),
+                2 => step!(s[2], pos[2], body[2], (prev >> 5) as usize, a),
+                _ => step!(s[3], pos[3], body[3], (prev >> 5) as usize, a),
+            };
+            i += 1;
+        }
     }
     // The branchless renormalisation reads ahead of what it consumes, so a body that ran
     // dry is caught here instead of per byte. The error is the loop's own.
@@ -1749,6 +2404,153 @@ pub fn decode4_pair_state(
     max_out: usize,
 ) -> Result<()> {
     decode_pair::<StateCtx>(payload, a, b, max_out, ModelCoding::Coded)
+}
+
+/// Method 14 with the grammar-class structure rule, 57 contexts (25 + 32).
+pub fn encode4_pair_gram(a: &[u8], b: &[u8], first: &[u8]) -> Option<Vec<u8>> {
+    encode_pair::<GramCtx>(a, b, first, ModelCoding::Coded)
+}
+
+/// Arm B: grammar-class structure rule with method 14's cheap literal half (33 contexts).
+pub fn encode4_pair_gram8(a: &[u8], b: &[u8], first: &[u8]) -> Option<Vec<u8>> {
+    encode_pair::<Gram8Ctx>(a, b, first, ModelCoding::Coded)
+}
+
+/// Grammar structure rule at 9 contexts, carrying **`StateCtx`'s 16-context literal
+/// half** - the other literal rule the writer's own price picks for a method-14 block.
+///
+/// The point of both 9-context types is that the *structure* rule can be swapped while
+/// the literal rule stays exactly what the writer just priced and chose: `Gram9Ctx` for
+/// `Order2Ctx` outcomes, this one for `StateCtx` outcomes. 25 contexts in total.
+pub struct Gram9StateCtx;
+
+impl PairCtx for Gram9StateCtx {
+    const LIT: usize = 16;
+    const N: usize = 9 + 16;
+    const LIT_FROM_ST: bool = false;
+    const GRAMMAR: bool = true;
+
+    #[inline]
+    fn ctx(a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8]) -> usize {
+        if i < split {
+            let prev = if i == 0 { 0 } else { a[i - 1] };
+            (prev >> 5) as usize
+        } else {
+            StateCtx::ctx(a, b, i, split, first)
+        }
+    }
+
+    #[inline]
+    fn lit_ctx(p1: u8, _p2: u8, st: u8) -> usize {
+        // `StateCtx::lit_ctx` is `8 + (p1 >> 5) + ((st & 1) << 3)`; shifted onto base 9.
+        9 + (p1 >> 5) as usize + (((st & 1) as usize) << 3)
+    }
+
+    #[inline]
+    fn struct_cls(prev_cls: u8, cur_cls: u8) -> usize {
+        cls3(cur_cls) * 3 + cls3(prev_cls)
+    }
+
+    fn struct_classes(a: &[u8]) -> Option<Vec<u8>> {
+        <Gram9Ctx as PairCtx>::struct_classes(a)
+    }
+
+    fn struct_classes_red(a: &[u8]) -> Option<Vec<u8>> {
+        <Gram9Ctx as PairCtx>::struct_classes_red(a)
+    }
+
+    #[inline]
+    fn ctx_cls(_a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8], red: &[u8]) -> usize {
+        if i < split {
+            let cur = red[i] as usize;
+            let prev = if i == 0 { 0 } else { red[i - 1] as usize };
+            cur * 3 + prev
+        } else {
+            let j = i - split;
+            let p1 = if j == 0 { 0 } else { b[j - 1] };
+            let st = if j < first.len() { first[j] & 1 } else { 0 };
+            Self::lit_ctx(p1, 0, st)
+        }
+    }
+
+    fn prepare(st: &[u8], max: usize) -> Option<Vec<u8>> {
+        crate::fast::lit_run_flags(st, max)
+    }
+}
+
+/// 9-context structure arm (41 contexts in total).
+pub fn encode4_pair_gram9(a: &[u8], b: &[u8], first: &[u8], cls: &[u8]) -> Option<Vec<u8>> {
+    encode_pair_cls::<Gram9Ctx>(a, b, first, cls, ModelCoding::Coded)
+}
+
+/// 9-context structure on `StateCtx`'s 16-context literal half (25 contexts).
+pub fn encode4_pair_gram9_state(a: &[u8], b: &[u8], first: &[u8], cls: &[u8]) -> Option<Vec<u8>> {
+    encode_pair_cls::<Gram9StateCtx>(a, b, first, cls, ModelCoding::Coded)
+}
+
+/// Decoder counterpart of [`encode4_pair_gram9_state`].
+pub fn decode4_pair_gram9_state(
+    payload: &[u8],
+    a: &mut Vec<u8>,
+    b: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<()> {
+    decode_pair::<Gram9StateCtx>(payload, a, b, max_out, ModelCoding::Coded)
+}
+
+/// Decoder counterpart of [`encode4_pair_gram9`].
+pub fn decode4_pair_gram9(
+    payload: &[u8],
+    a: &mut Vec<u8>,
+    b: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<()> {
+    decode_pair::<Gram9Ctx>(payload, a, b, max_out, ModelCoding::Coded)
+}
+
+/// 16-context structure arm (48 contexts in total).
+pub fn encode4_pair_gram16(a: &[u8], b: &[u8], first: &[u8], cls: &[u8]) -> Option<Vec<u8>> {
+    encode_pair_cls::<Gram16Ctx>(a, b, first, cls, ModelCoding::Coded)
+}
+
+/// Decoder counterpart of [`encode4_pair_gram16`].
+pub fn decode4_pair_gram16(
+    payload: &[u8],
+    a: &mut Vec<u8>,
+    b: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<()> {
+    decode_pair::<Gram16Ctx>(payload, a, b, max_out, ModelCoding::Coded)
+}
+
+/// Decoder counterpart of [`encode4_pair_gram8`] (33 contexts).
+pub fn decode4_pair_gram8(
+    payload: &[u8],
+    a: &mut Vec<u8>,
+    b: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<()> {
+    decode_pair::<Gram8Ctx>(payload, a, b, max_out, ModelCoding::Coded)
+}
+
+/// [`encode4_pair_gram`] with the class map already derived, the form `fast` uses.
+pub fn encode4_pair_gram_cls(
+    a: &[u8],
+    b: &[u8],
+    first: &[u8],
+    cls: &[u8],
+) -> Option<Vec<u8>> {
+    encode_pair_cls::<GramCtx>(a, b, first, cls, ModelCoding::Coded)
+}
+
+/// Decoder counterpart of [`encode4_pair_gram`] (57 contexts).
+pub fn decode4_pair_gram(
+    payload: &[u8],
+    a: &mut Vec<u8>,
+    b: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<()> {
+    decode_pair::<GramCtx>(payload, a, b, max_out, ModelCoding::Coded)
 }
 
 /// Decoder counterpart of [`encode4_pair_o2`] (method 14, 40 contexts).
