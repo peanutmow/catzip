@@ -1978,7 +1978,7 @@ pub fn pair_costs3_cls(
 /// Two of master's three priced rules - `StateCtx` and `Order2Ctx` - plus the reduced
 /// grammar class map, in one walk. `ClassCtx` is deliberately absent: with the grammar
 /// structure substitution in place it never won a block on any of the nine pool corpora
-/// (see `the notes`), so its third of the counting walk bought nothing. On a
+/// (see the earlier notes), so its third of the counting walk bought nothing. On a
 /// block where it would have won, the plan moves to `StateCtx`/`Order2Ctx` and the
 /// grammar rule still codes the structure half, which is the smaller of the arms
 /// measured on every block of the pool.

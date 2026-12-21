@@ -2041,7 +2041,7 @@ fn encode_form(
                 // Shipped order is `greedy -> (CM) -> maybe DP` for a *text* block and
                 // `DP -> CM` for every other block, so on anything `cm_candidate` calls
                 // non-text the 8-25 % DP parse is paid before the thing that usually
-                // wins has even been priced. `the notes` §1.2 measures how often
+                // wins has even been priced. the earlier notes §1.2 measures how often
                 // that can pay: at `mid` the LZ lane wins **41,228 B of a 52.3 MB**
                 // pooled archive (0.079 %, all of it `versioned`), while CM takes
                 // >= 99.2 % of every corpus. So the order is reversed here for *every*
@@ -2442,7 +2442,7 @@ fn cm_candidate_count(profile: Profile) -> usize {
     };
     // An earlier sweep buildB: `CAT_MID_CMN=1` drops `mid`'s second CM model candidate. It is the
     // only lever left with the magnitude `mid` needs (+40 % pooled), because one CM
-    // pass is ~35 % of a mid block's codec CPU (`the notes` §2.3: an extra pass
+    // pass is ~35 % of a mid block's codec CPU (the earlier notes §2.3: an extra pass
     // costs +35.1 % on canterbury) and the LZ lane the CM-only arm removes is only
     // 11-22 % (interleaved A/B, this round). Ratio cost is measured, not assumed.
     if profile == Profile::Mid {
@@ -4543,7 +4543,7 @@ pub fn lz_max() -> lz::LzParams {
 ///
 /// The DP parse is the single most expensive non-CM step of a `mid` block, and its
 /// whole value over the greedy parse is a better parse at the same coder. Measured on
-/// the corpora where it was priced (`an earlier benchmark` §2.2), greedy ->
+/// the corpora where it was priced (the earlier notes §2.2), greedy ->
 /// DP is 541,221 -> 496,532 B on canterbury's 2.81 MB block (-8.3 %), 443,715 ->
 /// 384,208 on 2.00 MB of csv (-13.4 %) and 182,085 -> 161,119 on 1.37 MB of logs
 /// (-11.5 %). The gate below is built on the worst of those: a block whose greedy
@@ -4577,7 +4577,7 @@ fn mid_speed_bits(v: &str) -> usize {
 /// The CM-only arm: `mid` pays the greedy probe and the DP parse only where the LZ
 /// lane can actually win the block.
 ///
-/// `the notes` §1.2: at `mid` the LZ lane wins **41,228 B of a 52,285,189 B**
+/// the earlier notes §1.2: at `mid` the LZ lane wins **41,228 B of a 52,285,189 B**
 /// pooled archive - 0.079 %, and all of it on `versioned`, whose blocks are snapshots
 /// of one another. Against that, the DP parse is 20-25 % of `mid`'s codec wall on
 /// csv/canterbury (`d1` §2.2) and the greedy pre-pass exists only to price it. So the
