@@ -804,8 +804,105 @@ fn lz_method(p: &LzParams) -> u8 {
     }
 }
 
+/// Parse-knob overrides read once from the environment (an earlier sweep parse lane).
+///
+/// Every field is `None` unless its variable is set, and [`with_env_overrides`]
+/// returns the caller's `LzParams` *by value unchanged* when nothing is set, so
+/// the shipped profiles are byte-identical with the hooks unset. The point of
+/// the hooks is measurement: one knob at a time against the shipped `balanced`
+/// point, with no rebuild between arms.
+///
+/// | variable | field | unset = |
+/// |---|---|---|
+/// | `CAT_LZ_SKIP` | [`LzParams::skip_len`] (0 = off) | profile value |
+/// | `CAT_LZ_DEPTH` | [`LzParams::depth`] | profile value |
+/// | `CAT_LZ_LONG` | [`LzParams::long_depth`] (0 = chains only) | profile value |
+/// | `CAT_LZ_PRICE` | [`LzParams::price_refresh`] | profile value |
+/// | `CAT_LZ_DP` | [`LzParams::dp_slots`] | profile value |
+/// | `CAT_LZ_ALTS` | `parse_alts[0].price_refresh` (0 = off) | profile value |
+///
+/// `CAT_LZ_ALTS` is wired but inert as of this commit: `parse_alts` has no
+/// consumer anywhere in the encode path (`grep parse_alts src/` finds only the
+/// field and the constructors that clear it), so no value of it can move a
+/// byte. It is kept so the question stays answerable without a patch.
+///
+/// Gating at the encode entry rather than in the constructors is deliberate:
+/// `codec::lz_balanced()` builds its point from `LzParams::max()` and then
+/// overrides the parse fields, so an override applied inside a constructor
+/// would be clobbered before it reached the parser. A knob that only works on
+/// the profile it was not measured on is worse than no knob.
+#[derive(Debug, Clone, Copy, Default)]
+struct ParseEnvOverrides {
+    skip_len: Option<usize>,
+    depth: Option<u32>,
+    long_depth: Option<Option<u32>>,
+    price_refresh: Option<usize>,
+    dp_slots: Option<u8>,
+    alt_price_refresh: Option<usize>,
+}
+
+fn env_num(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn read_parse_env() -> ParseEnvOverrides {
+    ParseEnvOverrides {
+        skip_len: env_num("CAT_LZ_SKIP").map(|v| v as usize),
+        depth: env_num("CAT_LZ_DEPTH").map(|v| v as u32),
+        long_depth: env_num("CAT_LZ_LONG").map(|v| if v == 0 { None } else { Some(v as u32) }),
+        price_refresh: env_num("CAT_LZ_PRICE").map(|v| v as usize),
+        dp_slots: env_num("CAT_LZ_DP").map(|v| v as u8),
+        alt_price_refresh: env_num("CAT_LZ_ALTS").map(|v| v as usize),
+    }
+}
+
+/// The overrides, read once per process. A block loop calls this per block, so
+/// the `OnceLock` matters: `std::env::var` takes the process environment lock
+/// and would serialise a pool of encoders.
+fn parse_env() -> &'static ParseEnvOverrides {
+    static ENV: std::sync::OnceLock<ParseEnvOverrides> = std::sync::OnceLock::new();
+    ENV.get_or_init(read_parse_env)
+}
+
+/// Apply the environment overrides to a copy of `p`. Returns `*p` unchanged
+/// when no variable is set, so an unhooked build is byte-identical.
+fn with_env_overrides(p: &LzParams) -> LzParams {
+    let e = parse_env();
+    let mut q = *p;
+    if let Some(v) = e.skip_len {
+        q.skip_len = v;
+    }
+    if let Some(v) = e.depth {
+        q.depth = v;
+    }
+    if let Some(v) = e.long_depth {
+        q.long_depth = v;
+    }
+    if let Some(v) = e.price_refresh {
+        q.price_refresh = v;
+    }
+    if let Some(v) = e.dp_slots {
+        q.dp_slots = v;
+    }
+    if let Some(v) = e.alt_price_refresh {
+        q.parse_alts[0] = if v == 0 {
+            None
+        } else {
+            Some(ParseAlt {
+                price_refresh: Some(v),
+                finder: None,
+            })
+        };
+    }
+    q
+}
+
 /// Encode one block. Tiny or incompressible inputs come back as stored blocks.
 pub fn encode_block(data: &[u8], p: &LzParams) -> Vec<u8> {
+    let owned = with_env_overrides(p);
+    let p = &owned;
     let mut out = Vec::with_capacity(data.len() / 3 + 32);
     if data.len() < 16 {
         out.push(METHOD_STORED);
@@ -985,6 +1082,10 @@ pub fn encode_strided_block(data: &[u8], p: &LzParams, filter: u8, stride: u16) 
 /// without any dictionary) when the block is too large to be worth the extra
 /// window copy or when the dictionary is empty.
 pub fn encode_dict_block(data: &[u8], p: &LzParams, dict: &[u8], dict_id: u32) -> Vec<u8> {
+    // The index below is built with `p.depth`, so the override has to land
+    // before it, not only inside `encode_block`.
+    let owned = with_env_overrides(p);
+    let p = &owned;
     if dict.is_empty() || data.len() > MAX_DICT_BLOCK {
         return encode_block(data, p);
     }
