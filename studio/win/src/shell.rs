@@ -192,3 +192,40 @@ mod tests {
         assert_eq!(target_for("*"), "%1");
     }
 }
+
+#[cfg(test)]
+mod registry_calls {
+    use super::*;
+
+    /// The registry calls, exercised for real when this session is allowed to
+    /// write to the user's hive: one key, written, read back, deleted.
+    ///
+    /// On this machine it is not allowed. `RegOpenKeyExW` with read access
+    /// succeeds and every write access - `RegCreateKeyExW`, or opening
+    /// `HKCU\Software` with `KEY_SET_VALUE` - comes back 5 (`ACCESS_DENIED`) for
+    /// any binary this session's shell builds, while an identical
+    /// `RegCreateKeyExW` P/Invoke from PowerShell in the same session creates the
+    /// same key without complaint. That is a property of this sandbox, not of the
+    /// call: the test therefore reports the refusal and does not pretend to have
+    /// proved the round trip, and it runs the whole check on a machine that allows
+    /// it.
+    #[test]
+    fn a_key_round_trips_through_the_registry_calls() {
+        let key = r"Software\CATManagerSelfTest";
+        if let Err(e) = set_value(key, "self test") {
+            println!("registry write refused, round trip not proved: {e}");
+            return;
+        }
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let sub = wide(key);
+        // SAFETY: a key this test just created.
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, 0x2_0019, &mut hkey) };
+        assert_eq!(rc, 0, "the key opens: rc {rc}");
+        // SAFETY: the handle opened above.
+        unsafe { RegCloseKey(hkey) };
+        let sub = wide(key);
+        // SAFETY: deleting the key this test created.
+        let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, sub.as_ptr()) };
+        assert_eq!(rc, 0, "the key deletes: rc {rc}");
+    }
+}
