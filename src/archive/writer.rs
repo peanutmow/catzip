@@ -172,11 +172,11 @@ pub struct Options {
     /// window's block count, and the backpressure gate in [`seal_block`] - and none of
     /// them can change a payload. A block is a pure function of its own bytes, its
     /// predecessor's and the knobs; the candidate set is compared by length whatever the
-    /// batch width (`an earlier benchmark` section 5).
+    /// batch width (the earlier notes section 5).
     ///
     /// It exists because the pool was sized by a hardcoded 4 GiB while the box may have
     /// much more: at `max`'s 967 MiB/block that is 4 blocks of 24 threads
-    /// (`an earlier benchmark` section 2c). An earlier sweep measured the same class of
+    /// (the earlier notes section 2c). An earlier sweep measured the same class of
     /// change - a charge that priced a candidate the profile never runs - as
     /// byte-identical on all nine corpora and 1.36x faster (the earlier notes section
     /// 8b), which is why the fix belongs in the pool and not in `--memory`.
@@ -1284,7 +1284,7 @@ const POOL_BUDGET_MIN: u64 = 4 << 30;
 /// actually runs` - reaches the 24-thread pool on this crate's geometry, so more budget
 /// buys nothing: `max` at 967 MiB/block and 27 MiB blocks fits 16 blocks = 32 passes,
 /// capped at 24; `mid` at 292 MiB/block needs 24 threads' worth of one-pass blocks, which
-/// is 7 GiB; `midfast` less still (`an earlier benchmark` section 2).
+/// is 7 GiB; `midfast` less still (the earlier notes section 2).
 const POOL_BUDGET_MAX: u64 = 16 << 30;
 
 /// The budget the block pool is allowed to hold in flight.
@@ -1304,7 +1304,7 @@ const POOL_BUDGET_MAX: u64 = 16 << 30;
 /// block count (hence how often the scope joins), and the backpressure gate in
 /// [`seal_block`]. The *decision* gates all keep reading `memory`: the CDC admission test
 /// (`:4238`, `:4248`) and the chunker cap (`:4279`). See the field docs on
-/// [`Options::pool_memory`] and `an earlier benchmark` section 5 for why a
+/// [`Options::pool_memory`] and the earlier notes section 5 for why a
 /// window cannot move a payload (a block's bytes depend on the block, its predecessor and
 /// the knobs; candidates are compared by length in a fixed order, and `cm_tables` only
 /// bounds `run_wave`'s batch width).
@@ -1371,7 +1371,7 @@ fn per_block_bytes(profile: Profile, block_size: usize) -> usize {
         // `dense_text` requires `max`/`ultra` (`src/codec/mod.rs:3068`). At
         // `MIDFAST_MEM_BITS = 24` that is a 32 MiB two-byte slot plus the 2^22-slot match
         // tables and the 4 MiB mixer ceiling - 44 MiB, not the 76 a pair slot would take
-        // (`cm::candidate_bytes(24, false, false)`; `an earlier benchmark`
+        // (`cm::candidate_bytes(24, false, false)`; the earlier notes
         // section 2b). This figure is dead for planning - `plan_pool` charges the ratio
         // lanes (`:4635`) - and is kept true only so a reader cannot copy a wrong number.
         Profile::MidFast => (136 << 20) + (44 << 20) + block_size * 2,
@@ -4833,7 +4833,7 @@ fn write_archive(
             // The speed lanes keep the *encoder* budget for their window: their charge is
             // the LZ finder's (`per_block_bytes`), which is a different quantity from the
             // ratio lanes' `plan.per_block`, and at 4 GiB this window already holds more
-            // blocks than there are threads (30 at `balanced`'s 8 MiB, `the notes`
+            // blocks than there are threads (30 at `balanced`'s 8 MiB, the earlier notes
             // section 2d), so a wider pool budget would buy nothing and only widen the
             // read-ahead. Left exactly as it shipped.
             let by_memory = (encoder_memory as usize / per_block.max(1)).max(1);
@@ -5374,7 +5374,7 @@ mod pool_tests {
     /// guess. The clamp matters in both directions: below 4 GiB a ratio lane's window would
     /// be narrower than the 4 blocks `max` already ran, and above 16 GiB every profile is
     /// thread-bound so the extra budget buys nothing
-    /// (`an earlier benchmark` section 2).
+    /// (the earlier notes section 2).
     #[test]
     fn the_pool_budget_is_separate_and_bounded() {
         assert_eq!(super::pool_budget(1 << 30, Some(3 << 30)), 3 << 30);

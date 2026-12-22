@@ -2582,7 +2582,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// `max` runs two (`cm_dense_payload`'s shorter arm), the primary lane being a pair
 /// lane whenever the block looks dense. `mid` runs two only when `CAT_MID_EFFORT` puts it
 /// back on the second pass; at the shipped effort it runs one, and it is charged one
-/// (`an earlier benchmark` section 2a). The counts are the *candidate set*, not
+/// (the earlier notes section 2a). The counts are the *candidate set*, not
 /// the peak concurrency - that is the planner's job. An earlier sweep raised `ultra` from 7 to 8 by
 /// adding
 /// method 82, the line lane with the column contexts and the second first-layer mixer,
@@ -2630,7 +2630,7 @@ fn cm_candidate_count(profile: Profile) -> usize {
         // and at effort 1 `run_alt` is false, so a block runs **one** CM pass - the V11
         // two-byte lane. Charging the two-candidate set for one pass reserved a pair table
         // the profile never allocates: 560 MiB of an 8 MiB block where 292 is held, which
-        // held the pool to 7 blocks of a 24-thread box (`an earlier benchmark`
+        // held the pool to 7 blocks of a 24-thread box (the earlier notes
         // section 2a). The hook is *read* rather than assumed, so `CAT_MID_EFFORT=2/3`
         // still gets the two-candidate charge its two live tables need - an under-charged
         // A/B arm would hold memory the pool had not promised. An earlier sweep measured exactly
@@ -2685,7 +2685,7 @@ fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     // requires `Max | Ultra` (`:3068`), so a `midfast` block always runs
     // `encode_tuned_v11_apm_block`: a two-byte slot per context. Charging a pair priced
     // 76 MiB for a 44 MiB table at the 2^24 cap and held the pool's window at 17 blocks
-    // where 20 fit (`an earlier benchmark` section 2b). `wave_cost`'s `mid` arm
+    // where 20 fit (the earlier notes section 2b). `wave_cost`'s `mid` arm
     // below already prices this same lane as a single slot, which is the crate's own
     // statement of what it holds.
     if profile == Profile::MidFast {
@@ -5142,7 +5142,7 @@ mod tests {
     /// profile never allocates. The charge is the pool's promise and `seal_block`'s
     /// reservation, so over-pricing it is not a safety margin: it is cores left idle. At
     /// 24 threads and the default 4 GiB budget that planned 7 blocks where 14 fit, and the
-    /// pool ran 7 of 24 workers (`an earlier benchmark` section 2a).
+    /// pool ran 7 of 24 workers (the earlier notes section 2a).
     /// `max` and `ultra` keep the old arithmetic on purpose (`max` really runs two pair
     /// lanes on the prose blocks that take the second mixer layer, and `ultra`'s figure is
     /// what keeps its peak inside the budget), so this test pins the difference rather than
@@ -5217,7 +5217,7 @@ mod tests {
         );
     }
 
-    /// The an earlier sweep utilisation audit's three pins (`an earlier benchmark` sections 2
+    /// The an earlier sweep utilisation audit's three pins (the earlier notes sections 2
     /// and 5): a profile is charged for the passes it *runs*, and a machine-sized pool
     /// budget has to reach the thread count on every ratio lane.
     ///
