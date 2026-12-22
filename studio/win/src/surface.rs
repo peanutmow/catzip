@@ -24,6 +24,7 @@ pub struct Surface {
     old: HGDIOBJ,
     width: i32,
     height: i32,
+    bits: *mut u8,
 }
 
 impl Surface {
@@ -38,10 +39,12 @@ impl Surface {
         if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
             return None;
         }
-        Surface::new(rc.right - rc.left, rc.bottom - rc.top)
+        Surface::new(rc.right - rc.left, rc.bottom - rc.top, app().font)
     }
 
-    fn new(width: i32, height: i32) -> Option<Surface> {
+    /// A surface of a given size with a given font selected, which is what a test
+    /// drives without a window.
+    pub fn new(width: i32, height: i32, font: HFONT) -> Option<Surface> {
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -85,7 +88,6 @@ impl Surface {
                 return None;
             }
             let old = SelectObject(hdc, bitmap as HGDIOBJ);
-            let font = app().font;
             if !font.is_null() {
                 SelectObject(hdc, font as HGDIOBJ);
             }
@@ -96,6 +98,7 @@ impl Surface {
                 old,
                 width,
                 height,
+                bits: bits as *mut u8,
             })
         }
     }
@@ -281,6 +284,19 @@ impl Surface {
         }
     }
 
+    /// One pixel of the composed surface, for a test that checks what a paint
+    /// actually put down. Debug builds and tests only: a paint never reads back.
+    pub fn pixel(&self, x: i32, y: i32) -> (u8, u8, u8, u8) {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return (0, 0, 0, 0);
+        }
+        let idx = ((y * self.width + x) as usize) * 4;
+        // SAFETY: the index is inside the bitmap `new` allocated, whose size is
+        // width * height * 4 bytes and whose pixels are exactly that layout.
+        let p = unsafe { std::slice::from_raw_parts(self.bits.add(idx), 4) };
+        (p[0], p[1], p[2], p[3])
+    }
+
     /// Release the memory bitmap and its device context.
     pub fn finish(self) {
         // SAFETY: the handles were created in `new` and are released exactly once,
@@ -398,13 +414,15 @@ fn icon_surface(name: &str, px: i32, c: Rgb) -> Option<(HDC, u32)> {
                 return None;
             }
             SelectObject(hdc, bitmap as HGDIOBJ);
-            // The asset is white premultiplied, so its red channel is its alpha:
-            // multiplying every channel by the wanted colour keeps the coverage
-            // and changes the hue in one pass.
+            // The asset is white premultiplied, so its red channel *is* its
+            // alpha: multiplying every channel by the wanted colour keeps the
+            // coverage and changes the hue in one pass, straight into the DIB.
             let dst = std::slice::from_raw_parts_mut(bits as *mut u8, data.len());
             let (r, g, b) = (c.r as u32, c.g as u32, c.b as u32);
-            for pixel in dst.chunks_exact_mut(4) {
-                let a = pixel[2] as u32;
+            for (pixel, src) in dst.chunks_exact_mut(4).zip(data.chunks_exact(4)) {
+                // The coverage is the asset's own alpha; a Lucide glyph also has
+                // its colour in the same channel, a shaded Papirus glyph does not.
+                let a = src[3] as u32;
                 pixel[0] = ((b * a) / 255) as u8;
                 pixel[1] = ((g * a) / 255) as u8;
                 pixel[2] = ((r * a) / 255) as u8;
@@ -481,6 +499,34 @@ mod tests {
         assert_eq!(rounded_spans(rect(0, 0, 5, 5), 0).len(), 1);
         // And an empty rectangle makes no rectangles at all.
         assert!(rounded_spans(rect(5, 5, 5, 9), 4).is_empty());
+    }
+
+    #[test]
+    fn an_icon_is_tinted_and_blended_onto_the_surface() {
+        let Some(s) = Surface::new(32, 32, std::ptr::null_mut()) else {
+            // A machine with no GDI is not this test's business.
+            return;
+        };
+        s.fill(rect(0, 0, 32, 32), Rgb::new(0xf0, 0xf0, 0xf0));
+        s.icon("logo", 16, 8, 8, Rgb::new(0x0f, 0x6c, 0xbd));
+        // Somewhere in the icon's box a pixel must have changed away from the
+        // background, and it must be the tinted colour rather than white.
+        let mut changed = 0;
+        let mut blue = 0;
+        for y in 8..24 {
+            for x in 8..24 {
+                let (b, g, r, _) = s.pixel(x, y);
+                if (r, g, b) != (0xf0, 0xf0, 0xf0) {
+                    changed += 1;
+                    if b > 0x80 && r < 0x90 {
+                        blue += 1;
+                    }
+                }
+            }
+        }
+        assert!(changed > 20, "an icon leaves more than {changed} pixels");
+        assert!(blue > 10, "and they are the accent, not white");
+        s.finish();
     }
 
     #[test]

@@ -276,6 +276,11 @@ pub fn fill_list() {
     if a.list.is_null() {
         return;
     }
+    // With nothing open the drop zone is drawn instead of a list of nothing.
+    // SAFETY: the list is this thread's own control.
+    unsafe {
+        ShowWindow(a.list, if a.view.is_some() { SW_SHOW } else { SW_HIDE });
+    }
     // SAFETY: the list view belongs to this thread.
     unsafe {
         SendMessageW(a.list, LVM_DELETEALLITEMS, 0, 0);
@@ -402,18 +407,22 @@ pub fn layout() {
     unsafe { GetClientRect(a.hwnd, &mut rc) };
 
     let pad = d(6);
-    // The title bar and the toolbar are painted, so the first control starts
-    // under both of them.
-    let mut top = d(TITLE_HEIGHT) + d(crate::look::TOOLBAR_HEIGHT);
+    // The title bar, the toolbar and the path bar are painted, so the first
+    // control starts under all three.
+    let top = d(TITLE_HEIGHT)
+        + d(crate::look::TOOLBAR_HEIGHT)
+        + d(crate::look::PATH_HEIGHT);
 
     let status_h = d(24);
     let gap = d(6);
     let bottom = rc.bottom - status_h;
     let list_h = (bottom - top - gap).max(d(40));
-    // SAFETY: live child windows.
+    // SAFETY: live child windows. The list is only shown while an archive is
+    // open: with nothing open the drop zone takes its place.
     unsafe {
         MoveWindow(a.list, pad, top + gap, (rc.right - pad * 2).max(d(40)), list_h, 1);
         MoveWindow(a.status, 0, rc.bottom - status_h, rc.right, status_h, 1);
+        ShowWindow(a.list, if a.view.is_some() { SW_SHOW } else { SW_HIDE });
     }
 }
 
@@ -672,6 +681,7 @@ pub fn paint(hwnd: HWND) {
         s.fill(rect(0, 0, w, h), pal.bg);
         frame::paint(&s, &pal, &title, active);
         crate::bar::paint(&s, &pal);
+        crate::pathbar::paint(&s, &pal);
         s.present(hdc);
         s.finish();
     }
@@ -772,7 +782,21 @@ pub fn on_mouse_move(l: LPARAM) {
         a.title_hot = hot;
         invalidate_title();
     }
-    let _ = rc;
+    let browse = crate::pathbar::hit_browse(pt.x, pt.y, rc.right);
+    if browse != a.browse_hot {
+        a.browse_hot = browse;
+        invalidate_all();
+    }
+    let empty = crate::pathbar::empty_hit(pt.x, pt.y).map(|b| {
+        crate::pathbar::EMPTY_BUTTONS
+            .iter()
+            .position(|x| *x == b)
+            .unwrap_or(0)
+    });
+    if empty != a.empty_hot {
+        a.empty_hot = empty;
+        invalidate_all();
+    }
     a.bar.on_move(pt.x, pt.y);
 }
 
@@ -807,7 +831,19 @@ pub fn on_lbutton_down(l: LPARAM) {
         a.title_hot = a.title_pressed;
         invalidate_title();
     }
-    let _ = rc;
+    if crate::pathbar::hit_browse(pt.x, pt.y, rc.right) {
+        a.browse_hot = true;
+        return;
+    }
+    a.empty_pressed = crate::pathbar::empty_hit(pt.x, pt.y).map(|b| {
+        crate::pathbar::EMPTY_BUTTONS
+            .iter()
+            .position(|x| *x == b)
+            .unwrap_or(0)
+    });
+    if a.empty_pressed.is_some() {
+        return;
+    }
     a.bar.on_down(pt.x, pt.y);
 }
 
@@ -820,6 +856,36 @@ pub fn on_lbutton_up(l: LPARAM) {
     if unsafe { GetClientRect(a.hwnd, &mut rc) } == 0 {
         return;
     }
+    let _ = rc;
+    // The path bar's browse button opens the same picker as File > Open.
+    if crate::pathbar::hit_browse(pt.x, pt.y, 1 << 15) || app().browse_hot {
+        let hit_browse = {
+            let mut rc = RECT::default();
+            // SAFETY: a live window and a local rectangle.
+            unsafe { GetClientRect(app().hwnd, &mut rc) };
+            crate::pathbar::hit_browse(pt.x, pt.y, rc.right)
+        };
+        app().browse_hot = false;
+        if hit_browse {
+            crate::dialogs::open_archive_dialog();
+            return;
+        }
+    }
+    // The drop zone's buttons.
+    let empty = crate::pathbar::empty_hit(pt.x, pt.y);
+    let pressed_empty = app().empty_pressed.take();
+    if let (Some(which), Some(index)) = (empty, pressed_empty) {
+        let same = crate::pathbar::EMPTY_BUTTONS
+            .iter()
+            .position(|x| *x == which)
+            .unwrap_or(usize::MAX)
+            == index;
+        if same {
+            crate::commands::command(which.cmd());
+            return;
+        }
+    }
+    app().empty_hot = None;
     a.bar.on_up(pt.x, pt.y);
     let pressed = a.title_pressed.take();
     if let Some(which) = pressed {

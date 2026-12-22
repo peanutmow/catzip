@@ -18,6 +18,7 @@ mod ffi;
 mod frame;
 mod icons;
 mod look;
+mod pathbar;
 mod shell;
 mod surface;
 mod theme;
@@ -495,6 +496,9 @@ fn main() {
         active: false,
         title_hot: None,
         title_pressed: None,
+        browse_hot: false,
+        empty_hot: None,
+        empty_pressed: None,
         font: std::ptr::null_mut(),
         list: NULL_HWND,
         status: NULL_HWND,

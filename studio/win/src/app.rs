@@ -32,6 +32,11 @@ pub struct App {
     /// The title bar cell under the pointer, and the one held down.
     pub title_hot: Option<TitleButton>,
     pub title_pressed: Option<TitleButton>,
+    /// The path bar's browse button under the pointer.
+    pub browse_hot: bool,
+    /// The drop zone's action under the pointer, and the one held down.
+    pub empty_hot: Option<usize>,
+    pub empty_pressed: Option<usize>,
     pub font: HFONT,
     /// The painted toolbar's hover state.
     pub bar: crate::bar::Bar,
