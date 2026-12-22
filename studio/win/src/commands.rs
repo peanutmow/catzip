@@ -101,6 +101,11 @@ fn finish(outcome: catm_core::Outcome) {
                 update_status();
                 trace(&format!("selected-row {i}"));
             }
+            if a.hook_state.starts_with("menu") {
+                // The menu screenshot state: a menu open over a real archive.
+                let index = if a.hook_state == "menu-tools" { 2 } else { 0 };
+                crate::menu::open_menu(index, true);
+            }
             if a.hook_state == "add" {
                 command(CMD_ADD);
             } else if a.hook_state == "prompt" {

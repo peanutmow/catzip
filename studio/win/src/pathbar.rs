@@ -13,7 +13,7 @@
 use crate::app::{app, d};
 use crate::ffi::*;
 use crate::icons;
-use crate::look::{Palette, BUTTON_RADIUS, PATH_HEIGHT, TITLE_HEIGHT, TOOLBAR_HEIGHT};
+use crate::look::{Palette, BUTTON_RADIUS, PATH_HEIGHT};
 use crate::surface::Surface;
 use crate::ui::{CMD_ADD, CMD_EXTRACT_HERE, CMD_EXTRACT_TO};
 
@@ -56,20 +56,20 @@ impl EmptyButton {
 
 /// The bar's strip in the client area.
 pub fn strip() -> RECT {
-    let top = d(TITLE_HEIGHT) + d(TOOLBAR_HEIGHT);
+    let top = crate::ui::path_top();
     rect(0, top, 1 << 16, top + d(PATH_HEIGHT))
 }
 
 /// The raised field that holds the path, and the browse button beside it.
 pub fn field(width: i32) -> RECT {
-    let top = d(TITLE_HEIGHT) + d(TOOLBAR_HEIGHT);
+    let top = crate::ui::path_top();
     let left = d(12) + d(16) + d(10);
     let right = width - d(12) - browse_width() - d(8);
     rect(left, top + d(6), right.max(left + d(40)), top + d(PATH_HEIGHT) - d(6))
 }
 
 pub fn browse(width: i32) -> RECT {
-    let top = d(TITLE_HEIGHT) + d(TOOLBAR_HEIGHT);
+    let top = crate::ui::path_top();
     let w = browse_width();
     rect(
         width - d(12) - w,
@@ -85,14 +85,12 @@ fn browse_width() -> i32 {
 
 /// The button under a client point, if any.
 pub fn hit_browse(x: i32, y: i32, width: i32) -> bool {
-    y >= d(TITLE_HEIGHT) + d(TOOLBAR_HEIGHT)
-        && y < d(TITLE_HEIGHT) + d(TOOLBAR_HEIGHT) + d(PATH_HEIGHT)
-        && hit(&browse(width), x, y)
+    y >= crate::ui::path_top() && y < crate::ui::path_top() + d(PATH_HEIGHT) && hit(&browse(width), x, y)
 }
 
 /// The drop zone's area: what the list would fill.
 pub fn empty_area(width: i32, height: i32) -> RECT {
-    let top = d(TITLE_HEIGHT) + d(TOOLBAR_HEIGHT) + d(PATH_HEIGHT);
+    let top = crate::ui::list_top();
     rect(0, top, width, (height - d(crate::look::STATUS_HEIGHT)).max(top))
 }
 
@@ -133,7 +131,7 @@ pub fn empty_hit(x: i32, y: i32) -> Option<EmptyButton> {
 pub fn paint(s: &Surface, pal: &Palette) {
     let a = app();
     let (width, height) = s.size();
-    let top = d(TITLE_HEIGHT) + d(TOOLBAR_HEIGHT);
+    let top = crate::ui::path_top();
     let bottom = top + d(PATH_HEIGHT);
     s.fill(rect(0, top, width, bottom), pal.bg);
     s.hairline(0, bottom - 1, width, pal.border);

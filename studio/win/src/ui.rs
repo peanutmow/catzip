@@ -11,7 +11,6 @@ use catm_core::model::{ArchiveView, Column};
 use crate::app::{app, d, trace};
 use crate::ffi::*;
 use crate::frame;
-use crate::icons;
 use crate::look::{Palette, TITLE_HEIGHT};
 use crate::surface::Surface;
 use crate::theme;
@@ -495,6 +494,27 @@ pub fn refresh_menu() {
     unsafe { SetMenu(a.hwnd, menu) };
 }
 
+// ------------------------------------------------------------------ chrome
+
+/// Where each painted strip starts, in client coordinates. The title bar comes
+/// first, then the menu bar, the toolbar, the path bar, the list and the status
+/// bar; every module asks here rather than adding the heights up itself.
+pub fn menu_top() -> i32 {
+    d(TITLE_HEIGHT)
+}
+
+pub fn bar_top() -> i32 {
+    menu_top() + d(crate::menu::BAR_HEIGHT)
+}
+
+pub fn path_top() -> i32 {
+    bar_top() + d(crate::look::TOOLBAR_HEIGHT)
+}
+
+pub fn list_top() -> i32 {
+    path_top() + d(crate::look::PATH_HEIGHT)
+}
+
 // ------------------------------------------------------------------ painting
 
 /// Everything the window shows, painted in one place: one `Surface` for the whole
@@ -516,6 +536,7 @@ pub fn paint(hwnd: HWND) {
         let (w, h) = s.size();
         s.fill(rect(0, 0, w, h), pal.bg);
         frame::paint(&s, &pal, &title, active);
+        crate::menu::paint_bar(&s, &pal);
         crate::bar::paint(&s, &pal);
         crate::pathbar::paint(&s, &pal);
         if a.view.is_some() {
@@ -637,6 +658,7 @@ pub fn on_mouse_move(l: LPARAM) {
         a.empty_hot = empty;
         invalidate_all();
     }
+    crate::menu::on_bar_move(pt.x, pt.y);
     a.bar.on_move(pt.x, pt.y);
     crate::list::on_move(pt.x, pt.y);
 }
@@ -671,6 +693,10 @@ pub fn on_lbutton_down(l: LPARAM) {
         a.title_pressed = frame::button_at(pt.x, rc.right);
         a.title_hot = a.title_pressed;
         invalidate_title();
+    }
+    if let Some(index) = crate::menu::title_at(pt.x, pt.y) {
+        crate::menu::on_bar_down(index);
+        return;
     }
     if crate::pathbar::hit_browse(pt.x, pt.y, rc.right) {
         a.browse_hot = true;

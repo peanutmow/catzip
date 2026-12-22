@@ -208,6 +208,29 @@ impl Surface {
         }
     }
 
+    /// Draw one line of text, letting `&` mark an access key: Windows underlines
+    /// the letter after it, which is what a menu wants.
+    pub fn text_prefix(&self, r: RECT, s: &str, c: Rgb, flags: UINT) -> i32 {
+        if s.is_empty() || r.right <= r.left {
+            return 0;
+        }
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let mut r = r;
+        // SAFETY: a slice of UTF-16 with its length, this surface's device
+        // context, and a local rectangle.
+        unsafe {
+            SetTextColor(self.hdc, c.to_colorref());
+            SetBkMode(self.hdc, TRANSPARENT_BK);
+            DrawTextW(
+                self.hdc,
+                wide.as_ptr(),
+                wide.len() as i32,
+                &mut r,
+                flags | DT_SINGLELINE | DT_VCENTER,
+            )
+        }
+    }
+
     /// The width one line of text takes in the surface's font, for laying out a
     /// menu or a label before it is drawn.
     pub fn text_width(&self, s: &str) -> i32 {

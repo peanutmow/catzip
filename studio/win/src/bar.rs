@@ -69,7 +69,7 @@ pub fn cell_width() -> i32 {
 
 /// The bar's strip in the client area.
 pub fn strip() -> RECT {
-    let top = d(crate::look::TITLE_HEIGHT);
+    let top = crate::ui::bar_top();
     rect(0, top, 1 << 16, top + d(TOOLBAR_HEIGHT))
 }
 
@@ -87,7 +87,7 @@ fn cursor(index: usize, advanced: bool) -> i32 {
 
 /// One cell, hairline separators excluded.
 pub fn cell(index: usize, advanced: bool) -> RECT {
-    let top = d(crate::look::TITLE_HEIGHT);
+    let top = crate::ui::bar_top();
     let x = cursor(index, advanced);
     let w = cell_width();
     rect(
@@ -105,7 +105,7 @@ fn separator(index: usize, advanced: bool) -> i32 {
 
 /// The button under a client point, if any.
 pub fn hit(x: i32, y: i32) -> Option<usize> {
-    if y < d(crate::look::TITLE_HEIGHT) || y >= d(crate::look::TITLE_HEIGHT) + d(TOOLBAR_HEIGHT) {
+    if y < crate::ui::bar_top() || y >= crate::ui::bar_top() + d(TOOLBAR_HEIGHT) {
         return None;
     }
     let advanced = app().advanced_shown;
@@ -237,7 +237,7 @@ impl Bar {
 pub fn paint(s: &Surface, pal: &Palette) {
     let a = app();
     let (width, _) = s.size();
-    let top = d(crate::look::TITLE_HEIGHT);
+    let top = crate::ui::bar_top();
     let bottom = top + d(TOOLBAR_HEIGHT);
     s.fill(rect(0, top, width, bottom), pal.bg);
     s.hairline(0, bottom - 1, width, pal.border);

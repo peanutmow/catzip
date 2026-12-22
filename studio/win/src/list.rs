@@ -20,7 +20,7 @@ use catm_core::model::{ArchiveView, Column};
 use crate::app::{app, d};
 use crate::ffi::*;
 use crate::icons;
-use crate::look::{Palette, HEADER_HEIGHT, ROW_HEIGHT, STATUS_HEIGHT, TITLE_HEIGHT};
+use crate::look::{Palette, HEADER_HEIGHT, ROW_HEIGHT, STATUS_HEIGHT};
 use crate::surface::Surface;
 use crate::ui;
 
@@ -175,7 +175,7 @@ fn client() -> (i32, i32) {
 
 /// The list's whole region: under the path bar, above the status bar.
 pub fn area(width: i32, height: i32) -> RECT {
-    let top = d(TITLE_HEIGHT) + d(crate::look::TOOLBAR_HEIGHT) + d(crate::look::PATH_HEIGHT);
+    let top = ui::list_top();
     rect(
         0,
         top,

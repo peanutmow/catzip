@@ -19,6 +19,7 @@ mod frame;
 mod icons;
 mod list;
 mod look;
+mod menu;
 mod pathbar;
 mod shell;
 mod status;
@@ -28,7 +29,6 @@ mod ui;
 
 use std::path::PathBuf;
 
-use catm_core::model::Column;
 use catm_core::ops;
 use catm_core::Cancel;
 use catm_core::settings::Settings;
@@ -196,6 +196,15 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
             list::on_wheel(((w >> 16) & 0xffff) as u16 as i16 as i32);
             0
         }
+        WM_SYSKEYDOWN => {
+            // Alt opens the menu bar, which is the one thing Windows used to do
+            // for us through the native menu.
+            if w & 0xffff == VK_MENU as usize {
+                menu::on_alt();
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        }
         WM_KEYDOWN => {
             // SAFETY: a pure read of the modifier keys.
             let (ctrl, shift) = unsafe {
@@ -336,7 +345,7 @@ fn apply_state_hook() {
     let a = app();
     let state = a.hook_state.clone();
     match state.as_str() {
-        "open" | "selection" | "advanced-off" | "advanced-on" => {
+        "open" | "selection" | "advanced-off" | "advanced-on" | "menu" | "menu-tools" => {
             if let Some(p) = a.hook_archive.clone() {
                 let handle = ops::open(p, commands::sink_for(a.dispatch), Cancel::new());
                 commands::start(handle);
@@ -472,6 +481,7 @@ fn main() {
         browse_hot: false,
         empty_hot: None,
         empty_pressed: None,
+        menus: crate::menu::Menus::default(),
         font: std::ptr::null_mut(),
         view: None,
         path: None,
@@ -504,11 +514,13 @@ fn main() {
     let dispatch_class = wide("CATManagerDispatch");
     let main_class = wide("CATManagerMain");
     let dlg_class = wide("CATManagerDialog");
+    let menu_class = wide("CATMenu");
     let cursor = unsafe { LoadCursorW(std::ptr::null_mut(), 32512 as *const u16) };
     for (class, proc_) in [
         (dispatch_class.as_ptr(), wndproc_dispatch as unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT),
         (main_class.as_ptr(), wndproc_main),
         (dlg_class.as_ptr(), wndproc_dialog),
+        (menu_class.as_ptr(), menu::wndproc_popup),
     ] {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as UINT,
