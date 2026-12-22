@@ -3098,8 +3098,10 @@ impl Archive {
             make_symlink(&e.link, &dest)?;
             // Nothing proved about this path still stands, and nothing under it either:
             // a member that names `link/child` has to meet the link, not a cached
-            // "this was a directory when we looked".
-            parents.forget(&dest);
+            // "this was a directory when we looked". The link is also recorded as this
+            // run's own, so a member that walks through it is reported as the archive's
+            // contradiction (exit 2) and not as a destination obstruction (exit 1).
+            parents.mark_link(&dest);
             report.symlinks += 1;
         }
 

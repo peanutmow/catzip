@@ -383,6 +383,20 @@ const NO_FOLLOW_CREATE: bool = false;
 /// <path>: ...` error it did before. Only the reparse-point case changes behaviour, and it
 /// keeps its exact message: the classification costs one `symlink_metadata`, and only on
 /// the path where the open already failed.
+/// The refusal for a reparse point at a member's own destination.
+///
+/// A destination that is somebody's second name is a filesystem obstruction, not damage in
+/// the archive: `the format specification` §9 forbids writing through it, and `Error::Path` is the class that
+/// says so - exit 1, the path named, and no claim that the archive is corrupt. A valid
+/// archive cannot name a file where it stored a symlink (§4 I5), so a reparse point here is
+/// always the destination's.
+fn destination_link(path: &std::path::Path) -> crate::error::Error {
+    crate::error::Error::Path(format!(
+        "{}: the destination is a symlink or junction; refusing to write through it",
+        path.display()
+    ))
+}
+
 pub(crate) fn create_member(path: &std::path::Path) -> crate::Result<std::fs::File> {
     use crate::error::Error;
     // No no-follow flag on this platform: the question has to be asked separately, which is
@@ -390,7 +404,7 @@ pub(crate) fn create_member(path: &std::path::Path) -> crate::Result<std::fs::Fi
     if !NO_FOLLOW_CREATE {
         if let Ok(md) = std::fs::symlink_metadata(path) {
             if md.file_type().is_symlink() {
-                return Err(Error::Corrupt("member path is a symlink"));
+                return Err(destination_link(path));
             }
         }
     }
@@ -415,7 +429,7 @@ pub(crate) fn create_member(path: &std::path::Path) -> crate::Result<std::fs::Fi
             if NO_FOLLOW_CREATE {
                 if let Ok(md) = std::fs::symlink_metadata(path) {
                     if md.file_type().is_symlink() {
-                        return Err(Error::Corrupt("member path is a symlink"));
+                        return Err(destination_link(path));
                     }
                 }
             }

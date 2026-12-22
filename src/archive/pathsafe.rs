@@ -240,6 +240,16 @@ pub struct Parents {
     verified: std::collections::HashSet<PathBuf>,
     /// Directories this run has created (or found), so `create_dir_all` runs once each.
     made: std::collections::HashSet<PathBuf>,
+    /// Reparse points **this run** placed, i.e. symlink members of the archive.
+    ///
+    /// The distinction is the exit status and not the safety rule. A link this run put
+    /// there came from the archive, so a member that walks through it is an archive that
+    /// contradicts itself (§6, §9): `Corrupt`, exit 2. A link that was already in the
+    /// destination is a filesystem obstruction the archive knows nothing about:
+    /// `Error::Path`, exit 1. Reporting both as corruption told a caller to distrust a
+    /// sound archive - `cat test` on the same file exits 0 - and the message said
+    /// "corrupt compressed stream" about a directory somebody else created.
+    linked: std::collections::HashSet<PathBuf>,
 }
 
 impl Parents {
@@ -248,6 +258,7 @@ impl Parents {
             root: root.to_path_buf(),
             verified: std::collections::HashSet::new(),
             made: std::collections::HashSet::new(),
+            linked: std::collections::HashSet::new(),
         }
     }
 
@@ -264,12 +275,29 @@ impl Parents {
             // otherwise place a link and then write through it.
             if let Ok(md) = std::fs::symlink_metadata(&out) {
                 if md.file_type().is_symlink() {
-                    return Err(Error::Corrupt("member path traverses a symlink"));
+                    return Err(self.reparse_refusal(parts, &out));
                 }
             }
             self.verified.insert(out.clone());
         }
         Ok(out)
+    }
+
+    /// The error for a reparse point on a member's path, classified by who put it there.
+    ///
+    /// Nothing is written either way and the safety rule of §9 is unchanged - this only
+    /// answers *whose fault is it*, which is what the exit status tells a caller.
+    fn reparse_refusal(&self, parts: &[&str], out: &Path) -> Error {
+        if self.linked.contains(out) {
+            return Error::Corrupt(
+                "a member path traverses the symlink this archive placed",
+            );
+        }
+        Error::Path(format!(
+            "{}: the destination holds a symlink or junction at {}; refusing to write through it",
+            parts.join("/"),
+            out.display()
+        ))
     }
 
     /// The directory a member's destination lives in, proved and created.
@@ -340,6 +368,15 @@ impl Parents {
         self.verified.remove(path);
         self.verified.retain(|p| !p.starts_with(path));
         self.made.retain(|p| !p.starts_with(path));
+    }
+
+    /// This run has just created a symlink member at `path`: forget what was proved about
+    /// it *and* record that the link is the archive's own, which is what decides whether a
+    /// later member that walks through it is corruption (exit 2) or a destination fault
+    /// (exit 1) - see [`Parents::reparse_refusal`].
+    pub fn mark_link(&mut self, path: &Path) {
+        self.linked.insert(path.to_path_buf());
+        self.forget(path);
     }
 }
 
