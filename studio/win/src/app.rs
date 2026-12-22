@@ -17,6 +17,9 @@ pub struct App {
     pub dispatch: HWND,
     pub dpi: u32,
     pub hc: bool,
+    /// The palette in force: resolved from the setting and the system once, at
+    /// start and whenever the person picks another one.
+    pub dark: bool,
     pub font: HFONT,
     pub toolbar: HWND,
     pub list: HWND,

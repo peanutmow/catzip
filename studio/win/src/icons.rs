@@ -1,259 +1,75 @@
-//! 16x16 single-colour icons, as bit masks.
+//! The toolbar's icons: ten drawings, one file per icon per size, embedded.
 //!
-//! A toolbar button needs an image, and the rules for this program's look are
-//! specific: 16 by 16, one colour, no icon font, no alpha, no gradient. A
-//! monochrome `HBITMAP` is exactly that: Windows draws its set bits in the
-//! button's text colour, so the icons follow the system theme and High Contrast
-//! for free - which is the whole reason the target forbids coloured ones.
+//! The files are written by `a regression test`, which draws each icon at eight
+//! times the size and filters it down, so a 16 px icon has clean edges without a
+//! hand-made bitmap; `python studio/win/a regression test` reproduces them from
+//! the script in this repository. Each file is 32-bit BGRA, premultiplied,
+//! top-down, with no header - exactly what a 32-bit DIB section wants - so loading
+//! one is a copy and never a decode.
 //!
-//! Each icon is sixteen `u16` rows, most significant bit leftmost.
+//! The size chosen follows the window's DPI: 16 px at 100 %, 20 at 125 %, 24 at
+//! 150 % and 32 at 200 %.
 
-/// One row of a 16x16 mask, from the top.
-pub type Icon = [u16; 16];
+/// The toolbar's buttons, in the order they appear, as asset names.
+pub const ORDER: [&str; 10] = ["open", "add", "extract_to", "extract_here", "view", "test", "verify", "info", "repair", "find"];
 
-/// Open: a folder with an arrow coming out of it.
-pub const OPEN: Icon = [
-    0b0000_0000_0000_0000,
-    0b0000_0011_1110_0000,
-    0b0000_0100_0001_0000,
-    0b0000_1000_0000_1000,
-    0b0001_0000_0000_0100,
-    0b0010_0000_0000_0010,
-    0b0100_0000_0000_0001,
-    0b1000_0000_0000_0000,
-    0b1000_0000_0000_0000,
-    0b1000_0000_0000_0000,
-    0b1000_0000_0000_0000,
-    0b0100_0000_0000_0000,
-    0b0010_0000_0000_0000,
-    0b0001_1111_1111_1110,
-    0b0000_0000_0000_0000,
-    0b0000_0000_0000_0000,
-];
+/// The pixel sizes on disk.
+pub const SIZES: [u32; 4] = [16, 20, 24, 32];
 
-/// Add: a plus in a box.
-pub const ADD: Icon = [
-    0b0000_0000_0000_0000,
-    0b0001_1111_1111_1000,
-    0b0001_0000_0000_1000,
-    0b0001_0000_0000_1000,
-    0b0001_0001_1000_1000,
-    0b0001_0001_1000_1000,
-    0b0001_0001_1000_1000,
-    0b0001_1111_1111_1000,
-    0b0001_1111_1111_1000,
-    0b0001_0001_1000_1000,
-    0b0001_0001_1000_1000,
-    0b0001_0001_1000_1000,
-    0b0001_0000_0000_1000,
-    0b0001_0000_0000_1000,
-    0b0001_1111_1111_1000,
-    0b0000_0000_0000_0000,
-];
-
-/// Extract to: an arrow leaving a tray.
-pub const EXTRACT_TO: Icon = [
-    0b0000_0000_0000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0011_1100_0000,
-    0b0000_0111_1110_0000,
-    0b0000_1111_1111_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0000_0000_0000,
-    0b1000_0000_0000_0001,
-    0b1000_0000_0000_0001,
-    0b1000_0000_0000_0001,
-    0b1111_1111_1111_1111,
-    0b0000_0000_0000_0000,
-];
-
-/// Extract here: an arrow down into a tray.
-pub const EXTRACT_HERE: Icon = [
-    0b0000_0000_0000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_1111_1111_0000,
-    0b0000_0111_1110_0000,
-    0b0000_0011_1100_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0000_0000_0000,
-    0b1000_0000_0000_0001,
-    0b1000_0000_0000_0001,
-    0b1000_0000_0000_0001,
-    0b1111_1111_1111_1111,
-    0b0000_0000_0000_0000,
-];
-
-/// View: a page with lines.
-pub const VIEW: Icon = [
-    0b0000_0000_0000_0000,
-    0b0000_1111_1110_0000,
-    0b0000_1000_0010_0000,
-    0b0000_1000_0010_0000,
-    0b0000_1011_1110_0000,
-    0b0000_1000_0000_0000,
-    0b0000_1011_1110_0000,
-    0b0000_1000_0000_0000,
-    0b0000_1011_1100_0000,
-    0b0000_1000_0000_0000,
-    0b0000_1000_0000_0000,
-    0b0000_1000_0000_0000,
-    0b0000_1111_1110_0000,
-    0b0000_0000_0000_0000,
-    0b0000_0000_0000_0000,
-    0b0000_0000_0000_0000,
-];
-
-/// Test: a check mark.
-pub const TEST: Icon = [
-    0b0000_0000_0000_0000,
-    0b0000_0000_0000_0000,
-    0b0000_0000_0000_0010,
-    0b0000_0000_0000_0110,
-    0b0000_0000_0000_1100,
-    0b0000_0000_0001_1000,
-    0b0000_0000_0011_0000,
-    0b0000_0000_0110_0000,
-    0b1000_0000_1100_0000,
-    0b1100_0001_1000_0000,
-    0b0110_0011_0000_0000,
-    0b0011_0110_0000_0000,
-    0b0001_1100_0000_0000,
-    0b0000_1000_0000_0000,
-    0b0000_0000_0000_0000,
-    0b0000_0000_0000_0000,
-];
-
-/// Verify stored: a shield with a tick.
-pub const VERIFY: Icon = [
-    0b0000_0000_0000_0000,
-    0b0000_1111_1111_0000,
-    0b0001_0000_0000_1000,
-    0b0010_0000_0000_0100,
-    0b0010_0000_1000_0100,
-    0b0010_0001_1100_0100,
-    0b0010_0011_1000_0100,
-    0b0010_0111_0001_0100,
-    0b0010_0010_0011_0100,
-    0b0010_0000_0110_0100,
-    0b0001_0000_0000_1000,
-    0b0000_1000_0001_0000,
-    0b0000_0100_0010_0000,
-    0b0000_0010_0100_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0000_0000_0000,
-];
-
-/// Info: an i in a box.
-pub const INFO: Icon = [
-    0b0000_0000_0000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0000_0000_0000,
-    0b0000_1111_1111_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0001_1000_0000,
-    0b0000_0000_0000_0000,
-    0b0000_0000_0000_0000,
-    0b0000_1111_1111_0000,
-    0b0000_0000_0000_0000,
-    0b0000_0000_0000_0000,
-];
-
-/// Repair: a wrench.
-pub const REPAIR: Icon = [
-    0b0000_0000_0000_0000,
-    0b0000_0011_0000_0000,
-    0b0000_0111_1000_0000,
-    0b0000_0110_1100_0000,
-    0b0000_0110_0110_0000,
-    0b0000_0011_0011_0000,
-    0b0000_0001_1001_1000,
-    0b0000_0000_1100_1100,
-    0b0000_0001_1110_0110,
-    0b0000_0011_0011_0110,
-    0b0000_0110_0001_1110,
-    0b0000_1100_0000_0000,
-    0b0001_1000_0000_0000,
-    0b0001_0000_0000_0000,
-    0b0000_0000_0000_0000,
-    0b0000_0000_0000_0000,
-];
-
-/// Find: a magnifier.
-pub const FIND: Icon = [
-    0b0000_0000_0000_0000,
-    0b0000_0011_1110_0000,
-    0b0000_0100_0001_0000,
-    0b0000_1000_0000_1000,
-    0b0000_1000_0000_1000,
-    0b0000_1000_0000_1000,
-    0b0000_1000_0000_1000,
-    0b0000_0100_0001_0000,
-    0b0000_0011_1110_0000,
-    0b0000_0000_0110_0000,
-    0b0000_0000_0011_0000,
-    0b0000_0000_0001_1000,
-    0b0000_0000_0000_1100,
-    0b0000_0000_0000_0000,
-    0b0000_0000_0000_0000,
-    0b0000_0000_0000_0000,
-];
-
-/// The icons in the order the image list holds them, with the command each
-/// button runs.
-pub const ORDER: [Icon; 9] = [
-    OPEN, ADD, EXTRACT_TO, EXTRACT_HERE, VIEW, TEST, VERIFY, INFO, REPAIR,
-];
-
-/// The bits of one icon as the byte layout `CreateBitmap` wants at 1 bit per
-/// pixel: one byte per *row of pixels* per row in a 16-pixel-wide image, i.e.
-/// two bytes per row (16 bits padded to 32 for a bitmap, but `CreateBitmap`
-/// takes the bits packed with rows aligned to a `WORD`).
-pub fn icon_bits(icon: &Icon) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 * 2);
-    for row in icon {
-        out.push((row & 0xff) as u8);
-        out.push((row >> 8) as u8);
-    }
-    out
+/// The nearest size at least as large as `px`, so an icon is never stretched.
+pub fn size_for(px: u32) -> u32 {
+    SIZES
+        .iter()
+        .copied()
+        .find(|s| *s >= px)
+        .unwrap_or(SIZES[SIZES.len() - 1])
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_icon_is_sixteen_rows_of_sixteen_bits() {
-        for icon in ORDER {
-            assert_eq!(icon.len(), 16);
-        }
-    }
-
-    #[test]
-    fn the_bits_are_two_bytes_a_row() {
-        let b = icon_bits(&ADD);
-        assert_eq!(b.len(), 32);
-        // Row 1 of ADD is 0b0001_1111_1111_1000 = 0x1FF8: low byte first.
-        assert_eq!(b[2], 0xF8);
-        assert_eq!(b[3], 0x1F);
-    }
-
-    #[test]
-    fn no_icon_is_blank() {
-        for icon in ORDER {
-            assert!(icon.iter().any(|&r| r != 0));
-        }
+/// The bytes of one icon at one size. Panics only on a name this file does not
+/// know, which is a programming error rather than a runtime condition.
+pub fn image(name: &str, px: u32) -> &'static [u8] {
+    let px = size_for(px);
+    match (name, px) {
+        ("open", 16) => include_bytes!("../assets/icons/open-16.bgra"),
+        ("open", 20) => include_bytes!("../assets/icons/open-20.bgra"),
+        ("open", 24) => include_bytes!("../assets/icons/open-24.bgra"),
+        ("open", 32) => include_bytes!("../assets/icons/open-32.bgra"),
+        ("add", 16) => include_bytes!("../assets/icons/add-16.bgra"),
+        ("add", 20) => include_bytes!("../assets/icons/add-20.bgra"),
+        ("add", 24) => include_bytes!("../assets/icons/add-24.bgra"),
+        ("add", 32) => include_bytes!("../assets/icons/add-32.bgra"),
+        ("extract_to", 16) => include_bytes!("../assets/icons/extract_to-16.bgra"),
+        ("extract_to", 20) => include_bytes!("../assets/icons/extract_to-20.bgra"),
+        ("extract_to", 24) => include_bytes!("../assets/icons/extract_to-24.bgra"),
+        ("extract_to", 32) => include_bytes!("../assets/icons/extract_to-32.bgra"),
+        ("extract_here", 16) => include_bytes!("../assets/icons/extract_here-16.bgra"),
+        ("extract_here", 20) => include_bytes!("../assets/icons/extract_here-20.bgra"),
+        ("extract_here", 24) => include_bytes!("../assets/icons/extract_here-24.bgra"),
+        ("extract_here", 32) => include_bytes!("../assets/icons/extract_here-32.bgra"),
+        ("view", 16) => include_bytes!("../assets/icons/view-16.bgra"),
+        ("view", 20) => include_bytes!("../assets/icons/view-20.bgra"),
+        ("view", 24) => include_bytes!("../assets/icons/view-24.bgra"),
+        ("view", 32) => include_bytes!("../assets/icons/view-32.bgra"),
+        ("test", 16) => include_bytes!("../assets/icons/test-16.bgra"),
+        ("test", 20) => include_bytes!("../assets/icons/test-20.bgra"),
+        ("test", 24) => include_bytes!("../assets/icons/test-24.bgra"),
+        ("test", 32) => include_bytes!("../assets/icons/test-32.bgra"),
+        ("verify", 16) => include_bytes!("../assets/icons/verify-16.bgra"),
+        ("verify", 20) => include_bytes!("../assets/icons/verify-20.bgra"),
+        ("verify", 24) => include_bytes!("../assets/icons/verify-24.bgra"),
+        ("verify", 32) => include_bytes!("../assets/icons/verify-32.bgra"),
+        ("info", 16) => include_bytes!("../assets/icons/info-16.bgra"),
+        ("info", 20) => include_bytes!("../assets/icons/info-20.bgra"),
+        ("info", 24) => include_bytes!("../assets/icons/info-24.bgra"),
+        ("info", 32) => include_bytes!("../assets/icons/info-32.bgra"),
+        ("repair", 16) => include_bytes!("../assets/icons/repair-16.bgra"),
+        ("repair", 20) => include_bytes!("../assets/icons/repair-20.bgra"),
+        ("repair", 24) => include_bytes!("../assets/icons/repair-24.bgra"),
+        ("repair", 32) => include_bytes!("../assets/icons/repair-32.bgra"),
+        ("find", 16) => include_bytes!("../assets/icons/find-16.bgra"),
+        ("find", 20) => include_bytes!("../assets/icons/find-20.bgra"),
+        ("find", 24) => include_bytes!("../assets/icons/find-24.bgra"),
+        ("find", 32) => include_bytes!("../assets/icons/find-32.bgra"),
+        (other, _) => panic!("no icon named {other}"),
     }
 }

@@ -63,7 +63,7 @@ pub fn create_dialog_window(title: &str, w: i32, h: i32) -> HWND {
     // SAFETY: the class is registered in `main`.
     let inst = unsafe { GetModuleHandleW(std::ptr::null()) };
     // SAFETY: a live owner window and an always-registered class.
-    unsafe {
+    let dlg = unsafe {
         CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             class.as_ptr(),
@@ -78,7 +78,13 @@ pub fn create_dialog_window(title: &str, w: i32, h: i32) -> HWND {
             inst,
             std::ptr::null_mut(),
         )
-    }
+    };
+    // A dialog follows the palette as well: its own face, its text fields and its
+    // title bar.
+    let dark = app().dark;
+    crate::theme::title_bar(dlg, dark);
+    crate::theme::theme_window(dlg, dark, None);
+    dlg
 }
 
 /// The control whose caption carries `&<ch>`, if any: the access keys of a dialog.
@@ -185,7 +191,7 @@ pub fn show_progress_dialog(title: &str) -> ProgressUi {
     let cancel = create_window(
         "BUTTON",
         "&Cancel",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
         0,
         dlg,
         IDCANCEL,
@@ -234,7 +240,7 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
         dlg,
         0,
     );
-    let browse = create_window("BUTTON", "&Browse...", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, dlg, 0);
+    let browse = create_window("BUTTON", "&Browse...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, dlg, 0);
     let l1 = create_window("STATIC", "&Archive:", WS_CHILD | WS_VISIBLE, 0, dlg, 0);
     let l2 = create_window("STATIC", "&Profile:", WS_CHILD | WS_VISIBLE, 0, dlg, 0);
     let combo = create_window(
@@ -419,12 +425,12 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
     let ok = create_window(
         "BUTTON",
         "OK",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
         0,
         dlg,
         IDOK,
     );
-    let cancel = create_window("BUTTON", "&Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, dlg, IDCANCEL);
+    let cancel = create_window("BUTTON", "&Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, dlg, IDCANCEL);
     let y_ok = height - d(38);
     // SAFETY: layout of this dialog's children.
     unsafe {

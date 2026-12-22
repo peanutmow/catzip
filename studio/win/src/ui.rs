@@ -10,6 +10,7 @@ use catm_core::model::{ArchiveView, Column};
 
 use crate::app::{app, d, trace};
 use crate::ffi::*;
+use crate::theme;
 use crate::icons;
 
 pub const ID_TOOLBAR: usize = 1000;
@@ -30,6 +31,9 @@ pub const CMD_INFO: usize = 216;
 pub const CMD_REPAIR: usize = 217;
 pub const CMD_FIND: usize = 218;
 pub const CMD_ADVANCED: usize = 230;
+pub const CMD_THEME_SYSTEM: usize = 232;
+pub const CMD_THEME_LIGHT: usize = 233;
+pub const CMD_THEME_DARK: usize = 234;
 pub const CMD_SHELL: usize = 231;
 pub const CMD_ABOUT: usize = 240;
 
@@ -96,7 +100,7 @@ unsafe extern "system" fn wndproc_group(hwnd: HWND, msg: UINT, w: WPARAM, l: LPA
         // SAFETY: a RECT by pointer and a live window.
         unsafe {
             if GetClientRect(hwnd, &mut rc) != 0 {
-                FillRect(w as HDC, &rc, GetSysColorBrush(COLOR_BTNFACE));
+                FillRect(w as HDC, &rc, crate::theme::brush(crate::theme::palette().face));
             }
         }
         return 1;
@@ -423,6 +427,43 @@ pub fn show_buttons_for_advanced() {
 
 // ------------------------------------------------------------------ menu
 
+/// The palette resolved from the setting: System follows the person's Windows
+/// setting, Light and Dark override it.
+pub fn wants_dark() -> bool {
+    let a = app();
+    match theme::Theme::from_setting(a.settings.theme_word()) {
+        theme::Theme::Light => false,
+        theme::Theme::Dark => true,
+        theme::Theme::System => theme::system_is_dark(),
+    }
+}
+
+/// Apply the palette to this window and to every control that takes one, and redraw.
+pub fn apply_theme() {
+    let a = app();
+    let dark = wants_dark();
+    a.dark = dark;
+    crate::app::trace(&format!(
+        "theme {} stored={:?}",
+        if dark { "dark" } else { "light" },
+        a.settings.theme_word()
+    ));
+    theme::apply(a.hwnd, a.list, a.toolbar, a.status, dark);
+    // The buttons and the list's rows are the system's, so they only need the
+    // colour their own window class will use on the next paint.
+    for b in &a.buttons {
+        theme::theme_window(*b, dark, None);
+    }
+    unsafe {
+        InvalidateRect(a.hwnd, std::ptr::null(), 1);
+        UpdateWindow(a.hwnd);
+    }
+    if !a.list.is_null() {
+        fill_list();
+    }
+    update_status();
+}
+
 pub fn build_menu() -> HMENU {
     let a = app();
     // SAFETY: menu handles created here belong to this window; every text
@@ -473,6 +514,21 @@ pub fn build_menu() -> HMENU {
             };
         AppendMenuW(tools, flags, CMD_SHELL, shell_text.as_ptr());
 
+        // Themes: three radio items under one word, which is the whole choice.
+        let theme_menu = CreatePopupMenu();
+        for t in [crate::theme::Theme::System, crate::theme::Theme::Light, crate::theme::Theme::Dark] {
+            let label = wide(t.label());
+            let flags = MF_STRING
+                | if crate::theme::Theme::from_setting(a.settings.theme_word()) == t {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            AppendMenuW(theme_menu, flags, t.id(), label.as_ptr());
+        }
+        let theme_text = wide("&Theme");
+        AppendMenuW(tools, MF_POPUP, theme_menu as usize, theme_text.as_ptr());
+
         let about = wide("&About CAT Manager");
         AppendMenuW(help, MF_STRING, CMD_ABOUT, about.as_ptr());
 
@@ -519,35 +575,18 @@ pub fn build_toolbar(parent: HWND) -> HWND {
             order.extend([CMD_TEST, CMD_VERIFY, CMD_INFO, CMD_REPAIR, CMD_FIND]);
         }
 
-        // The icons: a 32-bit DIB per icon whose set bits are painted in the
-        // system's button-text colour and whose clear bits are transparent, so
-        // they are single-colour, square, sixteen pixels and follow the theme.
-        let text_colour = GetSysColor(COLOR_BTNTEXT);
-        let (r, g, b) = (
-            (text_colour & 0xff) as u8,
-            ((text_colour >> 8) & 0xff) as u8,
-            ((text_colour >> 16) & 0xff) as u8,
-        );
-        // The clear pixels are the toolbar's own face colour: a toolbar image is
-        // drawn opaque, so an icon is "one colour on the panel", which is what a
-        // single-colour icon means here. Both colours are the system's, read at
-        // the moment the toolbar is built, so High Contrast gets its own palette.
-        let face_colour = GetSysColor(COLOR_BTNFACE);
-        let (fr, fg, fb) = (
-            (face_colour & 0xff) as u8,
-            ((face_colour >> 8) & 0xff) as u8,
-            ((face_colour >> 16) & 0xff) as u8,
-        );
-        // No ILC_MASK: a masked list takes its transparency from a mask bitmap and
-        // ignores the alpha channel, which turns a single-colour icon into a
-        // solid square. A 32-bit list draws the alpha the icon was given.
-        let list = ImageList_Create(16, 16, ILC_COLOR32, icons::ORDER.len() as i32, 1);
-        for icon in icons::ORDER.iter() {
+        // The icons: one embedded 32-bit image per button at the size this DPI
+        // wants, so nothing is stretched and no icon is drawn here.
+        let px = d(16) as u32;
+        let px = icons::size_for(px);
+        let list = ImageList_Create(px as i32, px as i32, ILC_COLOR32, icons::ORDER.len() as i32, 1);
+        for name in icons::ORDER.iter() {
+            let data = icons::image(name, px);
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
-                    biWidth: 16,
-                    biHeight: -16,
+                    biWidth: px as i32,
+                    biHeight: -(px as i32),
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: 0,
@@ -571,18 +610,8 @@ pub fn build_toolbar(parent: HWND) -> HWND {
             if bmp.is_null() || bits.is_null() {
                 continue;
             }
-            let px = bits as *mut u8;
-            for y in 0..16usize {
-                for x in 0..16usize {
-                    let set = icon[y] & (1 << (15 - x)) != 0;
-                    let i = (y * 16 + x) * 4;
-                    let (bb, gg, rr) = if set { (b, g, r) } else { (fb, fg, fr) };
-                    *px.add(i) = bb;
-                    *px.add(i + 1) = gg;
-                    *px.add(i + 2) = rr;
-                    *px.add(i + 3) = 255;
-                }
-            }
+            // The asset is already BGRA, premultiplied and top-down: a copy.
+            std::ptr::copy_nonoverlapping(data.as_ptr(), bits as *mut u8, data.len());
             ImageList_Add(list, bmp, std::ptr::null_mut());
             DeleteObject(bmp as HGDIOBJ);
         }
@@ -603,6 +632,8 @@ pub fn build_toolbar(parent: HWND) -> HWND {
         }
         labels.push(0);
         let first = SendMessageW(tb, TB_ADDSTRINGW, 0, labels.as_ptr() as LPARAM) as isize;
+        let icon_names = icons::ORDER;
+        let _ = &icon_names;
         let mut items: Vec<TBBUTTON> = Vec::new();
         for (k, cmd) in order.iter().copied().enumerate() {
             let image = match cmd {
@@ -618,6 +649,7 @@ pub fn build_toolbar(parent: HWND) -> HWND {
                 CMD_FIND => 9,
                 _ => 0,
             };
+            debug_assert_eq!(icon_names[image], icons::ORDER[image]);
             items.push(TBBUTTON {
                 iBitmap: image as i32,
                 idCommand: cmd as i32,
@@ -679,7 +711,7 @@ pub fn column_width(col: Column) -> i32 {
         Column::Name => d(340),
         Column::Size => d(100),
         Column::Packed => d(100),
-        Column::Ratio => d(64),
+        Column::Ratio => d(72),
         Column::Modified => d(140),
     }
 }

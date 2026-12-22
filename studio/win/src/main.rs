@@ -16,6 +16,7 @@ mod dialogs;
 mod ffi;
 mod icons;
 mod shell;
+mod theme;
 mod ui;
 
 use std::path::PathBuf;
@@ -56,6 +57,15 @@ unsafe extern "system" fn wndproc_dispatch(hwnd: HWND, msg: UINT, w: WPARAM, l: 
 
 unsafe extern "system" fn wndproc_dialog(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_DRAWITEM => {
+            // SAFETY: `l` is the DRAWITEMSTRUCT of a button this window owns, and
+            // the device context in it is only used for this draw.
+            if theme::draw_button(&*(l as *const DRAWITEMSTRUCT)) {
+                1
+            } else {
+                0
+            }
+        }
         WM_COMMAND => {
             let id = w & 0xffff;
             crate::app::trace(&format!("dialog command {id} code {}", (w >> 16) as u16));
@@ -87,19 +97,13 @@ unsafe extern "system" fn wndproc_dialog(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
             }
             0
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => face_brush(w),
+        WM_ERASEBKGND => theme::erase_face(hwnd, w as HDC),
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => theme::face_ctl(w as HDC),
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => theme::field_ctl(w as HDC),
         _ => DefWindowProcW(hwnd, msg, w, l),
     }
 }
 
-/// The one background brush: the system's button face, with the device context's
-/// text background set to it too. Returning the brush alone leaves a patch of the
-/// default white behind every label, so both halves are required.
-unsafe fn face_brush(w: WPARAM) -> LRESULT {
-    let face = GetSysColor(COLOR_BTNFACE);
-    SetBkColor(w as HDC, face);
-    GetSysColorBrush(COLOR_BTNFACE) as LRESULT
-}
 
 unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
@@ -114,7 +118,18 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
             }
             0
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => face_brush(w),
+        WM_ERASEBKGND => theme::erase_face(hwnd, w as HDC),
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => theme::face_ctl(w as HDC),
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => theme::field_ctl(w as HDC),
+        WM_DRAWITEM => {
+            // SAFETY: `l` is the DRAWITEMSTRUCT of a button this window owns, and
+            // the device context in it is only used for this draw.
+            if theme::draw_button(&*(l as *const DRAWITEMSTRUCT)) {
+                1
+            } else {
+                0
+            }
+        }
         WM_COMMAND => {
             let id = w & 0xffff;
             let code = (w >> 16) as u16;
@@ -342,6 +357,18 @@ fn main() {
         std::env::set_var("APPDATA", home);
     }
 
+    // The process-wide dark switch has to be thrown before the first window (and
+    // therefore the first menu) is created, or Windows keeps a light menu bar.
+    {
+        let stored = catm_core::settings::Settings::load();
+        let dark = match theme::Theme::from_setting(stored.theme_word()) {
+            theme::Theme::Light => false,
+            theme::Theme::Dark => true,
+            theme::Theme::System => theme::system_is_dark(),
+        };
+        theme::set_process_dark(dark);
+    }
+
     let trace_file = app::env("CATM_TRACE").and_then(|p| {
         std::fs::OpenOptions::new()
             .create(true)
@@ -380,6 +407,7 @@ fn main() {
         dispatch: NULL_HWND,
         dpi: dpi_override.unwrap_or(96),
         hc: is_high_contrast() || hc_forced,
+        dark: false,
         font: std::ptr::null_mut(),
         toolbar: NULL_HWND,
         list: NULL_HWND,
@@ -527,7 +555,7 @@ fn main() {
         let b = create_window(
             "BUTTON",
             text,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             0,
             a.hwnd,
             ID_BTN0 + button_slot(cmd),
@@ -538,6 +566,10 @@ fn main() {
 
     // Dropping files on the window is an Add.
     unsafe { DragAcceptFiles(a.hwnd, 1) };
+
+    // The palette: the stored choice, or what the system is set to. Applied before
+    // the window is shown so nothing is drawn twice.
+    ui::apply_theme();
 
     // SAFETY: showing this process's main window.
     unsafe {

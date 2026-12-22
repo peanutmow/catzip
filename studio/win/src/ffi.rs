@@ -20,6 +20,9 @@ pub type HMENU = *mut c_void;
 pub type HICON = *mut c_void;
 pub type HCURSOR = *mut c_void;
 pub type HBRUSH = *mut c_void;
+pub type HANDLE = *mut c_void;
+pub type HMODULE = *mut c_void;
+pub type PCSTR = *const u8;
 pub type HBITMAP = *mut c_void;
 pub type HFONT = *mut c_void;
 pub type HACCEL = *mut c_void;
@@ -394,6 +397,10 @@ pub const WM_APP: UINT = 0x8000;
 pub const WM_DPICHANGED: UINT = 0x02E0;
 pub const WM_SETTINGCHANGE: UINT = 0x001A;
 pub const WM_ERASEBKGND: UINT = 0x0014;
+pub const WM_DRAWITEM: UINT = 0x002B;
+pub const WM_CTLCOLOREDIT: UINT = 0x0133;
+pub const WM_CTLCOLORLISTBOX: UINT = 0x0134;
+pub const WM_CTLCOLORDLG: UINT = 0x0136;
 pub const WM_SYSCHAR: UINT = 0x0106;
 pub const GW_CHILD: UINT = 5;
 pub const GW_HWNDNEXT: UINT = 2;
@@ -436,6 +443,7 @@ pub const HCF_HIGHCONTRASTON: DWORD = 0x0000_0001;
 pub const COLOR_SCROLLBAR: i32 = 0;
 pub const COLOR_BACKGROUND: i32 = 1;
 pub const COLOR_WINDOW: i32 = 5;
+
 pub const COLOR_WINDOWTEXT: i32 = 8;
 pub const COLOR_3DFACE: i32 = 15;
 pub const COLOR_BTNFACE: i32 = 15;
@@ -479,6 +487,22 @@ pub const LVM_INSERTITEMW: UINT = LVM_FIRST + 77;
 pub const LVM_SETITEMW: UINT = LVM_FIRST + 76;
 pub const LVM_SETITEMTEXTW: UINT = LVM_FIRST + 116;
 pub const LVM_SETEXTENDEDLISTVIEWSTYLE: UINT = LVM_FIRST + 54;
+pub const BS_OWNERDRAW: DWORD = 0x0000_000B;
+pub const ODS_SELECTED: UINT = 0x0001;
+pub const ODS_FOCUS: UINT = 0x0010;
+pub const ODS_DISABLED: UINT = 0x0004;
+pub const ODS_DEFAULT: UINT = 0x0020;
+pub const DT_CENTER: UINT = 0x0000_0001;
+pub const DT_VCENTER: UINT = 0x0000_0004;
+pub const DT_SINGLELINE: UINT = 0x0000_0020;
+pub const DT_LEFT: UINT = 0x0000_0000;
+pub const DT_END_ELLIPSIS: UINT = 0x0000_8000;
+pub const TRANSPARENT_BK: i32 = 1;
+pub const LVM_SETBKCOLOR: UINT = LVM_FIRST + 1;
+pub const LVM_SETTEXTCOLOR: UINT = LVM_FIRST + 36;
+pub const LVM_SETTEXTBKCOLOR: UINT = LVM_FIRST + 38;
+pub const RRF_RT_REG_DWORD: DWORD = 0x0000_0010;
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: DWORD = 20;
 pub const LVM_GETEXTENDEDLISTVIEWSTYLE: UINT = LVM_FIRST + 55;
 pub const LVM_DELETEALLITEMS: UINT = LVM_FIRST + 9;
 pub const LVM_GETNEXTITEM: UINT = LVM_FIRST + 12;
@@ -590,6 +614,11 @@ pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 
 #[link(name = "kernel32")]
 extern "system" {
+    pub fn LoadLibraryExW(path: *const WCHAR, file: HANDLE, flags: DWORD) -> HMODULE;
+    pub fn GetProcAddress(module: HMODULE, name: PCSTR) -> *mut std::ffi::c_void;
+}
+#[link(name = "kernel32")]
+extern "system" {
     pub fn GetModuleHandleW(name: *const WCHAR) -> HINSTANCE;
     pub fn MulDiv(a: i32, b: i32, c: i32) -> i32;
     pub fn GetTickCount64() -> u64;
@@ -648,6 +677,12 @@ extern "system" {
     pub fn SetProcessDpiAwarenessContext(ctx: isize) -> BOOL;
     pub fn GetSysColor(index: i32) -> DWORD;
     pub fn GetSysColorBrush(index: i32) -> HBRUSH;
+    pub fn DrawFocusRect(hdc: HDC, rect: *const RECT) -> BOOL;
+    pub fn DrawTextW(hdc: HDC, text: *const WCHAR, len: i32, rect: *mut RECT, flags: UINT) -> i32;
+    pub fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+    pub fn GetDlgItem(hwnd: HWND, id: i32) -> HWND;
+    pub fn OffsetRect(rect: *mut RECT, dx: i32, dy: i32) -> BOOL;
+    pub fn SelectObject(hdc: HDC, obj: HGDIOBJ) -> HGDIOBJ;
     pub fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
     pub fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
     pub fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
@@ -711,7 +746,6 @@ extern "system" {
         offset: DWORD,
     ) -> HBITMAP;
     pub fn CreateCompatibleBitmap(hdc: HDC, w: i32, h: i32) -> HBITMAP;
-    pub fn SelectObject(hdc: HDC, obj: HGDIOBJ) -> HGDIOBJ;
     pub fn DeleteDC(hdc: HDC) -> BOOL;
     pub fn BitBlt(
         dst: HDC,
@@ -734,7 +768,6 @@ extern "system" {
         usage: UINT,
     ) -> i32;
     pub fn CreateSolidBrush(color: DWORD) -> HBRUSH;
-    pub fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     pub fn SetTextColor(hdc: HDC, color: DWORD) -> DWORD;
     pub fn SetBkColor(hdc: HDC, color: DWORD) -> DWORD;
     pub fn FillRect(hdc: HDC, rect: *const RECT, brush: HBRUSH) -> i32;
@@ -787,6 +820,15 @@ extern "system" {
         data: *mut u8,
         bytes: *mut DWORD,
     ) -> i32;
+    pub fn RegGetValueW(
+        key: HKEY,
+        sub: *const WCHAR,
+        name: *const WCHAR,
+        flags: DWORD,
+        kind: *mut DWORD,
+        data: *mut std::ffi::c_void,
+        bytes: *mut DWORD,
+    ) -> i32;
     pub fn RegOpenKeyExW(
         key: HKEY,
         sub: *const WCHAR,
@@ -794,6 +836,11 @@ extern "system" {
         sam: DWORD,
         out: *mut HKEY,
     ) -> i32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    pub fn DwmSetWindowAttribute(hwnd: HWND, attribute: DWORD, value: *const std::ffi::c_void, bytes: DWORD) -> i32;
 }
 
 #[link(name = "ole32")]
@@ -815,6 +862,20 @@ extern "system" {
 }
 
 #[repr(C)]
+/// The button a `WM_DRAWITEM` asks about, with the device context to draw into.
+#[repr(C)]
+pub struct DRAWITEMSTRUCT {
+    pub CtlType: UINT,
+    pub CtlID: UINT,
+    pub itemID: UINT,
+    pub itemAction: UINT,
+    pub itemState: UINT,
+    pub hwndItem: HWND,
+    pub hDC: HDC,
+    pub rcItem: RECT,
+    pub itemData: usize,
+}
+
 pub struct NMHDR {
     pub hwndFrom: HWND,
     pub idFrom: usize,

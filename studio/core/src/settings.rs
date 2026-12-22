@@ -37,6 +37,8 @@ pub struct Settings {
     pub timings: bool,
     /// Tools: the context-menu entries exist for this user.
     pub shell_menu: bool,
+    /// "system", "light" or "dark": the palette the window draws with.
+    pub theme: String,
     /// The last folder a dialog used, so the next one starts where work is.
     pub last_dir: Option<PathBuf>,
 }
@@ -56,12 +58,22 @@ impl Default for Settings {
             log: false,
             timings: false,
             shell_menu: false,
+            theme: String::new(),
             last_dir: None,
         }
     }
 }
 
 impl Settings {
+    /// The palette this run draws with, as the stored word.
+    pub fn theme_word(&self) -> &str {
+        &self.theme
+    }
+
+    pub fn set_theme_word(&mut self, word: &str) {
+        self.theme = word.to_string();
+    }
+
     /// Where this platform keeps it.
     pub fn path() -> PathBuf {
         #[cfg(windows)]
@@ -141,6 +153,7 @@ impl Settings {
                 "log" => s.log = v != "0",
                 "timings" => s.timings = v != "0",
                 "shell_menu" => s.shell_menu = v != "0",
+                "theme" => s.theme = v.to_string(),
                 "last_dir" => s.last_dir = Some(PathBuf::from(v)),
                 _ => {}
             }
@@ -169,6 +182,11 @@ impl Settings {
         out.push_str(&format!("log={}\n", self.log as u8));
         out.push_str(&format!("timings={}\n", self.timings as u8));
         out.push_str(&format!("shell_menu={}\n", self.shell_menu as u8));
+        // Written only when it was chosen: a missing line means "follow the
+        // system", which is what an empty value means too.
+        if !self.theme.is_empty() {
+            out.push_str(&format!("theme={}\n", self.theme));
+        }
         if let Some(d) = &self.last_dir {
             out.push_str(&format!("last_dir={}\n", d.display()));
         }
@@ -226,6 +244,7 @@ mod tests {
             log: true,
             timings: true,
             shell_menu: true,
+            theme: "dark".to_string(),
             last_dir: Some(PathBuf::from("/tmp/somewhere")),
         };
         let back = Settings::parse(&s.render());

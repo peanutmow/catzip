@@ -314,6 +314,14 @@ pub fn command(cmd: usize) {
             dialogs::run_modal(a.progress.as_ref().unwrap().hwnd);
         }
         CMD_FIND => dialogs::show_find_dialog(),
+        CMD_THEME_SYSTEM | CMD_THEME_LIGHT | CMD_THEME_DARK => {
+            let picked = crate::theme::Theme::from_id(cmd).unwrap_or_default();
+            a.settings.set_theme_word(picked.setting());
+            a.settings.save();
+            ui::apply_theme();
+            ui::refresh_menu();
+            trace(&format!("theme {}", picked.setting()));
+        }
         CMD_ADVANCED => {
             a.settings.advanced = !a.settings.advanced;
             a.advanced_shown = a.settings.advanced;
