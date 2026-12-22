@@ -402,20 +402,9 @@ pub fn layout() {
     unsafe { GetClientRect(a.hwnd, &mut rc) };
 
     let pad = d(6);
-    // The window's own title bar owns the top of the client area; every control
-    // and every painted row starts below it.
-    let mut top = d(TITLE_HEIGHT);
-    if !a.toolbar.is_null() {
-        // SAFETY: live toolbar (the null case is the window's own creation).
-        unsafe {
-            SendMessageW(a.toolbar, TB_AUTOSIZE, 0, 0);
-        }
-        let mut tr = RECT::default();
-        unsafe { GetWindowRect(a.toolbar, &mut tr) };
-        let h = tr.bottom - tr.top;
-        unsafe { MoveWindow(a.toolbar, 0, top, rc.right - rc.left, h, 1) };
-        top += h;
-    }
+    // The title bar and the toolbar are painted, so the first control starts
+    // under both of them.
+    let mut top = d(TITLE_HEIGHT) + d(crate::look::TOOLBAR_HEIGHT);
 
     let status_h = d(24);
     let gap = d(6);
@@ -456,7 +445,7 @@ pub fn apply_theme() {
         a.pal.accent.b,
         a.settings.theme_word()
     ));
-    theme::apply(a.hwnd, a.list, a.toolbar, a.status, dark);
+    theme::apply(a.hwnd, a.list, a.status, dark);
     unsafe {
         InvalidateRect(a.hwnd, std::ptr::null(), 1);
         UpdateWindow(a.hwnd);
@@ -620,131 +609,14 @@ pub fn build_list_images(list: HWND) {
     }
 }
 
-pub fn build_toolbar(parent: HWND) -> HWND {
-    let a = app();
-    // SAFETY: every handle created here is destroyed with the window.
-    unsafe {
-        let tb = create_window(
-            "ToolbarWindow32",
-            "",
-            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TBSTYLE_FLAT | TBSTYLE_WRAPABLE,
-            0,
-            parent,
-            ID_TOOLBAR,
-        );
-        SendMessageW(tb, TB_BUTTONSTRUCTSIZE, std::mem::size_of::<TBBUTTON>(), 0);
-
-        let mut order: Vec<usize> = vec![CMD_OPEN, CMD_ADD, CMD_EXTRACT_TO, CMD_EXTRACT_HERE, CMD_VIEW];
-        if a.advanced_shown {
-            order.extend([CMD_TEST, CMD_VERIFY, CMD_INFO, CMD_REPAIR, CMD_FIND]);
-        }
-
-        // The icons: one embedded 32-bit image per button at the size this DPI
-        // wants, so nothing is stretched and no icon is drawn here. 32 px is the
-        // archive-manager size - the toolbar is the window's one loud element.
-        let px = d(32) as u32;
-        let px = icons::size_for(px);
-        let list = ImageList_Create(px as i32, px as i32, ILC_COLOR32, icons::ORDER.len() as i32, 1);
-        for name in icons::ORDER.iter() {
-            let Some(bmp) = dib(name, px) else { continue };
-            ImageList_Add(list, bmp, std::ptr::null_mut());
-            DeleteObject(bmp as HGDIOBJ);
-        }
-        SendMessageW(tb, TB_SETIMAGELIST, 0, list as LPARAM);
-
-        // One double-NUL-terminated string block, added in one call. The toolbar's
-        // labels are short because they sit beside a 32 px icon: a menu entry says
-        // "Repair to a new name...", the button says "Repair".
-        const TB_LABELS: [(usize, &str); 10] = [
-            (CMD_OPEN, "Open"),
-            (CMD_ADD, "Add"),
-            (CMD_EXTRACT_TO, "Extract to"),
-            (CMD_EXTRACT_HERE, "Extract here"),
-            (CMD_VIEW, "View"),
-            (CMD_TEST, "Test"),
-            (CMD_VERIFY, "Verify"),
-            (CMD_INFO, "Info"),
-            (CMD_REPAIR, "Repair"),
-            (CMD_FIND, "Find"),
-        ];
-        let mut labels: Vec<u16> = Vec::new();
-        for cmd in &order {
-            let text = TB_LABELS
-                .iter()
-                .find(|(c, _)| c == cmd)
-                .map(|(_, t)| *t)
-                .unwrap_or_default();
-            labels.extend(text.encode_utf16());
-            labels.push(0);
-        }
-        labels.push(0);
-        let first = SendMessageW(tb, TB_ADDSTRINGW, 0, labels.as_ptr() as LPARAM) as isize;
-        let icon_names = icons::ORDER;
-        let _ = &icon_names;
-        let mut items: Vec<TBBUTTON> = Vec::new();
-        for (k, cmd) in order.iter().copied().enumerate() {
-            let image = match cmd {
-                CMD_OPEN => 0,
-                CMD_ADD => 1,
-                CMD_EXTRACT_TO => 2,
-                CMD_EXTRACT_HERE => 3,
-                CMD_VIEW => 4,
-                CMD_TEST => 5,
-                CMD_VERIFY => 6,
-                CMD_INFO => 7,
-                CMD_REPAIR => 8,
-                CMD_FIND => 9,
-                _ => 0,
-            };
-            debug_assert_eq!(icon_names[image], icons::ORDER[image]);
-            items.push(TBBUTTON {
-                iBitmap: image as i32,
-                idCommand: cmd as i32,
-                fsState: TBSTATE_ENABLED,
-                fsStyle: BTNS_BUTTON | BTNS_AUTOSIZE | BTNS_SHOWTEXT,
-                bReserved: [0, 0],
-                dwData: 0,
-                iString: first + k as isize,
-            });
-            if cmd == CMD_EXTRACT_HERE || cmd == CMD_VERIFY {
-                items.push(TBBUTTON {
-                    iBitmap: 0,
-                    idCommand: 0,
-                    fsState: TBSTATE_ENABLED,
-                    fsStyle: BTNS_SEP,
-                    bReserved: [0, 0],
-                    dwData: 0,
-                    iString: 0,
-                });
-            }
-        }
-        // Room around the icon and its label, so a button is a target and not a
-        // caption hugging an image.
-        let pad = ((d(6) as u32) & 0xffff) | (((d(3) as u32) & 0xffff) << 16);
-        SendMessageW(tb, TB_SETPADDING, 0, pad as LPARAM);
-        SendMessageW(tb, TB_ADDBUTTONSW, items.len(), items.as_ptr() as *const _ as LPARAM);
-        SendMessageW(tb, TB_AUTOSIZE, 0, 0);
-        tb
-    }
-}
-
-pub fn rebuild_toolbar() {
-    let a = app();
-    if !a.toolbar.is_null() {
-        // SAFETY: destroying our own child control.
-        unsafe { DestroyWindow(a.toolbar) };
-    }
-    a.toolbar = build_toolbar(a.hwnd);
-    layout();
-}
-
+/// The Advanced switch changes how many buttons the painted bar has; nothing is
+/// created or destroyed, so the window keeps its size and its focus.
 pub fn apply_advanced() {
-    rebuild_toolbar();
-    layout();
     trace(&format!(
         "advanced {}",
         if app().advanced_shown { 1 } else { 0 }
     ));
+    invalidate_all();
 }
 
 /// The list's five columns, in order.
@@ -799,6 +671,7 @@ pub fn paint(hwnd: HWND) {
         let (w, h) = s.size();
         s.fill(rect(0, 0, w, h), pal.bg);
         frame::paint(&s, &pal, &title, active);
+        crate::bar::paint(&s, &pal);
         s.present(hdc);
         s.finish();
     }
@@ -817,6 +690,27 @@ pub fn invalidate_all() {
     // SAFETY: this thread's own window.
     unsafe {
         InvalidateRect(a.hwnd, std::ptr::null(), 0);
+    }
+}
+
+/// Invalidate the toolbar's strip: the only region a hover fill touches.
+pub fn invalidate_bar() {
+    let a = app();
+    if a.hwnd.is_null() {
+        return;
+    }
+    let mut r = crate::bar::strip();
+    if r.right > 1 << 15 {
+        let mut rc = RECT::default();
+        // SAFETY: a live window and a local rectangle.
+        if unsafe { GetClientRect(a.hwnd, &mut rc) } == 0 {
+            return;
+        }
+        r.right = rc.right;
+    }
+    // SAFETY: this thread's own window and a local rectangle.
+    unsafe {
+        InvalidateRect(a.hwnd, &r, 0);
     }
 }
 
@@ -878,11 +772,14 @@ pub fn on_mouse_move(l: LPARAM) {
         a.title_hot = hot;
         invalidate_title();
     }
+    let _ = rc;
+    a.bar.on_move(pt.x, pt.y);
 }
 
 /// The pointer left the window or the caption: nothing is hot any more.
 pub fn on_mouse_leave() {
     let a = app();
+    a.bar.on_leave();
     let mut changed = false;
     if a.title_hot.take().is_some() {
         changed = true;
@@ -910,6 +807,8 @@ pub fn on_lbutton_down(l: LPARAM) {
         a.title_hot = a.title_pressed;
         invalidate_title();
     }
+    let _ = rc;
+    a.bar.on_down(pt.x, pt.y);
 }
 
 /// A left button release: a title bar cell fires if the pointer is still on it.
@@ -921,6 +820,7 @@ pub fn on_lbutton_up(l: LPARAM) {
     if unsafe { GetClientRect(a.hwnd, &mut rc) } == 0 {
         return;
     }
+    a.bar.on_up(pt.x, pt.y);
     let pressed = a.title_pressed.take();
     if let Some(which) = pressed {
         let still = pt.y < d(TITLE_HEIGHT) && frame::button_at(pt.x, rc.right) == Some(which);

@@ -11,6 +11,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod bar;
 mod commands;
 mod dialogs;
 mod ffi;
@@ -146,6 +147,22 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
             let a = app();
             if !a.list.is_null() {
                 SetFocus(a.list);
+            }
+            0
+        }
+        WM_TIMER => {
+            // The only timer in this program: the hover fade, which kills itself
+            // the moment the fill has settled.
+            let a = app();
+            if w == bar::FADE_TIMER {
+                let more = a.bar.tick();
+                ui::invalidate_bar();
+                if !more {
+                    // SAFETY: this timer was started on this window.
+                    unsafe {
+                        KillTimer(hwnd, bar::FADE_TIMER);
+                    }
+                }
             }
             0
         }
@@ -472,13 +489,13 @@ fn main() {
         dpi: dpi_override.unwrap_or(96),
         hc: is_high_contrast() || hc_forced,
         dark: false,
+        bar: crate::bar::Bar::default(),
         accent: crate::look::accent_from(None),
         pal: crate::look::Palette::light(crate::look::accent_from(None)),
         active: false,
         title_hot: None,
         title_pressed: None,
         font: std::ptr::null_mut(),
-        toolbar: NULL_HWND,
         list: NULL_HWND,
         status: NULL_HWND,
         view: None,
@@ -578,11 +595,22 @@ fn main() {
 
     let a = app();
     a.font = make_font(a.dpi);
-    let menu = build_menu();
-    // SAFETY: attaching the menu to this window.
-    unsafe { SetMenu(a.hwnd, menu) };
+    // The eight pixel rounded corner, and the frame recalculated now that the
+    // client area is the whole window.
+    frame::set_rounded_frame(a.hwnd);
+    // SAFETY: this window's own frame, recalculated in place.
+    unsafe {
+        SetWindowPos(
+            a.hwnd,
+            NULL_HWND,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 
-    a.toolbar = build_toolbar(a.hwnd);
     a.list = create_window(
         ffi::TLIST,
         "",

@@ -33,7 +33,8 @@ pub struct App {
     pub title_hot: Option<TitleButton>,
     pub title_pressed: Option<TitleButton>,
     pub font: HFONT,
-    pub toolbar: HWND,
+    /// The painted toolbar's hover state.
+    pub bar: crate::bar::Bar,
     pub list: HWND,
     pub status: HWND,
     /// The archive on screen, and its path.
