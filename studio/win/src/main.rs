@@ -15,6 +15,7 @@ mod commands;
 mod dialogs;
 mod ffi;
 mod icons;
+mod look;
 mod shell;
 mod theme;
 mod ui;
