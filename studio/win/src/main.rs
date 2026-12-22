@@ -17,6 +17,7 @@ mod ffi;
 mod icons;
 mod look;
 mod shell;
+mod surface;
 mod theme;
 mod ui;
 

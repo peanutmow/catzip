@@ -46,7 +46,7 @@ pub const NULL_HWND: HWND = std::ptr::null_mut();
 // ------------------------------------------------------------------ structs
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct POINT {
     pub x: i32,
     pub y: i32,
@@ -974,4 +974,188 @@ pub fn set_window_text(hwnd: HWND, text: &str) {
     unsafe {
         SetWindowTextW(hwnd, w.as_ptr());
     }
+}
+
+// ==================================================================== painting
+//
+// What the window's own chrome needs: the messages a frameless window receives,
+// the alpha blend that tints an icon, the mouse tracking that ends a hover, and
+// the one timer the program owns.
+
+pub const WM_ACTIVATE: UINT = 0x0006;
+pub const WM_KILLFOCUS: UINT = 0x0008;
+pub const WM_GETMINMAXINFO: UINT = 0x0024;
+pub const WM_SETCURSOR: UINT = 0x0020;
+pub const WM_NCCALCSIZE: UINT = 0x0083;
+pub const WM_NCHITTEST: UINT = 0x0084;
+pub const WM_NCPAINT: UINT = 0x0085;
+pub const WM_NCACTIVATE: UINT = 0x0086;
+pub const WM_GETDLGCODE: UINT = 0x0087;
+pub const WM_KEYUP_CONST: UINT = 0x0101;
+pub const WM_SYSKEYDOWN: UINT = 0x0104;
+pub const WM_TIMER: UINT = 0x0113;
+pub const WM_MOUSEMOVE: UINT = 0x0200;
+pub const WM_LBUTTONDOWN: UINT = 0x0201;
+pub const WM_LBUTTONUP: UINT = 0x0202;
+pub const WM_LBUTTONDBLCLK: UINT = 0x0203;
+pub const WM_RBUTTONDOWN: UINT = 0x0204;
+pub const WM_MOUSEWHEEL: UINT = 0x020A;
+pub const WM_CAPTURECHANGED: UINT = 0x0215;
+pub const WM_MOUSELEAVE: UINT = 0x02A3;
+pub const WM_DWMCOMPOSITIONCHANGED: UINT = 0x031E;
+
+pub const WS_THICKFRAME: DWORD = 0x0004_0000;
+pub const WS_MINIMIZEBOX: DWORD = 0x0002_0000;
+pub const WS_MAXIMIZEBOX: DWORD = 0x0001_0000;
+pub const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
+
+pub const HTNOWHERE: LRESULT = 0;
+pub const HTCLIENT: LRESULT = 1;
+pub const HTCAPTION: LRESULT = 2;
+pub const HTMINBUTTON: LRESULT = 8;
+pub const HTMAXBUTTON: LRESULT = 9;
+pub const HTLEFT: LRESULT = 10;
+pub const HTRIGHT: LRESULT = 11;
+pub const HTTOP: LRESULT = 12;
+pub const HTTOPLEFT: LRESULT = 13;
+pub const HTTOPRIGHT: LRESULT = 14;
+pub const HTBOTTOM: LRESULT = 15;
+pub const HTBOTTOMLEFT: LRESULT = 16;
+pub const HTBOTTOMRIGHT: LRESULT = 17;
+pub const HTCLOSE: LRESULT = 20;
+
+pub const SC_MINIMIZE: WPARAM = 0xF020;
+pub const SC_MAXIMIZE: WPARAM = 0xF030;
+pub const SC_RESTORE: WPARAM = 0xF120;
+pub const SC_CLOSE: WPARAM = 0xF060;
+
+pub const SW_MAXIMIZE: i32 = 3;
+pub const SW_RESTORE: i32 = 9;
+
+pub const IDC_ARROW_RESOURCE: usize = 32512;
+pub const IDC_IBEAM_RESOURCE: usize = 32513;
+pub const IDC_SIZENWSE_RESOURCE: usize = 32642;
+pub const IDC_SIZENESW_RESOURCE: usize = 32643;
+pub const IDC_SIZEWE_RESOURCE: usize = 32644;
+pub const IDC_SIZENS_RESOURCE: usize = 32645;
+pub const IDC_HAND_RESOURCE: usize = 32649;
+
+/// `DwmSetWindowAttribute(hwnd, 33, ...)`: the corner preference of a window that
+/// paints its own frame. Windows 10 has no such attribute and says so politely.
+pub const DWMWA_WINDOW_CORNER_PREFERENCE: DWORD = 33;
+pub const DWMWCP_ROUND: DWORD = 2;
+pub const DWMWA_BORDER_COLOR: DWORD = 34;
+
+pub const AC_SRC_OVER: u8 = 0x00;
+pub const AC_SRC_ALPHA: u8 = 0x01;
+pub const SRCCOPY: DWORD = 0x00CC_0020;
+pub const TME_LEAVE: DWORD = 0x0000_0002;
+pub const SPI_GETWORKAREA: UINT = 0x0030;
+
+pub const VK_BACK: usize = 0x08;
+pub const VK_SPACE: usize = 0x20;
+pub const VK_PRIOR: usize = 0x21;
+pub const VK_NEXT: usize = 0x22;
+pub const VK_END: usize = 0x23;
+pub const VK_HOME: usize = 0x24;
+pub const VK_LEFT: usize = 0x25;
+pub const VK_RIGHT: usize = 0x27;
+pub const VK_SHIFT: i32 = 0x10;
+pub const VK_CONTROL: i32 = 0x11;
+pub const VK_MENU: i32 = 0x12;
+
+pub const DT_RIGHT: UINT = 0x0000_0002;
+pub const DT_BOTTOM: UINT = 0x0000_0008;
+pub const DT_WORDBREAK: UINT = 0x0000_0010;
+pub const DT_NOPREFIX: UINT = 0x0000_0800;
+pub const DT_PATH_ELLIPSIS: UINT = 0x0000_4000;
+pub const DT_EDITCONTROL: UINT = 0x0000_2000;
+pub const DT_HIDEPREFIX: UINT = 0x0010_0000;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct BLENDFUNCTION {
+    pub BlendOp: u8,
+    pub BlendFlags: u8,
+    pub SourceConstantAlpha: u8,
+    pub AlphaFormat: u8,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct TRACKMOUSEEVENT {
+    pub cbSize: DWORD,
+    pub dwFlags: DWORD,
+    pub hwndTrack: HWND,
+    pub dwHoverTime: DWORD,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct MINMAXINFO {
+    pub ptReserved: POINT,
+    pub ptMaxSize: POINT,
+    pub ptMaxPosition: POINT,
+    pub ptMinTrackSize: POINT,
+    pub ptMaxTrackSize: POINT,
+}
+
+#[link(name = "msimg32")]
+extern "system" {
+    /// The one call that puts a tinted, antialiased icon on a surface: the asset
+    /// is premultiplied BGRA, which is exactly what `AC_SRC_ALPHA` wants.
+    pub fn AlphaBlend(
+        dst: HDC,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src: HDC,
+        sx: i32,
+        sy: i32,
+        sw: i32,
+        sh: i32,
+        blend: BLENDFUNCTION,
+    ) -> BOOL;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn SetTimer(hwnd: HWND, id: usize, ms: UINT, proc_: *mut c_void) -> usize;
+    pub fn KillTimer(hwnd: HWND, id: usize) -> BOOL;
+    pub fn TrackMouseEvent(tme: *mut TRACKMOUSEEVENT) -> BOOL;
+    pub fn SetCursor(cursor: HCURSOR) -> HCURSOR;
+    pub fn GetKeyState(vk: i32) -> i16;
+    pub fn IsZoomed(hwnd: HWND) -> BOOL;
+    pub fn IsWindowVisible(hwnd: HWND) -> BOOL;
+    pub fn ClientToScreen(hwnd: HWND, pt: *mut POINT) -> BOOL;
+    pub fn GetClassNameW(hwnd: HWND, name: *mut WCHAR, max: i32) -> i32;
+    pub fn GetUpdateRect(hwnd: HWND, rect: *mut RECT, erase: BOOL) -> BOOL;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    pub fn SaveDC(hdc: HDC) -> i32;
+    pub fn RestoreDC(hdc: HDC, saved: i32) -> BOOL;
+    pub fn IntersectClipRect(hdc: HDC, l: i32, t: i32, r: i32, b: i32) -> i32;
+    pub fn GetTextExtentPoint32W(hdc: HDC, s: *const WCHAR, n: i32, size: *mut POINT) -> BOOL;
+}
+
+/// A `RECT` from four edges, which reads better than a struct literal in the
+/// painting code.
+pub const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+    RECT { left, top, right, bottom }
+}
+
+pub fn rect_w(r: &RECT) -> i32 {
+    r.right - r.left
+}
+
+pub fn rect_h(r: &RECT) -> i32 {
+    r.bottom - r.top
+}
+
+/// Whether a point is inside a rect: half open, like every rectangle here.
+pub fn hit(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
