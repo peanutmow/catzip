@@ -2552,9 +2552,12 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
     // the record-date lane (87) where a table's date column is monotone, and the column
     // lane (71) where its slice trial asks. The charge below is an upper bound: every gated
     // lane is counted as if it ran.
-/// `max`/`mid` run two (`cm_dense_payload`'s shorter arm), the primary lane being a pair
-/// lane whenever the block looks dense. The counts are the *candidate set*, not the peak
-/// concurrency - that is the planner's job. An earlier sweep raised `ultra` from 7 to 8 by adding
+/// `max` runs two (`cm_dense_payload`'s shorter arm), the primary lane being a pair
+/// lane whenever the block looks dense. `mid` runs two only when `CAT_MID_EFFORT` puts it
+/// back on the second pass; at the shipped effort it runs one, and it is charged one
+/// (`an earlier benchmark` section 2a). The counts are the *candidate set*, not
+/// the peak concurrency - that is the planner's job. An earlier sweep raised `ultra` from 7 to 8 by
+/// adding
 /// method 82, the line lane with the column contexts and the second first-layer mixer,
 /// which is a `t_pair` lane; an earlier sweep took it to 11, an earlier sweep to 12 with the bucketed
 /// match model (85/86), an earlier sweep to 13 with method 89 (83 plus the bucket, the second
@@ -2595,7 +2598,21 @@ fn cm_candidate_count(profile: Profile) -> usize {
     }
     let n = match profile {
         Profile::Ultra => 29,
-        Profile::Max | Profile::Mid => 2,
+        Profile::Max => 2,
+        // `mid` has shipped `CAT_MID_EFFORT=1` since an earlier sweep (`mid_effort_hook`, below),
+        // and at effort 1 `run_alt` is false, so a block runs **one** CM pass - the V11
+        // two-byte lane. Charging the two-candidate set for one pass reserved a pair table
+        // the profile never allocates: 560 MiB of an 8 MiB block where 292 is held, which
+        // held the pool to 7 blocks of a 24-thread box (`an earlier benchmark`
+        // section 2a). The hook is *read* rather than assumed, so `CAT_MID_EFFORT=2/3`
+        // still gets the two-candidate charge its two live tables need - an under-charged
+        // A/B arm would hold memory the pool had not promised. An earlier sweep measured exactly
+        // this charge (`CAT_MID_CMN=1`) as byte-identical on all nine pool corpora and
+        // 1.36x faster; it shipped as the `midfast` profile rather than as a fix to `mid`
+        // (the earlier notes section 8b, the earlier notes row "midfast at a 2^26
+        // cap"), so the defect this line removes had stayed live in `mid`.
+        Profile::Mid if mid_effort_hook(profile) == Some(1) => 1,
+        Profile::Mid => 2,
         _ => 1,
     };
     // An earlier sweep buildB: `CAT_MID_CMN=1` drops `mid`'s second CM model candidate. It is the
@@ -2603,6 +2620,11 @@ fn cm_candidate_count(profile: Profile) -> usize {
     // pass is ~35 % of a mid block's codec CPU (the earlier notes §2.3: an extra pass
     // costs +35.1 % on canterbury) and the LZ lane the CM-only arm removes is only
     // 11-22 % (interleaved A/B, this round). Ratio cost is measured, not assumed.
+    //
+    // At the shipped effort (1) the count above is already 1, so this lever is a no-op for
+    // the charge and for the work; it still bites at `CAT_MID_EFFORT=2/3`, which is the A/B
+    // it was built for. It can only *lower* the count (`min(n)`), never raise it past what
+    // the effort will run.
     if profile == Profile::Mid {
         static V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let m = match V.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2630,12 +2652,17 @@ fn cm_candidate_count(profile: Profile) -> usize {
 fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
-    // One candidate, one pair slot: `midfast`'s primary lane is a pair lane on text and
-    // a plain one elsewhere, so the pair is the ceiling of what a block can hold. The
-    // generic `_` arm below charges a *plain* slot, which would under-state a pair lane
-    // by 2x, and the `2 =>` arm charges pair + plain, which over-states one candidate.
+    // One candidate, and it is the **plain** V11 slot - not the pair.
+    //
+    // `primary()` takes the pair branch only under `dense && big_match`, and `dense_text`
+    // requires `Max | Ultra` (`:3068`), so a `midfast` block always runs
+    // `encode_tuned_v11_apm_block`: a two-byte slot per context. Charging a pair priced
+    // 76 MiB for a 44 MiB table at the 2^24 cap and held the pool's window at 17 blocks
+    // where 20 fit (`an earlier benchmark` section 2b). `wave_cost`'s `mid` arm
+    // below already prices this same lane as a single slot, which is the crate's own
+    // statement of what it holds.
     if profile == Profile::MidFast {
-        return cm::candidate_bytes(bits, big, true);
+        return cm::candidate_bytes(bits, big, false);
     }
     match cm_candidate_count(profile) {
         // The twenty-six: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
@@ -5063,20 +5090,21 @@ mod tests {
         }
     }
 
-    /// `mid`'s block holds one two-byte lane and one four-byte lane, and the pool has to
-    /// charge exactly that.
+    /// `mid`'s block holds **one** two-byte lane, and the pool has to charge exactly that.
     ///
-    /// It charged two four-byte lanes - the dearest candidate - which is 128 MiB of
-    /// margin per block on the one profile whose second lane is the only four-byte one.
-    /// The charge is the pool's promise and `seal_block`'s reservation, so over-pricing
-    /// it is not a safety margin: it is cores left idle. At 24 threads and the default
-    /// 4 GiB budget `mid` planned 6 blocks x 2 passes where 7 blocks fit, and the box
-    /// underneath has 12 physical cores. `max` and `ultra` keep the old arithmetic on
-    /// purpose (`max` really runs two pair lanes on the prose blocks that take the
-    /// second mixer layer, and `ultra`'s figure is what keeps its peak inside the
-    /// budget), so this test pins the difference rather than a general rule.
+    /// It charged a pair lane plus a single-slot lane - the two-candidate set - while
+    /// shipping one pass since an earlier sweep, so 268 MiB of the 560 it reserved was a table the
+    /// profile never allocates. The charge is the pool's promise and `seal_block`'s
+    /// reservation, so over-pricing it is not a safety margin: it is cores left idle. At
+    /// 24 threads and the default 4 GiB budget that planned 7 blocks where 14 fit, and the
+    /// pool ran 7 of 24 workers (`an earlier benchmark` section 2a).
+    /// `max` and `ultra` keep the old arithmetic on purpose (`max` really runs two pair
+    /// lanes on the prose blocks that take the second mixer layer, and `ultra`'s figure is
+    /// what keeps its peak inside the budget), so this test pins the difference rather than
+    /// a general rule. It is **not** weakened from the old numbers: it now checks the one
+    /// candidate *and* that the pair lane is no longer charged, at a stricter equality.
     #[test]
-    fn mid_pool_charge_is_its_two_candidate_set() {
+    fn mid_pool_charge_is_its_one_candidate_set() {
         let block = 2usize << 20;
         let budget = 4u64 << 30;
         let fixed = BLOCK_FIXED_BYTES + 2 * block as u64;
@@ -5086,14 +5114,16 @@ mod tests {
         assert!(single < pair, "the merged pair slot is the dearer lane");
 
         let plan = plan_pool(Profile::Mid, block, 24, budget);
-        assert_eq!(plan.cm_tables, 2, "mid runs both candidates");
+        assert_eq!(plan.cm_tables, 1, "mid runs one pass at the shipped effort");
         assert_eq!(
             plan.per_block,
-            fixed + pair + single,
-            "one pair lane and one single-slot lane, not two pair lanes"
+            fixed + single,
+            "one single-slot lane, and not the pair the second candidate would have held"
         );
         assert!((plan.window as u64) * plan.per_block <= budget);
-        assert_eq!(plan.window, 7, "4 GiB holds seven mid blocks, so 14 passes");
+        // 4 GiB / 280 MiB (at a 2 MiB block) = 14 blocks, each running one pass: the number
+        // is the *worker* count now, because there is no second pass to spend it on.
+        assert_eq!(plan.window, 14, "4 GiB holds fourteen one-pass mid blocks");
         assert_eq!(plan.window * plan.cm_tables, 14);
 
         // The profiles that really do hold two pair lanes keep two pair lanes.
@@ -5140,6 +5170,81 @@ mod tests {
             BLOCK_FIXED_BYTES + (192 << 20) + ul_pair + 3 * ul_wide > budget,
             "four passes of the three-wide-lane plan do not fit, which is why it lost one"
         );
+    }
+
+    /// The an earlier sweep utilisation audit's three pins (`an earlier benchmark` sections 2
+    /// and 5): a profile is charged for the passes it *runs*, and a machine-sized pool
+    /// budget has to reach the thread count on every ratio lane.
+    ///
+    /// None of this can move an archive byte, which is why it is asserted as arithmetic and
+    /// not measured as bytes: `cm_tables` reaches only `run_wave`'s batch width, and
+    /// `run_wave` returns the candidates in the order it was given them, so the same
+    /// payloads are compared in the same order at any `allow`. The window decides when a
+    /// block is encoded, never which block or which winner. the earlier notes section 8b
+    /// is the measurement: the same charge, byte-identical on all nine pool corpora.
+    #[test]
+    fn the_pool_budget_reaches_every_lane_that_can_use_it() {
+        // (a) One pass, one table. `mid` at the shipped effort - effort 1 is the default
+        // (`mid_effort_hook`), and at effort 1 `run_alt` is false, so `jobs.len() == 1`.
+        assert_eq!(
+            cm_candidate_count(Profile::Mid),
+            1,
+            "mid runs one pass at the shipped effort, so it holds one table"
+        );
+        assert_eq!(cm_candidate_count(Profile::MidFast), 1);
+        assert_eq!(
+            cm_candidate_count(Profile::Max),
+            2,
+            "max really runs two pair lanes, and is still charged two"
+        );
+
+        // (b) 16 GiB - the adaptive ceiling - must be enough for `max` on `max`'s own 27 MiB
+        // geometry. Two facts, both of them the audit's: the charge holds **16** blocks of
+        // 966 MiB in 16 GiB (the figure that was 4 blocks, and 8 threads, at the shipped
+        // 4 GiB), and the planner then picks the *smallest* window that reaches the pool -
+        // the loop updates only on a strict improvement - which is 12 blocks of two passes.
+        // Asserting `window >= 16` here would ask the planner to hold 16 blocks x 2 passes
+        // = 32 passes that 24 threads cannot use, which is more memory for no more
+        // concurrency, so the pin is the block count the charge fits and the passes it
+        // actually puts in flight.
+        let wide = 16u64 << 30;
+        let mx = plan_pool(Profile::Max, 27 << 20, 24, wide);
+        assert!(
+            16 * mx.per_block <= wide,
+            "16 GiB holds {} max blocks of {} MiB, wanted at least 16",
+            wide / mx.per_block,
+            mx.per_block >> 20
+        );
+        assert!(
+            mx.window >= 12,
+            "16 GiB should fill the pool inside 12 max blocks, it planned {}",
+            mx.window
+        );
+
+        // (c) Every ratio lane's *real* concurrency - `window` blocks, each running
+        // `cm_candidate_count` passes, capped by the thread count - reaches the full pool
+        // at 16 GiB. This is the number the auditor predicted from the source and the last
+        // one that was wrong: `mid` reached 7 of 24 on the shipped charge.
+        for (profile, block) in [
+            (Profile::Max, 27usize << 20),
+            (Profile::Mid, 8 << 20),
+            (Profile::MidFast, 8 << 20),
+        ] {
+            let plan = plan_pool(profile, block, 24, wide);
+            let runs = cm_candidate_count(profile);
+            assert_eq!(
+                (plan.window * runs).min(24),
+                24,
+                "{profile:?} reaches {} x {runs} = {} of 24 threads at 16 GiB",
+                plan.window,
+                plan.window * runs
+            );
+            assert!(
+                plan.cm_tables <= runs,
+                "{profile:?} charges {} passes for {runs} that run",
+                plan.cm_tables
+            );
+        }
     }
 
     /// Methods 91, 92, 94 and 96 hold the *same* `t_long` at two different widths, and

@@ -158,7 +158,29 @@ pub struct Options {
     /// machine, where the profile's block leaves every core but one idle.
     pub blocks: Option<usize>,
     pub threads: usize,
+    /// The encoder's budget, and a *decision gate*: `input_bytes <= opts.memory / 4`
+    /// decides whether the CDC stage runs at all (`:4238`, `:4248`) and the chunker's
+    /// capacity is `cdc::Builder::with_cap(..., opts.memory)` (`:4279`). Raising it can
+    /// therefore change which stages run, and on some inputs the archive with them. Leave
+    /// its default alone; `pool_memory` is the knob that cannot move a byte.
     pub memory: u64,
+    /// The block pool's budget: how many bytes of encoder state may be held in flight.
+    ///
+    /// `None` means [`pool_budget`]'s adaptive figure (a quarter of physical memory,
+    /// clamped to 4..16 GiB). Deliberately **not** `memory`, for the reason above: three
+    /// scheduling decisions read this one and nothing else does - `codec::plan_pool`, the
+    /// window's block count, and the backpressure gate in [`seal_block`] - and none of
+    /// them can change a payload. A block is a pure function of its own bytes, its
+    /// predecessor's and the knobs; the candidate set is compared by length whatever the
+    /// batch width (`an earlier benchmark` section 5).
+    ///
+    /// It exists because the pool was sized by a hardcoded 4 GiB while the box may have
+    /// much more: at `max`'s 967 MiB/block that is 4 blocks of 24 threads
+    /// (`an earlier benchmark` section 2c). An earlier sweep measured the same class of
+    /// change - a charge that priced a candidate the profile never runs - as
+    /// byte-identical on all nine corpora and 1.36x faster (the earlier notes section
+    /// 8b), which is why the fix belongs in the pool and not in `--memory`.
+    pub pool_memory: Option<u64>,
     pub dedupe: bool,
     /// A level pins the block geometry (`-l 1..3` is 1 MiB, `0` is 4 MiB, `8..9` is
     /// 8 MiB); the profile is chosen by the CLI, and no level forces `store`.
@@ -273,6 +295,7 @@ impl Default for Options {
             blocks: None,
             threads: default_threads(),
             memory: 4 << 30,
+            pool_memory: None,
             dedupe: true,
             level: None,
             recovery: None,
@@ -1183,6 +1206,118 @@ impl DupProbe {
 
 }
 
+/// Bytes of physical memory, or `None` where the machine will not say.
+///
+/// Standard library only, so no dependency is added for one number: a Windows FFI to
+/// `GlobalMemoryStatusEx` in `kernel32`, and `/proc/meminfo`'s `MemTotal` elsewhere. A
+/// `None` is not an error - [`pool_budget`] then keeps the caller's figure, which is
+/// exactly the pre-an earlier sweep behaviour on a target that cannot report memory.
+///
+/// **The one `unsafe` in this crate, and it is per-item.** `src/lib.rs:11` is
+/// `#![deny(unsafe_code)]` and the library rules say "no `unsafe`"; the only way to ask
+/// Windows how much RAM it has without a dependency is a foreign call, so the exception is
+/// scoped to this function with `#[allow(unsafe_code)]` instead of being argued crate-wide.
+/// The safety argument is one struct and one call: `MEMORYSTATUSEX`'s layout is fixed by
+/// `#[repr(C)]`, its `length` field is set to its own size as the API requires, the call
+/// writes only into the stack value this function owns, and a zero return becomes `None`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn physical_memory() -> Option<u64> {
+    /// `MEMORYSTATUSEX` (`winbase.h`, 64 bytes). `#[repr(C)]` is load-bearing: the API
+    /// writes 64 bytes through the pointer, so a reordered struct would scatter the
+    /// figures into the wrong fields and `total_phys` would be a page-file size.
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    // Edition 2021 (`Cargo.toml`) accepts the bare `extern "system" { .. }` form; the
+    // `unsafe` marker on it is what edition 2024 requires and what 1.82 (this crate's
+    // `rust-version`) accepts in either edition, so writing it now keeps the block
+    // edition-agnostic. Declared inside the function: the symbol is nobody else's.
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        length: core::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is a live, aligned, `repr(C)` MEMORYSTATUSEX whose `length` field
+    // the API requires to be its own size (it is); the call writes into `status` only and
+    // reads nothing else this function owns.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0 && status.total_phys > 0).then_some(status.total_phys)
+}
+
+#[cfg(not(windows))]
+fn physical_memory() -> Option<u64> {
+    // `/proc/meminfo`'s first line is `MemTotal:       16384 kB`. A BSD or a macOS has no
+    // such file, which is the `None` arm the caller already handles.
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+/// Floor of the adaptive pool budget: the figure the pool shipped with before an earlier sweep. Going
+/// below it would narrow a ratio lane's window past what already ran, on a box too small
+/// to hold even that.
+const POOL_BUDGET_MIN: u64 = 4 << 30;
+
+/// Ceiling of the adaptive pool budget.
+///
+/// 16 GiB is where every preset's *real* concurrency - `window x candidates the block
+/// actually runs` - reaches the 24-thread pool on this crate's geometry, so more budget
+/// buys nothing: `max` at 967 MiB/block and 27 MiB blocks fits 16 blocks = 32 passes,
+/// capped at 24; `mid` at 292 MiB/block needs 24 threads' worth of one-pass blocks, which
+/// is 7 GiB; `midfast` less still (`an earlier benchmark` section 2).
+const POOL_BUDGET_MAX: u64 = 16 << 30;
+
+/// The budget the block pool is allowed to hold in flight.
+///
+/// `--pool-memory` when set, else a quarter of physical memory clamped to
+/// [`POOL_BUDGET_MIN`]..[`POOL_BUDGET_MAX`], else - on a machine that cannot report its
+/// memory - the `memory` figure the caller passed, which is the pre-an earlier sweep behaviour.
+///
+/// `memory` is **not** a ceiling on this figure and the floor is why: the pool shipped at
+/// exactly 4 GiB whatever the machine had, so a quarter of a small box still rounds up to
+/// the same 4 GiB and no machine gets a narrower window than it ran before. A caller that
+/// wants a smaller footprint than that sets `--pool-memory` explicitly, which is the only
+/// thing this function reads when it is present.
+///
+/// **This cannot change an archive byte, and `memory` can.** The pool's budget reaches the
+/// encoder as three scheduling decisions only: `codec::plan_pool`'s window, the window's
+/// block count (hence how often the scope joins), and the backpressure gate in
+/// [`seal_block`]. The *decision* gates all keep reading `memory`: the CDC admission test
+/// (`:4238`, `:4248`) and the chunker cap (`:4279`). See the field docs on
+/// [`Options::pool_memory`] and `an earlier benchmark` section 5 for why a
+/// window cannot move a payload (a block's bytes depend on the block, its predecessor and
+/// the knobs; candidates are compared by length in a fixed order, and `cm_tables` only
+/// bounds `run_wave`'s batch width).
+pub fn pool_budget(memory: u64, pool: Option<u64>) -> u64 {
+    if let Some(bytes) = pool {
+        return bytes.max(1);
+    }
+    match physical_memory() {
+        Some(total) => (total / 4).clamp(POOL_BUDGET_MIN, POOL_BUDGET_MAX),
+        None => memory,
+    }
+}
+
 /// Read up to `cap` bytes of the files that will be encoded and report how much
 /// of it repeats at a distance of at least 4 MiB.
 
@@ -1231,9 +1366,15 @@ fn per_block_bytes(profile: Profile, block_size: usize) -> usize {
         // (line model or selector lane) are trialled concurrently, which is byte-identical
         // and faster (the measurement log §2.74). 2 x 2^26 counters is 2 x 128 MiB.
         Profile::Max | Profile::Mid => (136 << 20) + (128 << 20) + block_size * 2,
-        // `midfast` holds one pair slot at 2^23 - 32 MiB - instead of the two candidates'
-        // worth `mid` is charged for, which is what lets its pool hold more blocks.
-        Profile::MidFast => (136 << 20) + (32 << 20) + block_size * 2,
+        // `midfast` runs one CM pass, and that pass is the **plain** V11 lane, never a
+        // pair: `primary()` takes the pair branch only under `dense && big_match`, and
+        // `dense_text` requires `max`/`ultra` (`src/codec/mod.rs:3068`). At
+        // `MIDFAST_MEM_BITS = 24` that is a 32 MiB two-byte slot plus the 2^22-slot match
+        // tables and the 4 MiB mixer ceiling - 44 MiB, not the 76 a pair slot would take
+        // (`cm::candidate_bytes(24, false, false)`; `an earlier benchmark`
+        // section 2b). This figure is dead for planning - `plan_pool` charges the ratio
+        // lanes (`:4635`) - and is kept true only so a reader cannot copy a wrong number.
+        Profile::MidFast => (136 << 20) + (44 << 20) + block_size * 2,
     }
 }
 
@@ -2201,6 +2342,10 @@ impl<'a> BlockFeed<'a> {
 /// Charge a block against the window budget, flush the window when it is full, and
 /// queue the bytes for the packer.
 ///
+/// `budget` is the **pool's** budget, not `opts.memory` (`pool_budget`): it decides when the
+/// window closes, which is one of the three scheduling decisions that figure is allowed to
+/// make. `opts.memory` stays the gate the CDC stage and the chunker read.
+///
 /// The block's bytes arrive already cut (`BlockFeed`): the data pass used to own one
 /// reused buffer and hand it back here, which made the read a phase of the writer and
 /// the writer a phase of the read. `block` is the block's own allocation now, so the
@@ -2212,6 +2357,7 @@ fn seal_block(
     pending_mem: &mut u64,
     block: Vec<u8>,
     per_block: usize,
+    budget: u64,
     opts: &Options,
     threads: usize,
     window: usize,
@@ -2228,7 +2374,7 @@ fn seal_block(
     if pq > 0 {
         estimate = pq + (target as u64) * 3;
     }
-    if !pending.is_empty() && (*pending_mem + estimate > opts.memory || pending.len() >= window) {
+    if !pending.is_empty() && (*pending_mem + estimate > budget || pending.len() >= window) {
         dw.flush_window(pending, opts, threads, cm_tables)?;
         *pending_mem = 0;
     }
@@ -4401,6 +4547,20 @@ fn write_archive(
             feats |= features::HISTORY;
             minor = minor.max(format::VERSION_MINOR_HISTORY);
         }
+        // `fast` takes the predecessor's raw bytes as history when the plan cut the corpus
+        // into a version series (`keeps_history`, `:2305`), and that cut *is* `large_align`
+        // - the same predicate the block flags come from (`:4654`), so it is decided before
+        // this header. Without the bit, a streamed `fast` archive of a series writes
+        // `BLOCK_FLAG_HISTORY` into a header that never promised the feature, and this
+        // build's own reader refuses it (`reader.rs:1938`); a file archive is repaired
+        // afterwards by `patch_header_features` (`:2631`), a stream cannot be.
+        //
+        // Conditional on purpose. Broadening the list above would put the bit in every
+        // streamed `fast` header, and `fast` archives are byte-identical by contract.
+        if matches!(opts.profile, Profile::Fast) && large_align {
+            feats |= features::HISTORY;
+            minor = minor.max(format::VERSION_MINOR_HISTORY);
+        }
         // Codec 1's coded-model split (methods 13/14) can come out of the metadata region
         // and out of the cheap block lane, and a stream cannot patch the word afterwards,
         // so it promises the capability whenever the profile may choose one - the same
@@ -4422,6 +4582,22 @@ fn write_archive(
         // offered, so this holds for every shipped configuration and `Profile::Balanced`
         // belongs back in this list only if that seam ships.
         if matches!(opts.profile, Profile::Fast | Profile::Mid | Profile::MidFast) {
+            feats |= features::FAST_SPLIT_CODED;
+        }
+        // The same promise for the two profiles that reach methods 13/14 through a
+        // *candidate* rather than through their own lane: `max` and `ultra` both keep the
+        // fast payload when it beats the model, and `split: true` is in every lane
+        // configuration except `fastest`'s (`src/codec/mod.rs:1154`, `:1687`). A file
+        // patches the bit when a payload actually took 13/14 (`:2670`); a stream that never
+        // declares it hands a 1.7 reader a payload id it does not know, mid-decode, instead
+        // of refusing at the header - the one direction of this bit that can make an
+        // archive unreadable.
+        //
+        // The opposite direction stays open, as a decision rather than an omission:
+        // `fast`/`mid`/`midfast` promise the bit whether or not a block takes 13/14, which
+        // is conservative, free on a current reader, and cannot be closed anyway - a stream
+        // would have to know the answer before the data pass runs.
+        if matches!(opts.profile, Profile::Max | Profile::Ultra) {
             feats |= features::FAST_SPLIT_CODED;
         }
         if matches!(opts.profile, Profile::Ultra) {
@@ -4451,11 +4627,22 @@ fn write_archive(
             // header after the fact.
             feats |= features::TEXT;
             minor = minor.max(format::VERSION_MINOR_TEXT);
-            // `fastest` is the config that emits method 15, and a stream cannot patch its
-            // header, so the capability is declared before the first block.
-            feats |= features::FAST_LZ4;
             // A stream cannot patch its header, so it declares the anchor flag up front.
             minor = minor.max(format::VERSION_MINOR_ANCHOR);
+        }
+        // Method 15 (§5.1.1.3) is `fastest`'s own payload: `codec::fastest_params` asks
+        // for `lz4: true` (`src/codec/mod.rs:1155`), so every coded block of that lane is
+        // method 15. `ultra` reaches it only through the `CAT_FAST_LZ4` seam on its fast
+        // candidate, and a promise wider than the use is the safe direction, so that
+        // profile keeps the bit. A file patches it in when a payload carried it (`:2639`);
+        // a stream cannot, so it promises up front.
+        //
+        // This used to sit inside the `ultra` arm, whose own params never ask for method
+        // 15 - the shape that left a streamed `fastest` archive carrying method 15 with no
+        // `FAST_LZ4` bit, so a 1.8 reader meets an unknown method mid-decode instead of
+        // refusing at the header.
+        if matches!(opts.profile, Profile::Fastest | Profile::Ultra) {
+            feats |= features::FAST_LZ4;
         }
         (minor.max(format::VERSION_MINOR_BCJ3), feats)
     } else {
@@ -4608,13 +4795,19 @@ fn write_archive(
     // identical archive).
     let mut per_block = per_block_bytes(opts.profile, block_size);
     // The chunk-dedupe stage holds the whole unique stream in memory for the duration of
-    // the block pass (`cdc_unique`, below) and is admitted at a quarter of the budget
-    // (`input_bytes <= opts.memory / 4`, above). Charging it to the pool is what keeps
-    // the promise additive instead of overlapping: without this the window divides the
-    // *full* budget while a quarter of it is already spoken for.
-    let pool_memory = opts
-        .memory
-        .saturating_sub(cdc_unique.as_ref().map_or(0, |u| u.len() as u64));
+    // the block pass (`cdc_unique`, below). Charging it to both budgets is what keeps the
+    // promise additive instead of overlapping: without it a window divides the *full*
+    // budget while a quarter of it is already spoken for.
+    let cdc_share = cdc_unique.as_ref().map_or(0, |u| u.len() as u64);
+    // The encoder budget the *decision gates* read, unchanged from what `--memory` always
+    // meant: it is passed to `cdc::Builder::with_cap` and subtracted from the CDC
+    // admission test above, and either of those can change which stages run.
+    let encoder_memory = opts.memory.saturating_sub(cdc_share);
+    // The schedule's budget - `--pool-memory`, or a quarter of this machine's RAM clamped
+    // to 4..16 GiB (`pool_budget`). Exactly three uses read it, below: `plan_pool`, the
+    // window's block count, and the backpressure gate `seal_block` is handed. All three are
+    // scheduling, so no archive byte can depend on it; `opts.memory` stays the gate.
+    let pool_memory = pool_budget(opts.memory, opts.pool_memory).saturating_sub(cdc_share);
     // The ratio lanes offer more than one CM candidate per block, so the charge has to
     // price the candidate set or the pool admits several times the memory it names.
     // `plan_pool` picks the split that keeps the most candidate passes in flight inside
@@ -4637,7 +4830,13 @@ fn write_archive(
             (plan.window, plan.cm_tables)
         }
         _ => {
-            let by_memory = (pool_memory as usize / per_block.max(1)).max(1);
+            // The speed lanes keep the *encoder* budget for their window: their charge is
+            // the LZ finder's (`per_block_bytes`), which is a different quantity from the
+            // ratio lanes' `plan.per_block`, and at 4 GiB this window already holds more
+            // blocks than there are threads (30 at `balanced`'s 8 MiB, `the notes`
+            // section 2d), so a wider pool budget would buy nothing and only widen the
+            // read-ahead. Left exactly as it shipped.
+            let by_memory = (encoder_memory as usize / per_block.max(1)).max(1);
             (
                 speed_window(threads, win_mult, by_memory, block_raw.len()),
                 plan.cm_tables,
@@ -4677,8 +4876,10 @@ fn write_archive(
         per_codec: [0; 5],
     };
     // For the `CAT_POOL_TRACE` diagnostic: how many blocks of the charge above fit in the
-    // pool's budget. For the ratio lanes this is after `plan_pool` set the charge, so the
-    // number the trace prints is the one the pool actually ran with.
+    // **pool's** budget. For the ratio lanes this is after `plan_pool` set the charge, so
+    // the number the trace prints is the one the pool actually ran with; for a speed lane
+    // its window came from `encoder_memory` instead, and `by_memory` here is the read-ahead
+    // ceiling (`spare`, below). Both are scheduling figures.
     let by_memory = (pool_memory as usize / per_block.max(1)).max(1);
     let mut pending: Vec<(u32, Vec<u8>)> = Vec::with_capacity(window);
     // What the blocks already in `pending` will allocate, so the budget below bounds real
@@ -4819,6 +5020,7 @@ fn write_archive(
                     pending_mem,
                     block,
                     per_block,
+                    pool_memory,
                     opts,
                     threads,
                     window,
@@ -5163,6 +5365,32 @@ mod block_pool_tests {
 mod pool_tests {
     use super::per_block_bytes;
     use crate::codec::Profile;
+
+    /// The pool budget is its own knob and cannot be unbounded.
+    ///
+    /// `--pool-memory` wins outright; without it a quarter of this machine's RAM, clamped
+    /// to 4..16 GiB; and on a target that cannot report memory it is the caller's `--memory`
+    /// figure - the pre-an earlier sweep behaviour, which is what keeps the fallback exact rather than a
+    /// guess. The clamp matters in both directions: below 4 GiB a ratio lane's window would
+    /// be narrower than the 4 blocks `max` already ran, and above 16 GiB every profile is
+    /// thread-bound so the extra budget buys nothing
+    /// (`an earlier benchmark` section 2).
+    #[test]
+    fn the_pool_budget_is_separate_and_bounded() {
+        assert_eq!(super::pool_budget(1 << 30, Some(3 << 30)), 3 << 30);
+        assert_eq!(
+            super::pool_budget(1 << 30, Some(0)),
+            1,
+            "an explicit zero still leaves one byte, never a zero window"
+        );
+        let adaptive = super::pool_budget(1 << 30, None);
+        match super::physical_memory() {
+            Some(total) => assert_eq!(adaptive, (total / 4).clamp(4 << 30, 16 << 30)),
+            None => assert_eq!(adaptive, 1 << 30, "no figure from the machine: use --memory"),
+        }
+        assert!((4 << 30..=16 << 30).contains(&super::pool_budget(1 << 30, None))
+            || super::physical_memory().is_none());
+    }
 
     /// The pool is `--memory / per_block` blocks in flight, so a charge that is too high
     /// runs fewer blocks than the machine has cores. At the 4 GiB default `balanced` must
