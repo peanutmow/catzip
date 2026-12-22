@@ -30,3 +30,6 @@ __pycache__/
 # local scratch: corpus slices and per-run archives
 /slice/
 /w/
+
+# the cat.alicemow.org site: binaries staged for package.sh
+/site-cat/work/
