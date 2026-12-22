@@ -1,0 +1,28 @@
+[package]
+name = "cat-manager-gtk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "CAT Manager for Linux: GTK3 classic over the shared core"
+license = "MIT OR Apache-2.0"
+
+# Its own workspace, like studio/core and studio/win: `cargo build` at the
+# repository root resolves nothing, and this package is the only one that pulls
+# GTK. gtk 0.18 is the GTK3 series - the look rules here are GTK3's, not GTK4's.
+[workspace]
+
+[dependencies]
+catm-core = { path = "../core" }
+gtk = { version = "0.18", package = "gtk" }
+gdk = "0.18"
+gdk-pixbuf = "0.18"
+glib = "0.18"
+
+[[bin]]
+name = "cat-manager-gtk"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

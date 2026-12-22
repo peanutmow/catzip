@@ -1,0 +1,19 @@
+[package]
+name = "catm-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "CAT Manager core: archive model, jobs with progress and cancel, error text, every catformat call"
+license = "MIT OR Apache-2.0"
+
+# Its own workspace, like the two front-ends: the repository root resolves
+# nothing, and each of the three packages under `studio/` builds on its own.
+[workspace]
+
+[dependencies]
+catformat = { path = "../.." }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
