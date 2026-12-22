@@ -1972,7 +1972,34 @@ fn encode_form(
             // cost of the prefix before a gate is worth writing.
             let lz_payload = lz_payload;
             let lz_history = use_hist.is_some();
-            if !lz_payload.is_empty()
+            // Measurement hook (`CAT_BAL_CM=1`), an earlier sweep phase 0b: price one CM pass in
+            // `midfast`'s primary lane against `balanced`'s LZ payload on blocks that read
+            // as text, and ship whichever is smaller. The two payloads are produced by
+            // unmodified encoders and compared by length, so a hooked archive decodes with
+            // the shipped reader (the table size is declared in the CM payload's own
+            // header) and the hook can never make a block larger than the LZ choice.
+            let cm_payload = if profile == Profile::Balanced && bal_cm() && cm_candidate(data) {
+                let mut cmp = cm::CmParams::max();
+                cmp.mem_bits = cm_mem_bits(Profile::MidFast, data.len());
+                let cand = cm::encode_tuned_v11_apm_block(&filtered, &cmp);
+                if cand.is_empty() || cand.len() >= lz_payload.len() {
+                    Vec::new()
+                } else {
+                    cand
+                }
+            } else {
+                Vec::new()
+            };
+            if !cm_payload.is_empty() {
+                Encoded {
+                    codec: CODEC_CM,
+                    filter,
+                    payload: cm_payload,
+                    reason: Reason::CmWon,
+                    history: false,
+                    anchor: false,
+                }
+            } else if !lz_payload.is_empty()
                 && lz_payload.len() < data.len()
                 && (!fast_lane || lz_payload.len() < fast_payload.len())
             {
@@ -4308,6 +4335,24 @@ fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
 /// asked the wrong question: an executable block over 4 MiB whose 256 KiB BCJ sample came
 /// out a few bytes long was demoted out of the CM lane for a reason that says nothing about
 /// whether CM would win.
+/// Measurement hook (`CAT_BAL_CM=1`): admit a CM candidate at `balanced`.
+///
+/// Unset is the shipped behaviour, where `balanced` has no CM lane at all - the trial is
+/// only ever reached from the ratio lanes' arm. Read once and cached. An earlier sweep phase 0b
+/// prices the ratio a text-gated CM pass buys at `balanced`'s geometry before any profile
+/// is built on it (the earlier notes).
+fn bal_cm() -> bool {
+    static V: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+    match V.load(std::sync::atomic::Ordering::Relaxed) {
+        u8::MAX => {
+            let on = std::env::var("CAT_BAL_CM").map(|v| v == "1").unwrap_or(false);
+            V.store(on as u8, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+        v => v != 0,
+    }
+}
+
 fn cm_trial_admitted(data: &[u8], profile: Profile) -> bool {
     if data.len() > 64 << 20 {
         return false;
