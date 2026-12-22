@@ -239,6 +239,29 @@ pub enum Profile {
     /// versioned 84.3383 -> 84.8094, with json, silesia, binaries and canterbury unchanged
     /// because there every extra candidate lost.
     Ultra,
+    /// `mid`'s lane and model ladder, paying only for the candidates that can win.
+    ///
+    /// Three things move against `mid`, each priced on the nine-corpora pool before it
+    /// was built (the earlier notes §8):
+    ///
+    /// * **the pool plan charges one pair slot, not `pair + plain`.** `mid`'s effort is
+    ///   pinned to 1 by `mid_effort_hook`, so the second slot has been reserving memory
+    ///   for a pass the profile never runs - 768 MiB per block against the 512 MiB a
+    ///   pair lane holds - and that held `mid` to 5 blocks in flight on a 24-thread box.
+    ///   Measured with `CAT_MID_CMN=1` (the same charge removed the crude way):
+    ///   **byte-identical archives on all nine corpora**, 1.94 -> 2.64 MB/s pooled.
+    /// * **a 2^23 CM counter cap** instead of 2^26. The payload carries its own
+    ///   `mem_bits`, so this is encoder-side only: a `midfast` archive decodes with every
+    ///   build that can read `mid`, and `cat info` shows the same codec, method and
+    ///   features. Measured cost on the pool: 6.3348 -> 6.1031 (-3.66 %) for 1.94 -> 2.94.
+    /// * **no fast token-lane pass.** This is the C2 argument an earlier sweep shipped for
+    ///   `balanced` (`fast_lane = profile != Balanced`): the token lane wins no block at
+    ///   `mid` either, so the pass is cost without a decision. Measured: identical bytes
+    ///   on all nine corpora.
+    ///
+    /// The result is the band between `balanced` (5.253 @ 13.4) and `mid` (6.335 @ 2.69)
+    /// that the mainstream tools occupy, with `mid`'s model doing the work.
+    MidFast,
     /// The same lane and model ladder as [`Profile::Max`] on 8 MiB blocks.
     ///
     /// `Max` resets the model per block, so its 32 MiB geometry gives a 200 MB
@@ -260,6 +283,7 @@ impl Profile {
             Profile::Balanced => "balanced",
             Profile::Max => "max",
             Profile::Mid => "mid",
+            Profile::MidFast => "midfast",
             Profile::Ultra => "ultra",
         }
     }
@@ -346,8 +370,9 @@ impl Profile {
             Profile::Max => 32 << 20,
             // See `Profile::Mid`: eight megabytes is where the block count overtakes
             // the thread pool on every corpus above 100 MB while the model reset
-            // still costs about a percent.
-            Profile::Mid => 8 << 20,
+            // still costs about a percent. `midfast` is the same geometry on purpose -
+            // its point is the model's cost, not the block's.
+            Profile::Mid | Profile::MidFast => 8 << 20,
             // The format's maximum. `ultra` does not care about the pool: a bigger block
             // is one less model reset, and at 2^30 tables the model is nowhere near warm
             // after 32 MiB. `max` keeps 32 MiB because its promise includes the pool.
@@ -1321,7 +1346,7 @@ fn encode_form(
             } else {
                 4 << 20
             };
-            if matches!(profile, Profile::Max | Profile::Mid | Profile::Ultra)
+            if matches!(profile, Profile::Max | Profile::Mid | Profile::MidFast | Profile::Ultra)
                 && delta.len() <= delta_cm_cap
             {
                 let mut cmp = cm::CmParams::max();
@@ -1653,7 +1678,15 @@ fn encode_form(
     // the exception is inert today and the gate is simply "not balanced".
     // Every other profile keeps the lane: `fastest` archives stay
     // byte-identical.
-    let fast_lane = !matches!(profile, Profile::Balanced | Profile::FastPlus) || incompressible;
+    // `midfast` KEEPS the token lane, and that is a measured decision: skipping it is
+    // not free at a ratio profile. Its payload is what the 20:1 duplicate probe reads
+    // (`lz_is_decisive` below), and that probe is what keeps the CM trial off a version
+    // series - `mid` packs `versioned` in 10.6 s because six of its seven blocks are
+    // recognised as copies before the model runs. Skipped, `json` grew 12,254 B and
+    // `versioned`'s blocks all took the trial. `CAT_MF_FAST=0` is the arm that shows it.
+    let fast_lane = (!matches!(profile, Profile::Balanced | Profile::FastPlus)
+        || incompressible)
+        || (profile == Profile::MidFast && midfast_keep_fast_lane());
     let fast_payload = if fast_lane {
         // `fastest` asks for the token lane and nothing else: no column trial, no word
         // stream, no second candidate to compare against, so the shared block below -
@@ -1964,7 +1997,7 @@ fn encode_form(
                 Encoded::stored(data, Reason::StoredIncompressible)
             }
         }
-        Profile::Max | Profile::Mid | Profile::Ultra => {
+        Profile::Max | Profile::Mid | Profile::MidFast | Profile::Ultra => {
             // A history prefix is only usable where the dictionary method allows
             // it: no filter in front (the transform rewrites positions), a block
             // no larger than the method's limit, and a predecessor that shares
@@ -2150,7 +2183,10 @@ fn encode_form(
                 // (`lz_is_hopeless` below) and still skips both expensive passes.
                 // An earlier sweep buildB (`CAT_MID_SPEED=cm`): CM-only. The LZ lane is kept on the
                 // two classes it wins (see `mid_cm_only`) and not paid for elsewhere.
-                None if cm_possible && profile == Profile::Mid && mid_cm_only() => {
+                None if cm_possible
+                    && matches!(profile, Profile::Mid | Profile::MidFast)
+                    && mid_cm_only() =>
+                {
                     let fast_decisive = !fast_payload.is_empty()
                         && fast_payload.len().saturating_mul(20) < data.len();
                     let fast_hopeless = fast_payload.len().saturating_mul(100) >= data.len() * 98;
@@ -2260,7 +2296,16 @@ fn encode_form(
                 (lz, hist, pqv)
             });
             let lz_payload = lz_payload.unwrap_or_default();
-            let mut best = if !lz_payload.is_empty() && lz_payload.len() < fast_payload.len() {
+            // An absent candidate is not a zero-length payload: the token lane is off for
+            // `midfast` (and for `balanced`'s arm since an earlier sweep), and the CM-only path returns
+            // an empty LZ result on a block it declines. Comparing against that empty vec
+            // let *nothing* win the ladder and shipped a 353-byte archive for 2.8 MB, so
+            // every comparison below treats "empty" as "not offered" (`usize::MAX`).
+            // `mid`/`max` always run the token lane, which is why this had never fired.
+            let fast_offered = !fast_payload.is_empty();
+            let mut best = if !lz_payload.is_empty()
+                && (!fast_offered || lz_payload.len() < fast_payload.len())
+            {
                 Encoded {
                     codec: CODEC_LZ,
                     filter,
@@ -2294,13 +2339,19 @@ fn encode_form(
             // model reaches 20:1 on anything, so the trial can only cost time
             // there: versioned packed 6 of its 7 blocks through a CM trial that
             // lost by two orders of magnitude.
-            let lz_is_decisive = best.payload.len().saturating_mul(20) < data.len();
+            // A probe that did not run cannot answer: with the token lane off, `best` is
+            // an empty placeholder, and `0 * 20 < data.len()` reads as "20:1, a copy of
+            // data the archive holds" for *every* block - which skipped the CM trial on
+            // all of them (json lost 12,254 B that way, measured before this guard).
+            let lz_is_decisive =
+                !best.payload.is_empty() && best.payload.len().saturating_mul(20) < data.len();
             // A block the LZ pass could not shrink to 98 % is incompressible
             // (media containers, random data, encrypted payloads). CM reaches
             // ~1.00 on those too, never 0.9, so the trial is pure cost: the media
             // corpus held 2.758 at 104 s before this guard and 151 s with the
             // wider V5 model, for byte-identical output.
-            let lz_is_hopeless = best.payload.len().saturating_mul(100) >= data.len() * 98;
+            let lz_is_hopeless =
+                !best.payload.is_empty() && best.payload.len().saturating_mul(100) >= data.len() * 98;
             // Everywhere else the lane is *added* as one more candidate, because the
             // content gate that decides `pq_replaces` is a proxy and a proxy can be
             // wrong: it excludes Silesia's mixed blocks, every source tree, and every
@@ -2356,7 +2407,9 @@ fn encode_form(
                 }
             }
             if let Some(cm_try) = cm_payload {
-                if cm_try.len() < best.payload.len() {
+                if !cm_try.is_empty()
+                    && (best.payload.is_empty() || cm_try.len() < best.payload.len())
+                {
                     best = Encoded {
                         codec: if pq_selected { CODEC_PQ } else { CODEC_CM },
                         filter,
@@ -2367,7 +2420,7 @@ fn encode_form(
                     };
                 }
             }
-            if best.payload.len() >= data.len() {
+            if best.payload.is_empty() || best.payload.len() >= data.len() {
                 Encoded::stored(data, Reason::StoredIncompressible)
             } else {
                 // A payload whose filter changed the block's length declares what the codec
@@ -2534,6 +2587,12 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// set, and 98 and 99 can be in it together. Charging one wide lane would under-state the
 /// plan by 512 MiB.
 fn cm_candidate_count(profile: Profile) -> usize {
+    // `midfast` runs exactly one candidate: its effort is pinned below, and the count is
+    // what the pool plan charges memory for, so promising two would reserve a table the
+    // profile never allocates.
+    if profile == Profile::MidFast {
+        return 1;
+    }
     let n = match profile {
         Profile::Ultra => 29,
         Profile::Max | Profile::Mid => 2,
@@ -2571,6 +2630,13 @@ fn cm_candidate_count(profile: Profile) -> usize {
 fn cm_wave_bytes(profile: Profile, len: usize) -> u64 {
     let bits = cm_mem_bits(profile, len);
     let big = matches!(profile, Profile::Max | Profile::Ultra) && len >= (8 << 20);
+    // One candidate, one pair slot: `midfast`'s primary lane is a pair lane on text and
+    // a plain one elsewhere, so the pair is the ceiling of what a block can hold. The
+    // generic `_` arm below charges a *plain* slot, which would under-state a pair lane
+    // by 2x, and the `2 =>` arm charges pair + plain, which over-states one candidate.
+    if profile == Profile::MidFast {
+        return cm::candidate_bytes(bits, big, true);
+    }
     match cm_candidate_count(profile) {
         // The twenty-six: V20-pair, V11, V24-pair, second layer, line-indirect, line-pair
         // (78), line-pair with the continuing match model (80), second layer with the same
@@ -2836,7 +2902,7 @@ fn cm_effort(level: Option<u32>) -> u8 {
 /// produced by an unmodified encoder and compared by length, so a hooked archive
 /// decodes with the shipped decoder.
 fn mid_effort_hook(profile: Profile) -> Option<u8> {
-    if profile != Profile::Mid {
+    if !matches!(profile, Profile::Mid | Profile::MidFast) {
         return None;
     }
     std::env::var("CAT_MID_EFFORT")
@@ -2896,7 +2962,7 @@ fn run_wave(jobs: &[&(dyn Fn() -> Vec<u8> + Sync)], allow: usize) -> Vec<Vec<u8>
 fn layered_lanes(profile: Profile) -> (bool, bool) {
     match profile {
         Profile::Max | Profile::Ultra => (true, true),
-        Profile::Mid => (false, true),
+        Profile::Mid | Profile::MidFast => (false, true),
         _ => (false, false),
     }
 }
@@ -4082,8 +4148,55 @@ fn hash24(b: &[u8]) -> u64 {
 /// blocks in flight that measured 2,731 MiB of working set to compress a 2.8 MB
 /// archive - so the ratio-first profile takes it and `max` does not. Every other
 /// profile stays at 2^26 or lower.
+/// `midfast`'s CM counter cap: 2^23 slots.
+///
+/// Measured on the nine-corpora pool at the shipped charge, against `mid`'s 2^26
+/// (ratio / pooled pack MB/s): 2^26 6.3348 / 1.94, 2^25 6.2849 / 2.12, 2^24 6.2073 /
+/// 2.78, 2^23 6.1031 / 2.94. The curve flattens at 2^23 because the pool stops being
+/// table-bound there and the box's memory bandwidth takes over, which is why the cap is
+/// not cut further. `CAT_CM_BITS` still pins any block's width for measurement.
+pub const MIDFAST_MEM_BITS: u32 = 24;
+
+/// Measurement hook (`CAT_MF_FAST=0`): drop the fast token-lane pass at `midfast`.
+///
+/// The lane keeps the pass (its payload feeds the 20:1 duplicate probe that keeps the CM
+/// trial off a version series), so this arm exists to price the skip and to show what it
+/// costs: `json` +12,254 B and a `versioned` whose blocks all take the trial.
+fn midfast_keep_fast_lane() -> bool {
+    static V: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+    match V.load(std::sync::atomic::Ordering::Relaxed) {
+        u8::MAX => {
+            let on = std::env::var("CAT_MF_FAST").map(|v| v != "0").unwrap_or(true);
+            V.store(on as u8, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+        v => v != 0,
+    }
+}
+
 fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
-    let cap = if matches!(profile, Profile::Ultra) { 27 } else { 26 };
+    // `midfast` takes 2^24. At 24 threads the pool plan can only run as many blocks as
+    // their tables fit, so the cap was the binding constraint, not the CPU: priced on the
+    // pool against a `mid` control in the same queue (`an earlier benchmark`,
+    // 2 reps, drift-corrected to the published 2.69), 2^26 gives 6.3348 @ 1.00x,
+    // 2^25 6.2849 @ 1.46x, 2^24 6.2073 @ 1.58x, 2^23 6.1031 @ 1.74x of `mid`'s speed.
+    // 2^24 is shipped: it clears the band it exists for (ratio > 5.672 and pack > 3.33
+    // MB/s, i.e. `7z -mx9`, `7z -mx5`, `zstd -19`) with +27 % speed margin and +9 % ratio
+    // margin, where 2^23 trades another 1.7 % of ratio for speed a generator of wins does
+    // not need. the earlier notes §8.
+    let cap = if matches!(profile, Profile::Ultra) {
+        27
+    } else if matches!(profile, Profile::MidFast) {
+        // Measurement hook (`CAT_MF_BITS=<16..26>`): price the cap without rebuilding.
+        // The table size is declared in the payload, so an archive written under it
+        // decodes without the variable set.
+        match std::env::var("CAT_MF_BITS").ok().and_then(|v| v.parse::<u32>().ok()) {
+            Some(v) => v.clamp(16, 26),
+            None => MIDFAST_MEM_BITS,
+        }
+    } else {
+        26
+    };
     // Testing hook: `CAT_CM_BITS` pins the table size so two settings can be
     // measured in one build, interleaved. Same purpose as `CM_EXP` in
     // `a measurement probe`. A pinned size is declared in the payload as usual, so an

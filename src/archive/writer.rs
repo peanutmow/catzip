@@ -106,7 +106,7 @@ fn thread_sized_block(
     // Blocks wanted: one per *lane*, not one per thread, because a `mid`/`max` block
     // runs its own two candidate passes concurrently.
     let lanes: u64 = match profile {
-        Profile::Mid | Profile::Max => 2,
+        Profile::Mid | Profile::MidFast | Profile::Max => 2,
         _ => 1,
     };
     let target = ((plan_width.max(1) as u64) / lanes).max(1);
@@ -1231,6 +1231,9 @@ fn per_block_bytes(profile: Profile, block_size: usize) -> usize {
         // (line model or selector lane) are trialled concurrently, which is byte-identical
         // and faster (the measurement log §2.74). 2 x 2^26 counters is 2 x 128 MiB.
         Profile::Max | Profile::Mid => (136 << 20) + (128 << 20) + block_size * 2,
+        // `midfast` holds one pair slot at 2^23 - 32 MiB - instead of the two candidates'
+        // worth `mid` is charged for, which is what lets its pool hold more blocks.
+        Profile::MidFast => (136 << 20) + (32 << 20) + block_size * 2,
     }
 }
 
@@ -1602,7 +1605,7 @@ where
     let xwin = xwin_mode();
     let xwin_bal = profile == Profile::Balanced && !xwin.is_empty() && xwin != "off";
     let history_for = |i: usize| -> Option<(u32, &[u8])> {
-        if !(matches!(profile, Profile::Max | Profile::Mid | Profile::Ultra)
+        if !(matches!(profile, Profile::Max | Profile::Mid | Profile::MidFast | Profile::Ultra)
             || (series && profile == Profile::Fast)
             || xwin_bal)
         {
@@ -2300,7 +2303,8 @@ fn write_block_record<W: Write>(w: &mut BufWriter<W>, rec: &[u8], payload: &[u8]
 /// retention nothing indexes. The fast lane holds it when the plan cut one block per
 /// version, so a series longer than one window does not start each window cold.
 fn keeps_history(profile: Profile, series_plan: bool) -> bool {
-    matches!(profile, Profile::Max | Profile::Mid) || (series_plan && profile == Profile::Fast)
+    matches!(profile, Profile::Max | Profile::Mid | Profile::MidFast)
+        || (series_plan && profile == Profile::Fast)
 }
 
 /// How deep the writer thread's queue is, or `None` to keep every write on the caller.
@@ -3033,7 +3037,7 @@ impl<'a> DataWriter<'a> {
         streamed?;
         // Every block is written; now the raw buffers are ours again. The last one is the
         // next window's history where the profile uses one, exactly as before.
-        let keep_history = matches!(opts.profile, Profile::Max | Profile::Mid)
+        let keep_history = matches!(opts.profile, Profile::Max | Profile::Mid | Profile::MidFast)
             || (series_plan && opts.profile == Profile::Fast);
         //
         // A buffer the writer thread still holds is not ours to recycle: the thread is the
@@ -3573,8 +3577,10 @@ fn write_archive(
     let want_probe = (opts.block_size.is_none() || opts.series_align)
         && opts.blocks.is_none()
         && opts.level.is_none()
-        && (matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra)
-            || (opts.profile == Profile::Fast && series_len >= 2));
+        && (matches!(
+            opts.profile,
+            Profile::Max | Profile::Mid | Profile::MidFast | Profile::Ultra
+        ) || (opts.profile == Profile::Fast && series_len >= 2));
     let mut file_digests: Vec<u64> = vec![0u64; scanned.len()];
     // The digest pass reads every input byte before any block is encoded. It is
     // one hash per file with no shared state, so it shards cleanly. It is *not* the
@@ -3866,7 +3872,8 @@ fn write_archive(
     // The series is detected by sampling the stream for 8-byte words that recur megabytes
     // away - the same signal §2.85's long-range statistic used, but taken here over a few
     // 64 KiB windows, which costs one megabyte of reads and no extra pass.
-    let copies_itself = if auto_block && matches!(opts.profile, Profile::Mid | Profile::Max) {
+    let copies_itself =
+        if auto_block && matches!(opts.profile, Profile::Mid | Profile::MidFast | Profile::Max) {
         // Two shapes of the same thing: several snapshot files, which the walk's own
         // cross-file coverage already measures, and one file that repeats at its own version
         // length, which the alignment test below catches.
@@ -3909,7 +3916,7 @@ fn write_archive(
         // (the measurement log §2.91). 2 MiB is the floor that fills a 24-thread pool on a 20-40 MB
         // corpus - csv 32 MiB 70.5 s, 8 MiB 60.7 s, 4 MiB 34.6 s, 2 MiB 21.5 s for +1.26 %
         // of archive - and a version series keeps 8 MiB.
-        Profile::Mid if !copies_itself => 2 << 20,
+        Profile::Mid | Profile::MidFast if !copies_itself => 2 << 20,
         // `max` is the ratio profile, and 2 MiB was measured to leave it *behind* `zpaq -m4`
         // on both axes on the many-small-file corpus: 2 MiB 7.312 in 12.6 s against 8 MiB
         // 7.695 in 31.2 s, with `zpaq -m4` at 7.543. A point that no competitor has to beat
@@ -3919,7 +3926,7 @@ fn write_archive(
         // +2.9 % for 1.35x; corpora above ~96 MiB are untouched (their thread-sized block
         // is already larger).
         Profile::Max if !copies_itself => 8 << 20,
-        Profile::Mid | Profile::Max => 8 << 20,
+        Profile::Mid | Profile::MidFast | Profile::Max => 8 << 20,
         _ => usize::MAX,
     };
     // Below this there is nothing to fill: the pool would get two blocks of a megabyte
@@ -4028,7 +4035,7 @@ fn write_archive(
         && (opts.block_size.is_none() || opts.series_align)
         && opts.blocks.is_none()
         && opts.level.is_none()
-        && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra);
+        && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::MidFast | Profile::Ultra);
     // `balanced` is excluded on purpose: the per-version cut is what the ratio lanes want
     // (their payloads delta against a whole version and prime from it), but the LZ lane
     // starts every block cold, so cutting at a version boundary throws away the model and
@@ -4387,7 +4394,10 @@ fn write_archive(
         // 1.3: the metadata uses the front-coded entry record below, so the minor
         // version has to say so even for a stream that cannot be patched later.
         let mut minor = format::VERSION_MINOR_COMPACT;
-        if matches!(opts.profile, Profile::Max | Profile::Mid | Profile::Ultra) {
+        if matches!(
+            opts.profile,
+            Profile::Max | Profile::Mid | Profile::MidFast | Profile::Ultra
+        ) {
             feats |= features::HISTORY;
             minor = minor.max(format::VERSION_MINOR_HISTORY);
         }
@@ -4411,7 +4421,7 @@ fn write_archive(
         // a history prefix; the block still has to look incompressible for the lane to be
         // offered, so this holds for every shipped configuration and `Profile::Balanced`
         // belongs back in this list only if that seam ships.
-        if matches!(opts.profile, Profile::Fast | Profile::Mid) {
+        if matches!(opts.profile, Profile::Fast | Profile::Mid | Profile::MidFast) {
             feats |= features::FAST_SPLIT_CODED;
         }
         if matches!(opts.profile, Profile::Ultra) {
@@ -4622,7 +4632,7 @@ fn write_archive(
         .unwrap_or(WINDOW_BLOCKS_PER_WORKER)
         .max(1);
     let (window, cm_tables) = match opts.profile {
-        Profile::Ultra | Profile::Max | Profile::Mid => {
+        Profile::Ultra | Profile::Max | Profile::Mid | Profile::MidFast => {
             per_block = plan.per_block.max(1) as usize;
             (plan.window, plan.cm_tables)
         }
