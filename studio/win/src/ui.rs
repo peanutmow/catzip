@@ -10,8 +10,11 @@ use catm_core::model::{ArchiveView, Column};
 
 use crate::app::{app, d, trace};
 use crate::ffi::*;
-use crate::theme;
+use crate::frame;
 use crate::icons;
+use crate::look::{Palette, TITLE_HEIGHT};
+use crate::surface::Surface;
+use crate::theme;
 
 pub const ID_TOOLBAR: usize = 1000;
 pub const ID_LIST: usize = 1001;
@@ -399,7 +402,9 @@ pub fn layout() {
     unsafe { GetClientRect(a.hwnd, &mut rc) };
 
     let pad = d(6);
-    let mut top = 0;
+    // The window's own title bar owns the top of the client area; every control
+    // and every painted row starts below it.
+    let mut top = d(TITLE_HEIGHT);
     if !a.toolbar.is_null() {
         // SAFETY: live toolbar (the null case is the window's own creation).
         unsafe {
@@ -408,8 +413,8 @@ pub fn layout() {
         let mut tr = RECT::default();
         unsafe { GetWindowRect(a.toolbar, &mut tr) };
         let h = tr.bottom - tr.top;
-        unsafe { MoveWindow(a.toolbar, 0, 0, rc.right - rc.left, h, 1) };
-        top = h;
+        unsafe { MoveWindow(a.toolbar, 0, top, rc.right - rc.left, h, 1) };
+        top += h;
     }
 
     let status_h = d(24);
@@ -441,9 +446,14 @@ pub fn apply_theme() {
     let a = app();
     let dark = wants_dark();
     a.dark = dark;
+    a.accent = theme::accent();
+    a.pal = Palette::of(dark, a.accent);
     crate::app::trace(&format!(
-        "theme {} stored={:?}",
+        "theme {} accent #{:02x}{:02x}{:02x} stored={:?}",
         if dark { "dark" } else { "light" },
+        a.pal.accent.r,
+        a.pal.accent.g,
+        a.pal.accent.b,
         a.settings.theme_word()
     ));
     theme::apply(a.hwnd, a.list, a.toolbar, a.status, dark);
@@ -457,6 +467,7 @@ pub fn apply_theme() {
     update_status();
 }
 
+#[allow(dead_code)]
 pub fn build_menu() -> HMENU {
     let a = app();
     // SAFETY: menu handles created here belong to this window; every text
@@ -765,4 +776,171 @@ pub fn column_format(col: Column) -> i32 {
 /// Everything the list shows, for a test that cannot open a window.
 pub fn rows_of(view: &ArchiveView) -> usize {
     view.rows.len()
+}
+
+// ------------------------------------------------------------------ painting
+
+/// Everything the window shows, painted in one place: one `Surface` for the whole
+/// client area, then one `BitBlt`. `WM_ERASEBKGND` answers 1 and the background is
+/// painted here, which is what removes the flash a resize used to have.
+pub fn paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    // SAFETY: the paint cycle of a live window, opened and closed around one blit.
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    if hdc.is_null() {
+        return;
+    }
+    let a = app();
+    // Copied out first: the paint reads the palette and writes nothing.
+    let pal = a.pal;
+    let title = a.title_text();
+    let active = a.active;
+    if let Some(s) = Surface::begin(hwnd) {
+        let (w, h) = s.size();
+        s.fill(rect(0, 0, w, h), pal.bg);
+        frame::paint(&s, &pal, &title, active);
+        s.present(hdc);
+        s.finish();
+    }
+    // SAFETY: the paint cycle opened above.
+    unsafe {
+        EndPaint(hwnd, &ps);
+    }
+}
+
+/// Invalidate the whole window, without erasing: the paint code owns every pixel.
+pub fn invalidate_all() {
+    let a = app();
+    if a.hwnd.is_null() {
+        return;
+    }
+    // SAFETY: this thread's own window.
+    unsafe {
+        InvalidateRect(a.hwnd, std::ptr::null(), 0);
+    }
+}
+
+/// Invalidate the title bar's strip only, which is all a hover changes.
+pub fn invalidate_title() {
+    let a = app();
+    if a.hwnd.is_null() {
+        return;
+    }
+    let r = rect(0, 0, 1 << 16, d(TITLE_HEIGHT));
+    // SAFETY: as above, with a local rectangle.
+    unsafe {
+        InvalidateRect(a.hwnd, &r, 0);
+    }
+}
+
+/// The client coordinates in a mouse message's `LPARAM`.
+pub fn mouse_point(l: LPARAM) -> POINT {
+    POINT {
+        x: (l & 0xffff) as u16 as i16 as i32,
+        y: ((l >> 16) & 0xffff) as u16 as i16 as i32,
+    }
+}
+
+/// Ask for one `WM_MOUSELEAVE` when the pointer leaves the window, so a hover
+/// fill does not stay behind. Cheap enough to ask for on every move: Windows only
+/// posts the message once per entry.
+fn track_leave() {
+    let a = app();
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as DWORD,
+        dwFlags: TME_LEAVE,
+        hwndTrack: a.hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: the struct is the documented size and names this thread's window.
+    unsafe {
+        TrackMouseEvent(&mut tme);
+    }
+}
+
+/// A pointer move inside the client area: the title bar's cells, and, from here
+/// on, the painted bar, path row, list and status bar.
+pub fn on_mouse_move(l: LPARAM) {
+    track_leave();
+    let a = app();
+    let pt = mouse_point(l);
+    let mut rc = RECT::default();
+    // SAFETY: a live window and a local rectangle.
+    if unsafe { GetClientRect(a.hwnd, &mut rc) } == 0 {
+        return;
+    }
+    let hot = if pt.y < d(TITLE_HEIGHT) {
+        frame::button_at(pt.x, rc.right)
+    } else {
+        None
+    };
+    if hot != a.title_hot {
+        a.title_hot = hot;
+        invalidate_title();
+    }
+}
+
+/// The pointer left the window or the caption: nothing is hot any more.
+pub fn on_mouse_leave() {
+    let a = app();
+    let mut changed = false;
+    if a.title_hot.take().is_some() {
+        changed = true;
+    }
+    if a.title_pressed.take().is_some() {
+        changed = true;
+    }
+    if changed {
+        invalidate_title();
+    }
+}
+
+/// A left button press: a title bar cell is armed, and from step 5 on the list and
+/// the bar answer here too.
+pub fn on_lbutton_down(l: LPARAM) {
+    let a = app();
+    let pt = mouse_point(l);
+    let mut rc = RECT::default();
+    // SAFETY: a live window and a local rectangle.
+    if unsafe { GetClientRect(a.hwnd, &mut rc) } == 0 {
+        return;
+    }
+    if pt.y < d(TITLE_HEIGHT) {
+        a.title_pressed = frame::button_at(pt.x, rc.right);
+        a.title_hot = a.title_pressed;
+        invalidate_title();
+    }
+}
+
+/// A left button release: a title bar cell fires if the pointer is still on it.
+pub fn on_lbutton_up(l: LPARAM) {
+    let a = app();
+    let pt = mouse_point(l);
+    let mut rc = RECT::default();
+    // SAFETY: a live window and a local rectangle.
+    if unsafe { GetClientRect(a.hwnd, &mut rc) } == 0 {
+        return;
+    }
+    let pressed = a.title_pressed.take();
+    if let Some(which) = pressed {
+        let still = pt.y < d(TITLE_HEIGHT) && frame::button_at(pt.x, rc.right) == Some(which);
+        invalidate_title();
+        if still {
+            let cmd = match which {
+                frame::TitleButton::Minimise => SC_MINIMIZE,
+                frame::TitleButton::Maximise => {
+                    // SAFETY: a pure query on a live window.
+                    if unsafe { IsZoomed(a.hwnd) } != 0 {
+                        SC_RESTORE
+                    } else {
+                        SC_MAXIMIZE
+                    }
+                }
+                frame::TitleButton::Close => SC_CLOSE,
+            };
+            // SAFETY: asking this window to minimise, maximise or close through
+            // the same system commands a caption would send.
+            unsafe { PostMessageW(a.hwnd, WM_SYSCOMMAND, cmd, 0) };
+        }
+    }
 }

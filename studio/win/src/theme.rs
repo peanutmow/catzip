@@ -156,6 +156,30 @@ pub fn palette() -> Palette {
     }
 }
 
+/// The accent colour the person set in Windows: `HKCU\Software\Microsoft/// \Windows\DWM\AccentColor`, a DWORD in RRGGBB order. A build with no value
+/// stored, or a value that could not carry text, falls back through
+/// [`crate::look::accent_from`] to the blue this program ships with.
+pub fn accent() -> crate::look::Rgb {
+    let sub = wide(r"Software\Microsoft\Windows\DWM");
+    let name = wide("AccentColor");
+    let mut value: DWORD = 0;
+    let mut bytes: DWORD = std::mem::size_of::<DWORD>() as DWORD;
+    // SAFETY: a DWORD out-parameter and NUL-terminated names; a read of this
+    // user's own settings.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut value as *mut DWORD as *mut std::ffi::c_void,
+            &mut bytes,
+        )
+    };
+    crate::look::accent_from(if rc == 0 { Some(value) } else { None })
+}
+
 /// Whether the system is set to dark apps.
 pub fn system_is_dark() -> bool {
     let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");

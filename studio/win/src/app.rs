@@ -11,6 +11,8 @@ use catm_core::model::ArchiveView;
 use catm_core::settings::Settings;
 
 use crate::ffi::*;
+use crate::frame::TitleButton;
+use crate::look::{Palette, Rgb};
 
 pub struct App {
     pub hwnd: HWND,
@@ -18,8 +20,18 @@ pub struct App {
     pub dpi: u32,
     pub hc: bool,
     /// The palette in force: resolved from the setting and the system once, at
-    /// start and whenever the person picks another one.
+    /// start and whenever the person picks another one. `pal` is what every
+    /// painted pixel reads, and `accent` is the one colour that comes from
+    /// Windows rather than from `look`.
     pub dark: bool,
+    pub accent: Rgb,
+    pub pal: Palette,
+    /// Whether this window is the active one: a title bar draws its name greyed
+    /// when it is not.
+    pub active: bool,
+    /// The title bar cell under the pointer, and the one held down.
+    pub title_hot: Option<TitleButton>,
+    pub title_pressed: Option<TitleButton>,
     pub font: HFONT,
     pub toolbar: HWND,
     pub list: HWND,
@@ -71,11 +83,25 @@ pub fn install(a: Box<App>) {
     }
 }
 
+/// This window's DPI, or 96 before one exists: the geometry helpers are used by
+/// tests and by the first messages a window receives, neither of which has run
+/// `install` yet.
+pub fn dpi() -> i32 {
+    // SAFETY: a read of the pointer installed once in `main`; null means "no
+    // window yet", which answers 96 rather than faulting.
+    unsafe {
+        if APP.is_null() {
+            96
+        } else {
+            (*APP).dpi as i32
+        }
+    }
+}
+
 /// Scale a 96-dpi measurement to this window's DPI.
 pub fn d(v: i32) -> i32 {
-    let dpi = app().dpi as i32;
     // SAFETY: a pure integer helper.
-    unsafe { MulDiv(v, dpi, 96) }
+    unsafe { MulDiv(v, dpi(), 96) }
 }
 
 pub fn trace(line: &str) {
@@ -98,6 +124,17 @@ pub fn message_box(title: &str, text: &str, flags: UINT) -> i32 {
 
 pub fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+impl App {
+    /// What the title bar says: the archive's name, or the program's own when no
+    /// archive is open.
+    pub fn title_text(&self) -> String {
+        match self.path.as_ref() {
+            Some(p) => file_name(p),
+            None => "CAT Manager".to_string(),
+        }
+    }
 }
 
 pub fn file_name(p: &std::path::Path) -> String {

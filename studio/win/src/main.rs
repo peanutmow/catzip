@@ -14,6 +14,7 @@ mod app;
 mod commands;
 mod dialogs;
 mod ffi;
+mod frame;
 mod icons;
 mod look;
 mod shell;
@@ -109,8 +110,36 @@ unsafe extern "system" fn wndproc_dialog(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
 
 unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        // The client area is the whole window: our own paint covers the place a
+        // caption and a system border used to take.
+        WM_NCCALCSIZE => {
+            if w == 0 {
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            0
+        }
+        WM_NCHITTEST => frame::hit_test(hwnd, l),
+        WM_GETMINMAXINFO => frame::get_min_max(hwnd, l),
+        WM_NCACTIVATE => {
+            // Answer 1 - "the frame is painted" - and repaint our own title bar,
+            // whose name greys out when the window is not the active one.
+            ui::invalidate_title();
+            1
+        }
+        WM_NCPAINT => 0,
+        WM_ACTIVATE => {
+            app().active = (w & 0xffff) != WA_INACTIVE;
+            ui::invalidate_title();
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint(hwnd);
+            0
+        }
         WM_SIZE => {
             layout();
+            ui::invalidate_all();
             0
         }
         WM_SETFOCUS => {
@@ -120,17 +149,28 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
             }
             0
         }
-        WM_ERASEBKGND => theme::erase_face(hwnd, w as HDC),
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => theme::face_ctl(w as HDC),
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => theme::field_ctl(w as HDC),
-        WM_DRAWITEM => {
-            // SAFETY: `l` is the DRAWITEMSTRUCT of a button this window owns, and
-            // the device context in it is only used for this draw.
-            if theme::draw_button(&*(l as *const DRAWITEMSTRUCT)) {
-                1
-            } else {
-                0
-            }
+        WM_MOUSEMOVE => {
+            ui::on_mouse_move(l);
+            0
+        }
+        WM_NCMOUSEMOVE => {
+            ui::on_mouse_leave();
+            // A move over the caption is still a move; the cells must light up
+            // again when the pointer comes back to them.
+            ui::on_mouse_move(l);
+            0
+        }
+        WM_MOUSELEAVE => {
+            ui::on_mouse_leave();
+            0
+        }
+        WM_LBUTTONDOWN => {
+            ui::on_lbutton_down(l);
+            0
+        }
+        WM_LBUTTONUP => {
+            ui::on_lbutton_up(l);
+            0
         }
         WM_COMMAND => {
             let id = w & 0xffff;
@@ -141,7 +181,8 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
                 let mut asked = false;
                 if let Some(ui_add) = a.add.as_ref() {
                     if l as HWND == ui_add.profile {
-                        let i = dialog_combo_index(ui_add.profile).min(catm_core::profile::ALL.len() - 1);
+                        let i = dialog_combo_index(ui_add.profile)
+                            .min(catm_core::profile::ALL.len() - 1);
                         set_window_text(ui_add.desc, catm_core::profile::ALL[i].description());
                         asked = true;
                     }
@@ -170,8 +211,14 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
                         // The transcript records what the keyboard did, not what
                         // the window thinks it did.
                         let info = &*(l as *const NMLISTVIEW);
-                        if info.uChanged & LVIS_SELECTED != 0 && info.uNewState & LVIS_SELECTED != 0 {
-                            if let Some(row) = a.view.as_ref().and_then(|v| v.rows.get(info.iItem.max(0) as usize)) {
+                        if info.uChanged & LVIS_SELECTED != 0
+                            && info.uNewState & LVIS_SELECTED != 0
+                        {
+                            if let Some(row) = a
+                                .view
+                                .as_ref()
+                                .and_then(|v| v.rows.get(info.iItem.max(0) as usize))
+                            {
                                 trace(&format!("select {} {}", info.iItem, row.name));
                             }
                         }
@@ -231,12 +278,11 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
             0
         }
         WM_SETTINGCHANGE => {
-            // A theme or High Contrast change repaints every control by itself;
-            // the toolbar's icons are bitmaps, so they are rebuilt from the
-            // palette the system now reports.
+            // The palette follows the system when the person asked it to; the
+            // accent follows the DWM value.
             let a = app();
             a.hc = is_high_contrast();
-            rebuild_toolbar();
+            ui::apply_theme();
             0
         }
         WM_DPICHANGED => {
@@ -248,7 +294,23 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
             if !old.is_null() {
                 DeleteObject(old as HGDIOBJ);
             }
+            // SAFETY: `l` is the suggested window rectangle Windows handed us.
+            unsafe {
+                if l != 0 {
+                    let r = &*(l as *const RECT);
+                    SetWindowPos(
+                        hwnd,
+                        NULL_HWND,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
             layout();
+            ui::invalidate_all();
             0
         }
         WM_CLOSE => {
@@ -410,6 +472,11 @@ fn main() {
         dpi: dpi_override.unwrap_or(96),
         hc: is_high_contrast() || hc_forced,
         dark: false,
+        accent: crate::look::accent_from(None),
+        pal: crate::look::Palette::light(crate::look::accent_from(None)),
+        active: false,
+        title_hot: None,
+        title_pressed: None,
         font: std::ptr::null_mut(),
         toolbar: NULL_HWND,
         list: NULL_HWND,
@@ -453,14 +520,16 @@ fn main() {
     ] {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as UINT,
-            style: CS_HREDRAW | CS_VREDRAW,
+            // Double clicks come as their own message, and the background brush is
+            // none: the paint code fills every pixel itself.
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(proc_),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: inst,
             hIcon: std::ptr::null_mut(),
             hCursor: cursor,
-            hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
+            hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: class,
             hIconSm: std::ptr::null_mut(),
@@ -492,7 +561,10 @@ fn main() {
             0,
             main_class.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            // A frame of our own: no caption, a thick frame for the resize
+            // border, and both boxes so minimise and maximise work.
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
+                | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             MulDiv(920, a.dpi as i32, 96),

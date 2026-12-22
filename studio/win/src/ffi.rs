@@ -1159,3 +1159,29 @@ pub fn rect_h(r: &RECT) -> i32 {
 pub fn hit(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
+
+// ---------------------------------------------------------------- frame
+
+pub const WM_NCMOUSEMOVE: UINT = 0x00A0;
+pub const WM_NCLBUTTONDBLCLK: UINT = 0x00A3;
+pub const WA_INACTIVE: usize = 0;
+pub const MONITOR_DEFAULTTONEAREST: DWORD = 2;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct MONITORINFO {
+    pub cbSize: DWORD,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: DWORD,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn MonitorFromWindow(hwnd: HWND, flags: DWORD) -> *mut c_void;
+    pub fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MONITORINFO) -> BOOL;
+}
+
+pub const CS_DBLCLKS: UINT = 0x0008;
+pub const SWP_NOSIZE: UINT = 0x0001;
+pub const SWP_NOMOVE: UINT = 0x0002;
