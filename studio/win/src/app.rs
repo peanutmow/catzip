@@ -42,7 +42,6 @@ pub struct App {
     pub bar: crate::bar::Bar,
     /// The list's row model and selection.
     pub rows: crate::list::ListState,
-    pub status: HWND,
     /// The two halves of the status bar, built once per change.
     pub status_left: String,
     pub status_right: String,

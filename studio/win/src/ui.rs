@@ -280,61 +280,46 @@ pub fn status_text() -> (String, String) {
 }
 
 pub fn set_status(text: &str) {
-    let a = app();
-    if a.status.is_null() {
-        return;
-    }
-    let t = wide(text);
-    // SAFETY: the status bar is live and the text is NUL-terminated.
-    unsafe {
-        SendMessageW(a.status, SB_SETTEXTW, 0, t.as_ptr() as LPARAM);
-    }
+    app().status_left = text.to_string();
+    invalidate_status();
 }
 
 pub fn set_status_right(text: &str) {
+    app().status_right = text.to_string();
+    invalidate_status();
+}
+
+/// Invalidate the status bar's strip.
+pub fn invalidate_status() {
     let a = app();
-    if a.status.is_null() {
+    if a.hwnd.is_null() {
         return;
     }
-    let t = wide(text);
-    // SAFETY: as above.
+    let mut rc = RECT::default();
+    // SAFETY: a live window and a local rectangle.
+    if unsafe { GetClientRect(a.hwnd, &mut rc) } == 0 {
+        return;
+    }
+    let r = crate::status::strip(rc.right, rc.bottom);
+    // SAFETY: this thread's own window and a local rectangle.
     unsafe {
-        SendMessageW(a.status, SB_SETTEXTW, 1, t.as_ptr() as LPARAM);
+        InvalidateRect(a.hwnd, &r, 0);
     }
 }
 
 pub fn update_status() {
     let (left, right) = status_text();
-    app().status_left = left.clone();
-    app().status_right = right.clone();
-    set_status(&left);
-    set_status_right(&right);
+    app().status_left = left;
+    app().status_right = right;
+    invalidate_status();
 }
 
 // ------------------------------------------------------------------ layout
 
-/// Place what is left of the native window furniture: only the status bar, until
-/// the painted one takes its place.
+/// Nothing of the window is a control any more, so a resize has nothing to place:
+/// every strip is computed from the client rectangle when it is painted.
 pub fn layout() {
-    let a = app();
-    if a.status.is_null() {
-        return;
-    }
-    let mut rc = RECT::default();
-    // SAFETY: the window is live.
-    unsafe { GetClientRect(a.hwnd, &mut rc) };
-    let status_h = d(24);
-    // SAFETY: a live child window of this thread.
-    unsafe {
-        MoveWindow(
-            a.status,
-            0,
-            rc.bottom - status_h,
-            rc.right - rc.left,
-            status_h,
-            1,
-        );
-    }
+    invalidate_all();
 }
 
 // ------------------------------------------------------------------ columns
@@ -410,7 +395,7 @@ pub fn apply_theme() {
         a.pal.accent.b,
         a.settings.theme_word()
     ));
-    theme::apply(a.hwnd, a.status, dark);
+    theme::apply(a.hwnd, dark);
     unsafe {
         InvalidateRect(a.hwnd, std::ptr::null(), 1);
         UpdateWindow(a.hwnd);
@@ -536,6 +521,7 @@ pub fn paint(hwnd: HWND) {
         if a.view.is_some() {
             crate::list::paint(&s, &pal);
         }
+        crate::status::paint(&s, &pal);
         s.present(hdc);
         s.finish();
     }

@@ -346,7 +346,7 @@ thread_local! {
 
 /// Set a window's palette: its own background and text, and each child's theme
 /// class. Called at start and whenever the person picks another theme.
-pub fn apply(hwnd: HWND, status: HWND, dark: bool) {
+pub fn apply(hwnd: HWND, dark: bool) {
     // SAFETY: this thread's windows; the palette is this thread's too.
     unsafe {
         PALETTE = Palette::of(dark);
@@ -355,7 +355,6 @@ pub fn apply(hwnd: HWND, status: HWND, dark: bool) {
     set_process_dark(dark);
     title_bar(hwnd, dark);
     theme_window(hwnd, dark, None);
-    theme_window(status, dark, Some("DarkMode_Explorer"));
 
     let p = palette();
     // The list is one of the few controls whose colours a program is allowed to
@@ -363,7 +362,6 @@ pub fn apply(hwnd: HWND, status: HWND, dark: bool) {
     // SAFETY: messages to our own controls.
     unsafe {
         InvalidateRect(hwnd, std::ptr::null(), 1);
-        InvalidateRect(status, std::ptr::null(), 1);
     }
 }
 

@@ -21,6 +21,7 @@ mod list;
 mod look;
 mod pathbar;
 mod shell;
+mod status;
 mod surface;
 mod theme;
 mod ui;
@@ -472,7 +473,6 @@ fn main() {
         empty_hot: None,
         empty_pressed: None,
         font: std::ptr::null_mut(),
-        status: NULL_HWND,
         view: None,
         path: None,
         settings,
@@ -586,19 +586,6 @@ fn main() {
         );
     }
 
-    a.status = create_window(
-        "msctls_statusbar32",
-        "",
-        WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
-        0,
-        a.hwnd,
-        ID_STATUS,
-    );
-    unsafe {
-        SendMessageW(a.status, SB_SETMINHEIGHT, app::d(22) as WPARAM, 0);
-        let parts = [app::d(620), -1];
-        SendMessageW(a.status, SB_SETPARTS, 2, parts.as_ptr() as LPARAM);
-    }
     // Dropping files on the window is an Add.
     unsafe { DragAcceptFiles(a.hwnd, 1) };
 
