@@ -412,7 +412,6 @@ fn main() {
         toolbar: NULL_HWND,
         list: NULL_HWND,
         status: NULL_HWND,
-        buttons: Vec::new(),
         view: None,
         path: None,
         settings,
@@ -523,6 +522,8 @@ fn main() {
         let ex = LVS_EX_FULLROWSELECT | LVS_EX_HEADERDRAGDROP | LVS_EX_DOUBLEBUFFER;
         SendMessageW(a.list, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as WPARAM, ex as LPARAM);
     }
+    // The row images: a folder and a sheet, at this window's scale.
+    build_list_images(a.list);
     for (i, col) in COLUMNS.iter().enumerate() {
         let title = wide(col.title());
         let mut c = LVCOLUMNW {
@@ -551,19 +552,6 @@ fn main() {
         let parts = [app::d(620), -1];
         SendMessageW(a.status, SB_SETPARTS, 2, parts.as_ptr() as LPARAM);
     }
-    for (cmd, text) in BUTTONS {
-        let b = create_window(
-            "BUTTON",
-            text,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            0,
-            a.hwnd,
-            ID_BTN0 + button_slot(cmd),
-        );
-        a.buttons.push(b);
-    }
-    show_buttons_for_advanced();
-
     // Dropping files on the window is an Add.
     unsafe { DragAcceptFiles(a.hwnd, 1) };
 

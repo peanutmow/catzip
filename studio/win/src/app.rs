@@ -24,7 +24,6 @@ pub struct App {
     pub toolbar: HWND,
     pub list: HWND,
     pub status: HWND,
-    pub buttons: Vec<HWND>,
     /// The archive on screen, and its path.
     pub view: Option<ArchiveView>,
     pub path: Option<PathBuf>,

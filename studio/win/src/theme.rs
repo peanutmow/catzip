@@ -350,6 +350,34 @@ pub fn apply(hwnd: HWND, list: HWND, toolbar: HWND, status: HWND, dark: bool) {
     }
 }
 
+/// Whether the palette in force is the dark one.
+pub fn is_dark() -> bool {
+    palette().dark
+}
+
+/// Ask `uxtheme` for the dark part of a control's own class. Windows' dark themes
+/// are per class: an edit field and a combo box answer to `DarkMode_CFD`, a push
+/// button and a scroll bar to `DarkMode_Explorer`. Called as each control is
+/// created, because a themed part draws itself with the theme it was given and
+/// not with the colours the parent reports.
+pub fn theme_child(hwnd: HWND, class: &str) {
+    if hwnd.is_null() || !is_dark() {
+        return;
+    }
+    let name = match class {
+        "EDIT" | "COMBOBOX" => "DarkMode_CFD",
+        "BUTTON" | "SCROLLBAR" => "DarkMode_Explorer",
+        _ => return,
+    };
+    if let Some(api) = DarkApi::load() {
+        api.allow_window(hwnd, true);
+    }
+    let w = wide(name);
+    let empty = wide("");
+    // SAFETY: a live window and NUL-terminated strings.
+    unsafe { SetWindowTheme(hwnd, w.as_ptr(), empty.as_ptr()) };
+}
+
 /// `WM_CTLCOLORSTATIC` / `WM_CTLCOLORBTN`: a label or a checkbox on the window's
 /// face, in the palette's text colour. Both the brush and the device context's
 /// text background have to be set, or Windows leaves a patch of the default white

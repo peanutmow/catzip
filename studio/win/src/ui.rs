@@ -16,7 +16,6 @@ use crate::icons;
 pub const ID_TOOLBAR: usize = 1000;
 pub const ID_LIST: usize = 1001;
 pub const ID_STATUS: usize = 1002;
-pub const ID_BTN0: usize = 1010;
 
 pub const CMD_OPEN: usize = 200;
 pub const CMD_CLOSE: usize = 201;
@@ -36,19 +35,6 @@ pub const CMD_THEME_LIGHT: usize = 233;
 pub const CMD_THEME_DARK: usize = 234;
 pub const CMD_SHELL: usize = 231;
 pub const CMD_ABOUT: usize = 240;
-
-/// The row of buttons: the three a first run shows, then the Advanced six.
-pub const BUTTONS: [(usize, &str); 9] = [
-    (CMD_ADD, "&Add to archive..."),
-    (CMD_EXTRACT_TO, "&Extract to..."),
-    (CMD_EXTRACT_HERE, "E&xtract here"),
-    (CMD_VIEW, "&View"),
-    (CMD_TEST, "&Test"),
-    (CMD_VERIFY, "&Verify stored"),
-    (CMD_INFO, "&Info"),
-    (CMD_REPAIR, "&Repair to a new name..."),
-    (CMD_FIND, "Fi&nd..."),
-];
 
 pub fn create_window(
     class: &str,
@@ -82,6 +68,9 @@ pub fn create_window(
     if !h.is_null() {
         // SAFETY: h is the window just created.
         unsafe { SendMessageW(h, WM_SETFONT, app().font as WPARAM, 1) };
+        // A themed part - a text field, a combo box - draws its own frame, so it
+        // has to be told about the dark palette as it is created.
+        crate::theme::theme_child(h, class);
     }
     h
 }
@@ -105,8 +94,63 @@ unsafe extern "system" fn wndproc_group(hwnd: HWND, msg: UINT, w: WPARAM, l: LPA
         }
         return 1;
     }
+    if msg == WM_PAINT {
+        // SAFETY: the paint state is this window's, filled in by BeginPaint and
+        // balanced by EndPaint before the device context goes away.
+        unsafe { paint_group(hwnd) };
+        return 0;
+    }
     // SAFETY: the procedure this one replaced, for every other message.
     unsafe { CallWindowProcW(GROUP_PREV, hwnd, msg, w, l) }
+}
+
+/// A group box in the palette's own colours: the face behind everything, a one
+/// pixel frame whose top edge runs through the caption's middle, and the caption
+/// itself on the face. Windows draws those three with the system's light colours,
+/// which is why a stock group box leaves a bright rectangle in a dark dialog.
+///
+/// # Safety
+/// `hwnd` must be the group box this procedure was installed on and must be in a
+/// paint cycle.
+unsafe fn paint_group(hwnd: HWND) {
+    let p = crate::theme::palette();
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    if hdc.is_null() {
+        return;
+    }
+    let mut rc = RECT::default();
+    GetClientRect(hwnd, &mut rc);
+    FillRect(hdc, &rc, crate::theme::brush(p.face));
+
+    // The caption, and a rect tall enough for it, which sets where the frame's top
+    // edge sits.
+    let mut text = [0u16; 128];
+    let len = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+    SelectObject(hdc, crate::app::app().font);
+    SetBkMode(hdc, BK_TRANSPARENT);
+    let mut cap = RECT { left: d(9), top: 0, right: rc.right - d(9), bottom: 0 };
+    DrawTextW(hdc, text.as_ptr(), len as i32, &mut cap, DT_SINGLELINE | DT_CALCRECT);
+    let top = ((cap.bottom - cap.top) / 2).max(1);
+
+    // The frame: four one pixel strips, so nothing is drawn twice.
+    let edge = crate::theme::brush(p.edge);
+    let lines = [
+        RECT { left: 0, top, right: rc.right, bottom: top + 1 },
+        RECT { left: 0, top: rc.bottom - 1, right: rc.right, bottom: rc.bottom },
+        RECT { left: 0, top, right: 1, bottom: rc.bottom },
+        RECT { left: rc.right - 1, top, right: rc.right, bottom: rc.bottom },
+    ];
+    for line in lines {
+        FillRect(hdc, &line, edge);
+    }
+    // The caption sits in the frame's gap, so the line does not cross the text.
+    let mut gap = RECT { left: d(6), top: 0, right: cap.right + d(9), bottom: top * 2 };
+    FillRect(hdc, &gap, crate::theme::brush(p.face));
+    let mut cap = RECT { left: d(9), top: 1, right: rc.right - d(9), bottom: top * 2 };
+    SetTextColor(hdc, p.text);
+    DrawTextW(hdc, text.as_ptr(), len as i32, &mut cap, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+    EndPaint(hwnd, &ps);
 }
 
 /// See [`wndproc_group`]: one group box at a time, which is what the Add dialog
@@ -114,6 +158,10 @@ unsafe extern "system" fn wndproc_group(hwnd: HWND, msg: UINT, w: WPARAM, l: LPA
 pub fn flatten_group_box(group: HWND) {
     // SAFETY: the button was just created and is the only one this proc serves.
     unsafe {
+        // WS_CLIPCHILDREN: this frame is drawn on the group box's own device
+        // context, which must not paint over the fields sitting inside it.
+        let style = GetWindowLongPtrW(group, GWL_STYLE) as usize;
+        SetWindowLongPtrW(group, GWL_STYLE, (style | WS_CLIPCHILDREN as usize) as isize);
         GROUP_PREV = SetWindowLongPtrW(group, -4, wndproc_group as usize as isize);
     }
 }
@@ -155,22 +203,6 @@ pub fn is_high_contrast() -> bool {
         )
     };
     ok != 0 && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0
-}
-
-/// The buttons this window shows: three, or nine when Advanced is on.
-pub fn button_row() -> &'static [(usize, &'static str)] {
-    if app().advanced_shown {
-        &BUTTONS
-    } else {
-        &BUTTONS[..3]
-    }
-}
-
-pub fn button_slot(cmd: usize) -> usize {
-    BUTTONS
-        .iter()
-        .position(|(c, _)| *c == cmd)
-        .unwrap_or(0)
 }
 
 // ------------------------------------------------------------------ list
@@ -249,7 +281,9 @@ pub fn fill_list() {
         set_status("No archive open. Use Open, Add to archive, or drop files here.");
         return;
     };
-    let rows: Vec<(String, String, String, String, String)> = view
+    // The sixth field is the row's image: a folder or a sheet, from the ImageList
+    // built in `build_list_images`.
+    let rows: Vec<(String, String, String, String, String, i32)> = view
         .rows
         .iter()
         .filter(|r| match &a.filter {
@@ -263,16 +297,18 @@ pub fn fill_list() {
                 r.packed_text(),
                 r.ratio_text(),
                 r.modified_text(),
+                if r.is_dir() { 0 } else { 1 },
             )
         })
         .collect();
     for (i, cells) in rows.iter().enumerate() {
         let name = wide(&cells.0);
         let mut item = LVITEMW {
-            mask: LVIF_TEXT,
+            mask: LVIF_TEXT | LVIF_IMAGE,
             iItem: i as i32,
             iSubItem: 0,
             pszText: name.as_ptr() as *mut WCHAR,
+            iImage: cells.5,
             ..Default::default()
         };
         // SAFETY: `item` points at a NUL-terminated buffer for the duration.
@@ -355,7 +391,7 @@ pub fn layout() {
     let a = app();
     // A window is created before its children are, and COMCTL32 asks for a size
     // during creation; nothing to lay out yet is not an error.
-    if a.list.is_null() || a.status.is_null() || a.buttons.len() < BUTTONS.len() {
+    if a.list.is_null() || a.status.is_null() {
         return;
     }
     let mut rc = RECT::default();
@@ -377,51 +413,13 @@ pub fn layout() {
     }
 
     let status_h = d(24);
-    let btn_h = d(23);
     let gap = d(6);
-    let rows = if a.advanced_shown { 2 } else { 1 };
-    let buttons_h = rows * (btn_h + gap) + gap;
     let bottom = rc.bottom - status_h;
-    let list_h = (bottom - top - buttons_h - gap).max(d(40));
+    let list_h = (bottom - top - gap).max(d(40));
     // SAFETY: live child windows.
     unsafe {
         MoveWindow(a.list, pad, top + gap, (rc.right - pad * 2).max(d(40)), list_h, 1);
         MoveWindow(a.status, 0, rc.bottom - status_h, rc.right, status_h, 1);
-    }
-
-    let visible: Vec<usize> = button_row().iter().map(|(c, _)| *c).collect();
-    let mut y = top + gap + list_h + gap;
-    let primary_w = d(168);
-    let mut x = pad;
-    for cmd in visible.iter().take(3) {
-        if let Some(&hwnd) = a.buttons.get(button_slot(*cmd)) {
-            unsafe { MoveWindow(hwnd, x, y, primary_w, btn_h, 1) };
-        }
-        x += primary_w + gap;
-    }
-    if visible.len() > 3 {
-        y += btn_h + gap;
-        let n = visible.len() - 3;
-        let w = ((rc.right - pad * 2 - gap * (n as i32 - 1)) / n as i32).clamp(d(80), d(180));
-        let mut x2 = pad;
-        for cmd in visible.iter().skip(3) {
-            if let Some(&hwnd) = a.buttons.get(button_slot(*cmd)) {
-                unsafe { MoveWindow(hwnd, x2, y, w, btn_h, 1) };
-            }
-            x2 += w + gap;
-        }
-    }
-}
-
-pub fn show_buttons_for_advanced() {
-    let a = app();
-    let visible: Vec<usize> = button_row().iter().map(|(c, _)| *c).collect();
-    for (i, (cmd, _)) in BUTTONS.iter().enumerate() {
-        if let Some(h) = a.buttons.get(i) {
-            let show = visible.contains(cmd);
-            // SAFETY: live buttons.
-            unsafe { ShowWindow(*h, if show { SW_SHOW } else { SW_HIDE }) };
-        }
     }
 }
 
@@ -449,11 +447,6 @@ pub fn apply_theme() {
         a.settings.theme_word()
     ));
     theme::apply(a.hwnd, a.list, a.toolbar, a.status, dark);
-    // The buttons and the list's rows are the system's, so they only need the
-    // colour their own window class will use on the next paint.
-    for b in &a.buttons {
-        theme::theme_window(*b, dark, None);
-    }
     unsafe {
         InvalidateRect(a.hwnd, std::ptr::null(), 1);
         UpdateWindow(a.hwnd);
@@ -556,6 +549,66 @@ pub fn refresh_menu() {
 
 // ------------------------------------------------------------------ toolbar
 
+/// One icon as a 32-bit top-down DIB section, ready for `ImageList_Add`. The asset
+/// is already BGRA, premultiplied and top-down, so this is a copy and never a
+/// decode.
+///
+/// # Safety
+/// Creates GDI objects; the caller owns the bitmap and must delete it.
+unsafe fn dib(name: &str, px: u32) -> Option<HBITMAP> {
+    let data = icons::image(name, px);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
+            biWidth: px as i32,
+            biHeight: -(px as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [0; 3],
+    };
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let bmp = CreateDIBSection(
+        std::ptr::null_mut(),
+        &info,
+        DIB_RGB_COLORS,
+        &mut bits,
+        std::ptr::null_mut(),
+        0,
+    );
+    if bmp.is_null() || bits.is_null() {
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), bits as *mut u8, data.len());
+    Some(bmp)
+}
+
+/// The list's row images - a folder at 0, a sheet at 1 - in one ImageList the
+/// list view owns from here on, at the size this DPI wants.
+pub fn build_list_images(list: HWND) {
+    // SAFETY: GDI and the list view, both live on this thread.
+    unsafe {
+        let px = icons::size_for(d(16) as u32);
+        let count = icons::ROWS.len() as i32;
+        let images = ImageList_Create(px as i32, px as i32, ILC_COLOR32, count, 1);
+        if images.is_null() {
+            return;
+        }
+        for name in icons::ROWS.iter() {
+            let Some(bmp) = dib(name, px) else { continue };
+            ImageList_Add(images, bmp, std::ptr::null_mut());
+            DeleteObject(bmp as HGDIOBJ);
+        }
+        SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images as LPARAM);
+    }
+}
+
 pub fn build_toolbar(parent: HWND) -> HWND {
     let a = app();
     // SAFETY: every handle created here is destroyed with the window.
@@ -576,56 +629,39 @@ pub fn build_toolbar(parent: HWND) -> HWND {
         }
 
         // The icons: one embedded 32-bit image per button at the size this DPI
-        // wants, so nothing is stretched and no icon is drawn here.
-        let px = d(16) as u32;
+        // wants, so nothing is stretched and no icon is drawn here. 32 px is the
+        // archive-manager size - the toolbar is the window's one loud element.
+        let px = d(32) as u32;
         let px = icons::size_for(px);
         let list = ImageList_Create(px as i32, px as i32, ILC_COLOR32, icons::ORDER.len() as i32, 1);
         for name in icons::ORDER.iter() {
-            let data = icons::image(name, px);
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
-                    biWidth: px as i32,
-                    biHeight: -(px as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: 0,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [0; 3],
-            };
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(
-                std::ptr::null_mut(),
-                &info,
-                DIB_RGB_COLORS,
-                &mut bits,
-                std::ptr::null_mut(),
-                0,
-            );
-            if bmp.is_null() || bits.is_null() {
-                continue;
-            }
-            // The asset is already BGRA, premultiplied and top-down: a copy.
-            std::ptr::copy_nonoverlapping(data.as_ptr(), bits as *mut u8, data.len());
+            let Some(bmp) = dib(name, px) else { continue };
             ImageList_Add(list, bmp, std::ptr::null_mut());
             DeleteObject(bmp as HGDIOBJ);
         }
         SendMessageW(tb, TB_SETIMAGELIST, 0, list as LPARAM);
 
-        // One double-NUL-terminated string block, added in one call: the button
-        // labels are the menu's own words, so nothing here can drift from them.
+        // One double-NUL-terminated string block, added in one call. The toolbar's
+        // labels are short because they sit beside a 32 px icon: a menu entry says
+        // "Repair to a new name...", the button says "Repair".
+        const TB_LABELS: [(usize, &str); 10] = [
+            (CMD_OPEN, "Open"),
+            (CMD_ADD, "Add"),
+            (CMD_EXTRACT_TO, "Extract to"),
+            (CMD_EXTRACT_HERE, "Extract here"),
+            (CMD_VIEW, "View"),
+            (CMD_TEST, "Test"),
+            (CMD_VERIFY, "Verify"),
+            (CMD_INFO, "Info"),
+            (CMD_REPAIR, "Repair"),
+            (CMD_FIND, "Find"),
+        ];
         let mut labels: Vec<u16> = Vec::new();
         for cmd in &order {
-            let text = BUTTONS
+            let text = TB_LABELS
                 .iter()
-                .chain(std::iter::once(&(CMD_OPEN, "Open")))
                 .find(|(c, _)| c == cmd)
-                .map(|(_, t)| t.replace('&', ""))
+                .map(|(_, t)| *t)
                 .unwrap_or_default();
             labels.extend(text.encode_utf16());
             labels.push(0);
@@ -671,6 +707,10 @@ pub fn build_toolbar(parent: HWND) -> HWND {
                 });
             }
         }
+        // Room around the icon and its label, so a button is a target and not a
+        // caption hugging an image.
+        let pad = ((d(6) as u32) & 0xffff) | (((d(3) as u32) & 0xffff) << 16);
+        SendMessageW(tb, TB_SETPADDING, 0, pad as LPARAM);
         SendMessageW(tb, TB_ADDBUTTONSW, items.len(), items.as_ptr() as *const _ as LPARAM);
         SendMessageW(tb, TB_AUTOSIZE, 0, 0);
         tb
@@ -688,7 +728,6 @@ pub fn rebuild_toolbar() {
 }
 
 pub fn apply_advanced() {
-    show_buttons_for_advanced();
     rebuild_toolbar();
     layout();
     trace(&format!(

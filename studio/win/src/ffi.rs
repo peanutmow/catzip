@@ -256,6 +256,31 @@ impl Default for LVITEMW {
     }
 }
 
+/// The paint state `BeginPaint` fills in.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PAINTSTRUCT {
+    pub hdc: HDC,
+    pub fErase: BOOL,
+    pub rcPaint: RECT,
+    pub fRestore: BOOL,
+    pub fIncUpdate: BOOL,
+    pub rgbReserved: [u8; 32],
+}
+
+impl Default for PAINTSTRUCT {
+    fn default() -> Self {
+        PAINTSTRUCT {
+            hdc: std::ptr::null_mut(),
+            fErase: 0,
+            rcPaint: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            fRestore: 0,
+            fIncUpdate: 0,
+            rgbReserved: [0; 32],
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct TBBUTTON {
@@ -396,6 +421,7 @@ pub const WM_DROPFILES: UINT = 0x0233;
 pub const WM_APP: UINT = 0x8000;
 pub const WM_DPICHANGED: UINT = 0x02E0;
 pub const WM_SETTINGCHANGE: UINT = 0x001A;
+pub const WM_PAINT: UINT = 0x000F;
 pub const WM_ERASEBKGND: UINT = 0x0014;
 pub const WM_DRAWITEM: UINT = 0x002B;
 pub const WM_CTLCOLOREDIT: UINT = 0x0133;
@@ -493,11 +519,15 @@ pub const ODS_FOCUS: UINT = 0x0010;
 pub const ODS_DISABLED: UINT = 0x0004;
 pub const ODS_DEFAULT: UINT = 0x0020;
 pub const DT_CENTER: UINT = 0x0000_0001;
+pub const DT_CALCRECT: UINT = 0x0000_0400;
 pub const DT_VCENTER: UINT = 0x0000_0004;
 pub const DT_SINGLELINE: UINT = 0x0000_0020;
 pub const DT_LEFT: UINT = 0x0000_0000;
+pub const BK_TRANSPARENT: i32 = 1;
 pub const DT_END_ELLIPSIS: UINT = 0x0000_8000;
 pub const TRANSPARENT_BK: i32 = 1;
+pub const LVM_SETIMAGELIST: UINT = LVM_FIRST + 3;
+pub const LVSIL_SMALL: LPARAM = 1;
 pub const LVM_SETBKCOLOR: UINT = LVM_FIRST + 1;
 pub const LVM_SETTEXTCOLOR: UINT = LVM_FIRST + 36;
 pub const LVM_SETTEXTBKCOLOR: UINT = LVM_FIRST + 38;
@@ -528,6 +558,7 @@ pub const LVCF_TEXT: UINT = 0x0004;
 pub const LVCF_SUBITEM: UINT = 0x0008;
 pub const LVCFMT_LEFT: i32 = 0x0000;
 pub const LVCFMT_RIGHT: i32 = 0x0001;
+pub const LVIF_IMAGE: UINT = 0x0002;
 pub const LVIF_TEXT: UINT = 0x0001;
 pub const LVIF_PARAM: UINT = 0x0004;
 pub const LVIF_STATE: UINT = 0x0008;
@@ -568,6 +599,7 @@ pub const TB_SETIMAGELIST: UINT = 0x0430;
 pub const TB_BUTTONCOUNT: UINT = 0x0418;
 pub const TB_ADDSTRINGW: UINT = 0x044D;
 pub const TB_SETBUTTONSIZE: UINT = 0x041F;
+pub const TB_SETPADDING: UINT = 0x0417;
 pub const TBSTYLE_FLAT: DWORD = 0x0800;
 pub const TBSTYLE_TOOLTIPS: DWORD = 0x0100;
 pub const TBSTYLE_WRAPABLE: DWORD = 0x0200;
@@ -678,6 +710,8 @@ extern "system" {
     pub fn GetSysColor(index: i32) -> DWORD;
     pub fn GetSysColorBrush(index: i32) -> HBRUSH;
     pub fn DrawFocusRect(hdc: HDC, rect: *const RECT) -> BOOL;
+    pub fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
+    pub fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> BOOL;
     pub fn DrawTextW(hdc: HDC, text: *const WCHAR, len: i32, rect: *mut RECT, flags: UINT) -> i32;
     pub fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     pub fn GetDlgItem(hwnd: HWND, id: i32) -> HWND;
