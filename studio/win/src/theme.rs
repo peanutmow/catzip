@@ -346,7 +346,7 @@ thread_local! {
 
 /// Set a window's palette: its own background and text, and each child's theme
 /// class. Called at start and whenever the person picks another theme.
-pub fn apply(hwnd: HWND, list: HWND, status: HWND, dark: bool) {
+pub fn apply(hwnd: HWND, status: HWND, dark: bool) {
     // SAFETY: this thread's windows; the palette is this thread's too.
     unsafe {
         PALETTE = Palette::of(dark);
@@ -355,7 +355,6 @@ pub fn apply(hwnd: HWND, list: HWND, status: HWND, dark: bool) {
     set_process_dark(dark);
     title_bar(hwnd, dark);
     theme_window(hwnd, dark, None);
-    theme_window(list, dark, Some("DarkMode_ItemsView"));
     theme_window(status, dark, Some("DarkMode_Explorer"));
 
     let p = palette();
@@ -363,11 +362,7 @@ pub fn apply(hwnd: HWND, list: HWND, status: HWND, dark: bool) {
     // set outright, so the rows follow the palette instead of the system's.
     // SAFETY: messages to our own controls.
     unsafe {
-        SendMessageW(list, LVM_SETBKCOLOR, 0, p.window as LPARAM);
-        SendMessageW(list, LVM_SETTEXTCOLOR, 0, p.text as LPARAM);
-        SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, p.window as LPARAM);
         InvalidateRect(hwnd, std::ptr::null(), 1);
-        InvalidateRect(list, std::ptr::null(), 1);
         InvalidateRect(status, std::ptr::null(), 1);
     }
 }

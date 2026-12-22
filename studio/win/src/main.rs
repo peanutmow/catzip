@@ -17,6 +17,7 @@ mod dialogs;
 mod ffi;
 mod frame;
 mod icons;
+mod list;
 mod look;
 mod pathbar;
 mod shell;
@@ -144,13 +145,7 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
             ui::invalidate_all();
             0
         }
-        WM_SETFOCUS => {
-            let a = app();
-            if !a.list.is_null() {
-                SetFocus(a.list);
-            }
-            0
-        }
+        WM_SETFOCUS => 0,
         WM_TIMER => {
             // The only timer in this program: the hover fade, which kills itself
             // the moment the fill has settled.
@@ -190,6 +185,29 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
             ui::on_lbutton_up(l);
             0
         }
+        WM_LBUTTONDBLCLK => {
+            let pt = ui::mouse_point(l);
+            list::on_double_click(pt.x, pt.y);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            // The high word of `w` is the wheel's delta in multiples of 120.
+            list::on_wheel(((w >> 16) & 0xffff) as u16 as i16 as i32);
+            0
+        }
+        WM_KEYDOWN => {
+            // SAFETY: a pure read of the modifier keys.
+            let (ctrl, shift) = unsafe {
+                (
+                    GetKeyState(VK_CONTROL) < 0,
+                    GetKeyState(VK_SHIFT) < 0,
+                )
+            };
+            if list::on_key(w & 0xffff, ctrl, shift) {
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        }
         WM_COMMAND => {
             let id = w & 0xffff;
             let code = (w >> 16) as u16;
@@ -214,55 +232,6 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
             // own window and everything else falls through to the command.
             if code == 0 || code == 1 {
                 commands::command(id);
-            }
-            0
-        }
-        WM_NOTIFY => {
-            // SAFETY: `l` is the NMHDR of a notification from one of this
-            // window's children, as the message contract says.
-            let hdr = &*(l as *const NMHDR);
-            let a = app();
-            if hdr.idFrom == ID_LIST {
-                match hdr.code {
-                    LVN_ITEMCHANGED => {
-                        update_status();
-                        // The transcript records what the keyboard did, not what
-                        // the window thinks it did.
-                        let info = &*(l as *const NMLISTVIEW);
-                        if info.uChanged & LVIS_SELECTED != 0
-                            && info.uNewState & LVIS_SELECTED != 0
-                        {
-                            if let Some(row) = a
-                                .view
-                                .as_ref()
-                                .and_then(|v| v.rows.get(info.iItem.max(0) as usize))
-                            {
-                                trace(&format!("select {} {}", info.iItem, row.name));
-                            }
-                        }
-                    }
-                    LVN_COLUMNCLICK => {
-                        let info = &*(l as *const NMLISTVIEW);
-                        let col = Column::ALL
-                            .get(info.iSubItem.max(0) as usize)
-                            .copied()
-                            .unwrap_or(Column::Name);
-                        if let Some(view) = a.view.as_mut() {
-                            let (cur, asc) = view.sort;
-                            let ascending = if cur == col { !asc } else { true };
-                            view.sort_rows(col, ascending);
-                            fill_list();
-                        }
-                    }
-                    LVN_KEYDOWN => {
-                        let key = &*(l as *const NMLVKEYDOWN);
-                        if key.wVKey as usize == VK_RETURN {
-                            commands::command(CMD_VIEW);
-                        }
-                    }
-                    NM_DBLCLK | NM_RETURN => commands::command(CMD_VIEW),
-                    _ => {}
-                }
             }
             0
         }
@@ -491,6 +460,9 @@ fn main() {
         hc: is_high_contrast() || hc_forced,
         dark: false,
         bar: crate::bar::Bar::default(),
+        rows: crate::list::ListState::default(),
+        status_left: String::new(),
+        status_right: String::new(),
         accent: crate::look::accent_from(None),
         pal: crate::look::Palette::light(crate::look::accent_from(None)),
         active: false,
@@ -500,7 +472,6 @@ fn main() {
         empty_hot: None,
         empty_pressed: None,
         font: std::ptr::null_mut(),
-        list: NULL_HWND,
         status: NULL_HWND,
         view: None,
         path: None,
@@ -615,36 +586,6 @@ fn main() {
         );
     }
 
-    a.list = create_window(
-        ffi::TLIST,
-        "",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
-        WS_EX_CLIENTEDGE,
-        a.hwnd,
-        ID_LIST,
-    );
-    // SAFETY: the list view was created just above.
-    unsafe {
-        let ex = LVS_EX_FULLROWSELECT | LVS_EX_HEADERDRAGDROP | LVS_EX_DOUBLEBUFFER;
-        SendMessageW(a.list, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as WPARAM, ex as LPARAM);
-    }
-    // The row images: a folder and a sheet, at this window's scale.
-    build_list_images(a.list);
-    for (i, col) in COLUMNS.iter().enumerate() {
-        let title = wide(col.title());
-        let mut c = LVCOLUMNW {
-            mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
-            fmt: column_format(*col),
-            cx: column_width(*col),
-            pszText: title.as_ptr() as *mut WCHAR,
-            iSubItem: i as i32,
-            ..Default::default()
-        };
-        // SAFETY: as above.
-        unsafe {
-            SendMessageW(a.list, LVM_INSERTCOLUMNW, i, &mut c as *mut _ as LPARAM);
-        }
-    }
     a.status = create_window(
         "msctls_statusbar32",
         "",
@@ -695,7 +636,7 @@ fn main() {
     a.open_ms = unsafe { GetTickCount64() } - a.start_tick;
     commands::dump_now();
 
-    let accel = unsafe { CreateAcceleratorTableW(ACCELS.as_ptr(), ACCELS.len() as i32) };
+    let accel = create_accels(&ACCELS);
     let mut msg = MSG::default();
     loop {
         // SAFETY: the only message loop for these windows.

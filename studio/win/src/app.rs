@@ -40,8 +40,12 @@ pub struct App {
     pub font: HFONT,
     /// The painted toolbar's hover state.
     pub bar: crate::bar::Bar,
-    pub list: HWND,
+    /// The list's row model and selection.
+    pub rows: crate::list::ListState,
     pub status: HWND,
+    /// The two halves of the status bar, built once per change.
+    pub status_left: String,
+    pub status_right: String,
     /// The archive on screen, and its path.
     pub view: Option<ArchiveView>,
     pub path: Option<PathBuf>,

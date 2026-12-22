@@ -174,6 +174,7 @@ pub struct HIGHCONTRASTW {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 pub struct ACCEL {
     pub fVirt: u8,
     pub key: u16,
@@ -701,6 +702,7 @@ extern "system" {
     pub fn SetMenu(hwnd: HWND, menu: HMENU) -> BOOL;
     pub fn GetSystemMenu(hwnd: HWND, revert: BOOL) -> HMENU;
     pub fn CreateAcceleratorTableW(accel: *const ACCEL, count: i32) -> HACCEL;
+    pub fn DestroyAcceleratorTable(accel: HACCEL) -> BOOL;
     pub fn LoadCursorW(inst: HINSTANCE, name: *const WCHAR) -> HCURSOR;
     pub fn GetStockObject(obj: i32) -> HGDIOBJ;
     pub fn SystemParametersInfoW(action: UINT, param: UINT, pv: *mut c_void, winini: UINT) -> BOOL;
@@ -1185,3 +1187,62 @@ extern "system" {
 pub const CS_DBLCLKS: UINT = 0x0008;
 pub const SWP_NOSIZE: UINT = 0x0001;
 pub const SWP_NOMOVE: UINT = 0x0002;
+
+// ------------------------------------------------------------------ accelerators
+
+/// Build an accelerator table from a slice of entries.
+///
+/// # Why this is not one call
+/// An `ACCEL` is six bytes, so a `[ACCEL; N]` static is only two byte aligned -
+/// and `CreateAcceleratorTableW` reads the table a DWORD at a time, which fails
+/// with `ERROR_NOACCESS` when the array happens to land on a two-mod-four
+/// address. The entries are copied into a `Vec<u32>` here, whose buffer is
+/// guaranteed four byte aligned, and Windows copies them before this returns.
+pub fn create_accels(entries: &[ACCEL]) -> HACCEL {
+    let bytes = std::mem::size_of_val(entries);
+    let mut raw: Vec<u32> = vec![0; bytes.div_ceil(4)];
+    let base = raw.as_mut_ptr() as *mut u8;
+    // The entries are copied as they sit in memory: `ACCEL` is `repr(C)`, so its
+    // six bytes are already the layout Windows reads (a pad byte after `fVirt`).
+    // SAFETY: the source is `entries.len() * size_of::<ACCEL>()` bytes and the
+    // destination is that many rounded up to whole DWORDs.
+    unsafe {
+        std::ptr::copy_nonoverlapping(entries.as_ptr() as *const u8, base, bytes);
+    }
+    // SAFETY: the buffer is a whole number of entries, four byte aligned, and
+    // outlives the call.
+    let table = unsafe { CreateAcceleratorTableW(base as *const ACCEL, entries.len() as i32) };
+    drop(raw);
+    table
+}
+
+#[cfg(test)]
+mod accel_tests {
+    use super::*;
+
+    #[test]
+    fn a_table_of_nine_entries_is_built_and_released() {
+        let entries = [
+            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'O' as u16, cmd: 200 },
+            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'N' as u16, cmd: 210 },
+            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'E' as u16, cmd: 211 },
+            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'H' as u16, cmd: 212 },
+            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'T' as u16, cmd: 214 },
+            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'I' as u16, cmd: 216 },
+            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'F' as u16, cmd: 218 },
+            ACCEL { fVirt: FVIRTKEY, key: VK_F3 as u16, cmd: 218 },
+            ACCEL { fVirt: FVIRTKEY, key: VK_F5 as u16, cmd: 216 },
+        ];
+        let table = create_accels(&entries);
+        assert!(!table.is_null(), "the table is the one thing the keyboard has");
+        // SAFETY: the table was created just above and is released once.
+        unsafe {
+            DestroyAcceleratorTable(table);
+        }
+    }
+
+    #[test]
+    fn an_accel_is_the_six_bytes_windows_expects() {
+        assert_eq!(std::mem::size_of::<ACCEL>(), 6);
+    }
+}

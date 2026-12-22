@@ -209,143 +209,74 @@ pub fn is_high_contrast() -> bool {
 }
 
 // ------------------------------------------------------------------ list
+//
+// The row model lives in `list.rs`; these six functions are the API the rest of
+// the program already spoke, so `commands.rs` and `dialogs.rs` did not move.
 
 pub fn selected_members() -> Vec<String> {
     let a = app();
-    if a.list.is_null() {
-        return Vec::new();
-    }
     let Some(view) = a.view.as_ref() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    // SAFETY: the list view is a live child of this thread's window.
-    unsafe {
-        let mut i = SendMessageW(a.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM) as i32;
-        while i >= 0 {
-            if let Some(row) = view.rows.get(i as usize) {
-                out.push(row.name.clone());
-            }
-            i = SendMessageW(a.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as LPARAM) as i32;
-        }
-    }
-    out
+    a.rows
+        .selected
+        .iter()
+        .filter_map(|i| a.rows.visible.get(*i))
+        .filter_map(|i| view.rows.get(*i))
+        .map(|row| row.name.clone())
+        .collect()
 }
 
 pub fn select_row(i: usize) {
     let a = app();
-    if a.list.is_null() {
-        return;
-    }
-    let mut item = LVITEMW {
-        mask: LVIF_STATE,
-        iItem: i as i32,
-        state: LVIS_SELECTED | LVIS_FOCUSED,
-        stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-        ..Default::default()
-    };
-    // SAFETY: live list view and a local item.
-    unsafe {
-        SendMessageW(a.list, LVM_SETITEMSTATE, i, &mut item as *mut _ as LPARAM);
-        SendMessageW(a.list, LVM_ENSUREVISIBLE, i, 0);
-        SetFocus(a.list);
-    }
+    a.rows.select_only(i);
+    let page = a.rows.page();
+    a.rows.ensure_visible(page);
+    update_status();
+    crate::list::paint_ready();
 }
 
 pub fn clear_selection() {
     let a = app();
-    let mut item = LVITEMW {
-        mask: LVIF_STATE,
-        state: 0,
-        stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-        ..Default::default()
-    };
-    // SAFETY: live list view.
-    unsafe {
-        SendMessageW(a.list, LVM_SETITEMSTATE, usize::MAX, &mut item as *mut _ as LPARAM);
-    }
+    a.rows.clear_selection();
+    update_status();
+    crate::list::paint_ready();
 }
 
 pub fn selected_count() -> usize {
-    // SAFETY: live list view.
-    unsafe { SendMessageW(app().list, LVM_GETSELECTEDCOUNT, 0, 0) as usize }
+    app().rows.selected.len()
 }
 
 pub fn fill_list() {
     let a = app();
-    if a.list.is_null() {
-        return;
-    }
-    // With nothing open the drop zone is drawn instead of a list of nothing.
-    // SAFETY: the list is this thread's own control.
-    unsafe {
-        ShowWindow(a.list, if a.view.is_some() { SW_SHOW } else { SW_HIDE });
-    }
-    // SAFETY: the list view belongs to this thread.
-    unsafe {
-        SendMessageW(a.list, LVM_DELETEALLITEMS, 0, 0);
-    }
-    let Some(view) = a.view.as_ref() else {
-        set_status("No archive open. Use Open, Add to archive, or drop files here.");
-        return;
-    };
-    // The sixth field is the row's image: a folder or a sheet, from the ImageList
-    // built in `build_list_images`.
-    let rows: Vec<(String, String, String, String, String, i32)> = view
-        .rows
-        .iter()
-        .filter(|r| match &a.filter {
-            None => true,
-            Some(pat) => catm_core::ops::wildcard_match(pat, &r.name),
-        })
-        .map(|r| {
-            (
-                r.name.clone(),
-                r.size_text(),
-                r.packed_text(),
-                r.ratio_text(),
-                r.modified_text(),
-                if r.is_dir() { 0 } else { 1 },
-            )
-        })
-        .collect();
-    for (i, cells) in rows.iter().enumerate() {
-        let name = wide(&cells.0);
-        let mut item = LVITEMW {
-            mask: LVIF_TEXT | LVIF_IMAGE,
-            iItem: i as i32,
-            iSubItem: 0,
-            pszText: name.as_ptr() as *mut WCHAR,
-            iImage: cells.5,
-            ..Default::default()
-        };
-        // SAFETY: `item` points at a NUL-terminated buffer for the duration.
-        let inserted =
-            unsafe { SendMessageW(a.list, LVM_INSERTITEMW, 0, &mut item as *mut _ as LPARAM) };
-        if inserted < 0 {
-            continue;
-        }
-        for (sub, text) in [
-            (1usize, &cells.1),
-            (2, &cells.2),
-            (3, &cells.3),
-            (4, &cells.4),
-        ] {
-            let t = wide(text);
-            let mut cell = LVITEMW {
-                mask: LVIF_TEXT,
-                iItem: i as i32,
-                iSubItem: sub as i32,
-                pszText: t.as_ptr() as *mut WCHAR,
-                ..Default::default()
-            };
-            // SAFETY: as above.
-            unsafe {
-                SendMessageW(a.list, LVM_SETITEMW, 0, &mut cell as *mut _ as LPARAM);
-            }
-        }
-    }
+    let filter = a.filter.clone();
+    a.rows.rebuild(a.view.as_ref(), filter.as_deref());
     update_status();
+    invalidate_all();
+}
+
+/// The status bar still comes from Windows in this step; the two strings are
+/// built here so that the painted bar can take them over without moving the
+/// logic.
+pub fn status_text() -> (String, String) {
+    let a = app();
+    let Some(view) = a.view.as_ref() else {
+        return (
+            "No archive open. Use Open, Add to archive, or drop files here.".to_string(),
+            String::new(),
+        );
+    };
+    let left = match &a.filter {
+        Some(pat) => format!("Find: {pat} - the list shows the matches only"),
+        None => view.status_line(),
+    };
+    let selected = selected_members();
+    let right = match selected.len() {
+        0 => String::new(),
+        1 => selected[0].clone(),
+        n => format!("{n} selected"),
+    };
+    (left, right)
 }
 
 pub fn set_status(text: &str) {
@@ -373,57 +304,82 @@ pub fn set_status_right(text: &str) {
 }
 
 pub fn update_status() {
-    let a = app();
-    let Some(view) = a.view.as_ref() else {
-        set_status("No archive open. Use Open, Add to archive, or drop files here.");
-        set_status_right("");
-        return;
-    };
-    let line = match &a.filter {
-        Some(pat) => format!("Find: {pat} - the list shows the matches only"),
-        None => view.status_line(),
-    };
-    let selected = selected_members();
-    let right = match selected.len() {
-        0 => String::new(),
-        1 => selected[0].clone(),
-        n => format!("{n} selected"),
-    };
-    set_status(&line);
+    let (left, right) = status_text();
+    app().status_left = left.clone();
+    app().status_right = right.clone();
+    set_status(&left);
     set_status_right(&right);
 }
 
 // ------------------------------------------------------------------ layout
 
+/// Place what is left of the native window furniture: only the status bar, until
+/// the painted one takes its place.
 pub fn layout() {
     let a = app();
-    // A window is created before its children are, and COMCTL32 asks for a size
-    // during creation; nothing to lay out yet is not an error.
-    if a.list.is_null() || a.status.is_null() {
+    if a.status.is_null() {
         return;
     }
     let mut rc = RECT::default();
     // SAFETY: the window is live.
     unsafe { GetClientRect(a.hwnd, &mut rc) };
-
-    let pad = d(6);
-    // The title bar, the toolbar and the path bar are painted, so the first
-    // control starts under all three.
-    let top = d(TITLE_HEIGHT)
-        + d(crate::look::TOOLBAR_HEIGHT)
-        + d(crate::look::PATH_HEIGHT);
-
     let status_h = d(24);
-    let gap = d(6);
-    let bottom = rc.bottom - status_h;
-    let list_h = (bottom - top - gap).max(d(40));
-    // SAFETY: live child windows. The list is only shown while an archive is
-    // open: with nothing open the drop zone takes its place.
+    // SAFETY: a live child window of this thread.
     unsafe {
-        MoveWindow(a.list, pad, top + gap, (rc.right - pad * 2).max(d(40)), list_h, 1);
-        MoveWindow(a.status, 0, rc.bottom - status_h, rc.right, status_h, 1);
-        ShowWindow(a.list, if a.view.is_some() { SW_SHOW } else { SW_HIDE });
+        MoveWindow(
+            a.status,
+            0,
+            rc.bottom - status_h,
+            rc.right - rc.left,
+            status_h,
+            1,
+        );
     }
+}
+
+// ------------------------------------------------------------------ columns
+
+/// The list's five columns, in order.
+pub const COLUMNS: [Column; 5] = [
+    Column::Name,
+    Column::Size,
+    Column::Packed,
+    Column::Ratio,
+    Column::Modified,
+];
+
+pub fn column_width(col: Column) -> i32 {
+    match col {
+        Column::Name => d(340),
+        Column::Size => d(100),
+        Column::Packed => d(100),
+        Column::Ratio => d(72),
+        Column::Modified => d(140),
+    }
+}
+
+/// Which side a column's text sits on: numbers to the right, names to the left,
+/// which is what makes a size column readable at a glance.
+pub fn column_format(col: Column) -> i32 {
+    match col {
+        Column::Size | Column::Packed | Column::Ratio => LVCFMT_RIGHT,
+        _ => LVCFMT_LEFT,
+    }
+}
+
+/// Everything the list shows, for a test that cannot open a window.
+pub fn rows_of(view: &ArchiveView) -> usize {
+    view.rows.len()
+}
+
+/// The Advanced switch changes how many buttons the painted bar has; nothing is
+/// created or destroyed, so the window keeps its size and its focus.
+pub fn apply_advanced() {
+    trace(&format!(
+        "advanced {}",
+        if app().advanced_shown { 1 } else { 0 }
+    ));
+    invalidate_all();
 }
 
 // ------------------------------------------------------------------ menu
@@ -454,14 +410,12 @@ pub fn apply_theme() {
         a.pal.accent.b,
         a.settings.theme_word()
     ));
-    theme::apply(a.hwnd, a.list, a.status, dark);
+    theme::apply(a.hwnd, a.status, dark);
     unsafe {
         InvalidateRect(a.hwnd, std::ptr::null(), 1);
         UpdateWindow(a.hwnd);
     }
-    if !a.list.is_null() {
-        fill_list();
-    }
+    fill_list();
     update_status();
 }
 
@@ -556,109 +510,6 @@ pub fn refresh_menu() {
     unsafe { SetMenu(a.hwnd, menu) };
 }
 
-// ------------------------------------------------------------------ toolbar
-
-/// One icon as a 32-bit top-down DIB section, ready for `ImageList_Add`. The asset
-/// is already BGRA, premultiplied and top-down, so this is a copy and never a
-/// decode.
-///
-/// # Safety
-/// Creates GDI objects; the caller owns the bitmap and must delete it.
-unsafe fn dib(name: &str, px: u32) -> Option<HBITMAP> {
-    let data = icons::image(name, px);
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
-            biWidth: px as i32,
-            biHeight: -(px as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: 0,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        },
-        bmiColors: [0; 3],
-    };
-    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-    let bmp = CreateDIBSection(
-        std::ptr::null_mut(),
-        &info,
-        DIB_RGB_COLORS,
-        &mut bits,
-        std::ptr::null_mut(),
-        0,
-    );
-    if bmp.is_null() || bits.is_null() {
-        return None;
-    }
-    std::ptr::copy_nonoverlapping(data.as_ptr(), bits as *mut u8, data.len());
-    Some(bmp)
-}
-
-/// The list's row images - a folder at 0, a sheet at 1 - in one ImageList the
-/// list view owns from here on, at the size this DPI wants.
-pub fn build_list_images(list: HWND) {
-    // SAFETY: GDI and the list view, both live on this thread.
-    unsafe {
-        let px = icons::size_for(d(16) as u32);
-        let count = icons::ROWS.len() as i32;
-        let images = ImageList_Create(px as i32, px as i32, ILC_COLOR32, count, 1);
-        if images.is_null() {
-            return;
-        }
-        for name in icons::ROWS.iter() {
-            let Some(bmp) = dib(name, px) else { continue };
-            ImageList_Add(images, bmp, std::ptr::null_mut());
-            DeleteObject(bmp as HGDIOBJ);
-        }
-        SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images as LPARAM);
-    }
-}
-
-/// The Advanced switch changes how many buttons the painted bar has; nothing is
-/// created or destroyed, so the window keeps its size and its focus.
-pub fn apply_advanced() {
-    trace(&format!(
-        "advanced {}",
-        if app().advanced_shown { 1 } else { 0 }
-    ));
-    invalidate_all();
-}
-
-/// The list's five columns, in order.
-pub const COLUMNS: [Column; 5] = [
-    Column::Name,
-    Column::Size,
-    Column::Packed,
-    Column::Ratio,
-    Column::Modified,
-];
-
-pub fn column_width(col: Column) -> i32 {
-    match col {
-        Column::Name => d(340),
-        Column::Size => d(100),
-        Column::Packed => d(100),
-        Column::Ratio => d(72),
-        Column::Modified => d(140),
-    }
-}
-
-pub fn column_format(col: Column) -> i32 {
-    match col {
-        Column::Size | Column::Packed | Column::Ratio => LVCFMT_RIGHT,
-        _ => LVCFMT_LEFT,
-    }
-}
-
-/// Everything the list shows, for a test that cannot open a window.
-pub fn rows_of(view: &ArchiveView) -> usize {
-    view.rows.len()
-}
-
 // ------------------------------------------------------------------ painting
 
 /// Everything the window shows, painted in one place: one `Surface` for the whole
@@ -682,6 +533,9 @@ pub fn paint(hwnd: HWND) {
         frame::paint(&s, &pal, &title, active);
         crate::bar::paint(&s, &pal);
         crate::pathbar::paint(&s, &pal);
+        if a.view.is_some() {
+            crate::list::paint(&s, &pal);
+        }
         s.present(hdc);
         s.finish();
     }
@@ -798,6 +652,7 @@ pub fn on_mouse_move(l: LPARAM) {
         invalidate_all();
     }
     a.bar.on_move(pt.x, pt.y);
+    crate::list::on_move(pt.x, pt.y);
 }
 
 /// The pointer left the window or the caption: nothing is hot any more.
@@ -845,6 +700,7 @@ pub fn on_lbutton_down(l: LPARAM) {
         return;
     }
     a.bar.on_down(pt.x, pt.y);
+    crate::list::on_down(pt.x, pt.y);
 }
 
 /// A left button release: a title bar cell fires if the pointer is still on it.
@@ -887,6 +743,7 @@ pub fn on_lbutton_up(l: LPARAM) {
     }
     app().empty_hot = None;
     a.bar.on_up(pt.x, pt.y);
+    crate::list::on_up();
     let pressed = a.title_pressed.take();
     if let Some(which) = pressed {
         let still = pt.y < d(TITLE_HEIGHT) && frame::button_at(pt.x, rc.right) == Some(which);
