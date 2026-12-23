@@ -174,6 +174,13 @@ const REPEAT_PM: u32 = 50;
 /// match away.
 pub const HISTORY_STRONG_PM: u32 = 300;
 
+/// The eight compression presets.
+///
+/// Variant names are the profiles' original internal identifiers and are kept
+/// for source compatibility. The public preset names are returned by
+/// [`Profile::name`] and accepted by [`Profile::from_name`]: `Fast` is
+/// "extra fast", `FastPlus` is "fast", `MidFast` is "medium", `Mid` is "high",
+/// `Max` is "extra high" and `Ultra` is "max".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
     /// The cheapest path in the crate, and the only profile that asks for nothing
@@ -275,16 +282,56 @@ pub enum Profile {
 }
 
 impl Profile {
+    /// The preset's public name: what `--profile` takes and what the CLI, the
+    /// window and the website print.
+    ///
+    /// These names are a user-facing ladder, not the enum's original identifiers.
+    /// The eight profiles keep their old behaviour; only what they are called
+    /// changed, so `fast` is now the band that used to be `fastplus`, `max` is
+    /// the densest point that used to be `ultra`, and so on.
     pub fn name(self) -> &'static str {
         match self {
             Profile::Fastest => "fastest",
-            Profile::Fast => "fast",
-            Profile::FastPlus => "fastplus",
+            Profile::Fast => "extra fast",
+            Profile::FastPlus => "fast",
             Profile::Balanced => "balanced",
-            Profile::Max => "max",
-            Profile::Mid => "mid",
-            Profile::MidFast => "midfast",
-            Profile::Ultra => "ultra",
+            Profile::MidFast => "medium",
+            Profile::Mid => "high",
+            Profile::Max => "extra high",
+            Profile::Ultra => "max",
+        }
+    }
+
+    /// Parse a preset name from the command line.
+    ///
+    /// The canonical names are [`Profile::name`]. Spaces, hyphens and underscores
+    /// are interchangeable, so `extra fast`, `extra-fast` and `extra_fast` all
+    /// name the same preset, and case is ignored. The four old identifiers that
+    /// do not collide with a new name (`fastplus`, `midfast`, `mid`, `ultra`)
+    /// remain accepted as aliases for the same profiles; the old `fast` and
+    /// `max` cannot be aliases because those words now name different presets.
+    pub fn from_name(s: &str) -> Option<Profile> {
+        let key = s
+            .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        match key.as_str() {
+            "fastest" => Some(Profile::Fastest),
+            "extra fast" => Some(Profile::Fast),
+            "fast" => Some(Profile::FastPlus),
+            "balanced" => Some(Profile::Balanced),
+            "medium" => Some(Profile::MidFast),
+            "high" => Some(Profile::Mid),
+            "extra high" => Some(Profile::Max),
+            "max" => Some(Profile::Ultra),
+            // Legacy spellings that cannot be confused with a new name.
+            "fastplus" => Some(Profile::FastPlus),
+            "midfast" => Some(Profile::MidFast),
+            "mid" => Some(Profile::Mid),
+            "ultra" => Some(Profile::Ultra),
+            _ => None,
         }
     }
 
@@ -5028,6 +5075,37 @@ pub fn stored_digest(payload: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_names_round_trip_and_alias_canonical_spellings() {
+        let ladder = [
+            (Profile::Fastest, "fastest"),
+            (Profile::Fast, "extra fast"),
+            (Profile::FastPlus, "fast"),
+            (Profile::Balanced, "balanced"),
+            (Profile::MidFast, "medium"),
+            (Profile::Mid, "high"),
+            (Profile::Max, "extra high"),
+            (Profile::Ultra, "max"),
+        ];
+        for (profile, name) in ladder {
+            assert_eq!(profile.name(), name);
+            assert_eq!(Profile::from_name(name), Some(profile));
+            assert_eq!(Profile::from_name(&name.replace(' ', "-")), Some(profile));
+            assert_eq!(Profile::from_name(&name.replace(' ', "_")), Some(profile));
+            assert_eq!(Profile::from_name(&name.to_uppercase()), Some(profile));
+        }
+        // The old names that do not collide with a new one still parse to the same
+        // profile; `fast` and `max` now name the presets the ladder gives them.
+        assert_eq!(Profile::from_name("fastplus"), Some(Profile::FastPlus));
+        assert_eq!(Profile::from_name("midfast"), Some(Profile::MidFast));
+        assert_eq!(Profile::from_name("mid"), Some(Profile::Mid));
+        assert_eq!(Profile::from_name("ultra"), Some(Profile::Ultra));
+        assert_eq!(Profile::from_name("fast"), Some(Profile::FastPlus));
+        assert_eq!(Profile::from_name("max"), Some(Profile::Ultra));
+        assert_eq!(Profile::from_name("fastestest"), None);
+        assert_eq!(Profile::from_name(""), None);
+    }
 
     /// The fast lane spends a whole pass on the word transform before it has any
     /// candidate to compare it against, so that pass is admitted by `wordiness` rather

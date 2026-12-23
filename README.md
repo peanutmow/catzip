@@ -15,8 +15,9 @@ is the notes, generated from the benchmark JSONL.
 ```text
 cat compress backup.cat ~/projects -T 8          # balanced (default)
 cat compress quick.cat ~/projects --profile fastest   # the throughput lane: no entropy stage
-cat compress mid.cat ~/projects --profile mid    # LZ vs CM, 8 MiB blocks: 1.5-5x faster than max
-cat compress max.cat ~/projects --profile max    # LZ vs CM per block, smallest archive
+cat compress high.cat ~/projects --profile high  # LZ vs CM, 8 MiB blocks: 1.5-5x faster than extra high
+cat compress "extra high.cat" ~/projects --profile "extra high"  # LZ vs CM per block
+cat compress max.cat ~/projects --profile max    # every candidate, PAQ included: smallest archive
 cat extract backup.cat -C /restore -T 8
 cat extract backup.cat -C /restore projects/src/main.rs   # one member, only its blocks
 cat list backup.cat --long
@@ -53,7 +54,7 @@ cargo run --release -- ~/projects ~/docs # ...with sources for a new archive
 
 | | |
 |---|---|
-| Compress | add files or folders, pick a destination, choose a profile (`fast` … `ultra`), threads, block size, memory budget, dedupe; progress and the resulting ratio land in the status bar |
+| Compress | add files or folders, pick a destination, choose a profile (`fastest` … `max`), threads, block size, memory budget, dedupe; progress and the resulting ratio land in the status bar |
 | Browse | footer index read once: name, size, type, per-entry digest, UTC mtime; filter, sort, folders expand as selectors |
 | Read | double-click a member to decode it into a preview pane (text, or a sanitised dump for binary), capped at 1 MiB |
 | Extract | the selection, or everything, to a folder of your choice; ticking a folder restores its subtree |
@@ -75,15 +76,15 @@ there still resolves nothing.
 |---|---|
 | Container | 24-byte header, metadata before data, 32-byte block headers, footer index (72 bytes), the notes |
 | Integrity | XXH64 of every block's **stored** bytes, checked before decode; XXH64 per entry; CRC32C on every header/footer; XXH64 over metadata and index |
-| Codecs | 0 store, 1 fast token stream, 2 LZ77 + optimal parse + range coder, 3 context mixing (`mid`, `max` and `ultra`), 4 PAQ-class model (`ultra` on every block of 4 MiB or more, and `max` on a line-dense text trial) |
-| Filters | x86 BCJ (self-verified, sample-gated), `BCJ2` (id 9) and `BCJ3` (id 10) — the x86-64 displacement converters, which `ultra` prices against each other on executable blocks — plus the snapshot XOR (id 6) on near-copy blocks at every ratio profile, the CSV columnar transform (id 7) on tabular blocks at `fast`/`balanced`, the reversible text transform (id 12) on text blocks and the container replay (id 11) on blocks that carry a deflate stream or a GIF, both of which `ultra` codes both ways and keeps only where the payload is smaller; delta-2/4 and `up` are implemented and gated but no probe selects them |
-| Filters | x86 BCJ (self-verified, sample-gated) and the snapshot XOR (id 6) on near-copy blocks at every ratio profile; the CSV columnar transform (id 7) on tabular blocks at `fast`/`balanced`; delta-2/4 and `up` are implemented and gated but no probe selects them |
-| Dedupe | whole-file, by size + XXH64; content-defined chunk dedupe (`--dedupe-chunks`, format 1.5) stores each repeated stretch once and is **on by default at `balanced` and at `ultra`** (`--no-dedupe-chunks` turns it off, `--dedupe-chunks` forces it on in every profile) — re-measured against the coders that ship now: an eight-version series the coder cannot compress itself is −50.96 % at `balanced` and −50.97 % at `ultra`; a *compressible* eight-version text series is +165 B at `balanced` (LZ was already coding the repeats) but **−24.46 %** at `ultra`, where the CM lane does not reach long-range repeats, which is why round 22 put `ultra` on the same gate; on the bench corpora it removes 0.00–1.10 % of the stream and is declined, so every one of them packs byte-identically with and without it (GOAL_LOG round 22) |
-| History | ratio profiles (`mid`, `max`, `ultra`): a block may decode against its predecessor as a dictionary (format 1.1, `HISTORY` feature); blocks that do not pay stay independent |
+| Codecs | 0 store, 1 fast token stream, 2 LZ77 + optimal parse + range coder, 3 context mixing (`high`, `extra high` and `max`), 4 PAQ-class model (`max` on every block of 4 MiB or more, and `extra high` on a line-dense text trial) |
+| Filters | x86 BCJ (self-verified, sample-gated), `BCJ2` (id 9) and `BCJ3` (id 10) — the x86-64 displacement converters, which `max` prices against each other on executable blocks — plus the snapshot XOR (id 6) on near-copy blocks at every ratio profile, the CSV columnar transform (id 7) on tabular blocks at `extra fast`/`balanced`, the reversible text transform (id 12) on text blocks and the container replay (id 11) on blocks that carry a deflate stream or a GIF, both of which `max` codes both ways and keeps only where the payload is smaller; delta-2/4 and `up` are implemented and gated but no probe selects them |
+| Filters | x86 BCJ (self-verified, sample-gated) and the snapshot XOR (id 6) on near-copy blocks at every ratio profile; the CSV columnar transform (id 7) on tabular blocks at `extra fast`/`balanced`; delta-2/4 and `up` are implemented and gated but no probe selects them |
+| Dedupe | whole-file, by size + XXH64; content-defined chunk dedupe (`--dedupe-chunks`, format 1.5) stores each repeated stretch once and is **on by default at `balanced` and at `max`** (`--no-dedupe-chunks` turns it off, `--dedupe-chunks` forces it on in every profile) — re-measured against the coders that ship now: an eight-version series the coder cannot compress itself is −50.96 % at `balanced` and −50.97 % at `max`; a *compressible* eight-version text series is +165 B at `balanced` (LZ was already coding the repeats) but **−24.46 %** at `max`, where the CM lane does not reach long-range repeats, which is why round 22 put `max` on the same gate; on the bench corpora it removes 0.00–1.10 % of the stream and is declined, so every one of them packs byte-identically with and without it (GOAL_LOG round 22) |
+| History | ratio profiles (`high`, `extra high`, `max`): a block may decode against its predecessor as a dictionary (format 1.1, `HISTORY` feature); blocks that do not pay stay independent |
 | Metadata | front-coded entry records (1.3), the whole region packed as one codec payload when that is smaller (1.4), and an optional unpacked copy (`--meta-copy`) so a damaged region does not lose the listing |
-| Block plan | one block per member only when at most 64 members carry a mixed file set with a median of 1 MiB or more, and only at `mid`/`max`/`ultra`; otherwise solid blocks of the profile's size; `--group-by-type` lays the payload out by member type instead of by path (re-measured: −1.0 % on Canterbury, −0.3 % on a 1,554-file tree at `balanced`, but +2.2 % on a binaries corpus at `max`, so it stays off) |
-| Word transform | `--words` replaces each repeated word with a one- or two-byte code in front of the `fast` and `balanced` lanes and keeps the smaller payload, so it cannot lose ratio: at `fast` −12.0 % on logs, −10.8 % on csv, −7.6 % on json, −4.6 % on a many-file tree, −3.6 % on enwik8, −2.1 % on Canterbury; at `balanced` −13.5 % on csv, −10.9 % on logs, −8.5 % on json. It is **on by default** — every block at `fast`, the blocks it collapses at `balanced` — costing +80 to +180 % pack time on text, and `--no-words` turns it off |
-| Profiles | `fastest` (256 KiB blocks: the token stream at one hash probe per position with no entropy stage, no filter, no word transform, no history and no second candidate — codec 1 method 3, which every reader since 1.0 already decodes. It is the only profile that sells throughput instead of size: 2.8x `fast`'s pack and 1.5x its extract, at 0.6x its ratio), `fast` (1 MiB blocks), `balanced` (8 MiB), `mid` (8 MiB, speed-first), `max` (32 MiB ceiling, 8 MiB in practice: the writer's speed floor holds it there on every corpus, ratio-first: the CM lane also takes executable blocks, which is worth +11.6 % on a binaries corpus), `ultra` (`max` plus 64 MiB blocks, and - when the geometry is left automatic and the input is above 8 MiB and at most 128 MiB - a second pack at 8 MiB with the smaller archive kept: that pass is worth 33.0 % on a version series and nothing measurable on a single framing file, and the two passes run concurrently (`-b` fixes one geometry and one pass); the PAQ lane runs beside the CM lane on prose and executables) |
+| Block plan | one block per member only when at most 64 members carry a mixed file set with a median of 1 MiB or more, and only at `high`/`extra high`/`max`; otherwise solid blocks of the profile's size; `--group-by-type` lays the payload out by member type instead of by path (re-measured: −1.0 % on Canterbury, −0.3 % on a 1,554-file tree at `balanced`, but +2.2 % on a binaries corpus at `extra high`, so it stays off) |
+| Word transform | `--words` replaces each repeated word with a one- or two-byte code in front of the `extra fast` and `balanced` lanes and keeps the smaller payload, so it cannot lose ratio: at `extra fast` −12.0 % on logs, −10.8 % on csv, −7.6 % on json, −4.6 % on a many-file tree, −3.6 % on enwik8, −2.1 % on Canterbury; at `balanced` −13.5 % on csv, −10.9 % on logs, −8.5 % on json. It is **on by default** — every block at `extra fast`, the blocks it collapses at `balanced` — costing +80 to +180 % pack time on text, and `--no-words` turns it off |
+| Profiles | `fastest` (256 KiB blocks: the token stream at one hash probe per position with no entropy stage, no filter, no word transform, no history and no second candidate — codec 1 method 3, which every reader since 1.0 already decodes. It is the only profile that sells throughput instead of size: 2.8x `extra fast`'s pack and 1.5x its extract, at 0.6x its ratio), `extra fast` (1 MiB blocks), `fast` (8 MiB, `balanced`'s lane with a cheap hash-chain parse), `balanced` (8 MiB), `medium` (8 MiB, `high`'s model with a 24-bit table cap), `high` (8 MiB, speed-first), `extra high` (32 MiB ceiling, 8 MiB in practice: the writer's speed floor holds it there on every corpus, ratio-first: the CM lane also takes executable blocks, which is worth +11.6 % on a binaries corpus), `max` (`extra high` plus 64 MiB blocks, and - when the geometry is left automatic and the input is above 8 MiB and at most 128 MiB - a second pack at 8 MiB with the smaller archive kept: that pass is worth 33.0 % on a version series and nothing measurable on a single framing file, and the two passes run concurrently (`-b` fixes one geometry and one pass); the PAQ lane runs beside the CM lane on prose and executables) |
 | Threads | block pool for compression and decompression; `-T` is a scheduling knob only — the block plan follows the machine's core count, so an archive is byte-identical at any thread count (`-b`/`--blocks`/`-l` fix the geometry outright). Extraction pipelines the decode of the next block chunk against the write of the current one |
 | Extraction disk | output only: no temp copy of the archive, no second copy of the output |
 | Random access | footer → index → entry's block run; `list` reads metadata only |
@@ -95,7 +96,7 @@ there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/cat
-cargo test --release        # 854 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 855 tests: unit + round-trip + corruption + fuzz smoke
 
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 cargo test --release --features stats --test fast_work   # 1 more: counted work, not time
@@ -119,13 +120,13 @@ are worth **-2.852 %** pooled; the fourth, a section-boundary class, is **-0.121
 series, including the 0.247 % -> 0.011 % defect in the sweep itself that was worth a third of
 the feature's measured value.
 
-Round 88 audited the ratio lane end to end: on the seven benchmark corpora **every `ultra`
+Round 88 audited the ratio lane end to end: on the seven benchmark corpora **every `max`
 archive is byte-for-byte what it was**, and the seven packs together go **2,132.3 s -> 1,243.2 s
 (-41.7 %)** - smallfiles -47.7 %, csv -44.4 %, tree -43.8 %, versioned -43.5 %, json -40.9 %,
-binaries -21.1 %. `max` and `mid` are **-29.0 %** (249.25 s -> 177.07 s across the same corpora,
+binaries -21.1 %. `extra high` and `high` are **-29.0 %** (249.25 s -> 177.07 s across the same corpora,
 archives identical). None of that came from a new model: it came from running the candidate
 passes that were already there at the same time instead of in series, and from running the two
-`ultra` geometry passes side by side. Extraction is unchanged, because the bytes are unchanged.
+`max` geometry passes side by side. Extraction is unchanged, because the bytes are unchanged.
 
 The same rounds also kept a negative on the record rather than a quiet revert: putting the primed
 pass into the thread scope costs **+11.5 to +38.1 %** (`an earlier benchmark`),
@@ -143,24 +144,24 @@ metadata region (1.4), the chunk map (1.5), anchor history (1.6), Windows device
 decoded bytes, a 12-byte block header (`LEAN_BLOCKS`) and a `dedup` entry that names
 the entry it reuses; 1.10 adds filter 9 (`BCJ2`), the x86-64 displacement converter,
 and 1.11 filter 10 (`BCJ3`), the same converter widened to the `0F`-prefixed opcode
-class; an `ultra` archive declares whichever of the two a block took with the `BCJ2`
+class; a `max` archive declares whichever of the two a block took with the `BCJ2`
 or `BCJ3` feature bit. 1.12 adds a *container* field rather than a filter: block flag
 bit2 (`DEFLATE`) says the block's stored bytes start with an LEB128 varint giving the
 length its payload is *transformed* to, which is what a filter that changes the payload's
 length needs, because `raw_len` is the length the filter hands back, not the length the codec
 produces. `stored_len` includes the varint, so the framing and the stored digest are
-unchanged, and 1.12 is raised only where the bit is declared (a streamed `ultra`, or a block
+unchanged, and 1.12 is raised only where the bit is declared (a streamed `max`, or a block
 that carries the filter) instead of being stamped on everything the way 1.9-1.11 were. Its
 own user is filter 11 (`REPLAY`), the container replay: one walk restates every deflate stream
 in a block (zip members, a PNG's `IDAT` runs, a gzip body) and every GIF LZW code stream as
 symbols and pixels in one container, the inverse rebuilds the block from it byte for byte, and
-`ultra` codes both forms with the whole ladder and keeps the id only where the shipped payload
+`max` codes both forms with the whole ladder and keeps the id only where the shipped payload
 is strictly smaller - `media` 10,150,592 -> 9,890,536 B (-2.56 %), every other corpus
 byte-identical. 1.13 is the same flag's second user, on the other side of `raw_len`: filter 12
 (`TEXT`) puts a reversible word-dictionary transform in front of the ratio lane, so its
 blocks set block flag bit2 and declare `TEXT` (and `DEFLATE`, which gates the flag) at the
 header. It is
-offered at `ultra` only, and only on a block whose wordiness sample says it is text, so
+offered at `max` only, and only on a block whose wordiness sample says it is text, so
 nothing else in an archive moves - an archive that carries no text block is byte-identical
 to the 1.12 writer's. Each of those is declared in `required_features` or by a required
 record kind, so a reader that predates it refuses such an archive instead of misreading
@@ -169,9 +170,9 @@ it — the cross-block history of 1.1 alone took the snapshot corpus from 27.554
 a reader that predates one refuses that block ("unknown cm method byte") rather than
 mis-decoding it: method 101 (`the measurement log` §151) is the newest. There is no encryption and
 no in-place update.
-The codec engines are adapted from the original engine (see the notes). The fast
+The codec engines are adapted from the original engine (see the notes). The extra fast
 profile is the competitive lane: it is the fastest compressing tool on 8 of 12
-benchmark corpora and the fastest extractor on 10. `--profile max` is the ratio
+benchmark corpora and the fastest extractor on 10. `--profile "extra high"` is the ratio
 lane and is the smallest non-zpaq archive on nine of the twelve corpora, but zpaq -m5 is
 smaller everywhere it was measured (10 of the 12) and 7-Zip still wins on binaries
 and media (the earlier format ties `random`). Do not put data you cannot lose into it.
