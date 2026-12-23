@@ -9,7 +9,7 @@ use crate::archive::entry::{Entry, EntryKind};
 use crate::archive::format::{self, features, kinds};
 use crate::archive::index::{BlockDesc, Index};
 use crate::archive::pathsafe;
-use crate::archive::progress::{Progress, ProgressCallback};
+use crate::archive::progress::{self, Progress, ProgressCallback, WriterProgress};
 use crate::archive::take_staging;
 use crate::codec::{self, Profile};
 use crate::error::{Error, Result};
@@ -20,7 +20,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 /// Workers a run uses when the caller does not say: one per core.
 ///
@@ -1713,6 +1713,7 @@ fn encode_window<F>(
     words: codec::WordMode,
     knobs: codec::Knobs,
     series: bool,
+    tracker: Option<&Arc<WriterProgress>>,
     mut sink: F,
 ) -> Result<()>
 where
@@ -1776,9 +1777,28 @@ where
         }
         Some((first_index + i as u32 - 1, blocks[i - 1].1.as_slice()))
     };
+    // One block's worker time, with its progress meter installed for the codec loops.
+    // The meter is scoped to this block: a tick from a candidate thread credits only
+    // that thread's block, and the emit loop still owns `blocks_done` and the archive.
+    let encode_one = |i: usize| -> EncodedBlock {
+        let meter = tracker.map(|t| t.block_meter(blocks[i].1.len() as u64));
+        let enc = {
+            let guard = progress::enter_meter_opt(meter.clone());
+            let enc = encode_and_digest(&blocks[i].1, profile, history_for(i), words, knobs);
+            drop(guard);
+            enc
+        };
+        // The block's whole byte weight is credited here, after every codec candidate
+        // (including the ones that never reported) has returned. `block_written` still
+        // counts finished blocks later, in the emit loop.
+        if let Some(meter) = &meter {
+            meter.finish();
+        }
+        enc
+    };
     if threads <= 1 || n == 1 {
-        for (i, (_, b)) in blocks.iter().enumerate() {
-            let enc = encode_and_digest(b, profile, history_for(i), words, knobs);
+        for i in 0..n {
+            let enc = encode_one(i);
             sink(i, enc)?;
         }
         return Ok(());
@@ -1801,15 +1821,6 @@ where
         .and_then(|v| v.parse::<u32>().ok())
         == Some(1);
     let trace = pool_trace();
-    let encode_one = |i: usize| {
-        encode_and_digest(
-            &blocks[i].1,
-            profile,
-            history_for(i),
-            words,
-            knobs,
-        )
-    };
     let t_window = Instant::now();
     if stride {
         let parts: Vec<Vec<(usize, EncodedBlock)>> = std::thread::scope(|s| {
@@ -2754,11 +2765,8 @@ struct DataWriter<'a> {
     group_first: u32,
     group_count: u32,
     group_index: u32,
-    /// Optional live-progress handler and the plan totals it reports against.
-    progress: ProgressCallback,
-    progress_done_bytes: u64,
-    progress_total_bytes: u64,
-    progress_total_blocks: usize,
+    /// Optional live-progress ledger shared by every block worker.
+    tracker: Option<Arc<WriterProgress>>,
 }
 
 impl<'a> DataWriter<'a> {
@@ -3014,6 +3022,7 @@ impl<'a> DataWriter<'a> {
         // depends on the encode being complete - a block's payload is built from that
         // block and its own header - and the closure is called in block order, so the
         // archive bytes are the ones the old join-then-write loop produced.
+        let tracker = self.tracker.clone();
         let write_one = |i: usize, (mut enc, stored_hash, raw_hash): EncodedBlock| -> Result<()> {
             let raw_len = items[i].0;
             let raw = &items[i].1;
@@ -3132,14 +3141,8 @@ impl<'a> DataWriter<'a> {
             self.raw_digests.push(raw_hash);
             self.pos += record_len;
             self.per_codec[enc.codec as usize] += 1;
-            self.progress_done_bytes += u64::from(raw_len);
-            if self.progress.is_set() {
-                self.progress.call(Progress {
-                    bytes_done: self.progress_done_bytes,
-                    bytes_total: Some(self.progress_total_bytes),
-                    blocks_done: self.blocks.len(),
-                    blocks_total: Some(self.progress_total_blocks),
-                });
+            if let Some(tracker) = &self.tracker {
+                tracker.block_written();
             }
             if enc.history {
                 self.used_history = true;
@@ -3186,6 +3189,7 @@ impl<'a> DataWriter<'a> {
             words,
             knobs,
             series_plan,
+            tracker.as_ref(),
             write_one,
         );
         if let Some(t) = t_enc {
@@ -3513,19 +3517,49 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
     let sizes: Vec<usize> = ultra_trial_sizes(total, series_like);
     let share = (opts.memory / sizes.len() as u64).max(1);
     let outputs = &outputs;
+    // With more than one geometry the passes run concurrently, so their progress is
+    // averaged into one line. Each pass reports the raw input bytes it has credited;
+    // the wrapper keeps the maximum per pass and gives the caller the mean. With one
+    // geometry the pass already reports exact block counts, so it is left untouched.
+    let progress_parent = opts.progress.clone();
+    let progress_slots: Option<Arc<Vec<AtomicU64>>> =
+        (progress_parent.is_set() && sizes.len() > 1).then(|| {
+            Arc::new(
+                (0..sizes.len())
+                    .map(|_| AtomicU64::new(0))
+                    .collect::<Vec<_>>(),
+            )
+        });
+    let progress_passes = sizes.len() as u64;
     let outcomes: Vec<Result<(PathBuf, Summary)>> = std::thread::scope(|s| {
         let handles: Vec<_> = sizes
             .iter()
-            .map(|&size| {
+            .enumerate()
+            .map(|(pass, &size)| {
                 let tmp = temp_for(size);
                 let mut o = opts.clone();
                 o.block_size = Some(size);
                 o.series_align = series_like;
                 o.memory = share;
-                // Two candidate passes run at once and a caller's handler has one set of
-                // counters. Reporting both would double every number, so the dual-layout
-                // `max` path reports only indeterminate elapsed time from the CLI.
-                o.progress = ProgressCallback::default();
+                if let Some(slots) = &progress_slots {
+                    let slots = Arc::clone(slots);
+                    let parent = progress_parent.clone();
+                    o.progress = ProgressCallback::new(move |p| {
+                        let before = slots[pass].fetch_max(p.bytes_done, Ordering::Relaxed);
+                        if p.bytes_done > before {
+                            let sum: u64 = slots
+                                .iter()
+                                .map(|slot| slot.load(Ordering::Relaxed))
+                                .sum();
+                            parent.call(Progress {
+                                bytes_done: (sum / progress_passes).min(total),
+                                bytes_total: Some(total),
+                                blocks_done: 0,
+                                blocks_total: None,
+                            });
+                        }
+                    });
+                }
                 s.spawn(move || {
                     // The candidate is the archive for this pass: `write_archive` stats
                     // that path at the end for the byte count, and uses it to keep the
@@ -4872,6 +4906,15 @@ fn write_archive(
     // returns them (see `BlockPool`).
     let block_pool: BlockPool = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let progress_total_bytes: u64 = block_raw.iter().map(|&b| u64::from(b)).sum();
+    let tracker = if opts.progress.is_set() {
+        Some(WriterProgress::new(
+            opts.progress.clone(),
+            progress_total_bytes,
+            block_raw.len(),
+        ))
+    } else {
+        None
+    };
     let mut dw = DataWriter {
         out: Emit::Here(w),
         pos,
@@ -4899,18 +4942,10 @@ fn write_archive(
         blocks: Vec::with_capacity(block_raw.len()),
         raw_digests: Vec::with_capacity(block_raw.len()),
         per_codec: [0; 5],
-        progress: opts.progress.clone(),
-        progress_done_bytes: 0,
-        progress_total_bytes,
-        progress_total_blocks: block_raw.len(),
+        tracker: tracker.clone(),
     };
-    if dw.progress.is_set() {
-        dw.progress.call(Progress {
-            bytes_done: 0,
-            bytes_total: Some(dw.progress_total_bytes),
-            blocks_done: 0,
-            blocks_total: Some(dw.progress_total_blocks),
-        });
+    if let Some(tracker) = &tracker {
+        tracker.emit();
     }
     // For the `CAT_POOL_TRACE` diagnostic: how many blocks of the charge above fit in the
     // **pool's** budget. For the ratio lanes this is after `plan_pool` set the charge, so
@@ -6056,10 +6091,7 @@ mod header_patch_tests {
                 group_index: 0,
                 blocks: Vec::new(),
                 per_codec: [0; 5],
-                progress: ProgressCallback::default(),
-                progress_done_bytes: 0,
-                progress_total_bytes: 0,
-                progress_total_blocks: 0,
+                tracker: None,
             };
             dw.patch_header_features().unwrap();
             dw.out.flush().unwrap();

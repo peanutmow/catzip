@@ -30,12 +30,14 @@ catzip compress guarded.catzip ~/projects --recovery 32   # one XOR parity recor
 
 While `compress`, `extract` or `test` runs it shows a live status line on **stderr**
 when stderr is a terminal: percent when a total is known, bytes done, average rate,
-elapsed time and ETA. Before the first block finishes (the scan, or a slow single
-block) it shows a spinner and elapsed time instead of a frozen 0% bar. `--progress`
-forces the line when stderr is piped or redirected (one plain line per second rather
-than carriage returns), and `--no-progress` turns it off. The two-layout `max` probe
-reports elapsed time only while its concurrent attempts run. Normal output on stdout
-is unchanged, and a piped run prints no progress unless asked.
+elapsed time and ETA. A slow single block is not a spinner: the CM and PAQ encoders
+report every 1024 bytes of a candidate pass and the line moves inside that block;
+`bytes_done` includes the in-flight blocks' credited share, while `blocks_done` counts
+only finished ones. The initial scan still shows a spinner and elapsed time instead of
+a frozen 0% bar. The two-layout `max` probe averages its concurrent passes into the
+same line. `--progress` forces the line when stderr is piped or redirected (one plain
+line per second rather than carriage returns), and `--no-progress` turns it off. Normal
+output on stdout is unchanged, and a piped run prints no progress unless asked.
 
 `--huff`, `--wide`, `--rans` and `--blocks` exist for measurement and are off by
 default; `catzip --help` lists every flag it documents and its measured cost.
@@ -105,7 +107,7 @@ there still resolves nothing.
 
 ```sh
 cargo build --release       # target/release/catzip
-cargo test --release        # 857 tests: unit + round-trip + corruption + fuzz smoke
+cargo test --release        # 859 tests: unit + round-trip + corruption + fuzz smoke
 
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 cargo test --release --features stats --test fast_work   # 1 more: counted work, not time

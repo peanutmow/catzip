@@ -7794,6 +7794,11 @@ pub fn encode_wide_best(
     stride_trial: bool,
     sse_trial: bool,
 ) -> Vec<u8> {
+    // The final pass (or the two APM/SSE passes tried at `ultra`) is announced before
+    // the sample tournament runs, so the meter's denominator covers the whole call.
+    crate::archive::progress::work_plan(
+        data.len() as u64 * if sse_trial && data.len() > (64 << 10) { 2 } else { 1 },
+    );
     const SAMPLE: usize = 64 << 10;
     // The record length is detected once, for the block, and reused by both the
     // sample and the full pass: a sample is too short to detect it reliably.
@@ -8003,6 +8008,9 @@ fn encode_body(data: &[u8], p: &CmParams, method: u8) -> Vec<u8> {
 /// Append the range-coded body to `out`. Split out of [`encode_body`] so a method
 /// can carry extra header fields (the record length of V10) before the stream.
 fn encode_stream(data: &[u8], p: &CmParams, out: &mut Vec<u8>) {
+    // Reading the meter once per pass keeps the hot loop to one predictable `Option`
+    // branch per KiB when progress is on, and one branch when it is off.
+    let meter = crate::archive::progress::current_meter();
     let mut m = CmModel::new(p);
     let mut rc = RangeEncoder::new(out);
     for pos in 0..data.len() {
@@ -8015,6 +8023,11 @@ fn encode_stream(data: &[u8], p: &CmParams, out: &mut Vec<u8>) {
                 rc.encode_bit_prob(P_MAX - p1, bit);
             }
             m.update(bit);
+        }
+        if pos & 1023 == 1023 {
+            if let Some(meter) = &meter {
+                meter.tick(1024);
+            }
         }
     }
     rc.finish();
@@ -8056,6 +8069,7 @@ pub fn encode_filtered_block(data: &[u8], p: &CmParams, filter: u8) -> Vec<u8> {
     out.push(filter);
     crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
     let body_start = out.len();
+    let meter = crate::archive::progress::current_meter();
     {
         let mut m = CmModel::new(p);
         let mut rc = RangeEncoder::new(&mut out);
@@ -8067,6 +8081,11 @@ pub fn encode_filtered_block(data: &[u8], p: &CmParams, filter: u8) -> Vec<u8> {
                 let p1 = m.predict();
                 rc.encode_bit_prob(P_MAX - p1, bit);
                 m.update(bit);
+            }
+            if pos & 1023 == 1023 {
+                if let Some(meter) = &meter {
+                    meter.tick(1024);
+                }
             }
         }
         rc.finish();
@@ -8878,6 +8897,7 @@ pub fn encode_dict_block(data: &[u8], p: &CmParams, dict: &[u8], dict_id: u32) -
     crate::varint::write_varint(&mut out, dict.len() as u64);
     crate::varint::write_varint(&mut out, decoder_mem_bytes(p));
     let body_start = out.len();
+    let meter = crate::archive::progress::current_meter();
     {
         let mut m = CmModel::new(p);
         m.prime(&combined[..base]);
@@ -8890,6 +8910,11 @@ pub fn encode_dict_block(data: &[u8], p: &CmParams, dict: &[u8], dict_id: u32) -
                 let p1 = m.predict();
                 rc.encode_bit_prob(P_MAX - p1, bit);
                 m.update(bit);
+            }
+            if pos & 1023 == 1023 {
+                if let Some(meter) = &meter {
+                    meter.tick(1024);
+                }
             }
         }
         rc.finish();
@@ -8927,6 +8952,7 @@ pub fn encode_dict_pair_block(data: &[u8], p: &CmParams, dict: &[u8], dict_id: u
     crate::varint::write_varint(&mut out, dict.len() as u64);
     crate::varint::write_varint(&mut out, decoder_mem_bytes(&pp));
     let body_start = out.len();
+    let meter = crate::archive::progress::current_meter();
     {
         let mut m = CmModel::new(&pp);
         m.prime(&combined[..base]);
@@ -8939,6 +8965,11 @@ pub fn encode_dict_pair_block(data: &[u8], p: &CmParams, dict: &[u8], dict_id: u
                 let p1 = m.predict();
                 rc.encode_bit_prob(P_MAX - p1, bit);
                 m.update(bit);
+            }
+            if pos & 1023 == 1023 {
+                if let Some(meter) = &meter {
+                    meter.tick(1024);
+                }
             }
         }
         rc.finish();

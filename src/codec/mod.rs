@@ -2208,9 +2208,12 @@ fn encode_form(
             // 8 MiB of enwik8 or of executables and cost 52 % of pack on the latter, so it
             // stays off; the fix is what matters, and the measurement log §2.33 has the table.
             let pq_prime: Option<&[u8]> = None;
+            let work_meter = crate::archive::progress::current_meter();
             let (lz_payload, lz_history, pq_payload) = std::thread::scope(|s| {
                 let pq_join = if pq_candidate {
                     Some(s.spawn(|| {
+                        let _guard =
+                            crate::archive::progress::enter_meter_opt(work_meter.clone());
                         // The trial that decides whether this pass is worth running, now
                         // on the thread that would run it. `ultra` never paid for it (the
                         // old `&&` short-circuited on the profile first, `pq_candidate`
@@ -3034,14 +3037,34 @@ fn mid_alt_gated(profile: Profile) -> bool {
 /// The candidates are pure functions of the block and the caller compares them by length
 /// in a fixed order, so batching cannot change a byte of the archive - it only bounds how
 /// many counter tables are live while the block is being coded.
-fn run_wave(jobs: &[&(dyn Fn() -> Vec<u8> + Sync)], allow: usize) -> Vec<Vec<u8>> {
+fn run_wave(
+    jobs: &[&(dyn Fn() -> Vec<u8> + Sync)],
+    allow: usize,
+    bytes_per_job: u64,
+) -> Vec<Vec<u8>> {
+    // A candidate is one full pass over the filtered block. Announce the whole wave
+    // before its first byte, so the in-block progress never has to lower its denominator
+    // when the next wave or a post-wave primed pass starts.
+    crate::archive::progress::work_plan(jobs.len() as u64 * bytes_per_job);
+    let meter = crate::archive::progress::current_meter();
     let step = if allow == 0 { jobs.len().max(1) } else { allow.max(1) };
     let mut out = Vec::with_capacity(jobs.len());
     let mut i = 0;
     while i < jobs.len() {
         let end = (i + step).min(jobs.len());
         let part: Vec<Vec<u8>> = std::thread::scope(|s| {
-            let handles: Vec<_> = jobs[i..end].iter().map(|f| s.spawn(f)).collect();
+            let handles: Vec<_> = jobs[i..end]
+                .iter()
+                .map(|f| {
+                    // A scope worker is a fresh thread: hand it the block meter that the
+                    // writer installed on the scheduling thread, or its ticks are lost.
+                    let meter = meter.clone();
+                    s.spawn(move || {
+                        let _guard = crate::archive::progress::enter_meter_opt(meter);
+                        f()
+                    })
+                })
+                .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         out.extend(part);
@@ -3157,6 +3180,7 @@ fn cm_dense_payload(
         // container the lane does not win keeps the payload it had.
         if w.len() * 4 >= filtered.len() * 3 {
             if filter == FILTER_REPLAY && data.len() >= (8 << 20) {
+                crate::archive::progress::work_plan(filtered.len() as u64);
                 let mm_bm = cm::encode_second_layer_mm_block(filtered, cmp);
                 if mm_bm.len() < w.len() {
                     return (mm_bm, false, false);
@@ -3288,7 +3312,16 @@ fn cm_dense_payload(
         if run_alt {
             jobs.push(&alt_job);
         }
-        let mut results = run_wave(&jobs, cm_tables).into_iter();
+        // The dictionary-primed pass `max` may run after this wave is part of the same
+        // announced budget from the first tick, so the meter never has to re-scale.
+        if profile == Profile::Max
+            && data.len() >= PRIME_MIN_BLOCK
+            && cm_effort(level) >= 3
+            && dict.filter(|(_, h)| !h.is_empty()).is_some()
+        {
+            crate::archive::progress::work_plan(filtered.len() as u64);
+        }
+        let mut results = run_wave(&jobs, cm_tables, filtered.len() as u64).into_iter();
         let cold = results.next().expect("primary lane");
         let second = run_alt.then(|| results.next().expect("alternative lane"));
         // `ultra` primes unconditionally: it exists to spend whatever a ratio point costs.
@@ -3629,7 +3662,14 @@ fn cm_dense_payload(
     if jk_worth {
         jobs.push(&jk_job);
     }
-    let mut results = run_wave(&jobs, cm_tables).into_iter();
+    // The post-wave dictionary-primed pass and the two line passes are announced here,
+    // before the wave starts, so every candidate shares one stable denominator.
+    let extra_passes = u64::from(dict_ok.is_some())
+        + if line_worth && effort >= 3 { 2 } else { 0 };
+    if extra_passes > 0 {
+        crate::archive::progress::work_plan(extra_passes * filtered.len() as u64);
+    }
+    let mut results = run_wave(&jobs, cm_tables, filtered.len() as u64).into_iter();
     let here = results.next().expect("primary lane");
     let other = (effort >= 2).then(|| results.next().expect("alt primary"));
     let third = (effort >= 2).then(|| results.next().expect("v24 pair"));
@@ -3883,6 +3923,7 @@ fn cm_dense_payload(
     // compared in the same order and the archive is byte-identical, while the block pays
     // two passes instead of four (the measurement log §2.84). Peak tables are unchanged at four, so
     // the writer's per-block charge does not move.
+    let work_meter = crate::archive::progress::current_meter();
     let (primed, line, sharp) = std::thread::scope(|s| {
         // A model primed with the predecessor's tail starts where the previous block left
         // off instead of cold - the whole of `zpaq -m5`'s advantage on a solid stream, and
@@ -3891,7 +3932,11 @@ fn cm_dense_payload(
         // primed at a 2 MiB tail (+6.26 %), +2.73 % at 256 KiB, +1.36 % at 64 KiB.
         let primed = dict_ok.map(|(id, hist)| {
             let tail = &hist[hist.len().saturating_sub(PRIME_TAIL_MAX)..];
-            s.spawn(move || cm::encode_dict_pair_block(filtered, cmp, tail, id))
+            let meter = work_meter.clone();
+            s.spawn(move || {
+                let _guard = crate::archive::progress::enter_meter_opt(meter);
+                cm::encode_dict_pair_block(filtered, cmp, tail, id)
+            })
         });
         // V23 is V11's contexts plus two line-aligned ones (the byte at the same column of
         // the previous line, and the pair). An earlier sweep withdrew it for measuring byte-identical
@@ -3900,9 +3945,20 @@ fn cm_dense_payload(
         // learn to ignore (the measurement log §2.56). Trained, on 4-6 MiB slices: csv -4.55 %,
         // json -6.75 %, logs -5.90 %, a source tree -0.44 %, enwik8 +0.03 %. Both line
         // variants are compared by size, so a block they do not help keeps what it had.
-        let line = (line_worth && effort >= 3)
-            .then(|| s.spawn(|| cm::encode_line_v23_block(filtered, cmp)));
-        let sharp = (line_worth && effort >= 3).then(|| s.spawn(|| line_sel(filtered)));
+        let line = (line_worth && effort >= 3).then(|| {
+            let meter = work_meter.clone();
+            s.spawn(move || {
+                let _guard = crate::archive::progress::enter_meter_opt(meter);
+                cm::encode_line_v23_block(filtered, cmp)
+            })
+        });
+        let sharp = (line_worth && effort >= 3).then(|| {
+            let meter = work_meter.clone();
+            s.spawn(move || {
+                let _guard = crate::archive::progress::enter_meter_opt(meter);
+                line_sel(filtered)
+            })
+        });
         (
             primed.map(|h| h.join().ok()),
             line.map(|h| h.join().ok()),

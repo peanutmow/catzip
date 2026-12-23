@@ -624,6 +624,7 @@ pub fn encode_block_primed(data: &[u8], mem_bits: u32, dict: &[u8]) -> Vec<u8> {
     if data.len() < 32 || dict.is_empty() {
         return encode_block(data, mem_bits);
     }
+    crate::archive::progress::work_plan(data.len() as u64);
     // The caller hands in whatever history it has; the payload records how much of it was
     // used, exactly as the CM dictionary method does, so the decoder can take the same
     // suffix of the history *it* has instead of having to be handed an identical slice.
@@ -656,6 +657,7 @@ pub fn encode_block(data: &[u8], mem_bits: u32) -> Vec<u8> {
         out.extend_from_slice(data);
         return out;
     }
+    crate::archive::progress::work_plan(data.len() as u64);
     out.push(METHOD_PQ);
     crate::varint::write_varint(&mut out, mem_bits as u64);
     // The raw length travels in the payload, not only in the container header. The
@@ -775,6 +777,7 @@ fn code_into(
     src: Option<&[u8]>,
     dict: Option<&[u8]>,
 ) -> Result<()> {
+    let meter = crate::archive::progress::current_meter();
     let mut m = Pq::new(mem_bits);
     let base = dict.map_or(0, |d| d.len());
     let mut acc: Vec<u8> = Vec::with_capacity(base + len.min(1 << 24));
@@ -820,6 +823,11 @@ fn code_into(
         }
         if body {
             acc.push(byte as u8);
+        }
+        if src.is_some() && body && pos & 1023 == 1023 {
+            if let Some(meter) = &meter {
+                meter.tick(1024);
+            }
         }
         pos += 1;
     }
