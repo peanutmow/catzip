@@ -2,6 +2,8 @@
 # `[package] include` keeps them out of `cargo package`. See the release notes.
 /studio/** export-ignore
 /site/** export-ignore
+/site-cat/** export-ignore
+/brand/** export-ignore
 /adv/** export-ignore
 /bench/** export-ignore
 /the earlier format/** export-ignore
@@ -11,3 +13,6 @@
 /Archive-Format-Benchmark-* export-ignore
 /.tmp/** export-ignore
 /.cat-studio-* export-ignore
+/the notes export-ignore
+/the notes export-ignore
+/the notes export-ignore

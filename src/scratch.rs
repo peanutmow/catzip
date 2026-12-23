@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Per-worker scratch, so a block does not allocate its working set again.
 //!
 //! Every encoder in the tree builds its tables per block: the `fast` lane's hash head

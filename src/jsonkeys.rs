@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The JSON name table that CM method 96 codes a block through.
 //!
 //! `json` is the most regular text in the corpus and no lane is specialised for it: 4,306,179 B

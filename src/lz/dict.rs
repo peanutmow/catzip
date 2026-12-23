@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Dictionary training for small blocks/files (Milestone D).
 //!
 //! The container owns where a dictionary lives and which blocks reference it; this

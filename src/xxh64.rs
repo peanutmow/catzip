@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! XXH64 — the checksum the container uses per block and per entry.
 //!
 //! Self-contained (no dependency) and stable: the seed is always 0 here, and the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Member records: what a file is and where its bytes live.
 //!
 //! Invariant I1 (checked on read): a file's bytes are contiguous in the

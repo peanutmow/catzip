@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Optional, opt-in progress snapshots for the long-running archive operations.
 //!
 //! The library never prints anything. A caller that wants to show a live status line

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Every call into `catformat`, and the only file in either front-end that
 //! knows the library exists.
 //!

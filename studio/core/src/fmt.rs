@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Formatting for the list view, the status bar and the dialogs.
 //!
 //! Plain digits, no units nobody asked for, and a date in the order a person

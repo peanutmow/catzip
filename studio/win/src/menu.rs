@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The menus, drawn by us: a four-title bar under the title bar, and popup
 //! windows painted from the palette.
 //!

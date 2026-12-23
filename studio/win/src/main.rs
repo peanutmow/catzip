@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! CAT Manager for Windows: the entry point, the three window procedures and
 //! the accelerator table.
 //!

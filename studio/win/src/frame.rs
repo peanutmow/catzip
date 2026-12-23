@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Our own window frame: no caption, no system border, and a title bar this
 //! program paints.
 //!

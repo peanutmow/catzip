@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The two controls a dialog still needs and Windows cannot draw in this
 //! program's palette: a check box and a progress bar.
 //!

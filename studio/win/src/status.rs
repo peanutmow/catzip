@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The status bar: 26 px, the palette's background, one hairline above it, the
 //! archive's summary on the left and the selection on the right.
 //!

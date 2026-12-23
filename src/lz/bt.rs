@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Binary-tree match finder (`BT4`-class) — the alternative to the hash chains.
 //!
 //! Why it exists: the chain finder walks up to `depth` candidates per position,

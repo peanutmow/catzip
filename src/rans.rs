@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Order-1 rANS over a byte stream, for the `fast` lane's token stream.
 //!
 //! The `fast` lane is an LZ4-class token stream with no entropy stage, which is

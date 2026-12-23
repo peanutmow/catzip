@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The archive listing a list view draws.
 //!
 //! Five columns - Name, Size, Packed, Ratio, Modified - because those are the

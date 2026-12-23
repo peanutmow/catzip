@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! `the fast token codec` — LZ4-class block codec (id 1).
 //!
 //! Token stream in the LZ4 block format (Y. Collet, "LZ4 Frame Format

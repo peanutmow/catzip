@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Binary range coder with adaptive bit models (LZMA-style), plus integer
 //! price tables used by the optimal parser.
 //!

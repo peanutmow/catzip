@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Content-defined chunking for the container's dedupe stage (plan item B2).
 //!
 //! The container already collapses *identical files* (size + XXH64). What it cannot

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Little-endian LEB128-style varints for codec headers.
 
 use crate::error::{Error, Result};

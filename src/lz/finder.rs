@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! LZ77 match finder: 4-byte hash chains plus a 2-byte "short match" table.
 //!
 //! Hash chains in the style of LZMA's `HC4` (Igor Pavlov, LZMA SDK) and of

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The Windows API, by hand, with no crate in between.
 //!
 //! Every declaration here is the documented signature of a real function in

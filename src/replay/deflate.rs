@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The deflate-stream re-encoder: kinds 1 and 2 of the container replay (filter id 11).
 //!
 //! This is `a measurement probe`'s parser and container, moved here unchanged so the

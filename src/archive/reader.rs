@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Archive reader: list from metadata, verify from the index, extract block by
 //! block without ever materializing a second copy of the archive.
 //!

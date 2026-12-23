@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Errors produced by the codec layer.
 //!
 //! `the container crate` has its own error type and maps these into it at the

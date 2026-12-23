@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The text dictionary transform: a reversible pre-pass that replaces frequent words with
 //! short codes and can fold the case, the digits and the space runs, so the coder in front
 //! of it sees a smaller alphabet over a more repetitive stream.

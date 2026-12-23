@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Canonical Huffman over a byte stream, for the `fast` lane's token stream.
 //!
 //! The rANS stage in [`crate::rans`] buys 12-17 % of ratio and costs 21-31 % of

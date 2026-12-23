@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! `the LZ engine` — LZ77 with a price-weighted optimal parser and an
 //! LZMA-class adaptive range coder. Codec id 2.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Reversible pre-filters (Milestone B): x86 BCJ and delta.
 //!
 //! A filter is a **bijection** on a block, applied before compression and

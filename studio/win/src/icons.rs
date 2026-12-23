@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The icons: twenty-one drawings, one file per icon per size, embedded.
 //!
 //! The files are written by `a regression test` from Lucide and Papirus,

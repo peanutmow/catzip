@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The single UI thread's state, and the small helpers every module needs.
 //!
 //! A Win32 program has one message loop and one state; this is that state. The

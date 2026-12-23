@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The list, painted: a 32 px header with a sort arrow, 32 px rows with a hover
 //! fill and the palette's selection, five columns, and a 12 px scrollbar of our
 //! own.

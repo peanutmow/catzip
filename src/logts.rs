@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The line-timestamp delta that CM method 79 codes a log block through.
 //!
 //! Every line of a log file begins with the same 24-byte ISO-8601 shape -

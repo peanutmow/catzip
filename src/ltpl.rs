@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The log-template transform: a stamped log's body lane as templates and columns.
 //!
 //! `logs` is a sequence of a small number of line *templates* with variable fields in

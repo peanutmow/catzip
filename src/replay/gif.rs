@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The GIF LZW segment: a `DFL1` record kind that restates a GIF as structure + palette pixels.
 //!
 //! Shared by `a measurement probe` and `a measurement probe` through `#[path]`, so the

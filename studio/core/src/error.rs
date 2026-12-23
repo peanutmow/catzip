@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! One sentence a person can act on, out of a library error.
 //!
 //! `catformat`'s `Error` is written for a command line: it names the path, the

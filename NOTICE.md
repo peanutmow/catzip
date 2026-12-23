@@ -50,5 +50,12 @@ harness and the documents.
 
 ## Licensing
 
-The project is MIT OR Apache-2.0, matching the code it adapts. The the original engine copyright
-and license notices apply to the adapted files; keep them if you redistribute.
+The project is licensed under the GNU Affero General Public License, version 3
+only (`AGPL-3.0-only`). The full license text is in [`LICENSE`](LICENSE).
+
+The the original engines listed above remain available from their original
+authors under `MIT OR Apache-2.0`. Those license texts are kept verbatim in
+[`LICENSES/MIT.txt`](LICENSES/MIT.txt) and
+[`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt); their copyright and
+permission notices apply to the adapted files and must be preserved when those
+files are redistributed.

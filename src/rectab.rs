@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The dated-table columnar transform that CM method 95 codes a CSV through.
 //!
 //! `csv` is a table, and a byte model that reads it row by row reads a value, a comma, then

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Light and dark, done the way WinRAR does it: the window and its controls are
 //! still the system's controls, but the colours a window is allowed to choose -
 //! its own background, its text, its list - follow a palette, and the platform is

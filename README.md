@@ -188,6 +188,13 @@ lane and is the smallest non-zpaq archive on nine of the twelve corpora, but zpa
 smaller everywhere it was measured (10 of the 12) and 7-Zip still wins on binaries
 and media (the earlier format ties `random`). Do not put data you cannot lose into it.
 
+## License
+
+CAT and `catzip` are free software under the **GNU Affero General Public License,
+version 3 only** (`AGPL-3.0-only`). See [`LICENSE`](LICENSE). The codec engines
+adapted from the original engine remain available under `MIT OR Apache-2.0`; their notices and
+license texts are in the notes and [`LICENSES/`](LICENSES/).
+
 ## Repository layout
 
 ```text

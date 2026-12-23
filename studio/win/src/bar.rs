@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The toolbar, painted: a 48 px icon with its label underneath, in groups
 //! divided by hairlines, and a hover fill that fades in over `look::FADE_MS`.
 //!

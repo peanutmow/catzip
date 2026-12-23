@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The index: where every block is, and what every entry hashes to.
 //!
 //! It is the only structure a reader needs to locate data, so it is written last,

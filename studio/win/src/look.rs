@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The look: one palette per mode, the accent, and the geometry the window's own
 //! chrome is built from.
 //!

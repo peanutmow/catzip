@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! CAT format 1.13: header, footer, records, block headers.
 //!
 //! The layout is in `the format specification`; this module is the single place where its byte

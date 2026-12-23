@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! `the CM codec` method 2 — context mixing with SSE, the maximum-ratio lane.
 //!
 //! A bitwise predictor mixes several byte-context models plus a match model,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Column-major regrouping for CSV records (filter id 2).
 //!
 //! LZ coders model repeated *structure* but have to re-encode it after every long

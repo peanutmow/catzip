@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! A **causal x86-64 length decoder**, used as an entropy-coder context.
 //!
 //! `binaries` is the largest non-media pot in this corpus set and the one place where the

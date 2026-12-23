@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! What each menu command does, and what a finished job tells the window.
 //!
 //! The pattern is the same for every action: pick the work, start it on the

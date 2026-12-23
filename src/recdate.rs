@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The record-date delta that CM method 87 codes a delimited-text block through.
 //!
 //! Method 79 models the one date a log has: a 24-byte ISO-8601 timestamp at the **head of

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! CRC32C (Castagnoli) for headers and footers.
 //!
 //! A header CRC is cheap insurance against a torn write: it catches a damaged

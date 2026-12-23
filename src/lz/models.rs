@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Adaptive model set for the LZ + range-coding codec (`the LZ engine`).
 //!
 //! Layout follows the published LZMA model (Igor Pavlov, LZMA SDK, 1999;

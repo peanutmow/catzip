@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Archive writer: plan, metadata, blocks, index, footer.
 //!
 //! The writer walks the input once to plan block boundaries (so metadata can be

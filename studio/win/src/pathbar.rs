@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The path bar and the empty state: the row under the toolbar that names the
 //! archive, and the drop zone a window with nothing open shows.
 //!

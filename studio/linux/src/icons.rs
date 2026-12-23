@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! 16x16 single-colour icons, as bit masks.
 //!
 //! The look rules allow one kind of image: sixteen by sixteen, one colour, no

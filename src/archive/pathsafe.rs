@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Path validation: an archive is untrusted input, and a member path is an
 //! instruction to write a file.
 //!

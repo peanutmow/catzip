@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The opt-in shell integration: two context-menu verbs for this user.
 //!
 //! What is written, and nothing else:

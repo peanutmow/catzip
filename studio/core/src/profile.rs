@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The one format choice a person meets: a plain named list.
 //!
 //! The eight presets, in the order they trade time for size, under the names the

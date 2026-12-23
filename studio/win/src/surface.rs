@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Drawing without flicker: a paint module, not a toolkit.
 //!
 //! One [`Surface`] per `WM_PAINT` - a 32-bit top-down memory bitmap the whole

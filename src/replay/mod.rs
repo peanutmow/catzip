@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Container replay: filter id **11** (`FILTER_REPLAY`).
 //!
 //! One walk over a file restates every deflate stream it contains - a zip member, a PNG's

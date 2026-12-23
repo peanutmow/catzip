@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The command line, and the context-menu entries it serves.
 //!
 //! The Tools checkbox adds two verbs for the current user and takes them away

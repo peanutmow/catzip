@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! What the Add dialog remembers.
 //!
 //! A plain `key=value` file, one key per line, in the user's config directory.

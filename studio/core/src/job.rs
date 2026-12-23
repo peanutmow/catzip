@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Work that takes seconds, off the UI thread, with progress and cancellation.
 //!
 //! Both front-ends are single-threaded message loops, and both must never block

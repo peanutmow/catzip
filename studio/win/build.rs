@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Embed the application manifest.
 //!
 //! Two reasons, both visible: the Common Controls 6 dependency is what lets the

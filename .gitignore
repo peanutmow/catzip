@@ -1,35 +1,83 @@
-# Input format repositories (read-only references for the merge)
+# ---------------------------------------------------------------------------
+# Build output and compiler artifacts
+# ---------------------------------------------------------------------------
+/target/
+**/target/
+/target-*/
+**/*.rs.bk
+*.pdb
+*.profraw
+perf.data
+perf.data.*
+callgrind.out.*
+*.stackdump
+*.exe
+*.dll
+
+# ---------------------------------------------------------------------------
+# Local scratch and generated benchmark output
+# ---------------------------------------------------------------------------
+/.tmp/
+*.tmp
+/slice/
+/w/
+/an earlier benchmark
+/an earlier benchmark
+/an earlier benchmark
+/benchmarks**/__pycache__/
+/benchmarks**/*.tmp
+/benchmarks**/tmp*/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+__pycache__/
+
+# Generated archives and test scratch
+*.catzip
+*.cat
+*.bundle
+*.orig
+*.rej
+
+# Root-level one-off logs and marker files
+/*.log
+/*_done.txt
+
+# ---------------------------------------------------------------------------
+# Site and app work directories
+# ---------------------------------------------------------------------------
+/site-cat/work/
+/site/downloads/
+/.cat-studio-*/
+.cat-studio-*/
+
+# ---------------------------------------------------------------------------
+# Editors, OS metadata, local secrets
+# ---------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*~
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+
+# ---------------------------------------------------------------------------
+# Reference trees and input corpora kept outside the open-source tree
+# ---------------------------------------------------------------------------
 /the earlier format/
 /the earlier experiments/
 /inputs/
-
-# build output
-/target/
-**/target/
-/an earlier benchmark
-/an earlier benchmark
-
-# local scratch
-/.tmp/
-*.tmp
-# unrelated projects present in this folder
-/cold dawn/
 /cat/
-
-# reference binaries built from the three input formats (see an earlier benchmark)
-/an earlier benchmark
-__pycache__/
-/an earlier benchmark
-
-# input reports and spreadsheets from the source formats
+/cold dawn/
 /Archive-Format-Benchmark-*
-
-# release binaries are published, not committed
-/site/downloads/
-
-# local scratch: corpus slices and per-run archives
-/slice/
-/w/
-
-# the cat.alicemow.org site: binaries staged for package.sh
-/site-cat/work/

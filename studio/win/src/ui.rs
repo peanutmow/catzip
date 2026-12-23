@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! The window's controls: the menu, the toolbar, the list, the status bar, the
 //! button row and the layout that places them.
 //!

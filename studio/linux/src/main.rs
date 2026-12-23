@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! CAT Manager for Linux: GTK3 classic, over the same core as the Windows build.
 //!
 //! The program is the Windows build's, in GTK's controls: a `MenuBar`, a

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Block codec façade: the per-block chooser that makes one format cover the
 //! niches the earlier format, CAT and the original engine each won separately.
 //!

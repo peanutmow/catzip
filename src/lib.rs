@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! CAT — one archive format merged from the earlier format, CAT and the original engine.
 //!
 //! The codec engines under `lz`, `cm`, `fast`, `filters`, `rc`, `varint` and

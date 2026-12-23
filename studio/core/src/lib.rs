@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! CAT Manager's core: everything a window needs, and nothing a window is.
 //!
 //! Two front-ends share this crate - `studio/win` (Win32) and `studio/linux`

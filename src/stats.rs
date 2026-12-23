@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Alice
 //! Deterministic work counters, for comparing encoder variants on a machine
 //! whose wall clock cannot be trusted.
 //!
