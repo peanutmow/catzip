@@ -834,7 +834,12 @@ fn show_add_dialog(ui: &AppRef, sources: Vec<PathBuf>) {
     let selected = PROFILES
         .iter()
         .position(|c| *c == settings.profile)
-        .unwrap_or(2);
+        .unwrap_or_else(|| {
+            PROFILES
+                .iter()
+                .position(|c| *c == catm_core::profile::ProfileChoice::Balanced)
+                .unwrap_or(0)
+        });
     profile.set_active(Some(selected as u32));
     row2.pack_start(&profile, false, false, 0);
     area.pack_start(&row2, false, false, 0);
@@ -956,7 +961,12 @@ fn show_add_dialog(ui: &AppRef, sources: Vec<PathBuf>) {
                 return;
             }
             let mut settings = ui.borrow().settings.clone();
-            let index = profile.active().unwrap_or(2) as usize;
+            let index = profile.active().unwrap_or_else(|| {
+                PROFILES
+                    .iter()
+                    .position(|c| *c == catm_core::profile::ProfileChoice::Balanced)
+                    .unwrap_or(0) as u32
+            }) as usize;
             settings.profile = PROFILES[index.min(PROFILES.len() - 1)];
             if let Some(spin) = &threads {
                 settings.threads = (spin.value() as usize).max(1);

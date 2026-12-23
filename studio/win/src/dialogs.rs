@@ -14,8 +14,182 @@ use catm_core::settings::Settings;
 
 use crate::app::{app, d, file_name, message_box, trace};
 use crate::commands::{sink_for, start};
+use crate::controls;
 use crate::ffi::*;
+use crate::icons;
+use crate::look::TITLE_HEIGHT;
+use crate::surface::Surface;
 use crate::ui::{self, create_window};
+
+/// What a dialog's title row remembers: whether its close cell is under the
+/// pointer.
+#[derive(Default, Clone, Copy)]
+pub struct DialogState {
+    pub hot_close: bool,
+}
+
+/// The close cell at the right of a dialog's title row, in window coordinates.
+pub fn close_cell(dlg: HWND) -> RECT {
+    let mut rc = RECT::default();
+    // SAFETY: a live window and a local rectangle.
+    unsafe {
+        GetWindowRect(dlg, &mut rc);
+    }
+    let w = rc.right - rc.left;
+    let cell = d(46);
+    rect(w - cell, 0, w, d(TITLE_HEIGHT))
+}
+
+/// Free a dialog's own state box when the dialog goes away.
+pub fn forget_state(hwnd: HWND) {
+    // SAFETY: this window's own user data, read once and cleared.
+    unsafe {
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if raw != 0 {
+            drop(Box::from_raw(raw as *mut DialogState));
+        }
+    }
+}
+
+pub fn dialog_state(hwnd: HWND) -> DialogState {
+    // SAFETY: this window's own user data.
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if raw == 0 {
+        return DialogState::default();
+    }
+    // SAFETY: written by `set_dialog_state` for this window.
+    unsafe { *(raw as *const DialogState) }
+}
+
+pub fn set_dialog_state(hwnd: HWND, state: DialogState) {
+    let boxed = Box::new(state);
+    let raw = Box::into_raw(boxed) as isize;
+    // SAFETY: this window's own user data; the previous box is freed here once.
+    unsafe {
+        let old = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw);
+        if old != 0 {
+            drop(Box::from_raw(old as *mut DialogState));
+        }
+    }
+}
+
+/// Paint a dialog's title row and its frame. The row is non-client - 36 px the
+/// client does not cover - so it is drawn on the window's own device context.
+pub fn paint_title_row(dlg: HWND) {
+    let a = app();
+    let pal = a.pal;
+    let mut rc = RECT::default();
+    // SAFETY: a live window and a local rectangle.
+    unsafe {
+        GetWindowRect(dlg, &mut rc);
+    }
+    let w = rc.right - rc.left;
+    let th = d(TITLE_HEIGHT);
+    // SAFETY: the window's own device context, released after the blit.
+    let hdc = unsafe { GetWindowDC(dlg) };
+    if hdc.is_null() {
+        return;
+    }
+    if let Some(s) = Surface::new(w, th, a.font) {
+        s.fill(rect(0, 0, w, th), pal.bg);
+        s.hairline(0, 0, w, pal.border);
+        s.vline(0, 0, th, pal.border);
+        s.vline(w - 1, 0, th, pal.border);
+        s.hairline(0, th - 1, w, pal.border);
+        let title = window_text(dlg);
+        s.text(
+            rect(d(14), 0, w - d(52), th),
+            &title,
+            pal.text,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+        // The close cell: red under the pointer, exactly like the frame's.
+        let state = dialog_state(dlg);
+        let cell = rect(w - d(46), 0, w, th);
+        let ink = if state.hot_close {
+            let red = crate::look::Rgb::new(
+                crate::frame::CLOSE_HOVER.0,
+                crate::frame::CLOSE_HOVER.1,
+                crate::frame::CLOSE_HOVER.2,
+            );
+            s.fill(cell, red);
+            crate::look::Rgb::new(0xff, 0xff, 0xff)
+        } else {
+            pal.text
+        };
+        let px = icons::size_for(d(10) as u32) as i32;
+        s.icon(
+            "close",
+            px,
+            (cell.left + cell.right) / 2 - px / 2,
+            (cell.top + cell.bottom) / 2 - px / 2,
+            ink,
+        );
+        s.present(hdc);
+        s.finish();
+    }
+    // SAFETY: the context obtained above.
+    unsafe {
+        ReleaseDC(dlg, hdc);
+    }
+}
+
+/// Paint the dialog's client: its background, its border, and the frame around
+/// every text field, so an edit control without a system edge still reads as a
+/// field.
+pub fn paint_client(dlg: HWND) {
+    let a = app();
+    let pal = a.pal;
+    let mut ps = PAINTSTRUCT::default();
+    // SAFETY: the paint cycle of a live dialog.
+    let hdc = unsafe { BeginPaint(dlg, &mut ps) };
+    if hdc.is_null() {
+        return;
+    }
+    if let Some(s) = Surface::begin(dlg) {
+        let (w, h) = s.size();
+        s.fill(rect(0, 0, w, h), pal.bg);
+        s.hairline(0, h - 1, w, pal.border);
+        s.vline(0, 0, h, pal.border);
+        s.vline(w - 1, 0, h, pal.border);
+        // SAFETY: walking the children of a live dialog.
+        unsafe {
+            let mut child = GetWindow(dlg, GW_CHILD);
+            while !child.is_null() {
+                let mut class = [0u16; 64];
+                let n = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32);
+                let name = from_wide(&class[..n.max(0) as usize]);
+                if name == "Edit" || name == "ComboBox" {
+                    let mut r = RECT::default();
+                    if GetWindowRect(child, &mut r) != 0 {
+                        let mut tl = POINT { x: r.left, y: r.top };
+                        let mut br = POINT { x: r.right, y: r.bottom };
+                        ScreenToClient(dlg, &mut tl);
+                        ScreenToClient(dlg, &mut br);
+                        let inset = d(3);
+                        let frame = rect(
+                            tl.x - inset,
+                            tl.y - inset,
+                            br.x + inset,
+                            br.y + inset,
+                        );
+                        s.fill(frame, pal.surface);
+                        s.stroke_rounded(frame, pal.border, d(3));
+                    }
+                }
+                child = GetWindow(child, GW_HWNDNEXT);
+            }
+        }
+        s.present(hdc);
+        s.finish();
+    }
+    // SAFETY: the cycle opened above.
+    unsafe {
+        EndPaint(dlg, &ps);
+    }
+}
 
 pub struct ProgressUi {
     pub hwnd: HWND,
@@ -45,14 +219,12 @@ pub struct AddUi {
 
 pub fn create_dialog_window(title: &str, w: i32, h: i32) -> HWND {
     let a = app();
-    // `w` and `h` are the *client* area the layout below assumes; the caption and
-    // border are added around them, so a button at `h - 36` is inside the frame.
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    let mut frame = RECT { left: 0, top: 0, right: w, bottom: h };
-    // SAFETY: a RECT by pointer, as documented.
-    unsafe { AdjustWindowRectEx(&mut frame, style, 0, WS_EX_DLGMODALFRAME) };
-    let outer_w = frame.right - frame.left;
-    let outer_h = frame.bottom - frame.top;
+    // `w` and `h` are the client area the layout below assumes. The dialog has no
+    // caption: its title row is 36 px of non-client this program paints, so the
+    // window is that much taller and every child keeps the coordinate it had.
+    let style = WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN;
+    let outer_w = w;
+    let outer_h = h + d(TITLE_HEIGHT);
     let mut rc = RECT::default();
     // SAFETY: the main window is live.
     unsafe { GetWindowRect(a.hwnd, &mut rc) };
@@ -79,11 +251,14 @@ pub fn create_dialog_window(title: &str, w: i32, h: i32) -> HWND {
             std::ptr::null_mut(),
         )
     };
-    // A dialog follows the palette as well: its own face, its text fields and its
-    // title bar.
-    let dark = app().dark;
-    crate::theme::title_bar(dlg, dark);
-    crate::theme::theme_window(dlg, dark, None);
+    // The two controls that still come from Windows are asked for their classic,
+    // unthemed drawing, which is what lets WM_CTLCOLOR give them this program's
+    // colours.
+    // SAFETY: the dialog was created just above.
+    unsafe {
+        let empty = wide("");
+        SetWindowTheme(dlg, empty.as_ptr(), empty.as_ptr());
+    }
     dlg
 }
 
@@ -187,7 +362,7 @@ pub fn show_progress_dialog(title: &str) -> ProgressUi {
     let dlg = create_dialog_window(title, w, h);
     let phase = create_window("STATIC", title, WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP, 0, dlg, 0);
     let detail = create_window("STATIC", "", WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP, 0, dlg, 0);
-    let bar = create_window("msctls_progress32", "", WS_CHILD | WS_VISIBLE | WS_BORDER, 0, dlg, 0);
+    let bar = create_window(controls::PROGRESS_CLASS, "", WS_CHILD | WS_VISIBLE, 0, dlg, 0);
     let cancel = create_window(
         "BUTTON",
         "&Cancel",
@@ -259,7 +434,12 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
     let selected = PROFILES
         .iter()
         .position(|p| *p == a.settings.profile)
-        .unwrap_or(2);
+        .unwrap_or_else(|| {
+            PROFILES
+                .iter()
+                .position(|p| *p == catm_core::profile::ProfileChoice::Balanced)
+                .unwrap_or(0)
+        });
     // SAFETY: live combo box.
     unsafe { SendMessageW(combo, CB_SETCURSEL, selected, 0) };
     let desc = create_window(
@@ -335,16 +515,16 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
         ui.auto = create_window(
             "BUTTON",
             "Memory budgets (&auto)",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             0,
             dlg,
             0,
         );
-        ui.dedupe = create_window("BUTTON", "&Dedupe", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 0, dlg, 0);
+        ui.dedupe = create_window(controls::CHECK_CLASS, "&Dedupe", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, dlg, 0);
         ui.words = create_window(
             "BUTTON",
             "&Word transform",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             0,
             dlg,
             0,
@@ -352,7 +532,7 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
         ui.recovery = create_window(
             "BUTTON",
             "&Recovery records",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             0,
             dlg,
             0,
@@ -369,7 +549,7 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
         ui.log = create_window(
             "BUTTON",
             "Write a &log beside the archive",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             0,
             dlg,
             0,
@@ -377,7 +557,7 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
         ui.timings = create_window(
             "BUTTON",
             "Log &timings",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             0,
             dlg,
             0,

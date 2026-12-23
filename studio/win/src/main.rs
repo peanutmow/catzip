@@ -13,6 +13,7 @@
 mod app;
 mod bar;
 mod commands;
+mod controls;
 mod dialogs;
 mod ffi;
 mod frame;
@@ -34,7 +35,7 @@ use catm_core::Cancel;
 use catm_core::settings::Settings;
 use catm_core::shell::Args;
 
-use app::{app, install, trace, write_dump};
+use app::{app, d, install, trace, write_dump};
 use ffi::*;
 use ui::*;
 
@@ -63,7 +64,108 @@ unsafe extern "system" fn wndproc_dispatch(hwnd: HWND, msg: UINT, w: WPARAM, l: 
 }
 
 unsafe extern "system" fn wndproc_dialog(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) -> LRESULT {
+    crate::app::trace(&format!("DM {msg:#07x}"));
     match msg {
+        // The title row is 36 px of non-client this program paints; the client is
+        // what is left, so every child keeps the coordinate it always had.
+        WM_NCCALCSIZE => {
+            if w == 0 {
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            let rc = l as *mut RECT;
+            if !rc.is_null() {
+                // SAFETY: `l` is the NCCALCSIZE_PARAMS this message documents, whose
+                // first member is the proposed client rectangle.
+                unsafe {
+                    (*rc).top += d(crate::look::TITLE_HEIGHT);
+                }
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+        }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (l & 0xffff) as u16 as i16 as i32,
+                y: ((l >> 16) & 0xffff) as u16 as i16 as i32,
+            };
+            // SAFETY: a live window and a local point.
+            unsafe {
+                ScreenToClient(hwnd, &mut pt);
+            }
+            if pt.y < d(crate::look::TITLE_HEIGHT) {
+                let cell = dialogs::close_cell(hwnd);
+                let mut rc = RECT::default();
+                // SAFETY: a local rectangle and a live window.
+                unsafe {
+                    GetWindowRect(hwnd, &mut rc);
+                }
+                let px = rc.left + cell.left;
+                let py = rc.top + cell.top;
+                let _ = (px, py);
+                if pt.x >= cell.left && pt.y < cell.bottom {
+                    return HTCLIENT;
+                }
+                return HTCAPTION;
+            }
+            HTCLIENT
+        }
+        WM_PAINT => {
+            dialogs::paint_client(hwnd);
+            dialogs::paint_title_row(hwnd);
+            0
+        }
+        // `GetWindowDC` sends this message, so painting the title row here would
+        // recurse: the row is painted from WM_PAINT and from the hover changes.
+        WM_NCPAINT => 0,
+        WM_ERASEBKGND => 1,
+        WM_NCACTIVATE => 1,
+        WM_SETTEXT => {
+            let r = DefWindowProcW(hwnd, msg, w, l);
+            dialogs::paint_title_row(hwnd);
+            r
+        }
+        WM_NCMOUSEMOVE | WM_MOUSEMOVE => {
+            // The close cell lights up red under the pointer, as the frame's does.
+            let hot = title_close_hot(hwnd);
+            let state = dialogs::dialog_state(hwnd);
+            if state.hot_close != hot {
+                dialogs::set_dialog_state(hwnd, dialogs::DialogState { hot_close: hot });
+                dialogs::paint_title_row(hwnd);
+            }
+            if msg == WM_MOUSEMOVE {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as DWORD,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: the struct is the documented size and names this window.
+                unsafe {
+                    TrackMouseEvent(&mut tme);
+                }
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            let state = dialogs::dialog_state(hwnd);
+            if state.hot_close {
+                dialogs::set_dialog_state(hwnd, dialogs::DialogState { hot_close: false });
+                dialogs::paint_title_row(hwnd);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            // A press in the reserved title strip arrives with a negative y.
+            let pt = POINT {
+                x: (l & 0xffff) as u16 as i16 as i32,
+                y: ((l >> 16) & 0xffff) as u16 as i16 as i32,
+            };
+            if pt.y < 0 && title_close_hot(hwnd) {
+                PostMessageW(hwnd, WM_COMMAND, IDCANCEL as WPARAM, 0);
+            }
+            0
+        }
         WM_DRAWITEM => {
             // SAFETY: `l` is the DRAWITEMSTRUCT of a button this window owns, and
             // the device context in it is only used for this draw.
@@ -97,20 +199,37 @@ unsafe extern "system" fn wndproc_dialog(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
             0
         }
         WM_SYSCHAR => {
-            let ch = char::from_u32((w & 0xffff) as u32).unwrap_or('\0');
+            let ch = char::from_u32((w & 0xffff) as u32).unwrap_or('\u{0}');
             if let Some(id) = dialogs::mnemonic_target(hwnd, ch) {
                 // SAFETY: our own window, and the command a button would send.
                 unsafe { PostMessageW(hwnd, WM_COMMAND, id as WPARAM, 0) };
             }
             0
         }
-        WM_ERASEBKGND => theme::erase_face(hwnd, w as HDC),
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => theme::face_ctl(w as HDC),
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => theme::field_ctl(w as HDC),
+        WM_DESTROY => {
+            // The dialog's own state box is freed with it.
+            dialogs::forget_state(hwnd);
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, w, l),
     }
 }
 
+/// Whether the pointer is over a dialog's close cell right now.
+fn title_close_hot(hwnd: HWND) -> bool {
+    let mut pt = POINT::default();
+    // SAFETY: a local point and a live window.
+    unsafe {
+        if GetCursorPos(&mut pt) == 0 {
+            return false;
+        }
+        ScreenToClient(hwnd, &mut pt);
+    }
+    let cell = dialogs::close_cell(hwnd);
+    pt.y >= 0 && pt.y < cell.bottom && pt.x >= cell.left && pt.x < cell.right
+}
 
 unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
@@ -130,6 +249,8 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
             ui::invalidate_title();
             1
         }
+        // `GetWindowDC` sends this message, so painting the title row here would
+        // recurse: the row is painted from WM_PAINT and from the hover changes.
         WM_NCPAINT => 0,
         WM_ACTIVATE => {
             app().active = (w & 0xffff) != WA_INACTIVE;
@@ -515,12 +636,16 @@ fn main() {
     let main_class = wide("CATManagerMain");
     let dlg_class = wide("CATManagerDialog");
     let menu_class = wide("CATMenu");
+    let check_class = wide(controls::CHECK_CLASS);
+    let progress_class = wide(controls::PROGRESS_CLASS);
     let cursor = unsafe { LoadCursorW(std::ptr::null_mut(), 32512 as *const u16) };
     for (class, proc_) in [
         (dispatch_class.as_ptr(), wndproc_dispatch as unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT),
         (main_class.as_ptr(), wndproc_main),
         (dlg_class.as_ptr(), wndproc_dialog),
         (menu_class.as_ptr(), menu::wndproc_popup),
+        (check_class.as_ptr(), controls::wndproc_check),
+        (progress_class.as_ptr(), controls::wndproc_progress),
     ] {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as UINT,

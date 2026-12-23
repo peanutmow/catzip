@@ -42,7 +42,7 @@ pub fn sink_for(hwnd: HWND) -> Sink {
 /// progress dialog always describes the work that is happening.
 pub fn start(job: Handle) {
     let a = app();
-    if let Some(mut old) = a.job.take() {
+    if let Some(old) = a.job.take() {
         old.cancel();
     }
     a.job = Some(job);

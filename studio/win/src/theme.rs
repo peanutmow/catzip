@@ -86,42 +86,22 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub fn light() -> Palette {
-        // SAFETY: reading the system's colours, which every process may do.
-        unsafe {
-            Palette {
-                dark: false,
-                face: GetSysColor(COLOR_BTNFACE),
-                window: GetSysColor(COLOR_WINDOW),
-                text: GetSysColor(COLOR_WINDOWTEXT),
-                dim: GetSysColor(COLOR_GRAYTEXT),
-                selection: GetSysColor(COLOR_HIGHLIGHT),
-                selection_text: GetSysColor(COLOR_HIGHLIGHTTEXT),
-                edge: GetSysColor(COLOR_BTNSHADOW),
-                divider: GetSysColor(COLOR_BTNSHADOW),
-            }
-        }
-    }
-
-    pub fn dark_palette() -> Palette {
+    /// The palette the window paints with, in the `COLORREF` form the four
+    /// remaining system controls want for their background and text. There is one
+    /// palette in this program - `look::Palette` - and this is a view of it, not a
+    /// second opinion.
+    pub fn of_window() -> Palette {
+        let p = crate::app::app().pal;
         Palette {
-            dark: true,
-            face: rgb(43, 43, 43),
-            window: rgb(30, 30, 30),
-            text: rgb(235, 235, 235),
-            dim: rgb(150, 150, 150),
-            selection: rgb(0, 95, 160),
-            selection_text: rgb(255, 255, 255),
-            edge: rgb(70, 70, 70),
-            divider: rgb(70, 70, 70),
-        }
-    }
-
-    pub fn of(dark: bool) -> Palette {
-        if dark {
-            Palette::dark_palette()
-        } else {
-            Palette::light()
+            dark: p.dark,
+            face: p.bg.to_colorref(),
+            window: p.surface.to_colorref(),
+            text: p.text.to_colorref(),
+            dim: p.dim.to_colorref(),
+            selection: p.selection.to_colorref(),
+            selection_text: p.selection_text.to_colorref(),
+            edge: p.border.to_colorref(),
+            divider: p.border.to_colorref(),
         }
     }
 }
@@ -146,14 +126,7 @@ static mut PALETTE: Palette = Palette {
 
 #[allow(static_mut_refs)]
 pub fn palette() -> Palette {
-    // SAFETY: written by `apply_theme` on this thread, before anything paints, and
-    // read only from this thread's message loop.
-    unsafe {
-        if PALETTE.face == 0 {
-            PALETTE = Palette::light();
-        }
-        PALETTE
-    }
+    Palette::of_window()
 }
 
 /// The accent colour the person set in Windows: `HKCU\Software\Microsoft/// \Windows\DWM\AccentColor`, a DWORD in RRGGBB order. A build with no value
@@ -349,14 +322,13 @@ thread_local! {
 pub fn apply(hwnd: HWND, dark: bool) {
     // SAFETY: this thread's windows; the palette is this thread's too.
     unsafe {
-        PALETTE = Palette::of(dark);
+        PALETTE = Palette::of_window();
     }
     palette();
     set_process_dark(dark);
     title_bar(hwnd, dark);
     theme_window(hwnd, dark, None);
 
-    let p = palette();
     // The list is one of the few controls whose colours a program is allowed to
     // set outright, so the rows follow the palette instead of the system's.
     // SAFETY: messages to our own controls.
@@ -439,62 +411,62 @@ pub fn erase_face(hwnd: HWND, hdc: HDC) -> LRESULT {
 ///
 /// Returns true when it painted, which is what `WM_DRAWITEM` answers with.
 pub fn draw_button(dis: &DRAWITEMSTRUCT) -> bool {
-    let p = palette();
+    let look = crate::app::app().pal;
     let rc = dis.rcItem;
-    let w = rc.right - rc.left;
-    let h = rc.bottom - rc.top;
-    if w <= 0 || h <= 0 {
+    if rc.right <= rc.left || rc.bottom <= rc.top {
         return false;
     }
     let pressed = dis.itemState & ODS_SELECTED != 0;
-    let disabled = dis.itemState & ODS_DISABLED != 0;
-    let face = if pressed {
-        // A pressed button sinks: the face darkens a little.
-        if p.dark {
-            rgb(34, 34, 34)
+    let default = dis.itemState & ODS_DEFAULT != 0 || dis.itemState & ODS_FOCUS != 0;
+    let radius = crate::app::d(crate::look::BUTTON_RADIUS);
+
+    // The fill: the accent for the dialog's own action, a hover/pressed shade for
+    // the rest, and nothing at all while a flat button sits idle.
+    let (fill, ink, edge) = if default || pressed {
+        let accent = if pressed {
+            look.accent.mix(look.text, 60)
         } else {
-            shade(p.face, -10)
-        }
+            look.accent
+        };
+        (Some(accent), look.on_accent, accent)
     } else {
-        p.face
+        (Some(look.raised), look.text, look.border)
     };
 
-    // SAFETY: the device context Windows handed us for this button, and rectangles
-    // inside it.
+    // SAFETY: the device context Windows handed this button for this draw, and
+    // a brush and font this program owns.
     unsafe {
-        // The face.
-        let mut fill = rc;
-        FillRect(dis.hDC, &fill, brush(face));
+        if let Some(c) = fill {
+            let brush = CreateSolidBrush(c.to_colorref());
+            // A rounded fill, row by row, in the button's own device context.
+            for span in crate::surface::rounded_spans(rc, radius) {
+                FillRect(dis.hDC, &span, brush);
+            }
+            DeleteObject(brush as HGDIOBJ);
+        }
+        // The edge, one pixel, so a flat button still reads as a button.
+        let brush = CreateSolidBrush(edge.to_colorref());
+        for line in [
+            RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.top + 1 },
+            RECT { left: rc.left, top: rc.bottom - 1, right: rc.right, bottom: rc.bottom },
+            RECT { left: rc.left, top: rc.top, right: rc.left + 1, bottom: rc.bottom },
+            RECT { left: rc.right - 1, top: rc.top, right: rc.right, bottom: rc.bottom },
+        ] {
+            FillRect(dis.hDC, &line, brush);
+        }
+        DeleteObject(brush as HGDIOBJ);
 
-        // The edge: raised in light, inset in dark and when pressed.
-        let hi = if p.dark { shade(p.face, 40) } else { rgb(255, 255, 255) };
-        let lo = if p.dark { rgb(18, 18, 18) } else { p.edge };
-        let (top_left, bottom_right) = if pressed { (lo, hi) } else { (hi, lo) };
-        let mut r = rc;
-        r.bottom = r.top + 1;
-        FillRect(dis.hDC, &r, brush(top_left));
-        let mut r = rc;
-        r.right = r.left + 1;
-        FillRect(dis.hDC, &r, brush(top_left));
-        let mut r = rc;
-        r.top = r.bottom - 1;
-        FillRect(dis.hDC, &r, brush(bottom_right));
-        let mut r = rc;
-        r.left = r.right - 1;
-        FillRect(dis.hDC, &r, brush(bottom_right));
-
-        // The caption: read from the button itself, drawn in the palette's text.
+        // The caption.
         let text = button_text(dis.hwndItem);
+        let mut wide_text: Vec<u16> = text.encode_utf16().collect();
         let mut inner = rc;
-        inner.left += 4;
-        inner.right -= 4;
+        inner.left += crate::app::d(6);
+        inner.right -= crate::app::d(6);
         if pressed {
             inner.top += 1;
-            inner.bottom += 1;
         }
         SetBkMode(dis.hDC, TRANSPARENT_BK);
-        SetTextColor(dis.hDC, if disabled { p.dim } else { p.text });
-        let mut wide_text = text.encode_utf16().collect::<Vec<u16>>();
+        SetTextColor(dis.hDC, ink.to_colorref());
         DrawTextW(
             dis.hDC,
             wide_text.as_mut_ptr(),
@@ -502,20 +474,15 @@ pub fn draw_button(dis: &DRAWITEMSTRUCT) -> bool {
             &mut inner,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
-
-        // The focus rectangle, only while the button has the focus and is not
-        // pressed: the same dotted rectangle Windows draws.
         if dis.itemState & ODS_FOCUS != 0 && !pressed {
             let mut focus = rc;
             focus.left += 3;
             focus.top += 3;
             focus.right -= 3;
             focus.bottom -= 3;
-            let mut focus = focus;
             DrawFocusRect(dis.hDC, &focus);
         }
     }
-    let _ = disabled;
     true
 }
 

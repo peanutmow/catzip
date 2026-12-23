@@ -409,6 +409,7 @@ pub const WM_CREATE: UINT = 0x0001;
 pub const WM_DESTROY: UINT = 0x0002;
 pub const WM_SIZE: UINT = 0x0005;
 pub const WM_SETFOCUS: UINT = 0x0007;
+pub const WM_SETTEXT: UINT = 0x000C;
 pub const WM_CLOSE: UINT = 0x0010;
 pub const WM_QUIT: UINT = 0x0012;
 pub const WM_COMMAND: UINT = 0x0111;
@@ -746,6 +747,7 @@ extern "system" {
     pub fn EnableMenuItem(menu: HMENU, id: UINT, enable: UINT) -> i32;
     pub fn PrintWindow(hwnd: HWND, hdc: HDC, flags: UINT) -> BOOL;
     pub fn GetDC(hwnd: HWND) -> HDC;
+    pub fn GetWindowDC(hwnd: HWND) -> HDC;
     pub fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
     pub fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: UINT) -> BOOL;
     pub fn SetActiveWindow(hwnd: HWND) -> HWND;
@@ -884,9 +886,9 @@ extern "system" {
     pub fn CoTaskMemFree(p: *mut c_void);
 }
 
-/// Opt a control out of visual styles. Two empty strings is the documented way to
-/// make a classically drawn control out of a themed one: a `BS_GROUPBOX` otherwise
-/// paints its own white interior, which is not the one OS grey this program uses.
+// Opt a control out of visual styles. Two empty strings is the documented way to
+// make a classically drawn control out of a themed one: a `BS_GROUPBOX` otherwise
+// paints its own white interior, which is not the one OS grey this program uses.
 #[link(name = "user32")]
 extern "system" {
     pub fn CallWindowProcW(prev: isize, hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) -> LRESULT;
@@ -1246,3 +1248,6 @@ mod accel_tests {
         assert_eq!(std::mem::size_of::<ACCEL>(), 6);
     }
 }
+
+pub const BST_UNCHECKED: usize = 0;
+pub const DLGC_BUTTON: LRESULT = 0x0000_2000;

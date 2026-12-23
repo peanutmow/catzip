@@ -147,7 +147,7 @@ unsafe fn paint_group(hwnd: HWND) {
         FillRect(hdc, &line, edge);
     }
     // The caption sits in the frame's gap, so the line does not cross the text.
-    let mut gap = RECT { left: d(6), top: 0, right: cap.right + d(9), bottom: top * 2 };
+    let gap = RECT { left: d(6), top: 0, right: cap.right + d(9), bottom: top * 2 };
     FillRect(hdc, &gap, crate::theme::brush(p.face));
     let mut cap = RECT { left: d(9), top: 1, right: rc.right - d(9), bottom: top * 2 };
     SetTextColor(hdc, p.text);
@@ -164,7 +164,7 @@ pub fn flatten_group_box(group: HWND) {
         // context, which must not paint over the fields sitting inside it.
         let style = GetWindowLongPtrW(group, GWL_STYLE) as usize;
         SetWindowLongPtrW(group, GWL_STYLE, (style | WS_CLIPCHILDREN as usize) as isize);
-        GROUP_PREV = SetWindowLongPtrW(group, -4, wndproc_group as usize as isize);
+        GROUP_PREV = SetWindowLongPtrW(group, -4, wndproc_group as *const () as usize as isize);
     }
 }
 
