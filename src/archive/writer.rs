@@ -9,6 +9,7 @@ use crate::archive::entry::{Entry, EntryKind};
 use crate::archive::format::{self, features, kinds};
 use crate::archive::index::{BlockDesc, Index};
 use crate::archive::pathsafe;
+use crate::archive::progress::{Progress, ProgressCallback};
 use crate::archive::take_staging;
 use crate::codec::{self, Profile};
 use crate::error::{Error, Result};
@@ -266,6 +267,10 @@ pub struct Options {
     pub words: bool,
     /// Turn the *automatic* word candidate off (`--no-words`). `words` still forces it.
     pub no_words: bool,
+    /// Optional live-progress handler. Called once per finished block with the number
+    /// of input bytes and blocks written so far; the library itself never prints.
+    /// Leave unset for a quiet run; it changes no archive byte.
+    pub progress: ProgressCallback,
 }
 
 impl Options {
@@ -311,6 +316,7 @@ impl Default for Options {
             group_by_type: false,
             words: false,
             no_words: false,
+            progress: ProgressCallback::default(),
         }
     }
 }
@@ -434,8 +440,8 @@ fn walk_cwd() -> &'static Path {
 /// `read_dir` reports the *on-disk* case - folded to lower case.
 ///
 /// The key exists because the comparison used to be `Path` equality, which is
-/// component-wise and therefore spelling-sensitive: the walk hands back `./d/out.cat.part`
-/// for the root the caller typed as `./d`, while `own_outputs` was built from `d/out.cat`,
+/// component-wise and therefore spelling-sensitive: the walk hands back `./d/out.catzip.part`
+/// for the root the caller typed as `./d`, while `own_outputs` was built from `d/out.catzip`,
 /// and `CurDir` is a component like any other. Two different spellings of one file then
 /// compared unequal and the run archived its own output. `fs::canonicalize` is not the fix:
 /// it fails for the staging file before it exists, and on Windows it answers with a verbatim
@@ -515,8 +521,8 @@ fn is_own_output(path: &Path, outputs: &[PathBuf]) -> bool {
     //
     // The key is *spelling*: absolute, `.`-free, `..`-resolved, case-folded on Windows.
     // It needs nothing from the filesystem, so it holds for the staging file before it
-    // exists and on the first run of an archive (`./d/out.cat` against the walk's
-    // `d/out.cat.part`), and it costs one comparison per output.
+    // exists and on the first run of an archive (`./d/out.catzip` against the walk's
+    // `d/out.catzip.part`), and it costs one comparison per output.
     //
     // Identity is what the key cannot see: a symlinked or junctioned parent, and the case
     // of a name that already exists on disk. It costs a `canonicalize` of the parent, so
@@ -538,7 +544,7 @@ fn is_own_output(path: &Path, outputs: &[PathBuf]) -> bool {
 
 /// Would these two paths name the same file, judging by the name alone?
 ///
-/// A case-insensitive filesystem makes `OUT.CAT.part` and `out.cat.part` one file, and
+/// A case-insensitive filesystem makes `OUT.catzip.part` and `out.catzip.part` one file, and
 /// `read_dir` reports the name it was created with while the caller typed another.
 fn same_file_name(a: &Path, b: &Path) -> bool {
     let (Some(a), Some(b)) = (a.file_name(), b.file_name()) else {
@@ -560,7 +566,7 @@ fn same_file_name(a: &Path, b: &Path) -> bool {
 /// A directory that happens to hold the archive is the ordinary case and its children
 /// are skipped by the walk (see [`own_outputs`]); a file the caller names explicitly is
 /// a mistake, and the old behaviour was to archive its previous bytes, so
-/// `cat compress a.cat a.cat` succeeded and grew the archive on every run.
+/// `catzip compress a.catzip a.catzip` succeeded and grew the archive on every run.
 fn refuse_self_input(inputs: &[PathBuf], outputs: &[PathBuf]) -> Result<()> {
     for input in inputs {
         let is_file = fs::symlink_metadata(input)
@@ -662,7 +668,7 @@ fn emit(path: &Path, stored: &str, nodes: &HashMap<PathBuf, WalkNode>, out: &mut
 /// own name. Only the name is derived this way: the walk still runs on the path exactly
 /// as typed, so the members are the ones the kernel resolves for it, and nothing about
 /// the archived content, the exclusion of the output, or the bytes of an ordinary
-/// `cat compress a.cat dir` changes.
+/// `catzip compress a.catzip dir` changes.
 fn root_name(input: &Path) -> Result<String> {
     if let Some(name) = input.file_name().and_then(|s| s.to_str()) {
         return Ok(name.to_string());
@@ -2748,6 +2754,11 @@ struct DataWriter<'a> {
     group_first: u32,
     group_count: u32,
     group_index: u32,
+    /// Optional live-progress handler and the plan totals it reports against.
+    progress: ProgressCallback,
+    progress_done_bytes: u64,
+    progress_total_bytes: u64,
+    progress_total_blocks: usize,
 }
 
 impl<'a> DataWriter<'a> {
@@ -3121,6 +3132,15 @@ impl<'a> DataWriter<'a> {
             self.raw_digests.push(raw_hash);
             self.pos += record_len;
             self.per_codec[enc.codec as usize] += 1;
+            self.progress_done_bytes += u64::from(raw_len);
+            if self.progress.is_set() {
+                self.progress.call(Progress {
+                    bytes_done: self.progress_done_bytes,
+                    bytes_total: Some(self.progress_total_bytes),
+                    blocks_done: self.blocks.len(),
+                    blocks_total: Some(self.progress_total_blocks),
+                });
+            }
             if enc.history {
                 self.used_history = true;
             }
@@ -3502,6 +3522,10 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
                 o.block_size = Some(size);
                 o.series_align = series_like;
                 o.memory = share;
+                // Two candidate passes run at once and a caller's handler has one set of
+                // counters. Reporting both would double every number, so the dual-layout
+                // `max` path reports only indeterminate elapsed time from the CLI.
+                o.progress = ProgressCallback::default();
                 s.spawn(move || {
                     // The candidate is the archive for this pass: `write_archive` stats
                     // that path at the end for the byte count, and uses it to keep the
@@ -3662,7 +3686,7 @@ fn write_archive(
         // declares `EXOTIC_PATHS` so a Windows extractor can refuse just that member.
         // A name this build cannot store is a property of the *input*, not of an
         // archive: nothing has been written yet. Reporting it through the reader's
-        // `Corrupt` class made `cat compress` exit 2 ("corrupt archive") and print
+        // `Corrupt` class made `catzip compress` exit 2 ("corrupt archive") and print
         // "corrupt compressed stream" for a tree it had refused to pack, and the
         // static reason never named the file. Re-report it with the path attached.
         let raw = s.stored.clone();
@@ -4847,6 +4871,7 @@ fn write_archive(
     // One pool for the whole pack: the producer fills blocks from it and the emit loop
     // returns them (see `BlockPool`).
     let block_pool: BlockPool = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progress_total_bytes: u64 = block_raw.iter().map(|&b| u64::from(b)).sum();
     let mut dw = DataWriter {
         out: Emit::Here(w),
         pos,
@@ -4874,7 +4899,19 @@ fn write_archive(
         blocks: Vec::with_capacity(block_raw.len()),
         raw_digests: Vec::with_capacity(block_raw.len()),
         per_codec: [0; 5],
+        progress: opts.progress.clone(),
+        progress_done_bytes: 0,
+        progress_total_bytes,
+        progress_total_blocks: block_raw.len(),
     };
+    if dw.progress.is_set() {
+        dw.progress.call(Progress {
+            bytes_done: 0,
+            bytes_total: Some(dw.progress_total_bytes),
+            blocks_done: 0,
+            blocks_total: Some(dw.progress_total_blocks),
+        });
+    }
     // For the `CAT_POOL_TRACE` diagnostic: how many blocks of the charge above fit in the
     // **pool's** budget. For the ratio lanes this is after `plan_pool` set the charge, so
     // the number the trace prints is the one the pool actually ran with; for a speed lane
@@ -5971,7 +6008,7 @@ mod header_patch_tests {
         static PATCH_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = PATCH_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = base.join(format!(
-            "cat-patch-{}-{}-{}-{}-{}-{}-{}-{}-{}.cat",
+            "cat-patch-{}-{}-{}-{}-{}-{}-{}-{}-{}.catzip",
             std::process::id(),
             nonce,
             declared,
@@ -6019,6 +6056,10 @@ mod header_patch_tests {
                 group_index: 0,
                 blocks: Vec::new(),
                 per_codec: [0; 5],
+                progress: ProgressCallback::default(),
+                progress_done_bytes: 0,
+                progress_total_bytes: 0,
+                progress_total_blocks: 0,
             };
             dw.patch_header_features().unwrap();
             dw.out.flush().unwrap();
@@ -6252,7 +6293,7 @@ mod own_output_tests {
     fn the_whole_output_family_is_recognised() {
         let dest = std::env::temp_dir()
             .join(format!("cat-own-output-{}-probe", std::process::id()))
-            .join("out.cat");
+            .join("out.catzip");
         let outputs = own_outputs(&dest);
         let mut family = vec![dest.clone()];
         let mut part = dest.as_os_str().to_owned();
@@ -6271,7 +6312,7 @@ mod own_output_tests {
             );
         }
         let dir = dest.parent().unwrap();
-        for other in ["out.cat.bak", "out.cat.geom1", "other.cat", "out.cat.part2"] {
+        for other in ["out.catzip.bak", "out.catzip.geom1", "other.catzip", "out.catzip.part2"] {
             assert!(
                 !is_own_output(&dir.join(other), &outputs),
                 "{other} is a real member name and must not be skipped"
@@ -6281,18 +6322,18 @@ mod own_output_tests {
 
     /// A member path arrives as `root.join(name)`, so it carries whatever spelling the
     /// caller typed for `root`. `Path` equality is component-wise, and a leading `CurDir`
-    /// is a component, so `./d/out.cat.part` and `d/out.cat.part` compared *unequal* and
+    /// is a component, so `./d/out.catzip.part` and `d/out.catzip.part` compared *unequal* and
     /// the run archived its own staging file - and, on a second run, the previous archive,
     /// which grew the output without bound. Reproduced with
-    /// `cat compress ./d/out.cat d`.
+    /// `catzip compress ./d/out.catzip d`.
     #[test]
     fn a_leading_dot_does_not_defeat_the_skip() {
         let dot = Path::new("./somewhere/d");
-        let outputs = own_outputs(&dot.join("out.cat"));
+        let outputs = own_outputs(&dot.join("out.catzip"));
         for member in [
-            PathBuf::from("somewhere/d/out.cat"),
-            PathBuf::from("somewhere/d/out.cat.part"),
-            PathBuf::from("./somewhere/d/out.cat.part"),
+            PathBuf::from("somewhere/d/out.catzip"),
+            PathBuf::from("somewhere/d/out.catzip.part"),
+            PathBuf::from("./somewhere/d/out.catzip.part"),
         ] {
             assert!(
                 is_own_output(&member, &outputs),
@@ -6300,50 +6341,50 @@ mod own_output_tests {
                 member.display()
             );
         }
-        // The reverse spelling: the caller typed `d/out.cat` while the input root was `./d`.
-        let plain = own_outputs(Path::new("somewhere/d/out.cat"));
-        assert!(is_own_output(Path::new("./somewhere/d/out.cat.part"), &plain));
+        // The reverse spelling: the caller typed `d/out.catzip` while the input root was `./d`.
+        let plain = own_outputs(Path::new("somewhere/d/out.catzip"));
+        assert!(is_own_output(Path::new("./somewhere/d/out.catzip.part"), &plain));
         // A sibling name is still a real member.
-        assert!(!is_own_output(Path::new("./somewhere/d/out.cat.bak"), &plain));
+        assert!(!is_own_output(Path::new("./somewhere/d/out.catzip.bak"), &plain));
     }
 
     /// The `..` half of the same defect: `..` is not a component `components()` folds, so
-    /// `./../v/out.cat.part` and `../v/out.cat.part` are one file spelled two ways - which
-    /// is exactly what `cat compress ../v/out.cat ./../v` hands the walk.
+    /// `./../v/out.catzip.part` and `../v/out.catzip.part` are one file spelled two ways - which
+    /// is exactly what `catzip compress ../v/out.catzip ./../v` hands the walk.
     #[test]
     fn a_parent_step_is_the_same_file() {
-        let outputs = own_outputs(Path::new("../adv-probe/d/out.cat"));
+        let outputs = own_outputs(Path::new("../adv-probe/d/out.catzip"));
         for member in [
-            "../adv-probe/d/out.cat.part",
-            "./../adv-probe/d/out.cat.part",
-            "../adv-probe/d/./out.cat.geom8192",
+            "../adv-probe/d/out.catzip.part",
+            "./../adv-probe/d/out.catzip.part",
+            "../adv-probe/d/./out.catzip.geom8192",
         ] {
             assert!(
                 is_own_output(Path::new(member), &outputs),
                 "{member} resolves to the same file this run writes"
             );
         }
-        assert!(!is_own_output(Path::new("../adv-probe/d/out.cat.bak"), &outputs));
+        assert!(!is_own_output(Path::new("../adv-probe/d/out.catzip.bak"), &outputs));
     }
 
-    /// Windows resolves `OUT.CAT` and `out.cat` to one file, so a previous archive stored
+    /// Windows resolves `OUT.catzip` and `out.catzip` to one file, so a previous archive stored
     /// under a different case is still the file this run overwrites. `read_dir` reports the
     /// on-disk case, which need not be the case the caller typed.
     #[cfg(windows)]
     #[test]
     fn a_case_variant_is_the_same_file_on_windows() {
-        let outputs = own_outputs(Path::new("d/out.cat"));
-        assert!(is_own_output(Path::new("d/OUT.CAT"), &outputs));
-        assert!(is_own_output(Path::new("d/Out.Cat.Part"), &outputs));
+        let outputs = own_outputs(Path::new("d/out.catzip"));
+        assert!(is_own_output(Path::new("d/OUT.catzip"), &outputs));
+        assert!(is_own_output(Path::new("d/Out.catzip.Part"), &outputs));
         // Unix keeps the two apart, which is asserted by the same function returning
         // false there; on Windows anything else is a real member.
-        assert!(!is_own_output(Path::new("d/out.cat.bak"), &outputs));
+        assert!(!is_own_output(Path::new("d/out.catzip.bak"), &outputs));
     }
 
     /// Every temporary file `create_dual_geometry` can name has to be in the exclusion
     /// family, and the two lists used to disagree: the exclusion read
     /// [`ULTRA_GEOMETRIES`] while the version-series pass wrote `16 << 20`, so
-    /// `cat compress in/out.cat in -p ultra` on a series stored `in/out.cat.geom16384` -
+    /// `catzip compress in/out.catzip in -p ultra` on a series stored `in/out.catzip.geom16384` -
     /// its own candidate - as a member.
     #[test]
     fn every_geometry_the_writer_names_is_in_the_exclusion_family() {
@@ -6353,7 +6394,7 @@ mod own_output_tests {
         assert!(OWN_OUTPUT_GEOMETRIES.contains(&SERIES_GEOMETRY));
         let dest = std::env::temp_dir()
             .join(format!("cat-own-geom-{}-probe", std::process::id()))
-            .join("out.cat");
+            .join("out.catzip");
         let outputs = own_outputs(&dest);
         let mut named = dest.as_os_str().to_owned();
         named.push(format!(".geom{}", SERIES_GEOMETRY >> 10));

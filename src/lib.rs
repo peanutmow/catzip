@@ -60,7 +60,8 @@ pub mod xxh64;
 pub mod replay;
 
 pub use archive::{
-    create, create_stream, Archive, Entry, EntryKind, Options, RecoveryGroup, RepairReport, Summary,
+    create, create_stream, Archive, Entry, EntryKind, Options, Progress, ProgressCallback,
+    RecoveryGroup, RepairReport, Summary,
 };
 pub use codec::Profile;
 pub use error::{Error, IoKind, Result};

@@ -10,11 +10,13 @@ pub mod entry;
 pub mod format;
 pub mod index;
 pub mod pathsafe;
+pub mod progress;
 pub mod reader;
 pub mod writer;
 
 pub use entry::{Entry, EntryKind};
 pub use index::{BlockDesc, Index};
+pub use progress::{Progress, ProgressCallback};
 pub use reader::{Archive, ExtractReport, RecoveryGroup, RepairReport};
 pub use writer::{create, create_stream, default_threads, plan_threads, Options, Summary, PLAN_WIDTH};
 
@@ -442,17 +444,17 @@ pub(crate) fn create_member(path: &std::path::Path) -> crate::Result<std::fs::Fi
 ///
 /// Both halves of the container stage through a name they own - the writer's
 /// `<archive>.part` (and one `.geom<KiB>` candidate per `ultra` geometry), the reader's
-/// `<dest>.cat-partial` per member - and on both, `File::create` was the wrong primitive:
+/// `<dest>.catzip-partial` per member - and on both, `File::create` was the wrong primitive:
 /// it *follows* whatever is already at the name and truncates it.
 ///
 /// Measured consequences, silent and with exit status 0 every time:
 ///
 /// * writer: a leftover `.part` that was a hard link to a member emptied that member
 ///   before the walk read it, so a 24-byte member was archived as 0 bytes and the member
-///   itself ended up holding the 220 bytes of the archive; and two `cat compress` runs
+///   itself ended up holding the 220 bytes of the archive; and two `catzip compress` runs
 ///   into one destination truncated each other's staging file, interleaved their writes
 ///   in it, and whichever renamed last left an archive neither had produced;
-/// * reader: a `<dest>.cat-partial` that was a hard link to a user file emptied that file
+/// * reader: a `<dest>.catzip-partial` that was a hard link to a user file emptied that file
 ///   and left the member's bytes in it - a 53-byte `keep.bin` came out as the member's own
 ///   35 bytes, as a second name for the extracted `a.txt` (`a regression test`).
 ///
@@ -602,7 +604,7 @@ mod tests {
     #[test]
     fn a_taken_staging_name_cannot_be_taken_again() {
         let s = Scratch::new("taken");
-        let p = s.at("out.cat.part");
+        let p = s.at("out.catzip.part");
         let held = take_staging(&p).expect("the name is free");
         assert!(p.exists());
 
@@ -638,7 +640,7 @@ mod tests {
     #[test]
     fn a_staging_file_reopened_for_writing_keeps_the_name() {
         let s = Scratch::new("reopen");
-        let p = s.at("member.bin.cat-partial");
+        let p = s.at("member.bin.catzip-partial");
         let first = take_staging(&p).expect("the name is free");
         drop(first);
         let writing = open_staging_for_write(&p).expect("our own staging file re-opens");

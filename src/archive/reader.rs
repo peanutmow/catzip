@@ -9,6 +9,7 @@ use crate::archive::entry::{Entry, EntryKind};
 use crate::archive::format::{self, kinds};
 use crate::archive::index::Index;
 use crate::archive::pathsafe;
+use crate::archive::progress::{Progress, ProgressCallback};
 use crate::archive::take_staging;
 use crate::codec;
 use crate::error::{Error, Result};
@@ -76,12 +77,12 @@ impl Default for DecodeBudget {
         DecodeBudget(DECODE_BUDGET)
     }
 }
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 pub struct Archive {
     path: PathBuf,
-    /// Decoder memory the caller allows in flight. `cat extract --memory` raises
+    /// Decoder memory the caller allows in flight. `catzip extract --memory` raises
     /// it; the default keeps a 24-thread extraction of 256 MiB `ultra` blocks from
     /// asking for 6 GiB.
     budget: DecodeBudget,
@@ -1158,13 +1159,13 @@ impl Block {
 }
 
 /// Suffix of the file a member is written to before its digest is checked.
-const PARTIAL_SUFFIX: &str = ".cat-partial";
+const PARTIAL_SUFFIX: &str = ".catzip-partial";
 
-/// Where a member's bytes are staged: `<dest>.cat-partial`, beside the destination and on
+/// Where a member's bytes are staged: `<dest>.catzip-partial`, beside the destination and on
 /// the same filesystem, so the last step is a rename.
 ///
 /// Appended to the whole file name, never `with_extension`: a member called `notes.txt`
-/// must not stage over `notes.cat-partial`, and the name has to be predictable so a
+/// must not stage over `notes.catzip-partial`, and the name has to be predictable so a
 /// refused run can find and delete it.
 fn staging_path(dest: &Path) -> PathBuf {
     let mut s = dest.as_os_str().to_owned();
@@ -1184,7 +1185,7 @@ fn staging_path(dest: &Path) -> PathBuf {
 /// the earlier notes).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteMode {
-    /// 1.0-1.8: `<dest>.cat-partial` until the member's own digest matches, then rename.
+    /// 1.0-1.8: `<dest>.catzip-partial` until the member's own digest matches, then rename.
     Stage,
     /// 1.9: the member's blocks proved its bytes before the first write, so the member is
     /// created at its destination and written there. One open, no rename, no staging path.
@@ -1267,19 +1268,19 @@ impl Staged {
 
     /// Create a member's file and register it, and hand back the handle.
     ///
-    /// In [`WriteMode::Stage`] the path is the staging file `<dest>.cat-partial`, and
+    /// In [`WriteMode::Stage`] the path is the staging file `<dest>.catzip-partial`, and
     /// creating it is a claim on that *name*: [`take_staging`] unlinks whatever is already
     /// there and creates the file with `create_new`, so a leftover from a killed run is
     /// replaced (its bytes are nobody's, and `a regression test` requires the
     /// replacement) while a second name for a user file - a hard link, a symlink - keeps
     /// its bytes instead of being truncated through. `File::create` here did the opposite:
-    /// a 53-byte user file sitting at `<dest>.cat-partial` was emptied and handed the
+    /// a 53-byte user file sitting at `<dest>.catzip-partial` was emptied and handed the
     /// member's 35 bytes, and `extract` reported success (`a regression test`).
     ///
     /// In [`WriteMode::Direct`] the path is the destination itself, and a destination is
     /// the caller's to replace - the extraction says so - so this is a plain create and it
     /// does not move the old file aside first. That difference is the whole point of
-    /// having a staging name: `<dest>.cat-partial` is a name this run promises to own,
+    /// having a staging name: `<dest>.catzip-partial` is a name this run promises to own,
     /// `<dest>` is one it admits to overwriting. The create is
     /// [`crate::archive::create_member`], which refuses a reparse point at that name as
     /// part of opening it (the format specification §6), so no separate stat precedes it.
@@ -1365,7 +1366,7 @@ impl Staged {
             // staging files a failed run still has to delete - so a rename that fails here
             // is the last chance to remove this one. Without it, a destination that cannot
             // be replaced (a directory, a file another process holds open) leaves
-            // `<dest>.cat-partial` behind for good, which is the case the staging design
+            // `<dest>.catzip-partial` behind for good, which is the case the staging design
             // exists to prevent. `a regression test`:
             // `a_failed_rename_still_deletes_its_staging_file`.
             let _ = fs::remove_file(&part);
@@ -2615,12 +2616,34 @@ impl Archive {
     /// Blocks are disjoint byte ranges, so they verify in parallel; each worker
     /// opens its own handle and pulls the next block index off an atomic.
     pub fn verify_stored(&self, threads: usize) -> Result<StoredReport> {
+        self.verify_stored_with_progress(threads, ProgressCallback::default())
+    }
+
+    /// [`Self::verify_stored`] with an optional live-progress handler, called once per
+    /// stored payload whose digest has been checked.
+    pub fn verify_stored_with_progress(
+        &self,
+        threads: usize,
+        progress: ProgressCallback,
+    ) -> Result<StoredReport> {
         let t0 = Instant::now();
         let n = self.index.blocks.len();
         let mut report = StoredReport {
             blocks: n,
             ..Default::default()
         };
+        let total_payload: u64 = self
+            .index
+            .blocks
+            .iter()
+            .map(|b| u64::from(b.stored_len))
+            .sum();
+        progress.call(Progress {
+            bytes_done: 0,
+            bytes_total: Some(total_payload),
+            blocks_done: 0,
+            blocks_total: Some(n),
+        });
         if n == 0 {
             report.seconds = t0.elapsed().as_secs_f64();
             return Ok(report);
@@ -2628,6 +2651,7 @@ impl Archive {
         let threads = threads.max(1).min(n);
         let next = AtomicUsize::new(0);
         let bytes = AtomicUsize::new(0);
+        let blocks_done = AtomicUsize::new(0);
         let err: Mutex<Option<Error>> = Mutex::new(None);
         let body = || {
             let mut f = match File::open(&self.path) {
@@ -2661,7 +2685,14 @@ impl Archive {
                 })();
                 match checked {
                     Ok(len) => {
-                        bytes.fetch_add(len, Ordering::Relaxed);
+                        let before = bytes.fetch_add(len, Ordering::Relaxed);
+                        let done = blocks_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        progress.call(Progress {
+                            bytes_done: before as u64 + len as u64,
+                            bytes_total: Some(total_payload),
+                            blocks_done: done,
+                            blocks_total: Some(n),
+                        });
                     }
                     Err(e) => {
                         *err.lock().unwrap() = Some(e);
@@ -3016,13 +3047,33 @@ impl Archive {
         threads: usize,
         verify_only: bool,
     ) -> Result<ExtractReport> {
+        self.extract_with_progress(
+            outdir,
+            selectors,
+            threads,
+            verify_only,
+            ProgressCallback::default(),
+        )
+    }
+
+    /// The same extraction with an optional live-progress handler. Called once per
+    /// decoded-and-written chunk (and per finished member on the chunk-map path), with
+    /// decoded bytes and blocks as the numerator. The archive bytes are unchanged.
+    pub fn extract_with_progress(
+        &self,
+        outdir: &Path,
+        selectors: &[String],
+        threads: usize,
+        verify_only: bool,
+        progress: ProgressCallback,
+    ) -> Result<ExtractReport> {
         let mode = if self.block_digests() {
             WriteMode::Direct
         } else {
             WriteMode::Stage
         };
         let staged = Staged::new(mode, self.entries.len());
-        let r = self.extract_staged(outdir, selectors, threads, verify_only, &staged);
+        let r = self.extract_staged(outdir, selectors, threads, verify_only, &staged, &progress);
         if r.is_err() {
             // Nothing half-written survives: in the staged mode no member is visible until
             // its own digest has matched and every staging file is gone by the time the
@@ -3040,6 +3091,7 @@ impl Archive {
         threads: usize,
         verify_only: bool,
         staged: &Staged,
+        progress: &ProgressCallback,
     ) -> Result<ExtractReport> {
         let t0 = Instant::now();
         let selected = self.select(selectors);
@@ -3117,6 +3169,7 @@ impl Archive {
                 staged,
                 &mut parents,
                 report,
+                progress,
             );
         }
 
@@ -3302,6 +3355,17 @@ impl Archive {
         }
 
         let wanted: Vec<usize> = per_block.keys().copied().collect();
+        let progress_total_blocks = wanted.len();
+        let progress_total_bytes: u64 = wanted
+            .iter()
+            .map(|&k| u64::from(self.index.blocks[k].raw_len))
+            .sum();
+        progress.call(Progress {
+            bytes_done: 0,
+            bytes_total: Some(progress_total_bytes),
+            blocks_done: 0,
+            blocks_total: Some(progress_total_blocks),
+        });
         // One block per worker, not two. The pipeline below keeps the next chunk decoding
         // while the current one is written, so the number of decoded blocks held at once
         // stays `2 * threads` - the same peak this loop had when the two phases were
@@ -3774,6 +3838,14 @@ impl Archive {
                         t_write.elapsed(),
                     );
                 }
+                // The chunk just written is what "done" means here: decoded but not yet
+                // written is not progress a user can see in the destination or in a test.
+                progress.call(Progress {
+                    bytes_done: report.decoded_bytes,
+                    bytes_total: Some(progress_total_bytes),
+                    blocks_done: report.blocks_decoded,
+                    blocks_total: Some(progress_total_blocks),
+                });
                 match pending {
                     Some(chunk) => {
                         let t_prof = std::time::Instant::now();
@@ -3875,7 +3947,7 @@ impl Archive {
         }
         if !verify_only {
             // Shortest staging name first. A member may legally be named
-            // `<another member>.cat-partial`, and then the two renames have one correct
+            // `<another member>.catzip-partial`, and then the two renames have one correct
             // order: the shorter staging name has to vacate the other's destination
             // before the longer one lands on it. In the direct mode every finished member
             // has already left the made list, so this loop finds nothing to move.
@@ -4022,6 +4094,7 @@ impl Archive {
         staged: &Staged,
         parents: &mut pathsafe::Parents,
         mut report: ExtractReport,
+        progress: &ProgressCallback,
     ) -> Result<ExtractReport> {
         let t0 = Instant::now();
         let files: Vec<usize> = selected
@@ -4033,6 +4106,20 @@ impl Archive {
             report.files += 1;
             report.bytes += self.entries[i].size;
         }
+        let progress_total_bytes = report.bytes;
+        let progress_total_members = files.len();
+        let progress_done_bytes = AtomicU64::new(0);
+        let progress_done_members = AtomicUsize::new(0);
+        // Borrows, so each `move` closure in the worker loop copies a reference rather
+        // than the atomic itself (which would move on the second iteration).
+        let progress_done_bytes = &progress_done_bytes;
+        let progress_done_members = &progress_done_members;
+        progress.call(Progress {
+            bytes_done: 0,
+            bytes_total: Some(progress_total_bytes),
+            blocks_done: 0,
+            blocks_total: Some(progress_total_members),
+        });
         // The block digest proved these bytes when the block was decoded (1.9), so a member
         // hash here would be a second pass over the same bytes with nothing to compare it to.
         let hash_members = !self.block_digests();
@@ -4151,6 +4238,19 @@ impl Archive {
                         if !verify_only {
                             staged.commit(i, dest, e.mtime)?;
                         }
+                        // A chunk-mapped archive has no fixed block chunk to report, so
+                        // its progress unit is the member: bytes of finished members out
+                        // of the selected total, members out of the selected count.
+                        let done_bytes =
+                            progress_done_bytes.fetch_add(e.size, Ordering::Relaxed) + e.size;
+                        let done_members =
+                            progress_done_members.fetch_add(1, Ordering::Relaxed) + 1;
+                        progress.call(Progress {
+                            bytes_done: done_bytes,
+                            bytes_total: Some(progress_total_bytes),
+                            blocks_done: done_members,
+                            blocks_total: Some(progress_total_members),
+                        });
                     }
                     Ok(())
                 }));
@@ -4922,7 +5022,7 @@ mod dedup_tests {
     }
 
     /// In the staged mode `finish` deliberately does nothing: the member is still a
-    /// `.cat-partial` this run owns until its digest matches and `commit` moves it.
+    /// `.catzip-partial` this run owns until its digest matches and `commit` moves it.
     #[test]
     fn a_staged_member_stays_owned_until_its_commit_lands_it() {
         let dir = scratch_dir("stage");
