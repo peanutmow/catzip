@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn a_cancel_removes_the_armed_file_at_once() {
         let dir = scratch("cancel-file");
-        let f = dir.join("part.cat");
+        let f = dir.join("part.catzip");
         std::fs::write(&f, b"partial").unwrap();
         let c = Cancel::new();
         c.arm_file(&f);
@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn arming_after_a_cancel_removes_immediately() {
         let dir = scratch("cancel-late");
-        let f = dir.join("late.cat");
+        let f = dir.join("late.catzip");
         std::fs::write(&f, b"x").unwrap();
         let c = Cancel::new();
         c.cancel();

@@ -310,7 +310,7 @@ pub fn command(cmd: usize) {
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "repaired".into());
-            out.set_file_name(format!("{stem}-repaired.cat"));
+            out.set_file_name(format!("{stem}-repaired.catzip"));
             trace(&format!("repair {}", out.display()));
             let progress = dialogs::show_progress_dialog("Repairing into a new archive");
             a.progress = Some(progress);
@@ -402,7 +402,7 @@ pub fn start_progress_hook() {
     let dest = a
         .hook_dest
         .clone()
-        .unwrap_or_else(|| PathBuf::from("progress.cat"));
+        .unwrap_or_else(|| PathBuf::from("progress.catzip"));
     let progress = dialogs::show_progress_dialog("Adding to archive");
     a.progress = Some(progress);
     let handle = ops::add(

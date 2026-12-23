@@ -13,23 +13,32 @@ The measured answer to "can CAT beat zpaq, and where does the gap really live?"
 is the notes, generated from the benchmark JSONL.
 
 ```text
-cat compress backup.cat ~/projects -T 8          # balanced (default)
-cat compress quick.cat ~/projects --profile fastest   # the throughput lane: no entropy stage
-cat compress high.cat ~/projects --profile high  # LZ vs CM, 8 MiB blocks: 1.5-5x faster than extra high
-cat compress "extra high.cat" ~/projects --profile "extra high"  # LZ vs CM per block
-cat compress max.cat ~/projects --profile max    # every candidate, PAQ included: smallest archive
-cat extract backup.cat -C /restore -T 8
-cat extract backup.cat -C /restore projects/src/main.rs   # one member, only its blocks
-cat list backup.cat --long
-cat test backup.cat
-cat info backup.cat
-cat repair backup.cat                    # check parity: list the damaged blocks
-cat repair backup.cat -o fixed.cat       # rebuild one damaged shard per group into a copy
-cat compress guarded.cat ~/projects --recovery 32   # one XOR parity record per 32 blocks
+catzip compress backup.catzip ~/projects -T 8          # balanced (default)
+catzip compress quick.catzip ~/projects --profile fastest   # the throughput lane: no entropy stage
+catzip compress high.catzip ~/projects --profile high  # LZ vs CM, 8 MiB blocks: 1.5-5x faster than extra high
+catzip compress "extra high.catzip" ~/projects --profile "extra high"  # LZ vs CM per block
+catzip compress max.catzip ~/projects --profile max    # every candidate, PAQ included: smallest archive
+catzip extract backup.catzip -C /restore -T 8
+catzip extract backup.catzip -C /restore projects/src/main.rs   # one member, only its blocks
+catzip list backup.catzip --long
+catzip test backup.catzip
+catzip info backup.catzip
+catzip repair backup.catzip                    # check parity: list the damaged blocks
+catzip repair backup.catzip -o fixed.catzip       # rebuild one damaged shard per group into a copy
+catzip compress guarded.catzip ~/projects --recovery 32   # one XOR parity record per 32 blocks
 ```
 
+While `compress`, `extract` or `test` runs it shows a live status line on **stderr**
+when stderr is a terminal: percent when a total is known, bytes done, average rate,
+elapsed time and ETA. Before the first block finishes (the scan, or a slow single
+block) it shows a spinner and elapsed time instead of a frozen 0% bar. `--progress`
+forces the line when stderr is piped or redirected (one plain line per second rather
+than carriage returns), and `--no-progress` turns it off. The two-layout `max` probe
+reports elapsed time only while its concurrent attempts run. Normal output on stdout
+is unchanged, and a piped run prints no progress unless asked.
+
 `--huff`, `--wide`, `--rans` and `--blocks` exist for measurement and are off by
-default; `cat --help` lists every flag it documents and its measured cost.
+default; `catzip --help` lists every flag it documents and its measured cost.
 `--depth` and `--hash-bits` are parsed too, but they are not in the help text and
 nothing measured is claimed for them - except that `--hash-bits` is live at
 `fastest`, where it sets the method-15 table width the profile sizes for itself
@@ -48,7 +57,7 @@ whole thing, and test it two ways.
 ```sh
 cd studio
 cargo run --release            # opens the window
-cargo run --release -- backup.cat        # ...and an archive to browse
+cargo run --release -- backup.catzip        # ...and an archive to browse
 cargo run --release -- ~/projects ~/docs # ...with sources for a new archive
 ```
 
@@ -58,8 +67,8 @@ cargo run --release -- ~/projects ~/docs # ...with sources for a new archive
 | Browse | footer index read once: name, size, type, per-entry digest, UTC mtime; filter, sort, folders expand as selectors |
 | Read | double-click a member to decode it into a preview pane (text, or a sanitised dump for binary), capped at 1 MiB |
 | Extract | the selection, or everything, to a folder of your choice; ticking a folder restores its subtree |
-| Test | full decode-and-verify, or storage-only hashing of the stored bytes, as `cat test` does |
-| Drag and drop | files or folders onto the window; one `.cat` file opens it instead |
+| Test | full decode-and-verify, or storage-only hashing of the stored bytes, as `catzip test` does |
+| Drag and drop | files or folders onto the window; one `.catzip` file opens it instead |
 | No shell | the app never builds a command line, so a path or member name cannot become one |
 
 The app is its own package with its own lockfile and target directory
@@ -88,15 +97,15 @@ there still resolves nothing.
 | Threads | block pool for compression and decompression; `-T` is a scheduling knob only — the block plan follows the machine's core count, so an archive is byte-identical at any thread count (`-b`/`--blocks`/`-l` fix the geometry outright). Extraction pipelines the decode of the next block chunk against the write of the current one |
 | Extraction disk | output only: no temp copy of the archive, no second copy of the output |
 | Random access | footer → index → entry's block run; `list` reads metadata only |
-| Recovery | `--recovery N` writes one XOR parity record per N blocks, so one damaged 16 KiB shard per group can be rebuilt; `cat repair` lists the damaged blocks and `cat repair -o` rebuilds them into a copy (the one path that writes a second archive) |
+| Recovery | `--recovery N` writes one XOR parity record per N blocks, so one damaged 16 KiB shard per group can be rebuilt; `catzip repair` lists the damaged blocks and `catzip repair -o` rebuilds them into a copy (the one path that writes a second archive) |
 | Dependencies | none: `std` only, `#![deny(unsafe_code)]` (one `#[allow(unsafe_code)]`: the CM prefetch hint) |
 | Platform | Windows and POSIX; symlinks need Developer Mode on Windows |
 
 ## Build and test
 
 ```sh
-cargo build --release       # target/release/cat
-cargo test --release        # 855 tests: unit + round-trip + corruption + fuzz smoke
+cargo build --release       # target/release/catzip
+cargo test --release        # 857 tests: unit + round-trip + corruption + fuzz smoke
 
 CAT_FUZZ_ITERS=20000 cargo test --release --test fuzz_decoder -- --ignored --nocapture
 cargo test --release --features stats --test fast_work   # 1 more: counted work, not time

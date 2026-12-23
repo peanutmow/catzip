@@ -259,7 +259,7 @@ pub enum Profile {
     ///   **byte-identical archives on all nine corpora**, 1.94 -> 2.64 MB/s pooled.
     /// * **a 2^23 CM counter cap** instead of 2^26. The payload carries its own
     ///   `mem_bits`, so this is encoder-side only: a `midfast` archive decodes with every
-    ///   build that can read `mid`, and `cat info` shows the same codec, method and
+    ///   build that can read `mid`, and `catzip info` shows the same codec, method and
     ///   features. Measured cost on the pool: 6.3348 -> 6.1031 (-3.66 %) for 1.94 -> 2.94.
     /// * **no fast token-lane pass.** This is the C2 argument an earlier sweep shipped for
     ///   `balanced` (`fast_lane = profile != Balanced`): the token lane wins no block at
@@ -428,7 +428,7 @@ impl Profile {
     }
 }
 
-/// What the chooser decided, and why (the reason is kept for `cat info` and for
+/// What the chooser decided, and why (the reason is kept for `catzip info` and for
 /// the benchmark's accounting).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -1714,7 +1714,7 @@ fn encode_form(
         }
     }
     // an earlier sweep track A, candidate C2: at `balanced` the fast lane is paid on
-    // every block and wins none of them - a `cat info` survey of all eleven
+    // every block and wins none of them - a `catzip info` survey of all eleven
     // baseline archives shows fast 0 blocks on every pooled corpus (only media
     // ships fast 1 / store 7). The lane's payload feeds only the `Balanced`
     // arm's decision below, so skipping it there is byte-identical wherever

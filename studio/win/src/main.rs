@@ -382,7 +382,7 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
             if let Some(archive) = paths.iter().find(|p| {
                 p.extension()
                     .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("cat"))
+                    .map(|e| e.eq_ignore_ascii_case("catzip"))
                     .unwrap_or(false)
             }) {
                 let path = archive.clone();

@@ -7,7 +7,7 @@
 //! | `*\shell\CATManager.Add` | `Add to CAT archive...` |
 //! | `Directory\shell\CATManager.Add` | the same, for a folder |
 //! | `Directory\Background\shell\CATManager.Add` | the same, for the folder's background |
-//! | `.cat\shell\CATManager.Extract` | `Extract with CAT` |
+//! | `.catzip\shell\CATManager.Extract` | `Extract with CAT` |
 //!
 //! Each verb's `command` subkey holds `"<exe>" --add "%1"` (or `--extract`).
 //! There is no ProgID, no file association, no default handler, no icon
@@ -181,8 +181,8 @@ mod tests {
             "Software\\Classes\\Directory\\Background\\shell\\CATManager.Add"
         );
         assert_eq!(
-            key_for(Verb::Extract, ".cat"),
-            "Software\\Classes\\.cat\\shell\\CATManager.Extract"
+            key_for(Verb::Extract, ".catzip"),
+            "Software\\Classes\\.catzip\\shell\\CATManager.Extract"
         );
     }
 

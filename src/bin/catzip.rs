@@ -1,4 +1,4 @@
-//! `cat` — compress, extract, list and test CAT archives.
+//! `catzip` — compress, extract, list and test CAT archives.
 //!
 //! Exit codes, one status per meaning:
 //!
@@ -16,18 +16,19 @@
 //! read as a command line the tool disliked, which is why an overrunning payload
 //! (what a corrupted block does on the way out of the decoder) is 2 and not 1.
 
-use catformat::archive::{self, Archive};
+use catformat::archive::{self, Archive, Progress, ProgressCallback};
 use catformat::codec::Profile;
 use catformat::{EntryKind, Error, IoKind, Options};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The banner names the build from `Cargo.toml`, so `--version`, `--help` and a
 /// command's help cannot disagree about which build this is.
 const BANNER: &str = concat!(
-    "cat ",
+    "catzip ",
     env!("CARGO_PKG_VERSION"),
     " — one archive format merged from the earlier format, CAT and the original engine\n\n"
 );
@@ -37,21 +38,21 @@ const BANNER: &str = concat!(
 /// a flag cannot be added to one without the other (a test checks it line by line).
 const USAGE_BODY: &str = "\
 USAGE
-  cat compress ARCHIVE PATH... [options]
-  cat extract  ARCHIVE [MEMBER...] [-C DIR] [--stdout MEMBER] [--verify-only]
-  cat list     ARCHIVE [--long]
-  cat test     ARCHIVE [--fast]
-  cat info     ARCHIVE
-  cat repair   ARCHIVE [-o OUT]
+  catzip compress ARCHIVE PATH... [options]
+  catzip extract  ARCHIVE [MEMBER...] [-C DIR] [--stdout MEMBER] [--verify-only]
+  catzip list     ARCHIVE [--long]
+  catzip test     ARCHIVE [--fast]
+  catzip info     ARCHIVE
+  catzip repair   ARCHIVE [-o OUT]
 
 HELP
-  cat <command> --help  every option that command takes, and the exit statuses
-  cat --help            all of them, with every option block
-  -h, --help            the same, wherever it appears
-  -V, --version         print the version and exit 0
+  catzip <command> --help  every option that command takes, and the exit statuses
+  catzip --help            all of them, with every option block
+  -h, --help               the same, wherever it appears
+  -V, --version            print the version and exit 0
   --                    end of options, for every command: the arguments after it
                         are paths even when they start with a dash, so
-                        `cat compress out.cat -- -notes.txt` archives a file whose
+                        `catzip compress out.catzip -- -notes.txt` archives a file whose
                         name begins with `-`
 
 OPTIONS (compress)
@@ -94,6 +95,9 @@ OPTIONS (compress)
   -b, --block-size S  e.g. 1M, 4M, 16M      (default: profile)
       --blocks N      aim for N blocks       (overrides the profile geometry)
   -T, --threads N     worker threads        (default: all cores; never changes the archive)
+      --progress      show a live status line on stderr while compressing; automatic
+                      on a terminal, silent when stderr is piped or redirected
+      --no-progress   hide the live status line
       --memory S      encoder budget        (default: 4G)
       --pool-memory S block pool budget     (default: a quarter of RAM, clamped 4G..16G).
                       How many blocks may be in flight; never changes the archive. Raise it
@@ -159,6 +163,9 @@ OPTIONS (compress)
 TEST OPTIONS
   --fast, -f          hash the stored payloads instead of decoding them; catches
                       every storage fault, but does not prove the content decodes
+      --progress      show a live status line on stderr while testing; automatic
+                      on a terminal, silent when stderr is piped or redirected
+      --no-progress   hide the live status line
 
 EXTRACT OPTIONS
   -C, --directory D   destination (default: .)
@@ -169,6 +176,9 @@ EXTRACT OPTIONS
                       lowering it decodes fewer blocks at once
       --stdout MEMBER write one member to standard output
       --verify-only   decode and verify, write nothing
+      --progress      show a live status line on stderr while extracting; automatic
+                      on a terminal, silent when stderr is piped or redirected
+      --no-progress   hide the live status line
 
 REPAIR
   Without -o the archive is only checked and the damaged blocks are listed. With
@@ -186,7 +196,7 @@ EXIT STATUS
      does not have
 
   The kind of an I/O error is printed in English after the OS message, which is
-  localized: `cat: no such file` and `cat: permission denied` are the same on every
+  localized: `catzip: no such file` and `catzip: permission denied` are the same on every
   system.
 
 The archive never needs a second copy of itself: extraction streams block by
@@ -210,7 +220,7 @@ fn command_of(args: &[String]) -> Option<&'static str> {
     }
 }
 
-/// The whole help, banner included: what `cat --help` prints.
+/// The whole help, banner included: what `catzip --help` prints.
 fn usage_full() -> String {
     format!("{BANNER}{USAGE_BODY}")
 }
@@ -218,7 +228,7 @@ fn usage_full() -> String {
 /// The help for one command: the banner, the synopsis, the option block that applies
 /// to it, and the exit statuses.
 ///
-/// `cat extract --help` used to answer `unknown option --help` and exit 1; the whole
+/// `catzip extract --help` used to answer `unknown option --help` and exit 1; the whole
 /// 91-line screen is the wrong answer to "what does this command take?" once a tool
 /// has six commands and forty options.
 fn help_for(cmd: &str) -> String {
@@ -267,7 +277,7 @@ fn level_target(n: u32) -> (Profile, Option<u32>) {
     }
 }
 
-/// The nearest command name, so `cat extrct` says what it probably meant instead of
+/// The nearest command name, so `catzip extrct` says what it probably meant instead of
 /// making the reader diff its word against six others.
 fn suggest(word: &str) -> Option<&'static str> {
     const NAMES: [&str; 6] = ["compress", "extract", "list", "test", "info", "repair"];
@@ -312,8 +322,233 @@ fn parse_size(s: &str) -> Option<u64> {
     num.parse::<u64>().ok().map(|v| v.saturating_mul(mult))
 }
 
+/// Resolve a command's `--progress` / `--no-progress` choice: explicit flags win, and
+/// otherwise a person at a terminal gets the live line while a pipe or a log file does not.
+fn progress_wanted(choice: Option<bool>) -> bool {
+    choice.unwrap_or_else(|| std::io::stderr().is_terminal())
+}
+
+/// Record one progress flag, refusing the contradictory pair instead of letting the last
+/// one silently win.
+fn choose_progress(choice: &mut Option<bool>, on: bool) -> Result<(), String> {
+    if matches!(*choice, Some(previous) if previous != on) {
+        return Err("--progress and --no-progress are mutually exclusive".into());
+    }
+    *choice = Some(on);
+    Ok(())
+}
+
+/// Human-readable decimal bytes for the live line (`catzip`'s summary also uses decimal MB).
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = n as f64;
+    let mut unit = 0usize;
+    while value >= 1000.0 && unit + 1 < UNITS.len() {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn clock(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// One status line. Every character is ASCII so it reads the same in a legacy Windows
+/// console code page as it does in a modern terminal.
+fn progress_line(label: &str, p: Progress, elapsed: Duration, spin: u64) -> String {
+    let secs = elapsed.as_secs_f64().max(1e-6);
+    let rate = p.bytes_done as f64 / secs;
+    let mut line = String::new();
+    let percent = p
+        .bytes_total
+        .filter(|&total| total > 0)
+        .map(|total| (p.bytes_done as f64 * 100.0 / total as f64).min(100.0))
+        .or_else(|| {
+            p.blocks_total
+                .filter(|&total| total > 0)
+                .map(|total| (p.blocks_done as f64 * 100.0 / total as f64).min(100.0))
+        });
+    // Nothing has finished yet (the first block is still encoding, or the scan is still
+    // running): a 0% bar that sits still for minutes reads as a hang. Show moving work
+    // and elapsed time instead; the bar appears as soon as the first block is done.
+    let percent = if p.bytes_done == 0 && p.blocks_done == 0 {
+        None
+    } else {
+        percent
+    };
+    match percent {
+        Some(percent) => {
+            let filled = ((percent / 100.0) * 20.0).round() as usize;
+            let filled = filled.min(20);
+            line.push_str(&format!(
+                "{label} {percent:>3.0}% [{}{}]",
+                "#".repeat(filled),
+                "-".repeat(20 - filled)
+            ));
+            if let Some(total) = p.bytes_total.filter(|&t| t > 0) {
+                line.push_str(&format!(
+                    "  {} / {}",
+                    human_bytes(p.bytes_done.min(total)),
+                    human_bytes(total)
+                ));
+            }
+        }
+        None => {
+            // Scanning or the dual-layout `max` pass: no honest denominator yet, so show
+            // work done and a steady tick rather than inventing a percentage.
+            const FRAMES: [char; 4] = ['|', '/', '-', '\\'];
+            line.push_str(&format!(
+                "{label} {} {}",
+                FRAMES[(spin % FRAMES.len() as u64) as usize],
+                human_bytes(p.bytes_done)
+            ));
+            if let Some(total) = p.bytes_total.filter(|&t| t > 0) {
+                line.push_str(&format!(" / {}", human_bytes(total)));
+            }
+        }
+    }
+    line.push_str(&format!("  {}/s", human_bytes(rate as u64)));
+    line.push_str(&format!("  elapsed {}", clock(elapsed)));
+    if let (Some(total), Some(percent)) = (p.bytes_total, percent) {
+        if percent < 100.0 && rate > 0.0 {
+            let eta = total.saturating_sub(p.bytes_done) as f64 / rate;
+            if eta.is_finite() && eta < 359_999.0 {
+                line.push_str(&format!("  ETA {}", clock(Duration::from_secs(eta.ceil() as u64))));
+            }
+        }
+    }
+    line
+}
+
+/// The live status line: a single updating line on a terminal, or periodic plain lines
+/// when `--progress` is forced into a pipe. It writes only to stderr, and stops before
+/// the command prints its final summary or error.
+struct LiveProgress {
+    label: &'static str,
+    started: Instant,
+    state: Arc<Mutex<Progress>>,
+    stop: Option<mpsc::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<usize>>,
+    tty: bool,
+}
+
+impl LiveProgress {
+    fn start(label: &'static str) -> Self {
+        let tty = std::io::stderr().is_terminal();
+        let state = Arc::new(Mutex::new(Progress::default()));
+        let (tx, rx) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let shared = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            let mut last_len = 0usize;
+            let mut last_line: Option<Instant> = None;
+            let mut spin = 0u64;
+            loop {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let elapsed = started.elapsed();
+                // Do not flash a line for a tiny archive that finishes in a few ms.
+                if elapsed < Duration::from_millis(150) {
+                    continue;
+                }
+                let p = *shared.lock().unwrap();
+                spin = spin.wrapping_add(1);
+                let line = progress_line(label, p, elapsed, spin);
+                if tty {
+                    let width = line.chars().count();
+                    let mut err = std::io::stderr().lock();
+                    let _ = write!(err, "\r{line}");
+                    if last_len > width {
+                        let _ = write!(err, "{:width$}", "", width = last_len - width);
+                    }
+                    let _ = err.flush();
+                    last_len = last_len.max(width);
+                } else if last_line.map_or(true, |t| t.elapsed() >= Duration::from_millis(900)) {
+                    let mut err = std::io::stderr().lock();
+                    let _ = writeln!(err, "{line}");
+                    let _ = err.flush();
+                    last_line = Some(Instant::now());
+                }
+            }
+            last_len
+        });
+        LiveProgress {
+            label,
+            started,
+            state,
+            stop: Some(tx),
+            handle: Some(handle),
+            tty,
+        }
+    }
+
+    /// Handler to put in `Options::progress` or pass to the reader.
+    fn callback(&self) -> ProgressCallback {
+        let state = Arc::clone(&self.state);
+        ProgressCallback::new(move |p| {
+            let mut cur = state.lock().unwrap();
+            // Worker threads may deliver snapshots slightly out of order; never let the
+            // displayed total go backwards.
+            if p.bytes_total.is_some() {
+                cur.bytes_total = p.bytes_total;
+            }
+            if p.blocks_total.is_some() {
+                cur.blocks_total = p.blocks_total;
+            }
+            cur.bytes_done = cur.bytes_done.max(p.bytes_done);
+            cur.blocks_done = cur.blocks_done.max(p.blocks_done);
+        })
+    }
+
+    /// Stop the ticker and clean up. On a terminal the transient line is erased before
+    /// the summary; in forced pipe mode one final line records what was done.
+    fn finish(mut self, ok: bool) {
+        self.stop.take();
+        let last_len = match self.handle.take() {
+            Some(h) => h.join().unwrap_or(0),
+            None => 0,
+        };
+        if self.tty {
+            if last_len > 0 {
+                let mut err = std::io::stderr().lock();
+                let _ = write!(err, "\r{}\r", " ".repeat(last_len));
+                let _ = err.flush();
+            }
+        } else if ok {
+            let p = *self.state.lock().unwrap();
+            let line = progress_line(self.label, p, self.started.elapsed(), 0);
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(err, "{line}");
+            let _ = err.flush();
+        }
+    }
+}
+
+impl Drop for LiveProgress {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn fail(code: u8, msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("cat: {msg}");
+    eprintln!("catzip: {msg}");
     ExitCode::from(code)
 }
 
@@ -321,7 +556,7 @@ fn fail(code: u8, msg: impl std::fmt::Display) -> ExitCode {
 ///
 /// `print!`/`println!` panic when the write fails, and a panic exits 101 — a code
 /// this tool's contract (0 success, 1 usage or I/O, 2 corrupt, 3 unsupported) does
-/// not contain. A reader that goes away (`cat list a.cat | head -1`) or a full disk
+/// not contain. A reader that goes away (`catzip list a.catzip | head -1`) or a full disk
 /// has to be a 1 with one line on stderr, like every other I/O error here.
 fn write_out(s: &str) -> Result<(), Error> {
     let mut out = std::io::stdout().lock();
@@ -343,7 +578,7 @@ fn help(cmd: Option<&str>) -> ExitCode {
 }
 
 fn version() -> ExitCode {
-    match write_out(&format!("cat {}\n", env!("CARGO_PKG_VERSION"))) {
+    match write_out(&format!("catzip {}\n", env!("CARGO_PKG_VERSION"))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail_err(&e),
     }
@@ -357,10 +592,10 @@ fn version() -> ExitCode {
 /// kind is the same in every locale, and `Error::is_not_found` is the same fact for
 /// a caller.
 fn fail_err(e: &Error) -> ExitCode {
-    eprintln!("cat: {e}");
+    eprintln!("catzip: {e}");
     if let Error::Io { kind, .. } = e {
         if *kind != IoKind::Other {
-            eprintln!("cat: {}", kind.as_str());
+            eprintln!("catzip: {}", kind.as_str());
         }
     }
     ExitCode::from(e.exit_code())
@@ -369,11 +604,11 @@ fn fail_err(e: &Error) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `--help`/`-V` count wherever they appear ahead of a `--`, so every command
-    // answers `cat COMMAND --help` with the usage screen instead of
+    // answers `catzip COMMAND --help` with the usage screen instead of
     // `unknown option --help` and exit 1.
     let head: Vec<&String> = args.iter().take_while(|a| a.as_str() != "--").collect();
     if head.iter().any(|a| *a == "-h" || *a == "--help") {
-        // A command's own help when one was named: `cat extract --help` answers with
+        // A command's own help when one was named: `catzip extract --help` answers with
         // extract's options, not with forty lines about `--recovery` and `--huff`.
         return help(command_of(&args));
     }
@@ -381,7 +616,7 @@ fn main() -> ExitCode {
         return version();
     }
     if args.is_empty() {
-        // A bare `cat` is a person at a terminal, not a script: the whole screen on
+        // A bare `catzip` is a person at a terminal, not a script: the whole screen on
         // stdout, exit 0, and nothing to report.
         return help(None);
     }
@@ -393,7 +628,7 @@ fn main() -> ExitCode {
         "test" | "t" => cmd_test(&args[1..]),
         "info" => cmd_info(&args[1..]),
         "repair" => cmd_repair(&args[1..]),
-        // `cat extrct` used to answer with 91 lines of help and no clue which word
+        // `catzip extrct` used to answer with 91 lines of help and no clue which word
         // was wrong. Name the nearest command and the screen that lists them all.
         other => {
             let hint = match suggest(other) {
@@ -402,7 +637,7 @@ fn main() -> ExitCode {
             };
             fail(
                 1,
-                format!("unknown command {other:?}{hint}\n  cat --help lists every command"),
+                format!("unknown command {other:?}{hint}\n  catzip --help lists every command"),
             )
         }
     }
@@ -412,8 +647,8 @@ fn main() -> ExitCode {
 /// an optional fixed set of flags, returning the path and which flags were seen.
 ///
 /// An unknown option and a second path are both usage errors. Ignoring them (which
-/// `list`/`test`/`info` used to do) is how `cat list a.cat b.cat` lists the wrong
-/// archive and still exits 0, and how `cat test a.cat --bogus` passes a typo off as
+/// `list`/`test`/`info` used to do) is how `catzip list a.catzip b.catzip` lists the wrong
+/// archive and still exits 0, and how `catzip test a.catzip --bogus` passes a typo off as
 /// a successful run.
 fn parse_single(args: &[String], cmd: &str, flags: &[&str]) -> Result<(PathBuf, Vec<usize>), String> {
     let mut archive: Option<PathBuf> = None;
@@ -430,7 +665,7 @@ fn parse_single(args: &[String], cmd: &str, flags: &[&str]) -> Result<(PathBuf, 
                 continue;
             }
             if a.starts_with('-') && a != "-" {
-                return Err(format!("{cmd}: unknown option {a}\n\ntry `cat --help`"));
+                return Err(format!("{cmd}: unknown option {a}\n\ntry `catzip --help`"));
             }
         }
         if archive.is_some() {
@@ -456,6 +691,7 @@ fn cmd_compress(args: &[String]) -> ExitCode {
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut opts = Options::default();
     let mut profile_set = false;
+    let mut progress_choice: Option<bool> = None;
     // What the summary reports. `opts.level` is the writer's geometry input and a
     // level may leave it unset on purpose (level 9 keeps the automatic passes), so the
     // number the user typed is remembered separately from the thing it sets.
@@ -553,6 +789,8 @@ fn cmd_compress(args: &[String]) -> ExitCode {
                     opts.pool_memory = Some(n);
                 }
                 "--no-dedupe" => opts.dedupe = false,
+                "--progress" => choose_progress(&mut progress_choice, true)?,
+                "--no-progress" => choose_progress(&mut progress_choice, false)?,
                 // Each of these pairs is one setting; accepting both silently meant
                 // the later flag won and the caller could not tell which archive it got.
                 "--dedupe-chunks" => {
@@ -587,7 +825,7 @@ fn cmd_compress(args: &[String]) -> ExitCode {
                     opts.no_dedupe_chunks = true;
                 }
                 // `--recovery N` writes one XOR parity record per N blocks, so a
-                // single damaged block per group can be rebuilt by `cat repair`.
+                // single damaged block per group can be rebuilt by `catzip repair`.
                 "--meta-copy" => {
                     opts.meta_copy = true;
                 }
@@ -640,12 +878,16 @@ fn cmd_compress(args: &[String]) -> ExitCode {
     if inputs.is_empty() {
         return fail(1, "compress needs at least one input path");
     }
-    // `cat compress - PATH` writes the archive to stdout, for a pipe. The status
+    // `catzip compress - PATH` writes the archive to stdout, for a pipe. The status
     // line goes to stderr in that case, so the stream stays clean.
     let streamed = archive.as_os_str() == "-";
     if streamed && opts.dedupe_chunks {
         // A stream cannot seek back to write the map, so the writer declines it there.
         eprintln!("note: --dedupe-chunks needs a seekable archive; ignored for stdout");
+    }
+    let live = progress_wanted(progress_choice).then(|| LiveProgress::start("Compressing"));
+    if let Some(live) = &live {
+        opts.progress = live.callback();
     }
     let result = if streamed {
         let out = std::io::stdout().lock();
@@ -665,6 +907,10 @@ fn cmd_compress(args: &[String]) -> ExitCode {
     } else {
         archive::create(&archive, &inputs, &opts)
     };
+    let succeeded = result.is_ok();
+    if let Some(live) = live {
+        live.finish(succeeded);
+    }
     match result {
         Ok(s) => {
             let ratio = if s.archive_bytes > 0 {
@@ -747,6 +993,7 @@ fn cmd_extract(args: &[String]) -> ExitCode {
     let mut verify_only = false;
     let mut decode_memory: Option<u64> = None;
     let mut paths_only = false;
+    let mut progress_choice: Option<bool> = None;
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
@@ -777,6 +1024,8 @@ fn cmd_extract(args: &[String]) -> ExitCode {
                 }
                 "--stdout" => to_stdout = Some(take_value(args, &mut i, "--stdout")?),
                 "--verify-only" => verify_only = true,
+                "--progress" => choose_progress(&mut progress_choice, true)?,
+                "--no-progress" => choose_progress(&mut progress_choice, false)?,
                 "--memory" => {
                     let v = take_value(args, &mut i, "--memory")?;
                     let n = parse_size(&v).ok_or("bad memory size")?;
@@ -788,7 +1037,7 @@ fn cmd_extract(args: &[String]) -> ExitCode {
                 _ if a.starts_with('-') => {
                     return Err(format!("unknown option {a}
 
-try `cat --help`"))
+try `catzip --help`"))
                 }
                 _ => {
                     if archive.is_none() {
@@ -859,7 +1108,18 @@ try `cat --help`"))
             Err(e) => fail_err(&e),
         };
     }
-    match ar.extract(&outdir, &selectors, threads, verify_only) {
+    let label = if verify_only { "Verifying" } else { "Extracting" };
+    let live = progress_wanted(progress_choice).then(|| LiveProgress::start(label));
+    let callback = live
+        .as_ref()
+        .map(LiveProgress::callback)
+        .unwrap_or_default();
+    let result = ar.extract_with_progress(&outdir, &selectors, threads, verify_only, callback);
+    let succeeded = result.is_ok();
+    if let Some(live) = live {
+        live.finish(succeeded);
+    }
+    match result {
         Ok(r) => {
             let line = format!(
                 "{} entries ({} files, {} dirs, {} symlinks), {:.2} MB, {} blocks, {:.2}s ({:.1} MB/s){}
@@ -939,41 +1199,88 @@ fn finish(text: String, code: u8) -> ExitCode {
 }
 
 fn cmd_test(args: &[String]) -> ExitCode {
-    // Options are parsed, not searched for: `cat test a.cat --bogus` used to pass as
-    // a successful run, and `cat test a.cat b.cat` tested only the first archive.
-    let (archive, flags) = match parse_single(args, "test", &["--fast", "-f"]) {
+    // Options are parsed, not searched for: `catzip test a.catzip --bogus` used to pass as
+    // a successful run, and `catzip test a.catzip b.catzip` tested only the first archive.
+    let (archive, flags) = match parse_single(
+        args,
+        "test",
+        &["--fast", "-f", "--progress", "--no-progress"],
+    ) {
         Ok(v) => v,
         Err(e) => return fail(1, e),
     };
+    let fast = flags.contains(&0) || flags.contains(&1);
+    let mut progress_choice: Option<bool> = None;
+    if flags.contains(&2) {
+        if let Err(e) = choose_progress(&mut progress_choice, true) {
+            return fail(1, e);
+        }
+    }
+    if flags.contains(&3) {
+        if let Err(e) = choose_progress(&mut progress_choice, false) {
+            return fail(1, e);
+        }
+    }
     let t0 = Instant::now();
     let ar = match Archive::open(&archive) {
         Ok(a) => a,
         Err(e) => return fail_err(&e),
     };
     let threads = catformat::archive::default_threads();
+    let live = progress_wanted(progress_choice).then(|| LiveProgress::start("Testing"));
+    let callback = live
+        .as_ref()
+        .map(LiveProgress::callback)
+        .unwrap_or_default();
     // `--fast` hashes the stored payloads instead of decoding them. It catches every
     // transportation or storage fault, because those are what the stored digest
     // covers, and it runs at disk speed instead of codec speed.
-    let text = if flags.is_empty() {
-        match ar.extract(std::path::Path::new("."), &[], threads, true) {
-            Ok(r) => format!(
-                "ok: {} entries, {} blocks, {:.2} MB verified in {:.2}s\n",
-                r.entries,
-                r.blocks_decoded,
-                r.bytes as f64 / 1e6,
-                t0.elapsed().as_secs_f64()
-            ),
-            Err(e) => return fail_err(&e),
+    let text = if fast {
+        match ar.verify_stored_with_progress(threads, callback) {
+            Ok(r) => {
+                if let Some(live) = live {
+                    live.finish(true);
+                }
+                format!(
+                    "ok: {} blocks, {:.2} MB of stored payload verified in {:.2}s (storage only, not decoded)\n",
+                    r.blocks,
+                    r.payload_bytes as f64 / 1e6,
+                    r.seconds
+                )
+            }
+            Err(e) => {
+                if let Some(live) = live {
+                    live.finish(false);
+                }
+                return fail_err(&e);
+            }
         }
     } else {
-        match ar.verify_stored(threads) {
-            Ok(r) => format!(
-                "ok: {} blocks, {:.2} MB of stored payload verified in {:.2}s (storage only, not decoded)\n",
-                r.blocks,
-                r.payload_bytes as f64 / 1e6,
-                r.seconds
-            ),
-            Err(e) => return fail_err(&e),
+        match ar.extract_with_progress(
+            std::path::Path::new("."),
+            &[],
+            threads,
+            true,
+            callback,
+        ) {
+            Ok(r) => {
+                if let Some(live) = live {
+                    live.finish(true);
+                }
+                format!(
+                    "ok: {} entries, {} blocks, {:.2} MB verified in {:.2}s\n",
+                    r.entries,
+                    r.blocks_decoded,
+                    r.bytes as f64 / 1e6,
+                    t0.elapsed().as_secs_f64()
+                )
+            }
+            Err(e) => {
+                if let Some(live) = live {
+                    live.finish(false);
+                }
+                return fail_err(&e);
+            }
         }
     };
     finish(text, 0)
@@ -994,7 +1301,7 @@ fn cmd_repair(args: &[String]) -> ExitCode {
         } else if !paths_only && a == "--" {
             paths_only = true;
         } else if !paths_only && a.starts_with('-') && a != "-" {
-            return fail(1, format!("unknown option {a}\n\ntry `cat --help`"));
+            return fail(1, format!("unknown option {a}\n\ntry `catzip --help`"));
         } else if archive.is_none() {
             archive = Some(PathBuf::from(a));
         } else {
@@ -1271,7 +1578,7 @@ mod tests {
         let all = usage_full();
         for cmd in ["compress", "extract", "test", "repair", "list", "info"] {
             let one = help_for(cmd);
-            assert!(one.starts_with("cat "), "{cmd}'s help has the banner");
+            assert!(one.starts_with("catzip "), "{cmd}'s help has the banner");
             assert!(one.contains("USAGE"), "{cmd}'s help has the synopsis");
             assert!(
                 one.contains("EXIT STATUS"),
@@ -1306,7 +1613,7 @@ mod tests {
             assert!(USAGE_BODY.contains(cmd), "the synopsis is missing {cmd}");
         }
         // `--` is the escape for a path that starts with a dash; every command has it.
-        assert!(USAGE_BODY.contains("cat compress out.cat -- -notes.txt"));
+        assert!(USAGE_BODY.contains("catzip compress out.catzip -- -notes.txt"));
     }
 
     #[test]
@@ -1324,8 +1631,8 @@ mod tests {
     #[test]
     fn the_command_of_an_invocation_is_what_help_answers_for() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(command_of(&args(&["extract", "a.cat"])), Some("extract"));
-        assert_eq!(command_of(&args(&["x", "a.cat"])), Some("extract"));
+        assert_eq!(command_of(&args(&["extract", "a.catzip"])), Some("extract"));
+        assert_eq!(command_of(&args(&["x", "a.catzip"])), Some("extract"));
         assert_eq!(command_of(&args(&["--help"])), None);
         assert_eq!(command_of(&args(&["--version"])), None);
         // After `--` there are only paths, so nothing there names a command.

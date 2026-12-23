@@ -129,7 +129,7 @@ pub fn describe(doing: Doing, err: &catformat::Error) -> JobError {
     }
 }
 
-/// The path out of `open C:\dir\a.cat: The system cannot find the file`: what
+/// The path out of `open C:\dir\a.catzip: The system cannot find the file`: what
 /// the library spells as `op PATH: os text`.
 fn path_in(what: &str) -> String {
     let body = what.trim();
@@ -181,23 +181,23 @@ mod tests {
     #[test]
     fn a_missing_file_says_which_one() {
         let e = Error::Io {
-            what: "open C:\\w\\a.cat: The system cannot find the file specified. (os error 2)".into(),
+            what: "open C:\\w\\a.catzip: The system cannot find the file specified. (os error 2)".into(),
             kind: catformat::IoKind::NotFound,
         };
         let m = describe(Doing::Open, &e);
         assert_eq!(m.title, "Cannot open archive");
-        assert_eq!(m.message, "C:\\w\\a.cat does not exist.");
+        assert_eq!(m.message, "C:\\w\\a.catzip does not exist.");
         assert!(m.hint.contains("Open"));
     }
 
     #[test]
     fn a_locked_file_says_permission_and_where() {
         let e = Error::Io {
-            what: "create D:\\out\\a.cat: Access is denied. (os error 5)".into(),
+            what: "create D:\\out\\a.catzip: Access is denied. (os error 5)".into(),
             kind: catformat::IoKind::PermissionDenied,
         };
         let m = describe(Doing::Add, &e);
-        assert_eq!(m.message, "D:\\out\\a.cat cannot be read or written by this account.");
+        assert_eq!(m.message, "D:\\out\\a.catzip cannot be read or written by this account.");
     }
 
     #[test]
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn other_io_errors_keep_the_os_sentence() {
         let e = Error::Io {
-            what: "write C:\\a.cat: There is not enough space on the disk. (os error 112)".into(),
+            what: "write C:\\a.catzip: There is not enough space on the disk. (os error 112)".into(),
             kind: catformat::IoKind::Other,
         };
         let m = describe(Doing::Add, &e);

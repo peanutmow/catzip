@@ -1543,7 +1543,7 @@ fn mem_ceiling_for_method(method: u8) -> u32 {
 ///
 /// What does *not* work is raising the constant: `mem_bits_from_declared` stops at 2^27,
 /// so a 1.10 reader handed a payload that declares 2^28's 1,090,584,576 B rebuilds a 2^27
-/// table and decodes to the wrong bytes - measured, not predicted: `cat test` on such an
+/// table and decodes to the wrong bytes - measured, not predicted: `catzip test` on such an
 /// archive returns rc=2 "compressed stream truncated" from every earlier build while the
 /// raised build returns "ok, 13 entries". An id the reader does not implement is refused
 /// by name instead, which is what makes this the same trade as every other method byte in

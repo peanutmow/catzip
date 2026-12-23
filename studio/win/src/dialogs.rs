@@ -405,8 +405,8 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
         .settings
         .last_dir
         .clone()
-        .map(|dir| dir.join("archive.cat"))
-        .unwrap_or_else(|| PathBuf::from("archive.cat"));
+        .map(|dir| dir.join("archive.catzip"))
+        .unwrap_or_else(|| PathBuf::from("archive.catzip"));
     let archive = create_window(
         "EDIT",
         &dest.display().to_string(),
@@ -829,7 +829,7 @@ pub fn begin_extract(path: PathBuf, dest: PathBuf, members: Vec<String>, overwri
 pub fn open_archive_dialog() {
     let a = app();
     let mut file = vec![0u16; 1024];
-    let filter: Vec<u16> = "CAT archives (*.cat)\0*.cat\0All files (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = "CAT archives (*.catzip)\0*.catzip\0All files (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
     let title = wide("Open archive");

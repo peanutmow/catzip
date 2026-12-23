@@ -39,7 +39,7 @@
 //!
 //! Measured at `-p max` on the concatenated corpus (5,083,864 B, one block), with the
 //! timestamp planes held identical on both sides and every arm packed by the real
-//! `cat.exe`:
+//! `catzip.exe`:
 //!
 //! | arm | bytes |
 //! |---|---:|

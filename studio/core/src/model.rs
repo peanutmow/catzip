@@ -360,7 +360,7 @@ mod tests {
 
     fn view_of(rows: Vec<Row>) -> ArchiveView {
         ArchiveView {
-            path: PathBuf::from("x.cat"),
+            path: PathBuf::from("x.catzip"),
             rows,
             version: (1, 9),
             blocks: 0,

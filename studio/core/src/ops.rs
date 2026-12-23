@@ -39,7 +39,7 @@ use crate::profile::ProfileChoice;
 /// The prefix of every staging path this program creates. A path with this
 /// prefix belongs to a cancelled or running CAT Manager job and never to the
 /// user's data.
-const STAGING_PREFIX: &str = ".cat-manager-part";
+const STAGING_PREFIX: &str = ".catzip-manager-part";
 
 /// Bytes a preview will decode before it refuses and says the member is large.
 pub const PREVIEW_LIMIT: u64 = 8 << 20;
@@ -334,7 +334,7 @@ fn staging_file(dest: &Path) -> PathBuf {
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "archive.cat".to_string());
+        .unwrap_or_else(|| "archive.catzip".to_string());
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
@@ -1082,7 +1082,7 @@ mod tests {
 
     #[test]
     fn staging_names_are_siblings_and_marked() {
-        let dest = Path::new("/tmp/out.cat");
+        let dest = Path::new("/tmp/out.catzip");
         let part = staging_file(dest);
         assert_eq!(part.parent(), dest.parent());
         assert!(part
@@ -1090,7 +1090,7 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .starts_with(STAGING_PREFIX));
-        assert!(part.file_name().unwrap().to_string_lossy().ends_with("out.cat"));
+        assert!(part.file_name().unwrap().to_string_lossy().ends_with("out.catzip"));
     }
 
     #[test]

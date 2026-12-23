@@ -74,5 +74,5 @@ panic = "unwind"
 debug = 1
 
 [[bin]]
-name = "cat"
-path = "src/bin/cat.rs"
+name = "catzip"
+path = "src/bin/catzip.rs"

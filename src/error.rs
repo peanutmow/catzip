@@ -75,7 +75,7 @@ pub enum Error {
     /// This is not a corrupt stream. The write side hits it while *reading* a
     /// tree - the archive does not exist yet - and the reader hits it on a name
     /// the destination filesystem cannot represent. Reporting it as
-    /// [`Error::Corrupt`] made `cat compress` exit 2 ("corrupt archive") for a
+    /// [`Error::Corrupt`] made `catzip compress` exit 2 ("corrupt archive") for a
     /// tree it had refused to archive, and the static reason carried no
     /// filename, so the run said what was wrong but not about which file.
     Path(String),
@@ -232,20 +232,20 @@ mod tests {
             assert_eq!(e.exit_code(), want, "{e}");
         }
         let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
-        assert_eq!(Error::io("open a.cat: gone", &missing).exit_code(), 1);
+        assert_eq!(Error::io("open a.catzip: gone", &missing).exit_code(), 1);
         assert_eq!(Error::io_text("worker panicked").exit_code(), 1);
     }
 
     #[test]
     fn an_io_error_keeps_its_kind_and_its_os_message() {
         let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "The system cannot find");
-        let e = Error::io("open a.cat: The system cannot find", &missing);
+        let e = Error::io("open a.catzip: The system cannot find", &missing);
         assert!(e.is_not_found());
         // The text is what every call site already wrote, so carrying the kind
         // changed no message a user sees.
         assert_eq!(
             e.to_string(),
-            "I/O error: open a.cat: The system cannot find"
+            "I/O error: open a.catzip: The system cannot find"
         );
         match &e {
             Error::Io {

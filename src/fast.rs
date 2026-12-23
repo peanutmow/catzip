@@ -186,14 +186,14 @@ impl FastParams {
             depth: 32,
             max_offset: MAX_OFFSET,
             // Off by default: the stage is worth +12 to +17 % of ratio, but
-            // `cat test` (decode in memory, no file writes) measures it at 21-31 %
+            // `catzip test` (decode in memory, no file writes) measures it at 21-31 %
             // of decode throughput, and the objective forbids decompression
             // regressing. Measured numbers are in the work log; the codec stays so
             // the method id is reserved and the decoder can be made cheap enough
             // to switch on.
             rans: false,
             // Off by default: +11 to +15 % of ratio, but 10-20 % of decode
-            // throughput on cat test, and the objective protects decode. See
+            // throughput on catzip test, and the objective protects decode. See
             // the work log; the blocker is decode speed, not the coder.
             huff: false,
             wide: false,
@@ -1237,7 +1237,7 @@ const LOOP_SHAPE_WIDE: u8 = 0;
 
 /// The token loop itself, instantiated twice: `WIDE` is a compile-time constant, so
 /// the narrow reader compiles to exactly the loop it had before the distance escape
-/// existed, with no per-match branch. Measured on `cat test` over enwik8 (100 MB,
+/// existed, with no per-match branch. Measured on `catzip test` over enwik8 (100 MB,
 /// 24 threads): the branchy version decoded 6.0-6.9 % slower than the pinned binary
 /// even on archives with no escape in them, which the objective forbids. `inline`
 /// matters: without it the narrow instantiation is a call around the hot loop and

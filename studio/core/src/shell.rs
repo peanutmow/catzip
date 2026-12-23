@@ -77,7 +77,7 @@ impl Args {
     }
 }
 
-/// One command line value: `"C:\path with space\a.cat"`, quoted only when it
+/// One command line value: `"C:\path with space\a.catzip"`, quoted only when it
 /// has to be, which is what every Windows program expects to read back.
 pub fn quote(p: &Path) -> String {
     let s = p.display().to_string();
@@ -156,16 +156,16 @@ mod tests {
 
     #[test]
     fn a_path_is_quoted_only_when_it_must_be() {
-        assert_eq!(quote(Path::new(r"C:\w\a.cat")), r"C:\w\a.cat");
-        assert_eq!(quote(Path::new(r"C:\my work\a.cat")), r#""C:\my work\a.cat""#);
+        assert_eq!(quote(Path::new(r"C:\w\a.catzip")), r"C:\w\a.catzip");
+        assert_eq!(quote(Path::new(r"C:\my work\a.catzip")), r#""C:\my work\a.catzip""#);
     }
 
     #[test]
     fn the_verb_runs_this_program_with_a_flag_and_a_path() {
-        let cmd = command_line(Path::new(r"C:\Program Files\CAT Manager\catm.exe"), Verb::Extract, Path::new(r"C:\my work\a.cat"));
+        let cmd = command_line(Path::new(r"C:\Program Files\CAT Manager\catm.exe"), Verb::Extract, Path::new(r"C:\my work\a.catzip"));
         assert_eq!(
             cmd,
-            r#""C:\Program Files\CAT Manager\catm.exe" --extract "C:\my work\a.cat""#
+            r#""C:\Program Files\CAT Manager\catm.exe" --extract "C:\my work\a.catzip""#
         );
     }
 
@@ -197,8 +197,8 @@ mod tests {
 
     #[test]
     fn a_bare_path_opens_and_a_second_path_is_a_source() {
-        let a = Args::parse(["catm.exe".to_string(), r"C:\x.cat".to_string()]);
-        assert_eq!(a.open, Some(PathBuf::from(r"C:\x.cat")));
+        let a = Args::parse(["catm.exe".to_string(), r"C:\x.catzip".to_string()]);
+        assert_eq!(a.open, Some(PathBuf::from(r"C:\x.catzip")));
         assert!(a.add.is_empty());
         let b = Args::parse([
             "catm.exe".to_string(),

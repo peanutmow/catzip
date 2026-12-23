@@ -167,7 +167,7 @@ pub fn validate_for_extract_with(stored: &str, allow_device_names: bool) -> Resu
 /// creates it like any other name.
 ///
 /// It is reported as `Unsupported` rather than as corruption: the archive is sound
-/// and `cat test` proves it, the *platform* cannot represent the name.
+/// and `catzip test` proves it, the *platform* cannot represent the name.
 fn check_member_name(stored: &str) -> Result<()> {
     if cfg!(windows)
         && stored
@@ -247,7 +247,7 @@ pub struct Parents {
     /// contradicts itself (§6, §9): `Corrupt`, exit 2. A link that was already in the
     /// destination is a filesystem obstruction the archive knows nothing about:
     /// `Error::Path`, exit 1. Reporting both as corruption told a caller to distrust a
-    /// sound archive - `cat test` on the same file exits 0 - and the message said
+    /// sound archive - `catzip test` on the same file exits 0 - and the message said
     /// "corrupt compressed stream" about a directory somebody else created.
     linked: std::collections::HashSet<PathBuf>,
 }

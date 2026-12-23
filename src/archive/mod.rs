@@ -488,7 +488,7 @@ pub(crate) fn take_staging(path: &std::path::Path) -> crate::Result<std::fs::Fil
         Error::io(
             format!(
                 "cannot take the staging file {}: {e}; \
-                 a killed run leaves one behind and another `cat` run may be \
+                a killed run leaves one behind and another `catzip` run may be \
                  writing this destination - remove it and run again",
                 path.display()
             ),

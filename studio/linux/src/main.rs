@@ -652,8 +652,8 @@ fn show_open_dialog(ui: &AppRef) {
     chooser.add_button("_Cancel", gtk::ResponseType::Cancel);
     chooser.add_button("_Open", gtk::ResponseType::Accept);
     let filter = gtk::FileFilter::new();
-    filter.set_name(Some("CAT archives (*.cat)"));
-    filter.add_pattern("*.cat");
+    filter.set_name(Some("CAT archives (*.catzip)"));
+    filter.add_pattern("*.catzip");
     chooser.add_filter(&filter);
     {
         let ui = ui.clone();
@@ -811,8 +811,8 @@ fn show_add_dialog(ui: &AppRef, sources: Vec<PathBuf>) {
             a.settings
                 .last_dir
                 .clone()
-                .map(|d| d.join("archive.cat"))
-                .unwrap_or_else(|| PathBuf::from("archive.cat")),
+                .map(|d| d.join("archive.catzip"))
+                .unwrap_or_else(|| PathBuf::from("archive.catzip")),
         )
     };
     let (dialog, area) = dialog_shell(ui, "Add to archive", 566, if advanced { 452 } else { 214 });
@@ -1129,7 +1129,7 @@ fn command(ui: &AppRef, cmd: usize) {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "repaired".to_string());
             let mut out = path.clone();
-            out.set_file_name(format!("{stem}-repaired.cat"));
+            out.set_file_name(format!("{stem}-repaired.catzip"));
             {
                 let mut a = ui.borrow_mut();
                 a.trace(&format!("repair {}", out.display()));
@@ -1206,7 +1206,7 @@ fn apply_state_hook(ui: &AppRef) {
         },
         "progress" => {
             if let Some(corpus) = sources.first().cloned() {
-                let dest = dest.unwrap_or_else(|| PathBuf::from("progress.cat"));
+                let dest = dest.unwrap_or_else(|| PathBuf::from("progress.catzip"));
                 let options = AddOptions {
                     profile: catm_core::profile::ProfileChoice::Max,
                     ..AddOptions::default()
@@ -1558,7 +1558,7 @@ fn main() {
             let archive = paths.iter().find(|p| {
                 p.extension()
                     .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("cat"))
+                    .map(|e| e.eq_ignore_ascii_case("catzip"))
                     .unwrap_or(false)
             });
             match archive.cloned() {
