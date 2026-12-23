@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.82"
 description = "CAT: one archive format merged from the earlier format, CAT and the original engine"
 license = "MIT OR Apache-2.0"
-repository = "https://example.invalid/cat"
+repository = "https://github.com/peanutmow/catzip"
 # What a published crate carries: the source, the tests, the probes, and the documents the
 # tests read. Everything else at the repository root stays out of the tarball - `studio/`
 # (its own package), `site/`, `adv/`, the benchmark suite (scripts, corpora and the raw results),
@@ -19,6 +19,8 @@ repository = "https://example.invalid/cat"
 # the release notes.
 include = [
     "/Cargo.toml",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
     "/src/**",
     "/tests**",
     "/measurement probes**",
