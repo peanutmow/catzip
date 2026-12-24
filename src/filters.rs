@@ -17,7 +17,7 @@
 //!   (images, PCM audio) where the high/low byte planes are correlated.
 //!
 //! Filters are only ever applied to a whole block, with `now_pos = 0`, so blocks
-//! stay independent (the original engine's `the contract` §1.1.5).
+//! stay independent.
 
 //! # Two id spaces, one of them on the wire
 //!
@@ -1944,7 +1944,7 @@ fn log2_q16(x: u64) -> u64 {
 }
 
 /// Order-0 entropy of `data` in Q16 bits. Integer-only so that the filter
-/// choice is identical on every platform (the original engine's `the contract` §1.1.4).
+/// choice is identical on every platform.
 ///
 /// This is used only to decide *delta* filters, where flat byte entropy is the
 /// right question. It is deliberately **not** used for BCJ: BCJ's gain comes

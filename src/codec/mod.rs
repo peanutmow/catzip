@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Alice
-//! Block codec façade: the per-block chooser that makes one format cover the
-//! niches the earlier format, CAT and the original engine each won separately.
+//! Block codec facade: the per-block chooser that lets one format cover both
+//! speed and ratio extremes.
 //!
-//! Engine lineage: `fast` and `lz` and `cm` are the original engine's engines (see `NOTICE.md`).
-//! The choice logic, the profile table and the filter policy are new, and follow
-//! the measurements in the merge analysis `the design notes` §6 (root, not
-//! the earlier notes) and `the design notes` §2 and §6.
+//! The choice logic, the profile table and the filter policy live here; the
+//! measurements behind each threshold are recorded beside the constant.
 //!
 //! # Block payload contract
 //!
@@ -592,7 +590,7 @@ fn duplicate_probe_pm(data: &[u8]) -> u32 {
 }
 
 /// True when a store is almost certainly the right answer. The thresholds come
-/// from the earlier format's entropy gate (7.95 bits) and CAT's probe: both avoided the encoder
+/// from the entropy gate (7.95 bits) and the probe: both avoided the encoder
 /// on media/random and paid only ~1e-5 overhead.
 ///
 /// The entropy test is the cheap first half and still decides everything it decided
@@ -632,7 +630,7 @@ pub fn looks_executable(data: &[u8]) -> bool {
 
 /// Choose a filter for this block. Filters are only ever applied to the LZ lane;
 /// CM is measured to lose with the word/columnar transforms in front of it
-/// (the original engine: +0.70 % word, +7 % columnar on `nci`).
+/// (+0.70 % word, +7 % columnar on `nci`).
 pub fn choose_filter(data: &[u8]) -> u8 {
     if looks_executable(data) {
         return FILTER_BCJ;
@@ -2446,7 +2444,7 @@ fn encode_form(
             if cm_payload.is_none() && cm_possible && !lz_is_decisive && !lz_is_hopeless
                 && !pq_replaces
             {
-                // Text blocks take the original engine's text path: model V4, adaptive counters,
+                // Text blocks take the text path: model V4, adaptive counters,
                 // text-tuned rates, and a 2^26 counter table. The table raises
                 // enwik8 4.315 -> 4.469 and Silesia 4.193 -> 4.471.
                 // 2^27 was re-measured (an earlier sweep) and is *not* the point: at `max` on
@@ -4293,7 +4291,7 @@ fn hash24(b: &[u8]) -> u64 {
     x
 }
 
-/// Cheap pre-check for the CM lane: the original engine's mixer loses on executables and on
+/// Cheap pre-check for the CM lane: the mixer loses on executables and on
 /// already-compressed data, wins on text/records. The detector is deliberately
 /// conservative — a block that is not clearly text skips the (very slow) trial.
 /// Counter-table depth for the CM lane: 2^26 at `max`, 2^27 at `ultra`.
@@ -4796,7 +4794,7 @@ pub fn decode_with_dict(
 
 /// The balanced LZ operating point.
 ///
-/// the original engine's `balanced()` preset uses the binary-tree finder. On this container's
+/// The binary-tree finder is the default candidate here. On this container's
 /// blocks it measured 10.45 s for 0.85 MB of repetitive text against 1.41 s for
 /// `max()`'s hash chains, and produced 21,000 bytes *more* on the same block, so
 /// the tree is not the right finder here. We start from the chain configuration
@@ -4983,9 +4981,9 @@ pub fn lz_fastplus() -> lz::LzParams {
     greedy_parse(lz_balanced(), 32)
 }
 
-/// The max LZ operating point: the strong parse, but not the original engine's 1024-deep walk.
+/// The max LZ operating point: the strong parse, but not a 1024-deep walk.
 ///
-/// the original engine's `max()` measured 109 s on an 8 MiB text block against 15 s for this
+/// A 1024-deep walk measured 109 s on an 8 MiB text block against 15 s for this
 /// configuration at 1.8 % larger, and the max profile also runs the CM lane on
 /// text/records, where CM is what actually wins. Spending three quarters of the
 /// profile's time on a parse whose output CM beats is not a trade; this is.

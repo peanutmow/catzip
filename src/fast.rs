@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Alice
-//! `the fast token codec` — LZ4-class block codec (id 1).
+//! The fast token codec — LZ4-class block codec (id 1).
 //!
 //! Token stream in the LZ4 block format (Y. Collet, "LZ4 Frame Format
 //! Description", 2013; the sequence encoding is documented in the LZ4 source as
@@ -16,7 +16,7 @@
 //!
 //! Decode is a straight copy loop: no entropy stage, no per-block allocation
 //! beyond the caller's output buffer, which is what keeps extraction well above
-//! the 200 MB/s floor in the original engine's `the contract` §7.
+//! the 200 MB/s target.
 
 use crate::error::{Error, Result};
 
@@ -39,7 +39,7 @@ pub const METHOD_TOKENS_MEM_FILTERED: u8 = 4;
 /// exactly `expected_len` or the block is rejected. Measured on 1 MiB blocks:
 /// −2.4% (enwik8 text), −4.9% (XML), −3.7% (prose), −3.2% (source), −2.6%
 /// (database dump), +0.08% on 16-bit imaging — which is why the encoder only
-/// tokenises text and structured data (see `api::the fast token codec`).
+/// tokenises text and structured data.
 pub const METHOD_TOKENS_WORDS: u8 = 5;
 /// Token stream behind the order-1 rANS stage: `[7][rans payload]`, where the
 /// payload expands to a complete inner stream (any method above, including a

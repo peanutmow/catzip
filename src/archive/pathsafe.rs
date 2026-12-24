@@ -3,7 +3,7 @@
 //! Path validation: an archive is untrusted input, and a member path is an
 //! instruction to write a file.
 //!
-//! The rules are the union of what the earlier format, CAT and the original engine reject: absolute paths,
+//! The conservative rule set rejects absolute paths,
 //! drive letters, `..`, backslashes, NUL, Windows device names, trailing dots or
 //! spaces, and anything longer than [`MAX_PATH_BYTES`]. Extraction additionally
 //! refuses to walk through a symlink, so a member cannot escape the destination.

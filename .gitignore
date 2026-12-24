@@ -19,14 +19,6 @@
 /site-cat/
 /.github/
 
-# Reference trees and input corpora kept outside the open-source tree
-/the earlier format/
-/the earlier experiments/
-/inputs/
-/cat/
-/cold dawn/
-/Archive-Format-Benchmark-*
-
 # ---------------------------------------------------------------------------
 # Build output and compiler artifacts
 # ---------------------------------------------------------------------------

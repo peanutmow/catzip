@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Alice
 //! Errors produced by the codec layer.
 //!
-//! `the container crate` has its own error type and maps these into it at the
-//! `BlockCodec` boundary. Keeping a local type means the engine has no
-//! dependency on the container crate and stays unit-testable on its own.
+//! Keeping a local error type means the codec layer has no dependency on the
+//! container and stays unit-testable on its own.
+//!
 
 use core::fmt;
 

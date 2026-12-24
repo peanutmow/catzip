@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Alice
-//! `the LZ engine` — LZ77 with a price-weighted optimal parser and an
+//! The LZ engine — LZ77 with a price-weighted optimal parser and an
 //! LZMA-class adaptive range coder. Codec id 2.
 //!
 //! Pipeline: hash-chain match finder → price-weighted DP parse → adaptive
@@ -37,7 +37,7 @@ pub const METHOD_STORED: u8 = 0;
 pub const METHOD_LZ: u8 = 1;
 /// LZ with an explicit pre-filter: `[3][filter_id][uvar mem][stream]`.
 /// A separate method byte (rather than changing method 1's layout) keeps every
-/// archive written by earlier builds decodable, per the original engine's `the contract` §1.1.7.
+/// archive written by earlier builds decodable.
 pub const METHOD_LZ_FILTERED: u8 = 3;
 /// LZ against an external dictionary (Milestone D):
 /// `[5][uvar dict_id][uvar dict_len][uvar mem][stream]`.
@@ -75,9 +75,8 @@ pub const METHOD_LZ_WORDS_1B: u8 = 7;
 /// streams cannot be decoded with a different literal model. Rather than change
 /// their layout - which would make every v1.0 archive unreadable - new payloads
 /// wrap themselves in this method and state their parameters, while the old ids
-/// stay frozen at the parameters their writers used. That is what
-/// the original engine's `the container specification` §13 promises: an old archive keeps decoding, and the
-/// codec may evolve its model behind one extra byte.
+/// stay frozen at the parameters their writers used. An old archive keeps
+/// decoding, and the codec may evolve its model behind one extra byte.
 ///
 /// `params` bit layout, and the same table is in `the format specification` 5.1.2: bits 0..=3 are the
 /// literal context bits (`lc`), bits 4..=5 the literal *position* bits (`lp`, which
@@ -265,7 +264,7 @@ pub struct LzParams {
     /// walks over 142.2 M dependent cache misses, ~4 s of a 6.5 s encode. It was
     /// pinned to `nice_len` (273 = the maximum match), so it fired only on a
     /// 273-byte match and the heuristic was effectively off. Measured on one
-    /// thread, 21.4 MB inputs, against skipping off (the original engine's `notes` an earlier sweep):
+    /// thread, 21.4 MB inputs, against skipping off:
     ///
     /// | skip | tree time | tree bytes | file time | file bytes |
     /// |---:|---:|---:|---:|---:|
@@ -317,7 +316,7 @@ pub struct LzParams {
     /// doing: no single setting wins everywhere. On the 20.4 MiB tree a 2048-byte
     /// price refresh beats 8192 by 8,162 B at `balanced` while on a source-only
     /// tree it loses 1,273 B, and the deep dense walk that wins on text costs
-    /// 0.28% on `GodotSharp.dll` (the original engine's `notes`, an earlier sweep).
+    /// 0.28% on `GodotSharp.dll`.
     ///
     /// Removed in an earlier sweep: this field had **no consumer** anywhere in the encode path - the
     /// an earlier sweep sweep proved it by moving it and measuring zero bytes - so `max`'s alternate
@@ -329,7 +328,7 @@ pub struct LzParams {
     /// The 8-byte chain holds only positions that agree on eight bytes, so it is
     /// far sparser than the 4-byte chain and a deep walk through it is cheap. That
     /// is the lever for trading the dense chain's depth (whose cost dominates
-    /// encode) against ratio: measured in the original engine's `the profile notes` and `the report`.
+    /// encode) against ratio.
     pub long_depth: Option<u32>,
     /// Use the binary-tree finder instead of hash chains. Measured in
     /// `the measurement log`: it visits `O(log candidates)` nodes and prunes by suffix
@@ -405,7 +404,7 @@ pub struct LzParams {
     /// The cheapest path into a position is not automatically the best one to
     /// continue from - everything after it is priced by the arrival state and the
     /// live repeat offsets - which is why richer candidate sets measured *worse*
-    /// than shallow ones (the original engine's `notes` an earlier sweep). Encoder-only.
+    /// than shallow ones. Encoder-only.
     pub dp_slots: u8,
     /// Longest distance the 4-byte hash chain is walked (`usize::MAX` = unbounded).
     ///
@@ -438,7 +437,7 @@ impl LzParams {
             optimal: true,
             // 8192 rather than the 16384 measured for the old 1 MiB blocks: with 8 MiB
             // solid blocks the DP's stale prices span more data. Same sweep shape as
-            // `max` (the original engine's `notes` an earlier sweep): on the 20.4 MiB tree, 8192 gives
+            // `max`: on the 20.4 MiB tree, 8192 gives
             // 8,133,745 B, 4096 gives 8,135,058 B and 16384 gave 8,145,053 B, with
             // encode time unchanged (8.4 s vs 9.2 s at 8 threads).
             price_refresh: 1 << 13,
@@ -451,7 +450,7 @@ impl LzParams {
             // faster *and* smaller than the chains on the tree: 8,095,990 B in
             // 11,775 ms against 8,099,486 in 14,050 ms at 16 MiB blocks, one
             // thread (min of three, interleaved). On the single 21.4 MB file it is
-            // 11,378 ms against 16,808 (the original engine's `notes` an earlier sweep).
+            // 11,378 ms against 16,808.
             //
             // What kept it out for a round was a fabricated match: the walk caches
             // the prefix it already knows (`len0`, `len1`) from the *ordering*
@@ -469,7 +468,7 @@ impl LzParams {
             // spend time on ratio. `--speed` is not a profile - it shrinks the
             // block size of whichever profile is selected - so it now uses the tree
             // too, which measured 0.15-0.21% larger at 1 MiB blocks for -7.3% time
-            // on the tree and +3.8% on the file (the original engine's `notes` an earlier sweep).
+            // on the tree and +3.8% on the file.
             use_bt: true,
             fast_lengths: false,
             lit_ctx_bits: SHIPPED_LIT_CTX_BITS,
@@ -483,7 +482,7 @@ impl LzParams {
             // `balanced` fixed: three slots against six is 0.83x time for +0.17%
             // bytes (tree), four is 0.95x for +0.14%, and one against three is
             // 0.52-0.68x for +0.28%/+0.38% (tree/file, 21.4 MB each, one thread,
-            // the original engine's `notes` an earlier sweep). One is the point that makes the parse stop
+            // same sweep). One is the point that makes the parse stop
             // being the budget: it drops the DP from 1.45 G relax lengths to
             // 0.50 G and 173.7 M rep-length compares to 74.3 M, which is more
             // than the 0.38% it costs. `max` keeps six: it exists to spend time.
@@ -1838,8 +1837,8 @@ fn slot_of(state: usize, slots: usize) -> usize {
         // not change: with one node per state (slots = 12) the output is identical
         // to six, measured after an earlier sweep's "8 slots == 6" reading turned out to be
         // vacuous - `slot_of` only ever returned 0..5, so slots 6 and 7 were
-        // allocated and never written. The saturation is real, see the original engine's `notes`
-        // an earlier sweep: `GodotSharp.dll` gives 1,019,824 B at slots=1, 999,161 at 3,
+        // allocated and never written. The saturation is real:
+        // `GodotSharp.dll` gives 1,019,824 B at slots=1, 999,161 at 3,
         // 984,942 at 6 and 984,942 at 12.
         _ => match state {
             0..=2 => 0,
@@ -2207,8 +2206,8 @@ fn dp_chunk(
         // is at least `skip_len`, the parse is going to spend those bytes as one
         // match, so the interior positions cannot improve it. Parsing them
         // anyway costs `candidates x match_length` relaxations *per position*,
-        // which is what made a 1 MiB run of one byte take 58 s (the original engine's `the notes`
-        // C-2). The transition itself was already relaxed above; skipping only
+        // which is what made a 1 MiB run of one byte take 58 s.
+        // The transition itself was already relaxed above; skipping only
         // removes alternatives that lose by a whole match.
         let mut commit = 0usize;
         if skip_len > 0 {
@@ -3361,7 +3360,7 @@ mod tests {
         );
     }
 
-    /// Regression pin for the original engine's `the notes` C-2: a 1 MiB run of one byte took 58 s at
+    /// Regression pin: a 1 MiB run of one byte took 58 s at
     /// `balanced`, because the DP relaxed every length of every candidate at every
     /// position. The fix commits to a long match and skips its interior (LZMA's
     /// `Skip`), which drops the cost per skipped byte to zero.

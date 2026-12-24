@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Alice
-//! Adaptive model set for the LZ + range-coding codec (`the LZ engine`).
+//! Adaptive model set for the LZ + range-coding codec.
 //!
 //! Layout follows the published LZMA model (Igor Pavlov, LZMA SDK, 1999;
 //! described in D. Salomon & G. Motta, *Handbook of Data Compression*, 2010,
@@ -8,7 +8,7 @@
 //!  * the distance "low" trees are indexed by slot only (4 KiB, simpler than
 //!    LZMA's overlapping `SpecPos` layout);
 //!  * length coders keep LZMA's low/mid/high split, but `mid` is shared across
-//!    position states for `the fast token codec` (see `LenModel::mid_shared`);
+//!    position states for the fast token codec (see `LenModel::mid_shared`);
 //!  * the literal coder uses 6 context bits (`lc=6`, the top 6 bits of the
 //!    previous byte), 2 position bits (`pb=2`) and no `lp` bits. 7-Zip's LZMA
 //!    default is `lc=3`. Measured on the 30-item corpus: `lc=6` is 0.50%

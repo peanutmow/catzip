@@ -5,7 +5,7 @@ name = "catformat"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
-description = "CAT: one archive format merged from the earlier format, CAT and the original engine"
+description = "CAT: a block-based archive format with per-block codec choice"
 license = "AGPL-3.0-only"
 repository = "https://github.com/peanutmow/catzip"
 # What a published crate carries: the library/CLI source and its licensing files.
@@ -13,7 +13,6 @@ repository = "https://github.com/peanutmow/catzip"
 include = [
     "/Cargo.toml",
     "/LICENSE",
-    "/LICENSES/**",
     "/NOTICE.md",
     "/README.md",
     "/src/**",
@@ -22,7 +21,7 @@ include = [
 [dependencies]
 
 [features]
-# Diagnostics defined by the vendored the original engine sources; off in every shipped build.
+# Diagnostics for development builds; off in every shipped build.
 probe-stats = []
 stats = []
 # Measurement only, NEVER a shipped build: `CM_ABLATE` (a bitmask) makes the CM bit loop

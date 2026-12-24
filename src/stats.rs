@@ -3,7 +3,7 @@
 //! Deterministic work counters, for comparing encoder variants on a machine
 //! whose wall clock cannot be trusted.
 //!
-//! This box runs the encoder at a quarter of a core (notes an earlier sweep), and a
+//! This box runs the encoder at a quarter of a core, and a
 //! memory-bound pass also *costs more CPU* while a competing process evicts its
 //! caches, so neither wall nor CPU time ranks two variants reliably. What is
 //! invariant is the work: how many tree steps a search walks, how many relaxations
@@ -13,8 +13,7 @@
 //! binary does not pay for them:
 //!
 //! ```text
-//! cargo build --release --offline -p the CLI --features the codec crate/stats
-//! cargo run   --release --offline --example workstats --features stats -- <file>
+//! cargo build --release --features stats
 //! ```
 
 /// One counter per kind of work, so a dump reads like a profile.

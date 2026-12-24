@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Alice
-//! `the CM codec` method 2 — context mixing with SSE, the maximum-ratio lane.
+//! Method 2 — context mixing with SSE, the maximum-ratio lane.
 //!
 //! A bitwise predictor mixes several byte-context models plus a match model,
 //! combines them with a logistic mixer, refines the result through two APM/SSE
@@ -57,7 +57,7 @@ pub const METHOD_CM_DICT: u8 = 7;
 ///
 /// Measured at 1 MiB blocks (CM lane alone): `xml` -3.31%, `samba` -2.65%,
 /// `nci8m` -2.42%, `wiki4m` -2.07%, `dickens` -0.47%, but `x-ray` **+0.89%** and
-/// `osdb` **+0.26%** - which is why `api::the CM codec` selects this method only for
+/// `osdb` **+0.26%** - which is why the chooser selects this method only for
 /// text-like content (see `cm_tuned_pays`).
 pub const METHOD_CM_TUNED: u8 = 8;
 /// Model V2 (sparse context + third SSE) with the default counters:
@@ -81,7 +81,7 @@ pub const METHOD_CM_TUNED_V2: u8 = 11;
 /// forever). Measured on the CM lane at 1 MiB blocks against the default
 /// `mixer_lr = 14` of methods 9/10: `osdb` **-2.97%** (2,843,206 vs 2,930,258),
 /// `x-ray` **-1.26%** (4,092,460 vs 4,144,827). Text goes the other way, which is
-/// why `api::the CM codec` runs both on non-text blocks and keeps the smaller payload
+/// why the chooser runs both on non-text blocks and keeps the smaller payload
 /// instead of deciding by content class.
 pub const METHOD_CM_SLOW_V2: u8 = 12;
 /// Model V3 (V2 plus order 5) with the default counters: `[14][uvar mem][stream]`.
@@ -120,7 +120,7 @@ pub const METHOD_CM_WIDE_V3: u8 = 17;
 /// emitted by an earlier build of this branch and stay decodable.
 pub const METHOD_CM_TUNED_V4_BLEND: u8 = 22;
 /// Model V4 with count-based adaptive counters, `mixer_lr = 12` and the blended
-/// SSE tail: `[24][uvar mem][stream]` - the text path of `the CM codec`.
+/// SSE tail: `[24][uvar mem][stream]` - the text path of this codec.
 ///
 /// Counters carry a 12-bit probability and a 4-bit count and move `1/(count+2)`
 /// toward the target, so a fresh counter learns in two steps where the fixed
@@ -140,13 +140,13 @@ pub const METHOD_CM_TUNED_V4_BLEND: u8 = 22;
 /// binary paths differ only in their model generation.
 pub const METHOD_CM_TUNED_V4_ADAPT: u8 = 24;
 /// Model V2 with adaptive counters, `mixer_lr = 12` and the blended SSE tail:
-/// `[25][uvar mem][stream]` - the binary candidate of `the CM codec` (measured better
+/// `[25][uvar mem][stream]` - the binary candidate of this codec (measured better
 /// than V4 there: `x-ray` 3,809,464 vs 3,813,523, `osdb` 2,634,412 vs 2,639,711).
 pub const METHOD_CM_WIDE_V2_ADAPT: u8 = 25;
 /// Model V5 (V4 plus stride and skip contexts) with adaptive counters,
 /// `mixer_lr = 12` and the blended SSE tail: `[28][uvar mem][stream]`.
 ///
-/// The text path of `the CM codec` after the canterbury analysis
+/// The text path after the canterbury analysis
 /// (the notes §6): the corpus loses 91 % of its gap to
 /// zpaq on two record-structured binaries, which is a context-set problem.
 pub const METHOD_CM_TUNED_V5_ADAPT: u8 = 28;
@@ -3731,7 +3731,7 @@ impl CmParams {
     /// Model V2 with a slower mixer: the same counters as [`CmParams::max`], but
     /// the mixer takes `1/1024` of the error per step instead of `1/16384`. Best
     /// on structured binary (database dumps, 16-bit imaging), worst on prose - so
-    /// it is a candidate `the CM codec` measures rather than a default.
+    /// it is a candidate the encoder measures rather than a default.
     pub fn slow() -> Self {
         Self {
             adaptive: false,
@@ -7733,7 +7733,7 @@ fn adaptive_params(model: Model, mem: &CmParams) -> CmParams {
 }
 
 /// Encode with adaptive counters: model V4 (method 24), the text path of
-/// `the CM codec`.
+/// this codec.
 pub fn encode_tuned_adapt_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     encode_body(
         data,
@@ -7936,7 +7936,7 @@ pub fn encode_wide_v5_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 }
 
 /// Encode with adaptive counters: model V2 (method 25), the binary candidate of
-/// `the CM codec`.
+/// this codec.
 pub fn encode_wide_adapt_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     encode_body(
         data,
@@ -7946,7 +7946,7 @@ pub fn encode_wide_adapt_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 }
 
 /// Encode with the text-tuned rates, model V4 and the blended SSE tail
-/// (method 22): the text path of `the CM codec` before adaptive counters.
+/// (method 22): the text path before adaptive counters.
 pub fn encode_tuned_blend_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     let mut p = CmParams::tuned();
     p.mem_bits = mem.mem_bits;
@@ -7956,7 +7956,7 @@ pub fn encode_tuned_blend_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
 }
 
 /// Encode with the wide rates, model V2 and the blended SSE tail (method 23): the
-/// binary candidate of `the CM codec`.
+/// binary candidate of this codec.
 pub fn encode_wide_blend_block(data: &[u8], mem: &CmParams) -> Vec<u8> {
     let mut p = CmParams::wide();
     p.mem_bits = mem.mem_bits;
@@ -8506,7 +8506,7 @@ fn decode_inner(
     // self-describing: the decoder derives `mem_bits` from it instead of trusting
     // whatever the caller passed. Payloads written by our encoder declare exactly
     // what they used, so this changes no existing archive; a hand-built payload
-    // with a bogus figure is clamped rather than believed (the original engine's `the contract` §1 wants
+    // with a bogus figure is clamped rather than believed (the format wants
     // the figure in the stream, and a decoder that ignores it cannot honour it).
     // `decoder_mem_bytes` models the shipped lanes; the probe method changes the
     // match-table size with its own switches, so it declares the table size itself.

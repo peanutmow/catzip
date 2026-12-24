@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 const BANNER: &str = concat!(
     "catzip ",
     env!("CARGO_PKG_VERSION"),
-    " — one archive format merged from the earlier format, CAT and the original engine\n\n"
+    " — a block-based archive format\n\n"
 );
 
 /// Everything after the banner. `help_for` slices this text, so every option block

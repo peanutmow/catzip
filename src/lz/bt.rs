@@ -10,8 +10,8 @@
 //! pruning in a chain drops the distant long matches first, while a tree prunes by
 //! suffix order, which is exactly the order that keeps long matches.
 //!
-//! The algorithm is LZMA's `GetMatchesSpec1` (Igor Pavlov, LZMA SDK; see
-//! the original engine's `the bibliography`) split into a read-only [`BtFinder::find`] and a
+//! The algorithm is LZMA's `GetMatchesSpec1` (Igor Pavlov, LZMA SDK),
+//! split into a read-only [`BtFinder::find`] and a
 //! separate [`BtFinder::insert`], because this codec's parser searches at a
 //! position before deciding whether to insert it (the DP looks ahead).
 //!

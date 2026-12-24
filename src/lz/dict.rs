@@ -19,8 +19,7 @@
 //! `k`-mers and lazily re-scored segments — the suffix-array buys speed at a size
 //! where dictionary training is a batch job, and hashing keeps this module small
 //! enough to audit. Credit: Zstandard's dictionary builder (`ZDICT_trainFromBuffer`,
-//! Yann Collet), which in turn follows the "dictionary selection" literature; see
-//! the original engine's `the bibliography`.
+//! Yann Collet), which in turn follows the "dictionary selection" literature.
 //!
 //! Determinism matters because a dictionary is *shared state*: the same samples and
 //! size must give byte-identical bytes on every machine, or an archive written on

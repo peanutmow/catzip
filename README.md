@@ -24,9 +24,9 @@ to seek through. CAT avoids that trade-off by splitting input into independent
 blocks, **trying several compression methods per block, and keeping whichever
 produces the smallest payload**.
 
-CAT merges ideas from three earlier formats by the same author — **the earlier format** (dedupe
-and update economics), **CAT** (random-access container design) and **the original engine**
-(LZ and context-mixing engines) — into one format and one `catzip` command.
+CAT is built around three goals: the best codec choice for every block, fast
+random access to archived content, and archives that can be verified and
+repaired.
 
 ## What makes catzip different
 
@@ -109,6 +109,4 @@ cd studio/linux && cargo build --release    # Linux x64, needs GTK 3 development
 CAT and `catzip` are free software under the **GNU Affero General Public License,
 version 3 only** (`AGPL-3.0-only`). See [LICENSE](LICENSE).
 
-The the original codec engines remain available under `MIT OR Apache-2.0`; see
-the notes and [LICENSES/](LICENSES/) for provenance and third-party
-notices.
+Third-party notices for the bundled UI icons are in the notes.

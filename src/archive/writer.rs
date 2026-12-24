@@ -1351,7 +1351,7 @@ fn per_block_bytes(profile: Profile, block_size: usize) -> usize {
         // the greedy payload) add at most 5 B per byte, so 13 B/byte plus 32 MiB covers
         // an 8 MiB block at 136 MiB and a 32 MiB block at 448 MiB.
         //
-        // The old figure was 36 B/input byte + 1 MiB, taken from the the original engine engine's
+        // The old figure was 36 B/input byte + 1 MiB, taken from the engine's
         // level-8 tables; it charged an 8 MiB block 289 MiB for ~112 MiB of allocation.
         // The pool is `4 GiB / per_block` blocks in flight, so that held `balanced` to
         // 14 of a 24-thread pool on any corpus above 192 MB - and to 3 blocks, 2 in
@@ -4842,7 +4842,7 @@ fn write_archive(
     // ---- data -------------------------------------------------------------
     let threads = opts.threads.max(1);
     // Bytes of encoder state per input byte, measured by the engines: the LZ
-    // finder's tables dominate (the original engine: 34 B/input byte at level >= 8), and CM adds
+    // finder's tables dominate (34 B/input byte at level >= 8), and CM adds
     // its counter table (~40 MiB) per block in flight.
     // Per block in flight, in bytes. The ratio lanes are dominated by a *fixed* cost -
     // the 2^26 counter table (128 MiB) plus two 4 MiB match tables - which does not

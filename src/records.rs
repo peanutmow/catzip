@@ -3,9 +3,9 @@
 //! Column-major regrouping for CSV records (filter id 2).
 //!
 //! LZ coders model repeated *structure* but have to re-encode it after every long
-//! value; putting each column's values next to each other is what turned the earlier format's
-//! flat CSV corpus from 9.553 to 17.782 against xz. The rule that makes it safe is
-//! the earlier format's: the encoder inverts its own output and compares it byte for byte, and a
+//! value; putting each column's values next to each other turns a flat CSV
+//! corpus from 9.553 to 17.782 against xz. The rule that makes it safe is that
+//! the encoder inverts its own output and compares it byte for byte, and a
 //! block that does not reproduce exactly is stored untransformed.
 //!
 //! Wire format (self-describing, so the decoder needs no side channel):
