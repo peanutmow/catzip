@@ -8,6 +8,7 @@
 [![Rust 1.82+](https://img.shields.io/badge/Rust-1.82%2B-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-4c1?style=flat-square)
 [![Latest release](https://img.shields.io/github/v/release/peanutmow/catzip?style=flat-square)](https://github.com/peanutmow/catzip/releases/latest)
+[![npm](https://img.shields.io/npm/v/catzip?style=flat-square&logo=npm)](https://www.npmjs.com/package/catzip)
 [![CI](https://img.shields.io/github/actions/workflow/status/peanutmow/catzip/ci.yml?style=flat-square&label=CI)](https://github.com/peanutmow/catzip/actions/workflows/ci.yml)
 [![Release workflow](https://img.shields.io/github/actions/workflow/status/peanutmow/catzip/release.yml?style=flat-square&label=release)](https://github.com/peanutmow/catzip/actions/workflows/release.yml)
 [![Website](https://img.shields.io/badge/website-cat.alicemow.org-blueviolet?style=flat-square)](https://cat.alicemow.org)
@@ -99,6 +100,12 @@ Each release also includes a [SHA256SUMS](https://github.com/peanutmow/catzip/re
 file. The website also hosts the original 0.1.0 archives; GitHub Releases is
 the canonical download location for new versions.
 
+The CLI is also available on npm for Windows x64 and Linux x64:
+
+```sh
+npm install -g catzip
+```
+
 ## Build from source
 
 Requires Rust 1.82 or newer.
@@ -121,8 +128,8 @@ cd studio/linux && cargo build --release    # Linux x64, needs GTK 3 development
 Tag a commit and push the tag:
 
 ```sh
-git tag v0.1.1
-git push origin v0.1.1
+git tag v0.1.2
+git push origin v0.1.2
 ```
 
 The `release` workflow runs the tests on Windows and Linux, builds `catzip` for
