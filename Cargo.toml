@@ -15,6 +15,8 @@ include = [
     "/LICENSE",
     "/NOTICE.md",
     "/README.md",
+    "/BENCHMARKS.md",
+    "/benchmarks/**",
     "/src/**",
 ]
 

@@ -1,6 +1,6 @@
 # ---------------------------------------------------------------------------
-# Documentation: README.md and NOTICE.md are the only tracked Markdown files.
-# Research logs, reports, specs, benchmarks and site copy are not part of the
+# Documentation: only the Markdown files explicitly un-ignored below are
+# tracked. Research logs, reports, specs and site copy are not part of the
 # build tree and are ignored even if they are restored locally.
 # ---------------------------------------------------------------------------
 *.md
@@ -10,6 +10,7 @@
 !/SECURITY.md
 !/CODE_OF_CONDUCT.md
 !/CHANGELOG.md
+!/BENCHMARKS.md
 !/.github/**/*.md
 
 # Non-build trees removed from the repository. Kept here so that local copies,

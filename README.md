@@ -44,6 +44,23 @@ repaired.
 | **Small and portable** | The core crate has no external dependencies and is `std`-only; the same code builds on Windows and Linux. |
 | **Native desktop app** | CAT Studio provides the same operations through a native Windows (Win32) or Linux (GTK 3) interface without shelling out. |
 
+## Benchmarks
+
+Full tables, methodology, and caveats are in [BENCHMARKS.md](BENCHMARKS.md); raw rows are in [benchmarks/](benchmarks/).
+
+Pooled over nine corpora (315.84 MiB), AMD Ryzen 9 5900X, 24 threads:
+
+| profile | ratio | pack MB/s | extract MB/s |
+|---|---:|---:|---:|
+| `fastest` | 2.39 | 722.63 | 168.97 |
+| `extra fast` | 4.21 | 145.56 | 169.09 |
+| `fast` | 4.56 | 56.79 | 129.71 |
+| `balanced` | 5.25 | 12.63 | 109.63 |
+| `medium` | 6.21 | 3.98 | 4.46 |
+| `high` | 6.33 | 3.57 | 4.01 |
+| `extra high` | 6.65 | 1.37 | 2.17 |
+| `max` | 7.25 | 0.05 | 0.32 |
+
 ## Quick start
 
 ```sh
