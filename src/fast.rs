@@ -368,11 +368,11 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
             )
         } else {
             // **Master's priced set, unchanged: 80 contexts.** {ClassCtx, StateCtx,
-            // Order2Ctx}, the same three rules and the same arithmetic master has always
+            // Order2Ctx}, the same three rules and the same arithmetic main has always
             // used. The grammar structure model is deliberately NOT a candidate here:
             // pricing it was measured at -6.1 % of pack time against -0.46 % for coding
             // the identical model, so it is applied below as a substitution instead.
-            // The candidate set is master's, less `ClassCtx`. Measured reason: with the
+            // The candidate set is main's, less `ClassCtx`. Measured reason: with the
             // grammar structure substitution in place, `ClassCtx` (plan 0) won no block on
             // any of the nine pool corpora, so its third of the counting walk bought
             // nothing at all - and the walk is the fast lane's per-block pricing cost.
@@ -2463,7 +2463,7 @@ fn m15_lit32(dst: &mut [u8], op: usize, ts: &[u8], ip: usize) {
 /// match paid a call, a return and four arguments to move four to thirty-two bytes. Nothing
 /// about the copy changes, and no byte of any stream does: the same chunks move from the same
 /// offsets to the same place, the loop just stops paying for the trip.
-/// a measurement probe's `curi`/`cur` arms are the control measurement - identical source, this one
+/// a measurement probe's `curi`/`cur` arms are the A/A measurement - identical source, this one
 /// attribute - and §2 of the earlier notes has the numbers.
 #[inline(always)]
 fn m15_copy_match(dst: &mut [u8], op: usize, off: usize, len: usize) {

@@ -4,13 +4,3 @@ updates:
     directory: /
     schedule:
       interval: weekly
-
-  - package-ecosystem: cargo
-    directory: /studio/linux
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: cargo
-    directory: /studio/win
-    schedule:
-      interval: weekly

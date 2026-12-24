@@ -114,13 +114,13 @@ both platforms, creates the archives and `SHA256SUMS`, and publishes them on
 
 ## Contributing
 
-Issues and pull requests are welcome. See the notes for
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for
 build, test, and compatibility notes. Report security problems privately as
-described in the notes.
+described in [SECURITY.md](SECURITY.md).
 
 ## License
 
 CAT and `catzip` are free software under the **GNU Affero General Public License,
 version 3 only** (`AGPL-3.0-only`). See [LICENSE](LICENSE).
 
-Third-party notices for the bundled UI icons are in the notes.
+Third-party notices for the bundled UI icons are in [NOTICE.md](NOTICE.md).

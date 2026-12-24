@@ -1916,7 +1916,7 @@ pub fn pair_costs4(a: &[u8], b: &[u8], first: &[u8]) -> [u64; 4] {
 }
 
 /// Price only `{ClassCtx, Order2Ctx, Gram9Ctx}` - **97 contexts** per block against
-/// master's 80 - and code with whichever wins.
+/// main's 80 - and code with whichever wins.
 ///
 /// This exists because candidate *count* is the fast lane's speed knob. Pricing the full
 /// rule set costs `16 + 24 + 40 + 57 + 41 = 178` contexts per block, each running
@@ -1945,7 +1945,7 @@ pub fn pair_costs_a9(a: &[u8], b: &[u8], first: &[u8], cls: &[u8]) -> [u64; 3] {
     [priced(&c_class), priced(&c_o2), priced(&c_g9)]
 }
 
-/// Leaner still: price only `{ClassCtx, Gram9Ctx}` - **57 contexts** against master's 80.
+/// Leaner still: price only `{ClassCtx, Gram9Ctx}` - **57 contexts** against main's 80.
 ///
 /// The fallback for when 97 is still over the speed rule. `Order2Ctx` is the one given
 /// up, so bytes must be re-measured rather than assumed.
@@ -2062,7 +2062,7 @@ pub fn pair_costs3_cls(a: &[u8], b: &[u8], first: &[u8], out_cls: &mut Vec<u8>) 
     [priced(&c_class), priced(&c_state), priced(&c_o2)]
 }
 
-/// Two of master's three priced rules - `StateCtx` and `Order2Ctx` - plus the reduced
+/// Two of main's three priced rules - `StateCtx` and `Order2Ctx` - plus the reduced
 /// grammar class map, in one walk. `ClassCtx` is deliberately absent: with the grammar
 /// structure substitution in place it never won a block on any of the nine pool corpora
 /// (see the earlier notes), so its third of the counting walk bought nothing. On a

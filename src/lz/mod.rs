@@ -3650,7 +3650,7 @@ mod dict_tests {
         for i in 0..3000 {
             v.extend_from_slice(
                 format!(
-                    "record {i:05}: status=active user=contributor-{} tag=worker\n",
+                    "record {i:05}: status=active user=agent-{} tag=worker\n",
                     i % 17
                 )
                 .as_bytes(),

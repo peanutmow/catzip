@@ -12,7 +12,7 @@ Use GitHub's private vulnerability reporting for this repository: open the
 - what you expected and what happened;
 - any suggested fix or mitigation.
 
-The latest release and the current `master` branch are supported. CAT encryption
+The latest release and the current `main` branch are supported. CAT encryption
 is not provided: archive digests detect corruption, not tampering, and CAT is not
 a substitute for an encrypted transport or storage layer.
 

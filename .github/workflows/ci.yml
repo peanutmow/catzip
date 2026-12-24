@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
 
 permissions:
@@ -54,4 +54,4 @@ jobs:
 
       - name: Build CAT Studio for Linux
         if: runner.os == 'Linux'
-        run: cargo build --release --manifest-path studio/linux/Cargo.toml
+        run: cargo build --release --locked --manifest-path studio/linux/Cargo.toml

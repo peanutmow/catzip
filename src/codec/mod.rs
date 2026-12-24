@@ -3893,7 +3893,7 @@ fn cm_dense_payload(
     };
     // Method 91, 84's lane plus the long contexts. Compared last of the family and by the
     // same rule, so a block where it does not win keeps the payload 83/84/88/89 wrote: the
-    // candidate set only ever *removes* a pass. An earlier sweep measured it against master with 89
+    // candidate set only ever *removes* a pass. An earlier sweep measured it against main with 89
     // already in the ladder - the two compete for `binaries` and `json`, and 91's gain on a
     // block is the difference from whatever the ladder already reached there.
     best = match lc_mm_long {

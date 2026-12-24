@@ -13,13 +13,6 @@
 //! through a `glib` main-context channel - there is no timer, no polling and no
 //! `sleep` on this thread. And **one format choice**: the Add dialog's profile
 //! list is the core's six names, `ultra` stays on the command line.
-//!
-//! **Not compiled here.** This file was written on a Windows machine with no
-//! GTK3 development libraries and no cross toolchain, so it has never been
-//! through `cargo build`. `studio/core` was built and tested there; this
-//! front-end was not, and the earlier notes says so rather than implying a
-//! green build it does not have. `the Linux notes` lists how to build it
-//! and which gtk-rs calls to look at first if the compiler disagrees.
 
 mod icons;
 
@@ -260,7 +253,7 @@ fn fill_list(a: &mut App) {
     for cells in &rows {
         let iter = a.store.append();
         for (i, cell) in cells.iter().enumerate() {
-            a.store.set_value(&iter, i as u32, cell);
+            a.store.set_value(&iter, i as u32, &cell.to_value());
         }
         a.names.push(cells[0].clone());
     }
@@ -268,7 +261,7 @@ fn fill_list(a: &mut App) {
 }
 
 fn select_row(a: &App, index: usize) {
-    let path = gtk::TreePath::new_from_indices(&[index as i32]);
+    let path = gtk::TreePath::from_indicesv(&[index as i32]);
     a.tree.selection().select_path(&path);
     a.tree
         .scroll_to_cell(Some(&path), None::<&gtk::TreeViewColumn>, false, 0.0, 0.0);
@@ -361,7 +354,10 @@ fn close_progress(a: &mut App) -> bool {
         Some(progress) => {
             // `destroy`, not `close`: a close sends another response and the
             // handler would re-enter the state this call is updating.
-            progress.dialog.destroy();
+            // SAFETY: the dialog is owned by this state and is not entered again.
+            unsafe {
+                progress.dialog.destroy();
+            }
             true
         }
         None => false,
@@ -378,7 +374,9 @@ fn message(ui: &AppRef, kind: gtk::MessageType, title: &str, text: &str) {
         text,
     );
     dialog.set_title(title);
-    dialog.connect_response(|dialog, _| dialog.destroy());
+    dialog.connect_response(|dialog, _| unsafe {
+        dialog.destroy();
+    });
     dialog.show_all();
 }
 
@@ -479,7 +477,8 @@ fn finish(ui: &AppRef, outcome: Outcome) {
             Outcome::Failed(err) => {
                 a.phase = format!("failed: {}", err.title);
                 a.trace(&format!("failed {}: {}", err.title, err.message));
-                dialog = Some((gtk::MessageType::Error, err.title, err.text()));
+                let text = err.text();
+                dialog = Some((gtk::MessageType::Error, err.title, text));
             }
             Outcome::Cancelled => {
                 a.trace("cancelled");
@@ -613,12 +612,16 @@ fn show_view(ui: &AppRef, preview: &PreviewText) {
     } else {
         preview.text.clone()
     };
-    text.buffer().set_text(&body);
+    text.buffer()
+        .expect("the text view created above has a buffer")
+        .set_text(&body);
     scrolled.add(&text);
     area.pack_start(&scrolled, true, true, 0);
     let close = gtk::Button::with_mnemonic("_Close");
     dialog.add_action_widget(&close, gtk::ResponseType::Ok);
-    dialog.connect_response(|dialog, _| dialog.destroy());
+    dialog.connect_response(|dialog, _| unsafe {
+        dialog.destroy();
+    });
     dialog.show_all();
 }
 
@@ -638,9 +641,13 @@ fn show_find(ui: &AppRef) {
     dialog.set_default_response(gtk::ResponseType::Ok);
     {
         let ui = ui.clone();
+        let entry_for_response = entry.clone();
         dialog.connect_response(move |dialog, response| {
-            let pattern = entry.text().to_string();
-            dialog.destroy();
+            let pattern = entry_for_response.text().to_string();
+            // SAFETY: this dialog is no longer used after this response.
+            unsafe {
+                dialog.destroy();
+            }
             if response != gtk::ResponseType::Ok || pattern.trim().is_empty() {
                 return;
             }
@@ -665,7 +672,7 @@ fn show_open_dialog(ui: &AppRef) {
     let filter = gtk::FileFilter::new();
     filter.set_name(Some("CAT archives (*.catzip)"));
     filter.add_pattern("*.catzip");
-    chooser.add_filter(&filter);
+    chooser.add_filter(filter);
     {
         let ui = ui.clone();
         chooser.connect_response(move |chooser, response| {
@@ -674,7 +681,10 @@ fn show_open_dialog(ui: &AppRef) {
             } else {
                 None
             };
-            chooser.destroy();
+            // SAFETY: the dialog is no longer used after this response.
+            unsafe {
+                chooser.destroy();
+            }
             if let Some(path) = path {
                 open_archive(&ui, path);
             }
@@ -728,7 +738,10 @@ fn show_extract_dialog(ui: &AppRef) {
             } else {
                 None
             };
-            chooser.destroy();
+            // SAFETY: the dialog is no longer used after this response.
+            unsafe {
+                chooser.destroy();
+            }
             let Some(dest) = dest else { return };
             {
                 let mut a = ui.borrow_mut();
@@ -755,7 +768,7 @@ fn show_extract_dialog(ui: &AppRef) {
                     plan.files,
                     dest.display()
                 );
-                let answer = ask(ui_ref(&ui), &text);
+                let answer = ask(&ui_ref(&ui), &text);
                 if answer == gtk::ResponseType::Cancel {
                     ui.borrow_mut().trace("extract aborted at the overwrite prompt");
                     return;
@@ -783,14 +796,21 @@ fn ask(ui: &AppRef, text: &str) -> gtk::ResponseType {
         Some(&parent),
         gtk::DialogFlags::MODAL,
         gtk::MessageType::Warning,
-        gtk::ButtonsType::YesNoCancel,
+        gtk::ButtonsType::None,
         text,
     );
     dialog.set_title("Extract to");
+    dialog.add_button("_Cancel", gtk::ResponseType::Cancel);
+    dialog.add_button("_No", gtk::ResponseType::No);
+    dialog.add_button("_Yes", gtk::ResponseType::Yes);
+    dialog.set_default_response(gtk::ResponseType::Yes);
     // SAFETY: `run` enters a nested loop; nothing else in this program does, and
     // no job is running while the question is asked.
     let answer = unsafe { dialog.run() };
-    dialog.destroy();
+    // SAFETY: the dialog is no longer used after this response.
+    unsafe {
+        dialog.destroy();
+    }
     answer
 }
 
@@ -976,7 +996,10 @@ fn show_add_dialog(ui: &AppRef, sources: Vec<PathBuf>) {
     {
         let ui = ui.clone();
         dialog.connect_response(move |dialog, response| {
-            dialog.destroy();
+            // SAFETY: the dialog is no longer used after this response.
+            unsafe {
+                dialog.destroy();
+            }
             if response != gtk::ResponseType::Ok {
                 return;
             }
@@ -995,22 +1018,24 @@ fn show_add_dialog(ui: &AppRef, sources: Vec<PathBuf>) {
                 settings.memory_gib = (spin.value() as u64).max(1);
             }
             if let Some(check) = &auto_pool {
-                settings.pool_auto = check.active();
+                settings.pool_auto = check.is_active();
             }
             if let Some(check) = &dedupe {
-                settings.dedupe = check.active();
+                settings.dedupe = check.is_active();
             }
             if let Some(check) = &words {
-                settings.words = check.active();
+                settings.words = check.is_active();
             }
             if let Some(check) = &log {
-                settings.log = check.active();
+                settings.log = check.is_active();
             }
             if let Some(check) = &timings {
-                settings.timings = check.active();
+                settings.timings = check.is_active();
             }
             settings.recovery = match (&recovery, &recovery_blocks) {
-                (Some(check), Some(spin)) if check.active() => Some((spin.value() as u32).max(1)),
+                (Some(check), Some(spin)) if check.is_active() => {
+                    Some((spin.value() as u32).max(1))
+                }
                 _ => None,
             };
             settings.block_mib = size.as_ref().and_then(|combo| match combo.active() {
@@ -1163,7 +1188,8 @@ fn command(ui: &AppRef, cmd: usize) {
             a.advanced_shown = a.settings.advanced;
             a.settings.save();
             apply_advanced(&mut a);
-            a.trace(&format!("advanced {}", a.advanced_shown as u8));
+            let shown = a.advanced_shown as u8;
+            a.trace(&format!("advanced {}", shown));
         }
         CMD_ABOUT => message(
             ui,
@@ -1313,7 +1339,7 @@ fn main() {
         .unwrap_or_default();
     sources.extend(args.add.clone());
 
-    let (send, receiver) = glib::MainContext::channel::<Event>(glib::PRIORITY_DEFAULT_IDLE);
+    let (send, receiver) = glib::MainContext::channel::<Event>(glib::Priority::DEFAULT_IDLE);
 
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title("CAT Manager");
@@ -1344,15 +1370,20 @@ fn main() {
         view_column.set_clickable(true);
         view_column.set_resizable(true);
         view_column.set_min_width((column_width(*column) * dpi as i32) / 96);
-        view_column.pack_start(&renderer, true);
-        view_column.add_attribute(&renderer, "text", index as u32);
+        gtk::prelude::TreeViewColumnExt::pack_start(&view_column, &renderer, true);
+        gtk::prelude::TreeViewColumnExt::add_attribute(
+            &view_column,
+            &renderer,
+            "text",
+            index as i32,
+        );
         tree.append_column(&view_column);
         columns.push(view_column);
     }
 
     let status = gtk::Statusbar::new();
     let toolbar = gtk::Toolbar::new();
-    toolbar.set_style(gtk::ToolbarStyle::BOTH_HORIZ);
+    toolbar.set_style(gtk::ToolbarStyle::BothHoriz);
 
     let mut tool_buttons: Vec<(usize, gtk::ToolButton)> = Vec::new();
     for (cmd, label) in [
@@ -1367,7 +1398,7 @@ fn main() {
         (CMD_REPAIR, "Repair to a new name..."),
         (CMD_FIND, "Find..."),
     ] {
-        let button = gtk::ToolButton::new::<gtk::Image>(None, Some(label));
+        let button = gtk::ToolButton::new(None::<&gtk::Widget>, Some(label));
         if BUTTONS.iter().skip(3).any(|(c, _, _)| *c == cmd) {
             button.set_no_show_all(true);
         }
@@ -1525,9 +1556,9 @@ fn main() {
         let ui2 = ui.clone();
         check.connect_toggled(move |item| {
             let mut a = ui2.borrow_mut();
-            if a.advanced_shown != item.active() {
-                a.settings.advanced = item.active();
-                a.advanced_shown = item.active();
+            if a.advanced_shown != item.is_active() {
+                a.settings.advanced = item.is_active();
+                a.advanced_shown = item.is_active();
                 a.settings.save();
                 apply_advanced(&mut a);
             }
@@ -1562,7 +1593,7 @@ fn main() {
             a.settings.save();
             a.trace("close");
             a.write_dump();
-            gtk::Inhibit(false)
+            glib::Propagation::Proceed
         });
     }
     {
@@ -1578,11 +1609,9 @@ fn main() {
         );
         window.connect_drag_data_received(move |_, _, _, _, data, _, _| {
             let mut paths: Vec<PathBuf> = Vec::new();
-            if let Some(uris) = data.uris() {
-                for uri in uris {
-                    if let Some((path, _)) = glib::filename_from_uri(&uri) {
-                        paths.push(path);
-                    }
+            for uri in data.uris() {
+                if let Ok((path, _)) = glib::filename_from_uri(&uri) {
+                    paths.push(path);
                 }
             }
             let archive = paths.iter().find(|p| {
@@ -1607,7 +1636,7 @@ fn main() {
         let ui2 = ui.clone();
         receiver.attach(None, move |event| {
             on_event(&ui2, event);
-            glib::Continue(true)
+            glib::ControlFlow::Continue
         });
     }
 
@@ -1619,9 +1648,10 @@ fn main() {
         apply_advanced(&mut a);
         icons::install(&mut a);
         fill_list(&mut a);
+        let (dpi, hook_state, advanced) = (a.dpi, a.hook_state.clone(), a.advanced_shown as u8);
         a.trace(&format!(
             "start dpi={} state={} advanced={}",
-            a.dpi, a.hook_state, a.advanced_shown as u8
+            dpi, hook_state, advanced
         ));
     }
 

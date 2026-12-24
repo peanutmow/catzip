@@ -694,7 +694,7 @@ fn root_name(input: &Path) -> Result<String> {
 /// measured against each other **in one binary in one window**: this box cannot resolve a
 /// 30 ms difference between two binaries (an earlier sweep measured the same 10 % encoder change as
 /// -38 % to +34 % of pack wall), and the whole claim here is that the threads cost more
-/// than the work. A seam also makes the control control exact - `CAT_WALK=0` on both arms is the
+/// than the work. A seam also makes the A/A control exact - `CAT_WALK=0` on both arms is the
 /// same code path twice.
 fn walk_always_spawn() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
@@ -5005,7 +5005,7 @@ fn write_archive(
     // the pool's worker-busy at **52.4 %**. The cores were never the constraint; the
     // schedule was. Overlapping the read alone is worth **-4.5 %** of the pack there,
     // `-6.4 %` on `silesia`, `-2.2 %` on `enwik8` (an earlier benchmark, 9 paired reps against
-    // this box's 1.9-3.1 % control band, `-T 24`).
+    // this box's 1.9-3.1 % A/A band, `-T 24`).
     //
     // So the rule is the plan's size: a helper thread runs when there is more than one
     // window of work, which is the smallest plan where a stage can run *ahead* of another
@@ -5067,7 +5067,7 @@ fn write_archive(
     // the write is a few milliseconds. Re-measured on the corpora where the stage is long
     // enough to matter (an earlier benchmark, 9 paired reps, `-T 24`), the write behind the
     // encode is worth **-8.7 %** of the pack on `media`, **-6.7 %** on `silesia`, `-1.8 %`
-    // on `enwik8` and `-2.4 %` on `bigrand`, against this box's 0.4-3.1 % control band, so the
+    // on `enwik8` and `-2.4 %` on `bigrand`, against this box's 0.4-3.1 % A/A band, so the
     // line is drawn where the read's is: more than one window of work, not core count.
     //
     // `CAT_EMIT` is the seam: `0` keeps every write on the calling thread, `1` forces the

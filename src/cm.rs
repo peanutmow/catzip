@@ -327,7 +327,7 @@ pub const LONG_DED12: u16 = 0x0020;
 /// (2^22 slots against a 2^27-slot table), so it is the one table where a finer state
 /// does not have to be paid for by 22 contexts: only the dedicated order-8 context reads
 /// it. Probe-only, and the one layout of the four that had to move: it held bit 6 until
-/// method 92's agreement stage took it on master, and [`long_layout`] reads that bit, so
+/// method 92's agreement stage took it on main, and [`long_layout`] reads that bit, so
 /// leaving it here would have made method 92 allocate `t_fine` and code a different
 /// stream. It sits above the shipped layouts now, at the first bit the word still has.
 pub const LONG_FINE_PAIR: u16 = 0x0400;
@@ -1425,7 +1425,7 @@ pub const METHOD_CM_LINE_COL_MM_WIDE_LONG_AGREE: u8 = 92;
 /// `LONG_TABLE_BYTES_FINE`, in the pool plan's arm and in `mem_bits_from_declared`'s
 /// constant term - the four places that have to agree or the payload decodes to the wrong
 /// It is id **94**, and it lost two id races rather than one: the lane was measured first
-/// as 92 and the model-vs-match agreement stage reached master under that number; it was
+/// as 92 and the model-vs-match agreement stage reached main under that number; it was
 /// renumbered to 93 and re-measured against the agreement stage, and the log-template lane
 /// (`METHOD_CM_LINE_TS_TPL`, `logs` -8.906 %) landed 93 while that measurement was running.
 /// All three stack, because they are three different stages of the same model - an APM on
@@ -1577,7 +1577,7 @@ const LINE_COL_MM_WIDE_LONG_TABLE28_EXP4: u16 = LINE_COL_MM_WIDE_LONG_AGREE_EXP4
 /// Priced in the probe before it was built, which is the order this round's brief asked
 /// for and the reason the pool exists. Seven 1 MiB `BCJ3`-filtered middle slices of
 /// `binaries`' `cargo.exe`, pooled, 97's switch words at both table sizes
-/// (a measurement probe, an earlier benchmark, control +0 B at both sizes):
+/// (a measurement probe, an earlier benchmark, A/A +0 B at both sizes):
 ///
 /// | | 2^27 | 2^28 | delta |
 /// |---|---:|---:|---:|
@@ -1586,7 +1586,7 @@ const LINE_COL_MM_WIDE_LONG_TABLE28_EXP4: u16 = LINE_COL_MM_WIDE_LONG_AGREE_EXP4
 ///
 /// The table pays the same on the sibling lane, so that is the table and not an
 /// interaction with the sweep, and -0.4835 % is ten times the -0.05 % bar the brief set
-/// for refusing on the second gigabyte. CPU seconds rise **+6.5 %** per pass (the control
+/// for refusing on the second gigabyte. CPU seconds rise **+6.5 %** per pass (the A/A
 /// band at 2^28 on this box was 0.982-0.999), which the container multiplies by one more
 /// candidate pass per block, and the declared figure doubles to what 98 already carries.
 ///
@@ -2651,7 +2651,7 @@ pub fn encode_experiment(data: &[u8], mem: &CmParams, exp: u16, exp2: u16) -> Ve
 ///   carries ([`X86B_OPCODE_BIGRAM`], [`X86B_OPSIZE`], [`X86B_FIELD`], [`X86B_BTB`]). The
 ///   word has one bit left and there are four candidates, so without this a sweep of the
 ///   second-order ladder is a rebuild per candidate; with it, the choice is priced on the
-///   same slice in the same process, which is also the control control.
+///   same slice in the same process, which is also the A/A control.
 fn probe_overrides(p: &mut CmParams) {
     if let Some(v) = probe_env("CM_PROBE_X86B") {
         p.x86b_kind = (v & 0xff) as u8;
@@ -10734,7 +10734,7 @@ mod tests {
     /// a *slot*, and a slot that names nothing codes a zero input without touching the
     /// first layer's initial weight split.
     ///
-    /// This is the pooled control this round's sweep reported as +0 B, as a unit test, and it
+    /// This is the pooled A/A this round's sweep reported as +0 B, as a unit test, and it
     /// is the reason `n_in` grows by one when the bit is set instead of being reserved
     /// against the gain: measured with the reservation, the empty slot read -267 B
     /// (-0.014 %) instead of zero (`the measurement log` section 151.2).

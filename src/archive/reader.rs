@@ -108,11 +108,11 @@ pub struct Archive {
 /// One mebibyte, and the comparison below is `<=`, which is the boundary this constant was
 /// measured at and the one place the shipped rule was wrong. An earlier sweep measured 256 KiB
 /// blocks losing to the calling-thread path on every corpus (21/21 on four, 13/13 on
-/// `random`, 11/11 on `binaries`), 512 KiB level with the control control, and 1 MiB winning
+/// `random`, 11/11 on `binaries`), 512 KiB level with the A/A control, and 1 MiB winning
 /// by 16 % - so 1 MiB was deliberately left on the threaded side.
 ///
 /// That 16 % does not reproduce. It was measured with a measurement probe's arms in a fixed
-/// order, and the control control of the same run prices the last arm's advantage at 7.8 %
+/// order, and the A/A control of the same run prices the last arm's advantage at 7.8 %
 /// (`t1probe floor` says the spawn itself is 74 us, so 8 spawns of a five-block corpus
 /// cannot be worth 16 %). With the order rotated by rep (`--rotate`) the same comparison
 /// on the same corpus and geometry reads 1.0891 in serial's favour with 3/15 wins against
@@ -3470,7 +3470,7 @@ impl Archive {
         // what is paid is two thread creations per block.
         //
         // Measured at one worker with a measurement probe (in-process, five arms
-        // interleaved inside a rep, median of the per-rep paired ratio, the control control
+        // interleaved inside a rep, median of the per-rep paired ratio, the A/A control
         // beside it), 256 KiB blocks: json 0.4075 faster 21/21 (control 1.77 faster 4/21),
         // csv 0.4360 21/21, tree 0.4768 21/21, canterbury 0.2886 21/21, binaries 0.8463
         // 11/11, random 0.6741 13/13, media 0.8448 8/13, bigrand 0.5902 7/9 - the ratio is
@@ -3516,7 +3516,7 @@ impl Archive {
         // pipeline above is on, was already handed to its own thread before this point.
         //
         // Measured in-process (a measurement probe, one binary, the arms
-        // are `CAT_XPIPE`'s bits, 13 reps, paired per-rep ratio with the control control
+        // are `CAT_XPIPE`'s bits, 13 reps, paired per-rep ratio with the A/A control
         // beside it), 64 MiB at 1 MiB blocks. `CAT_XPIPE=2` is this handoff alone - decode
         // on the calling thread, one write thread per chunk, nothing else - against the
         // shipped rule: one member of those bytes **1.2534 with 0/13 wins** (control

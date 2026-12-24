@@ -7,7 +7,7 @@ pull requests are welcome.
 
 - Search existing issues first. For a large change, open an issue before writing
   a lot of code.
-- For security problems, follow the notes instead of opening a
+- For security problems, follow [SECURITY.md](SECURITY.md) instead of opening a
   public issue.
 - Keep the root `catformat` crate dependency-free and `std`-only. It is the
   archive library and `catzip` CLI; CAT Studio lives in its own workspaces.

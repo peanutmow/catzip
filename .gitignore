@@ -14,7 +14,7 @@
 
 # Non-build trees removed from the repository. Kept here so that local copies,
 # generated sites, caches and scratch never re-enter git.
-/the earlier notes
+/docs/
 /bench/
 /tests/
 /examples/
