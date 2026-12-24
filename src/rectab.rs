@@ -299,6 +299,7 @@ pub fn encode(block: &[u8]) -> Option<(Vec<u8>, Layout)> {
 /// that ends inside a field, a delta field that is not nine digits, a running timestamp past
 /// [`SECS_MAX`], or a reconstruction that is not exactly `raw_len` bytes. The caller turns it
 /// into the block's error rather than writing a guess into an archive.
+#[allow(clippy::needless_range_loop)]
 pub fn decode(body: &[u8], ts_col: usize, first: u64, raw_len: usize) -> Option<Vec<u8>> {
     if body.len() < HEADER {
         return None;

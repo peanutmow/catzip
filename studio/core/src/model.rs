@@ -330,11 +330,9 @@ fn key(row: &Row, col: Column) -> (u8, String) {
             format!(
                 "{:08}",
                 row.packed
-                    .and_then(|p| row.size.map(|s| if s == 0 {
-                        0
-                    } else {
-                        (p * 10_000 / s) as u32
-                    }))
+                    .and_then(|p| row
+                        .size
+                        .map(|s| (p * 10_000).checked_div(s).unwrap_or(0) as u32))
                     .unwrap_or(0)
             ),
         ),

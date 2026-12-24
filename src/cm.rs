@@ -828,8 +828,8 @@ pub fn detect_record(data: &[u8], sample: usize) -> usize {
     // Every multiple of the true record length scores nearly as well (`kennedy.xls`
     // is 0.873 at 13, 0.868 at 26, 0.853 at 39), so the winner is the *smallest*
     // offset within 2 % of the best, not the best itself.
-    for s in 4..=RECORD_MAX {
-        if rate[s] >= best * 0.98 {
+    for (s, &r) in rate.iter().enumerate().skip(4).take(RECORD_MAX - 3) {
+        if r >= best * 0.98 {
             return s;
         }
     }
@@ -1509,9 +1509,9 @@ const MEM_BITS_SHIPPED_MAX: u32 = 27;
 /// Why this is a method byte and not a raised constant: the declared figure is inside the
 /// payload, so a 2^28 pair lane declares ~1.09 GiB of decoder memory, which a 1.10 reader
 /// - whose `mem_bits_from_declared` stops at 2^27 - reads back as 2^27, builds a counter
-/// table half the size, and decodes into rubbish that fails the block digest as
-/// "compressed stream truncated". A build that does not know the *id* refuses the block by
-/// name instead, which is the difference between a format change and a constant change.
+///   table half the size, and decodes into rubbish that fails the block digest as
+///   "compressed stream truncated". A build that does not know the *id* refuses the block by
+///   name instead, which is the difference between a format change and a constant change.
 const MEM_BITS_MAX: u32 = 28;
 
 /// The largest counter table a payload of `method` may declare.
@@ -3577,9 +3577,9 @@ pub struct CmParams {
     /// Not a switch bit: the word has one bit left and four candidates were priced
     /// against it, so the *choice* travels exactly where a shipped lane's switches travel
     /// - in the method byte, derived by `method_x86b`. The field exists on `CmParams`
-    /// because the probe channel needs to vary it inside one build (`CM_PROBE_X86B`), and
-    /// because `CmModel` has to read the same value on both sides. Zero is "none", which
-    /// is what a lane without the bit gets.
+    ///   because the probe channel needs to vary it inside one build (`CM_PROBE_X86B`), and
+    ///   because `CmModel` has to read the same value on both sides. Zero is "none", which
+    ///   is what a lane without the bit gets.
     pub x86b_kind: u8,
     /// Divisor of the mixer's **initial weight**, i.e. the gain the unit split is taken
     /// over: `w0 = 65536 / mix_gain`, where `0` means "the shipped value" (`n_in`, minus
@@ -4107,7 +4107,7 @@ fn model_bytes(p: &CmParams) -> u64 {
     }
     // Both match tables are allocated unconditionally, and `match_bits_for` follows the
     // clamped table size rather than the declared figure.
-    bytes + 2 * 4 * (1u64 << match_bits_for(&p)) + MIXER_BYTES_MAX
+    bytes + 2 * 4 * (1u64 << match_bits_for(p)) + MIXER_BYTES_MAX
 }
 
 /// Mixers and APM stages: bounded by 32768 context sets of `n_in` weights, a few MiB at
@@ -5051,11 +5051,7 @@ impl CmModel {
             match_bucket: match_bucket_depth(p.exp3),
             match_bucket_mask: {
                 let d = match_bucket_depth(p.exp3);
-                if d == 0 {
-                    0
-                } else {
-                    ((1usize << match_bits) / d) - 1
-                }
+                (1usize << match_bits).checked_div(d).unwrap_or(1) - 1
             },
             match_pos: 0,
             match_len: 0,
@@ -6843,7 +6839,7 @@ impl CmModel {
         let target0 = if bit == 0 { 4096 } else { 0 };
         let npc = (pc + (((target0 - pc) * ADAPT_RECIP[cc]) >> 16)).clamp(1, 4095) as u32;
         let ncc = if cc < 15 { cc + 1 } else { 15 } as u32;
-        let (n0, n1) = self.discount((hi >> 4) as u32, (hi & 15) as u32, bit);
+        let (n0, n1) = self.discount(hi >> 4, hi & 15, bit);
         (((n0 << 4) | n1) << 16) | ((npc << 4) | ncc)
     }
 
@@ -7186,7 +7182,7 @@ const RECIP32: [u32; 64] = {
 /// that sets `sse_weights` by hand - takes the divider.
 #[inline(always)]
 fn div_recip(x: u32, d: u32) -> u32 {
-    if d >= 2 && d <= 15 && x < (1 << 24) {
+    if (2..=15).contains(&d) && x < (1 << 24) {
         let m = RECIP32[(d & 63) as usize] as u64;
         (((x as u64) * m) >> 32) as u32
     } else {
@@ -7324,7 +7320,7 @@ impl CmModel {
             b = (b + 1).min(15);
             if self.discount_early {
                 if a > 2 {
-                    a = (a + 1) / 2;
+                    a = a.div_ceil(2);
                 }
             } else if a >= 8 {
                 a /= 2;
@@ -7333,7 +7329,7 @@ impl CmModel {
             a = (a + 1).min(15);
             if self.discount_early {
                 if b > 2 {
-                    b = (b + 1) / 2;
+                    b = b.div_ceil(2);
                 }
             } else if b >= 8 {
                 b /= 2;
@@ -7516,7 +7512,7 @@ impl CmModel {
             return self.bump_pair_tight(idx, bit, g);
         }
         let slot = self.t_pair[idx];
-        let low = (slot & 0xFFFF) as u32;
+        let low = slot & 0xFFFF;
         let st = (slot >> 16) as usize;
         let p_tab = 4096 - ((low >> 4) as i32);
         let sm_slot = g * 256 + st;
@@ -9394,7 +9390,7 @@ mod tests {
     /// the decoder allocate 512 MiB of counters per block.
     #[test]
     fn a_probe_payload_above_the_new_ceiling_is_refused() {
-        let data = vec![0u8; 64];
+        let data = [0u8; 64];
         let p = CmParams::max();
         // [41][exp][exp2][exp3][mem_bits][body]: mem_bits 28 is above the ceiling.
         let payload = [
@@ -11920,7 +11916,8 @@ mod tests {
             CmParams::slow(),
         ] {
             let payload = encode_block(&text, &p);
-            for caller in [CmParams::max()] {
+            {
+                let caller = CmParams::max();
                 let mut out = Vec::new();
                 decode_block(&payload, &mut out, text.len(), &caller)
                     .unwrap_or_else(|e| panic!("method {} decode: {e}", payload[0]));
@@ -12607,8 +12604,8 @@ mod dict_tests {
                         assert_eq!(m.probe_idx[i], want, "{model:?} order {i}");
                     }
                     let words = [m.word_hash, m.word_pair];
-                    for k in 0..NWORD {
-                        let want = ((words[k] ^ c0.wrapping_mul(0x85EB_CA6B)) as usize) & m.mask;
+                    for (k, &word) in words.iter().enumerate() {
+                        let want = ((word ^ c0.wrapping_mul(0x85EB_CA6B)) as usize) & m.mask;
                         assert_eq!(m.probe_idx[nord + k], want, "{model:?} word {k}");
                     }
                     let want0 = (c0.wrapping_mul(0x2545_F491) as usize) & m.mask;
@@ -13377,6 +13374,7 @@ primed tables are warm before the first coded byte. Columns: id,name,value,flag.
     ///    and it is applied *because* of the `exp` bit, so the same body cannot be read
     ///    without it;
     /// 3. the ceiling is 2^28 and the payload declares 98's figure byte for byte, while 92
+    ///
     /// Method 102 is method 36 with the APM/SSE adaptation shift moved from 6 to 7, and
     /// with nothing else moved.
     ///

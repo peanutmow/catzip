@@ -116,8 +116,8 @@ pub fn empty_button(which: usize, area: RECT) -> RECT {
     let total = widths[0] + widths[1] + widths[2] + gap * 2;
     let mut x = (area.left + area.right) / 2 - total / 2;
     let y = (area.top + area.bottom) / 2 + d(34);
-    for i in 0..which {
-        x += widths[i] + gap;
+    for &width in widths.iter().take(which) {
+        x += width + gap;
     }
     rect(x, y, x + widths[which], y + h)
 }

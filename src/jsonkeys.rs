@@ -211,7 +211,7 @@ pub fn worth_it(block: &[u8]) -> bool {
             Tok::Name(name) => {
                 names += 1;
                 let h = hash(name);
-                if !seen.iter().any(|s| *s == h) {
+                if !seen.contains(&h) {
                     seen[distinct % 4] = h;
                     distinct += 1;
                 }
@@ -251,7 +251,7 @@ pub fn encode(block: &[u8]) -> Option<Vec<u8>> {
     let mut keys: Vec<&[u8]> = Vec::new();
     for tok in Lexer::new(block) {
         if let Tok::Name(name) = tok {
-            if !keys.iter().any(|k| *k == name) {
+            if !keys.contains(&name) {
                 if keys.len() == MAX_KEYS {
                     return None;
                 }
@@ -339,9 +339,7 @@ pub fn decode(body: &[u8], raw_len: usize) -> Option<Vec<u8>> {
     }
     macro_rules! close {
         () => {{
-            if stack.pop().is_none() {
-                return None;
-            }
+            stack.pop()?;
             want = if stack.is_empty() {
                 Want::Value
             } else {
@@ -537,7 +535,7 @@ mod tests {
 
     /// `one` repeated `n` times.
     fn repeated(one: &[u8], n: usize) -> Vec<u8> {
-        std::iter::repeat(one).take(n).flatten().copied().collect()
+        std::iter::repeat_n(one, n).flatten().copied().collect()
     }
 
     #[test]
@@ -770,7 +768,7 @@ mod tests {
         write_varint(&mut body, 128);
         for _ in 0..128 {
             write_varint(&mut body, 4096);
-            body.extend(std::iter::repeat(b'"').take(4096));
+            body.extend(std::iter::repeat_n(b'"', 4096));
         }
         body.push(b'{');
         for i in 0..128 {

@@ -30,8 +30,9 @@ cd studio/win   && cargo build --release
 cd studio/linux && cargo build --release    # needs GTK 3 development libraries
 ```
 
-CI runs the root test suite on Windows and Linux, checks formatting, and builds
-CAT Studio on both platforms.
+CI runs the root test suite on Windows, macOS, and Linux for x64 and ARM64,
+checks formatting, lints the core and Studio crates, and builds CAT Studio
+where its platform toolkit is available.
 
 ## Pull requests
 

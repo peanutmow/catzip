@@ -273,7 +273,7 @@ mod tests {
             }
         );
         // `Other` is not "not found": the hint must not fire for a disk that said no.
-        let full = std::io::Error::new(std::io::ErrorKind::Other, "no space left");
+        let full = std::io::Error::other("no space left");
         assert!(!Error::io("write: no space left", &full).is_not_found());
     }
 

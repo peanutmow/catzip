@@ -98,7 +98,7 @@ pub struct INITCOMMONCONTROLSEX {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct LOGFONTW {
     pub lfHeight: i32,
     pub lfWidth: i32,
@@ -114,27 +114,6 @@ pub struct LOGFONTW {
     pub lfQuality: u8,
     pub lfPitchAndFamily: u8,
     pub lfFaceName: [WCHAR; 32],
-}
-
-impl Default for LOGFONTW {
-    fn default() -> Self {
-        LOGFONTW {
-            lfHeight: 0,
-            lfWidth: 0,
-            lfEscapement: 0,
-            lfOrientation: 0,
-            lfWeight: 0,
-            lfItalic: 0,
-            lfUnderline: 0,
-            lfStrikeOut: 0,
-            lfCharSet: 0,
-            lfOutPrecision: 0,
-            lfClipPrecision: 0,
-            lfQuality: 0,
-            lfPitchAndFamily: 0,
-            lfFaceName: [0; 32],
-        }
-    }
 }
 
 #[repr(C)]
@@ -176,7 +155,6 @@ pub struct HIGHCONTRASTW {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-#[repr(C)]
 pub struct ACCEL {
     pub fVirt: u8,
     pub key: u16,
@@ -919,7 +897,6 @@ extern "system" {
     pub fn SetWindowTheme(hwnd: HWND, sub_app: LPCWSTR, sub_id: LPCWSTR) -> HRESULT;
 }
 
-#[repr(C)]
 /// The button a `WM_DRAWITEM` asks about, with the device context to draw into.
 #[repr(C)]
 pub struct DRAWITEMSTRUCT {
@@ -1243,6 +1220,9 @@ pub fn create_accels(entries: &[ACCEL]) -> HACCEL {
     table
 }
 
+pub const BST_UNCHECKED: usize = 0;
+pub const DLGC_BUTTON: LRESULT = 0x0000_2000;
+
 #[cfg(test)]
 mod accel_tests {
     use super::*;
@@ -1312,6 +1292,3 @@ mod accel_tests {
         assert_eq!(std::mem::size_of::<ACCEL>(), 6);
     }
 }
-
-pub const BST_UNCHECKED: usize = 0;
-pub const DLGC_BUTTON: LRESULT = 0x0000_2000;

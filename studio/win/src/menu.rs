@@ -199,12 +199,7 @@ pub fn title_at(x: i32, y: i32) -> Option<usize> {
     if y < bar.top || y >= bar.bottom {
         return None;
     }
-    for i in 0..ROOTS.len() {
-        if hit(&title_rect(i), x, y) {
-            return Some(i);
-        }
-    }
-    None
+    (0..ROOTS.len()).find(|&i| hit(&title_rect(i), x, y))
 }
 
 /// One popup in the stack: a top-level menu, or a submenu hanging off it.
@@ -337,17 +332,14 @@ pub fn paint_popup(s: &Surface, pal: &Palette, popup: &Popup) {
             r.right - popup.rect.left,
             r.bottom - popup.rect.top,
         );
-        match item.kind {
-            Kind::Separator => {
-                s.hairline(
-                    local.left + d(8),
-                    local.top + local.bottom / 2 - local.top,
-                    local.right - d(8),
-                    pal.border,
-                );
-                continue;
-            }
-            _ => {}
+        if let Kind::Separator = item.kind {
+            s.hairline(
+                local.left + d(8),
+                local.top + local.bottom / 2 - local.top,
+                local.right - d(8),
+                pal.border,
+            );
+            continue;
         }
         if popup.hot == Some(index) {
             s.fill_rounded(local, pal.selection, d(BUTTON_RADIUS));
@@ -680,12 +672,8 @@ fn paint_popup_window(hwnd: HWND) {
 }
 
 fn index_at(popup: &Popup, x: i32, y: i32) -> Option<usize> {
-    for i in 0..popup.items.len() {
-        if popup.items[i].kind != Kind::Separator && hit(&item_rect(popup, i), x, y) {
-            return Some(i);
-        }
-    }
-    None
+    (0..popup.items.len())
+        .find(|&i| popup.items[i].kind != Kind::Separator && hit(&item_rect(popup, i), x, y))
 }
 
 fn invalidate_popup(hwnd: HWND) {

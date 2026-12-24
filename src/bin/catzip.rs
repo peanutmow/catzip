@@ -482,7 +482,7 @@ impl LiveProgress {
                     }
                     let _ = err.flush();
                     last_len = last_len.max(width);
-                } else if last_line.map_or(true, |t| t.elapsed() >= Duration::from_millis(900)) {
+                } else if last_line.is_none_or(|t| t.elapsed() >= Duration::from_millis(900)) {
                     let mut err = std::io::stderr().lock();
                     let _ = writeln!(err, "{line}");
                     let _ = err.flush();

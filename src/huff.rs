@@ -229,9 +229,7 @@ fn build_decode_table(lens: &[u8; 256], codes: &[u32; 256]) -> Vec<(u8, u8)> {
         }
         let shift = LIMIT - l as u32;
         let start = (codes[s] << shift) as usize;
-        for slot in start..start + (1 << shift) {
-            table[slot] = (s as u8, l);
-        }
+        table[start..start + (1 << shift)].fill((s as u8, l));
     }
     table
 }
@@ -402,7 +400,7 @@ mod tests {
 
     #[test]
     fn refuses_tiny_blocks() {
-        assert!(encode(&vec![7u8; 100]).is_none());
+        assert!(encode(&[7u8; 100]).is_none());
     }
 
     /// A symbol that occurs must have a code.

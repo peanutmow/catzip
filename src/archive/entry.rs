@@ -375,7 +375,7 @@ mod tests {
 
         let mut buf = Vec::new();
         write_varint(&mut buf, 10_000);
-        buf.extend(std::iter::repeat(b'a').take(10_000));
+        buf.extend(std::iter::repeat_n(b'a', 10_000));
         assert!(Entry::decode(&buf).is_err());
     }
 }

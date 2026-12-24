@@ -534,7 +534,7 @@ pub fn entropy_q8(sample: &[u8]) -> u32 {
 
 /// Sample up to `n` bytes spread over the block, so a small text header in front
 /// of binary data does not decide the block.
-fn sample<'a>(data: &'a [u8], n: usize) -> Vec<u8> {
+fn sample(data: &[u8], n: usize) -> Vec<u8> {
     if data.len() <= n {
         return data.to_vec();
     }
@@ -1126,9 +1126,6 @@ pub enum WordMode {
     /// Every block (`--words`).
     Force,
 }
-
-/// an earlier sweep spike: is the cross-block window in `anchor` mode? Same variable the writer reads
-/// (`writer::xwin_mode`), so the flag the payload reports matches the prefix it used.
 
 /// an earlier sweep: will the primed parse beat the plain one *on this block*?
 ///
@@ -1792,7 +1789,7 @@ fn encode_form(
                             Some(p) => p,
                             None => fast::encode_block(flat, &fp),
                         };
-                        if let Some(Some(t)) = tok_h.join().ok() {
+                        if let Ok(Some(t)) = tok_h.join() {
                             if t.len() < best.len() {
                                 best = t;
                             }
@@ -1985,7 +1982,7 @@ fn encode_form(
                         // either, so the second pass' answer is dropped here exactly
                         // as the serial path drops it by never asking.
                         if !best.is_empty() {
-                            if let Some(Some(t)) = tok_h.join().ok() {
+                            if let Ok(Some(t)) = tok_h.join() {
                                 if t.len() < best.len() {
                                     best = t;
                                 }
@@ -2028,7 +2025,6 @@ fn encode_form(
             // payload wins, because a gate that guesses would have to guess right on
             // every corpus; the point of this build is to measure the ratio and the
             // cost of the prefix before a gate is worth writing.
-            let lz_payload = lz_payload;
             let lz_history = use_hist.is_some();
             // Measurement hook (`CAT_BAL_CM=1`), an earlier sweep phase 0b: price one CM pass in
             // `midfast`'s primary lane against `balanced`'s LZ payload on blocks that read
@@ -2646,10 +2642,6 @@ pub fn price_primary(profile: Profile, data: &[u8], bytes: &[u8]) -> usize {
 /// the warm-up would otherwise start to rival decoding the block itself.
 pub(crate) const PRIME_TAIL_MAX: usize = 16 << 20;
 
-/// `anchor_for` and the `anchor` argument on [`encode_with_history`] are what a block
-/// would need to prime from the archive's first block at `max`; the mechanism is measured
-/// and declined there (the measurement log §2.111), so only `ultra` uses the anchor.
-
 /// Smallest block `max` will prime at: 32 MiB.
 ///
 /// The chain a primed block creates is as long as the archive has blocks, so the same
@@ -3155,6 +3147,7 @@ fn layered_lanes(profile: Profile) -> (bool, bool) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cm_dense_payload(
     profile: Profile,
     data: &[u8],
@@ -4160,7 +4153,7 @@ fn line_dense_sample(data: &[u8]) -> bool {
     let newlines = s.iter().filter(|&&b| b == b'\n').count();
     let printable = s
         .iter()
-        .filter(|&&b| b == b'\t' || (b >= 0x20 && b < 0x7f))
+        .filter(|&&b| b == b'\t' || (0x20..0x7f).contains(&b))
         .count();
     newlines * 1024 >= s.len() * 20 && printable * 100 >= s.len() * 90
 }
@@ -4361,11 +4354,7 @@ pub fn long_match_coverage(data: &[u8], history: &[u8]) -> u32 {
         }
         j += STEP;
     }
-    if total == 0 {
-        0
-    } else {
-        (hits * 1000 / total) as u32
-    }
+    (hits * 1000).checked_div(total).unwrap_or(0) as u32
 }
 
 fn hash24(b: &[u8]) -> u64 {
@@ -4775,9 +4764,7 @@ pub fn decode_with_dict(
         // A history block hands the predecessor's raw bytes in; the payload's own method
         // byte says whether it was primed with them.
         CODEC_PQ => pq::decode_block_primed(payload, out, transposed_len, dict),
-        other => Err(Error::Unsupported(match other {
-            _ => "unknown block codec",
-        })),
+        _other => Err(Error::Unsupported("unknown block codec")),
     };
     if let Some(t) = prof_c {
         let ns = match codec {
@@ -5666,7 +5653,7 @@ mod tests {
         assert_eq!(charged, crate::pq::declared_memory(&payload));
         // 1 GiB of counters plus the tag and match arrays: a gigabyte is not optional.
         assert!(
-            charged >= (1 << 30) && charged <= (1100u64 << 20),
+            ((1 << 30)..=(1100u64 << 20)).contains(&charged),
             "charged {charged}"
         );
 
@@ -5752,7 +5739,7 @@ mod tests {
         while data.len() < (1 << 16) {
             for _ in 0..8 {
                 x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let v = (x >> 8) as u32 & 0x1f;
+                let v = (x >> 8) & 0x1f;
                 data.push(0xE8);
                 data.extend_from_slice(&(v * 0x0101_0101 + 0x0101).to_le_bytes());
                 data.push(0x90);
@@ -6673,10 +6660,12 @@ mod tests {
             if word < plain {
                 saw_a_second_candidate = true;
             }
-            let mut k = Knobs::default();
-            k.parallel = true;
             let serial =
                 encode_with_history(&data, profile, None, WordMode::Auto, Knobs::default());
+            let k = Knobs {
+                parallel: true,
+                ..Knobs::default()
+            };
             let par = encode_with_history(&data, profile, None, WordMode::Auto, k);
             assert_eq!(
                 par.payload, serial.payload,

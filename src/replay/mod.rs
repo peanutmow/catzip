@@ -640,7 +640,7 @@ mod tests {
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(name);
-        let ds = out.len();
+        let _ds = out.len();
         out.extend_from_slice(&deflated);
         let cd = out.len();
         out.extend_from_slice(b"PK\x01\x02");

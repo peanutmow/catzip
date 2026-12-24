@@ -29,7 +29,7 @@ use std::time::Instant;
 /// This used to stop at 16. The cap was a memory guard from before the pool charged what a
 /// block allocates, and it had two costs: a 24-core machine ran 16 workers by default, and
 /// - because the block plan was sized from `threads` - the default run planned a different
-/// archive than the `-T 24` rows every table in this repository was measured on.
+///   archive than the `-T 24` rows every table in this repository was measured on.
 pub fn default_threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -533,7 +533,7 @@ fn is_own_output(path: &Path, outputs: &[PathBuf]) -> bool {
     // of a name that already exists on disk. It costs a `canonicalize` of the parent, so
     // it runs only for the handful of names that pass `same_file_name`.
     let key = own_output_key(path);
-    if outputs.iter().any(|o| *o == key) {
+    if outputs.contains(&key) {
         return true;
     }
     if !outputs.iter().any(|o| same_file_name(o, path)) {
@@ -1175,41 +1175,31 @@ impl DupProbe {
 
     /// Per mille of the current file's bytes that are printable ASCII.
     pub fn file_printable_pm(&self) -> u32 {
-        if self.file_bytes == 0 {
-            0
-        } else {
-            (self.file_printable * 1000 / self.file_bytes) as u32
-        }
+        (self.file_printable * 1000)
+            .checked_div(self.file_bytes)
+            .unwrap_or(0) as u32
     }
 
     /// Per mille of this file's samples that copy an earlier file from at least
     /// 4 MiB back. Near 1000 means the file is a snapshot of data the archive
     /// already holds.
     pub fn file_coverage_pm(&self) -> u32 {
-        if self.file_samples == 0 {
-            0
-        } else {
-            (self.file_cross * 1000 / self.file_samples) as u32
-        }
+        (self.file_cross * 1000)
+            .checked_div(self.file_samples)
+            .unwrap_or(0) as u32
     }
 
     /// Per mille of all samples that copy a different file from at least 4 MiB
     /// earlier.
     pub fn cross_share_pm(&self) -> u32 {
-        if self.samples == 0 {
-            0
-        } else {
-            (self.cross_hits * 1000 / self.samples) as u32
-        }
+        (self.cross_hits * 1000)
+            .checked_div(self.samples)
+            .unwrap_or(0) as u32
     }
 
     /// Per mille of the samples that also occur at least 4 MiB earlier.
     pub fn far_repeat_pm(&self) -> u32 {
-        if self.samples == 0 {
-            0
-        } else {
-            (self.hits * 1000 / self.samples) as u32
-        }
+        (self.hits * 1000).checked_div(self.samples).unwrap_or(0) as u32
     }
 }
 
@@ -1324,9 +1314,6 @@ pub fn pool_budget(memory: u64, pool: Option<u64>) -> u64 {
         None => memory,
     }
 }
-
-/// Read up to `cap` bytes of the files that will be encoded and report how much
-/// of it repeats at a distance of at least 4 MiB.
 
 /// Bytes of encoder state the writer charges per block in flight.
 ///
@@ -1616,12 +1603,6 @@ type EncodedBlock = (codec::Encoded, u64, u64);
 
 /// Why `encode_window` takes its blocks as `Arc<Vec<u8>>` and not `Vec<u8>`.
 ///
-/// The streamed emit has to be able to hand a stored block's buffer to the writer thread
-/// *without copying it*, and it cannot take the buffer out of `blocks`: the pool is still
-/// reading the other blocks of the window through that same slice. A reference count is the
-/// cheapest thing that says both - the workers borrow through it, the emit clones it (one
-/// atomic, not one megabyte), and the last owner puts the buffer back in the block pool.
-
 /// The header's payload digest and the index's decoded-bytes digest for one block.
 ///
 /// For a stored block the payload *is* the block, so the two digests are one value and one
@@ -1667,27 +1648,6 @@ fn encode_and_digest(
     (enc, stored, raw_digest)
 }
 
-/// Run one window's blocks through the pool, handing each encoded block to `sink` in
-/// **block order**, as soon as every block before it is ready.
-///
-/// The sink is what lets a pack overlap its two serial ends. Until an earlier sweep this
-/// function joined every worker and returned the whole window, and only then did
-/// `flush_window` begin writing payloads - so a window was `encode` (parallel) followed
-/// by `emit` (one thread, nothing else running), and the archive's own pipeline was
-/// `read + encode + write` added together rather than overlapped. `CAT_STAGE_TRACE=1`
-/// on `binaries` at `-T 24` prices it: `emit` is a constant 7.3-9.4 ms at *every* thread
-/// count, which is 24 % of a 31.3 ms pack, and `feed` (the read) grows from 1.6 ms at
-/// `-T 1` to 9.6 ms at `-T 24` with nothing to hide behind. Neither stage has any
-/// dependency on the other: block `i` is written from its own payload and its own raw
-/// bytes, so writing block 0 while blocks 1.. are still encoding changes *when* the
-/// write happens and not one byte of what it writes.
-///
-/// Blocks complete out of order, so results land in `slots` and the sink is called for
-/// the longest ready prefix (`ready`). The order they are written is still the order
-/// they were handed in, which is what keeps the archive identical; the order they are
-/// *encoded* in never mattered (`encode_with_history` is a pure function of the block,
-/// its history and the knobs).
-
 /// Which cross-block window the `balanced` lane uses, read once (an earlier sweep).
 ///
 /// The default is `""`: `balanced` blocks stay independent and the archive is
@@ -1705,6 +1665,7 @@ fn xwin_mode() -> &'static str {
     M.get_or_init(|| std::env::var("CAT_XWIN").unwrap_or_default())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_window<F>(
     blocks: &[(u32, std::sync::Arc<Vec<u8>>)],
     first_index: u32,
@@ -2225,8 +2186,8 @@ impl<'a> BlockFeed<'a> {
             // span members, so it goes back (or is retired) at the end of each step.
             let mut m = self.member.take().unwrap();
             let space = target - out.len();
-            let exhausted;
-            match m.bytes {
+
+            let exhausted = match m.bytes {
                 Some(bytes) => {
                     let take = space.min(bytes.len() - m.at);
                     out.extend_from_slice(&bytes[m.at..m.at + take]);
@@ -2235,7 +2196,7 @@ impl<'a> BlockFeed<'a> {
                     }
                     m.consumed += take as u64;
                     m.at += take;
-                    exhausted = m.at == bytes.len();
+                    m.at == bytes.len()
                 }
                 None => {
                     let start = out.len();
@@ -2251,9 +2212,9 @@ impl<'a> BlockFeed<'a> {
                         h.update(&out[start..]);
                     }
                     m.consumed += n as u64;
-                    exhausted = n == 0;
+                    n == 0
                 }
-            }
+            };
             if exhausted {
                 self.member = Some(m);
                 self.close_member()?;
@@ -3016,8 +2977,7 @@ impl<'a> DataWriter<'a> {
             None
         };
         let anchor = anchor_buf
-            .as_ref()
-            .map(|a| a.as_slice())
+            .as_deref()
             .or(anchor_from_items)
             .filter(|a| !a.is_empty())
             .map(|a| (0u32, a));
@@ -3045,7 +3005,7 @@ impl<'a> DataWriter<'a> {
             }
             // The block's own bytes are the payload when it stored, so the borrow has to
             // be taken before `raw` moves into `history_tail` at the end of this body.
-            let payload = enc.stored_bytes(&raw);
+            let payload = enc.stored_bytes(raw);
             let stored_len = payload.len() as u32;
             // Both digests came back from the worker that encoded this block (`block_digests`),
             // so the emit loop no longer hashes a byte: it formats the header, writes the
@@ -3289,7 +3249,7 @@ const SERIES_GEOMETRY: usize = 16 << 20;
 /// One list, read both by `create_dual_geometry` when it names the temporaries and by
 /// [`own_outputs`] when it keeps them out of the member walk. The two used to be separate
 /// - `ULTRA_GEOMETRIES` for the exclusion and a bare `16 << 20` for the series pass - so
-/// the series candidate was archived into the archive it was producing.
+///   the series candidate was archived into the archive it was producing.
 const OWN_OUTPUT_GEOMETRIES: [usize; 4] = [64 << 20, 8 << 20, 2 << 20, SERIES_GEOMETRY];
 
 /// Above this many input bytes `ultra` keeps its own geometry and does not run the geometry
@@ -3353,9 +3313,7 @@ fn long_range_dup_pm(scanned: &[Scanned], total: u64) -> u32 {
                 same += 1;
             }
         }
-        if words > 0 {
-            best = best.max(((same * 1000) / words) as u32);
-        }
+        best = best.max((same * 1000).checked_div(words).unwrap_or(0) as u32);
     }
     best
 }
@@ -3587,7 +3545,7 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
                     match write_archive(
                         Sink::File(&mut f),
                         Some(tmp.as_path()),
-                        &outputs,
+                        outputs,
                         inputs,
                         &o,
                     ) {
@@ -3984,8 +3942,8 @@ fn write_archive(
             if want_probe && s.size > 0 {
                 probe.next_file();
                 let take = budget.min(s.size).max(1);
-                file_digests[i] = hash_file_probed(&s.disk, Some((&mut probe, take as u64)))?;
-                budget = budget.saturating_sub(take as u64);
+                file_digests[i] = hash_file_probed(&s.disk, Some((&mut probe, take)))?;
+                budget = budget.saturating_sub(take);
                 // A whole large file that copies earlier data is one version of a
                 // document. Big files that only share fragments (a web log, a JSON
                 // dump) do not count.
@@ -4058,8 +4016,7 @@ fn write_archive(
     // the documented way to trade it for speed (measured on `json`: 2.7x faster
     // for 0.4 % ratio). An explicit `-b` or `-l` always wins.
     let total_bytes: u64 = scanned.iter().map(|s| s.size).sum();
-    let auto_block =
-        !matches!(opts.block_size, Some(_)) && opts.blocks.is_none() && opts.level.is_none();
+    let auto_block = !opts.block_size.is_some() && opts.blocks.is_none() && opts.level.is_none();
     // `fast` and `balanced` only: they are LZ on every block, so splitting one
     // big block into several changes throughput and nothing else. `mid` is
     // excluded on purpose - splitting a 32 MiB executable block into 1.3 MiB ones
@@ -4187,7 +4144,7 @@ fn write_archive(
         // `--blocks N`: the smallest block that still yields N of them.
         Some(n) if n > 0 => {
             let n = n as u64;
-            ((total_bytes + n - 1) / n).max(1) as usize
+            total_bytes.div_ceil(n).max(1) as usize
         }
         _ => opts.block_size.unwrap_or_else(|| match opts.level {
             Some(0) => 4 << 20,
@@ -5094,7 +5051,7 @@ fn write_archive(
                 &entries,
                 &key_needed,
                 &kept,
-                cdc_unique.as_ref().map(|u| u.as_slice()),
+                cdc_unique.as_deref(),
                 &block_raw,
                 block_pool.clone(),
             );
@@ -5523,7 +5480,7 @@ mod pool_tests {
     /// budget is a fiction. The finder is `prev` + `prev_long` at one u32 per input byte
     /// each plus `head`/`head_long` capped at 2^22 and 2^21 entries (`src/lz/finder.rs:65-80`)
     /// - 8 B/input byte and 24.25 MiB fixed - and the block, its filtered copy and the two
-    /// candidate payloads add up to 4 B more.
+    ///   candidate payloads add up to 4 B more.
     #[test]
     fn balanced_charge_covers_the_finder_and_the_copies() {
         for block in [2 << 20, 8 << 20, 32 << 20] {

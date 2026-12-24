@@ -316,7 +316,7 @@ impl Write for Counting<'_> {
             // NOT `Interrupted`: `Write::write_all` retries that kind, and a
             // cancel that the writer politely retries is a busy loop. `Other`
             // aborts the run, which is what cancelling means.
-            return Err(io::Error::new(io::ErrorKind::Other, "cancelled"));
+            return Err(io::Error::other("cancelled"));
         }
         let n = self.inner.write(buf)?;
         self.written += n as u64;
@@ -331,7 +331,7 @@ impl Write for Counting<'_> {
             // NOT `Interrupted`: `Write::write_all` retries that kind, and a
             // cancel that the writer politely retries is a busy loop. `Other`
             // aborts the run, which is what cancelling means.
-            return Err(io::Error::new(io::ErrorKind::Other, "cancelled"));
+            return Err(io::Error::other("cancelled"));
         }
         self.inner.write_all(buf)?;
         self.written += buf.len() as u64;

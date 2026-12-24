@@ -210,11 +210,11 @@ impl DarkApi {
 
     unsafe fn proc(&self, ordinal: usize) -> Option<*mut std::ffi::c_void> {
         // SAFETY: an ordinal lookup in a module that is loaded.
-        let p = unsafe { GetProcAddress(self.module, ordinal as usize as PCSTR) };
+        let p = unsafe { GetProcAddress(self.module, ordinal as PCSTR) };
         if p.is_null() {
             None
         } else {
-            Some(p as *mut std::ffi::c_void)
+            Some(p)
         }
     }
 

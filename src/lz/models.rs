@@ -754,7 +754,7 @@ impl Apm {
         let w = s & 127;
         let a = self.c[i] as u32;
         let d = self.c[i + 1] as u32;
-        (((a * (128 - w) + d * w) >> 7).clamp(1, 4095)) as u32
+        ((a * (128 - w) + d * w) >> 7).clamp(1, 4095)
     }
 
     /// Learn both cells the prediction interpolated, each by its share of the
@@ -1095,7 +1095,7 @@ mod tests {
         let p = 2048u32;
         for _ in 0..2000 {
             let q = apm.predict(symbol, p);
-            assert!(q >= 1 && q <= 4095, "prediction out of range: {q}");
+            assert!((1..=4095).contains(&q), "prediction out of range: {q}");
             apm.update(symbol, p, 0);
         }
         assert!(

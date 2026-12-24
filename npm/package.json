@@ -1,6 +1,6 @@
 {
   "name": "catzip",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "A block-based archive format and CLI that picks the right codec for every block.",
   "license": "AGPL-3.0-only",
   "homepage": "https://cat.alicemow.org",
@@ -25,10 +25,12 @@
     "NOTICE.md"
   ],
   "os": [
+    "darwin",
     "linux",
     "win32"
   ],
   "cpu": [
+    "arm64",
     "x64"
   ],
   "engines": {

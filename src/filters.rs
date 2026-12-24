@@ -1558,6 +1558,7 @@ impl<'a> ColumnSplit<'a> {
     /// `delta`, the leading fragment, every column with a newline after each of its
     /// fields, and the ragged tail verbatim. Masked columns are written as decimal
     /// deltas. Returns the mask it wrote.
+    #[allow(clippy::needless_range_loop)]
     fn write(&self, only: u64, out: &mut Vec<u8>) -> Option<u64> {
         let delta = only != 0;
         let cols: Vec<Vec<&'a [u8]>> = if delta {
@@ -1710,7 +1711,9 @@ fn write_field(out: &mut Vec<u8>, template: &[u8], v: u64) {
 /// exactly that) and masking them is what took `fast` from 3,563,341 to 3,646,186 B when
 /// this decision was taken once per block. Monotone in 90 % of the steps, because a
 /// timestamp wraps at midnight and a counter restarts.
-pub fn column_delta_samples(data: &[u8], cap: usize) -> Option<Vec<(usize, Vec<u8>, Vec<u8>)>> {
+type ColumnDeltaSamples = Vec<(usize, Vec<u8>, Vec<u8>)>;
+
+pub fn column_delta_samples(data: &[u8], cap: usize) -> Option<ColumnDeltaSamples> {
     let split = ColumnSplit::split(data)?;
     if split.ncol > COLUMN_DELTA_MAX_COLUMNS {
         return None;
@@ -2574,7 +2577,7 @@ mod tests {
                     v.push(0x05);
                     v.extend_from_slice(&((r >> 3) % 65_536).to_le_bytes());
                 }
-                4 | 5 | 6 => {
+                4..=6 => {
                     if r & 8 != 0 {
                         v.push(0x40 | (r as u8 & 0x0F));
                     }
@@ -2869,9 +2872,7 @@ mod tests {
             for i in 0..40u32 {
                 v.push(0xE8);
                 v.extend_from_slice(&(0x1000u32 + i).to_le_bytes());
-                for _ in 0..gap {
-                    v.push(0x90);
-                }
+                v.resize(v.len() + gap, 0x90);
             }
             cases.push(("gap", v));
         }

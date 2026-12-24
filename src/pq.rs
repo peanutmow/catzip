@@ -108,7 +108,7 @@ const ISSE_SHIFT: u32 = 17;
 fn sm_p(t: &[u32], cx: usize) -> u32 {
     // The entry holds a 22-bit probability above the count, so the 12-bit domain the
     // coder and `stretch` use is two shifts down, not one.
-    ((t[cx] >> 20) as u32).clamp(1, P_MAX - 1)
+    (t[cx] >> 20).clamp(1, P_MAX - 1)
 }
 
 #[inline]
@@ -503,8 +503,8 @@ fn next_state(state: u16, bit: u32) -> u16 {
     }
     if n0 + n1 > LIMIT {
         // Discount both counts, never below one for the bit just seen.
-        n0 = (n0 + 1) / 2;
-        n1 = (n1 + 1) / 2;
+        n0 = n0.div_ceil(2);
+        n1 = n1.div_ceil(2);
     }
     // Keep the last four bits. The run structure inside a byte is what a count pair
     // cannot show: 1, 2, 3, 4 and 5 history bits measured 4.144 / 4.152 / 4.157 /

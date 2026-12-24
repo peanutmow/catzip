@@ -65,7 +65,7 @@ pub fn detect(data: &[u8]) -> Option<CsvShape> {
     }
     let head = &data[..data.len().min(256 * 1024)];
     let crlf = head.windows(2).any(|w| w == b"\r\n");
-    let delim = *[b',', b';', b'\t', b'|']
+    let delim = *b",;\t|"
         .iter()
         .max_by_key(|&&d| head.iter().filter(|&&b| b == d).count())?;
     if head.iter().filter(|&&b| b == delim).count() < 8 {
@@ -107,7 +107,7 @@ pub fn detect(data: &[u8]) -> Option<CsvShape> {
         start = line_end + 1;
     }
     let fields = fields?;
-    if records < 8 || records > 8_000_000 {
+    if !(8..=8_000_000).contains(&records) {
         return None;
     }
     let mut flags = 0u8;

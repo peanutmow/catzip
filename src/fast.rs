@@ -342,7 +342,7 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
             .ok()
             .and_then(|v| v.parse::<u8>().ok());
         // `CAT_PRICE=lean` prices 57 contexts instead of 97; measurement switch only.
-        let lean = std::env::var("CAT_PRICE")
+        let _lean = std::env::var("CAT_PRICE")
             .map(|v| v == "lean")
             .unwrap_or(false);
         // Derived unconditionally: the price needs it, and so does the body for any
@@ -518,9 +518,7 @@ pub fn lit_run_flags(st: &[u8], max: usize) -> Option<Vec<u8>> {
         // flagging that run would invent a literal position that does not exist.
         if lit_len > 0 {
             out.push(1);
-            for _ in 1..lit_len {
-                out.push(0);
-            }
+            out.resize(out.len() + lit_len - 1, 0);
         }
         if sp >= st.len() {
             break;
@@ -1969,7 +1967,7 @@ fn encode_lz4_with<const G: u8>(data: &[u8], p: &Lz4Params) -> Vec<u8> {
     out.push(METHOD_TOKENS_LZ4);
     out.push(0);
     m15_encode_tokens::<G>(data, p, &mut out);
-    if out.len() >= data.len() + 1 {
+    if out.len() > data.len() {
         let mut stored = Vec::with_capacity(data.len() + 1);
         stored.push(METHOD_STORED);
         stored.extend_from_slice(data);
@@ -4508,7 +4506,7 @@ mod lz4_tests {
             decode_lz4_block_grammar(&payload, &mut out, data.len(), M15_LZ4)
                 .unwrap_or_else(|e| panic!("{c:?}: {e:?}"));
             assert_eq!(out, data, "{c:?}: knobs changed the decoded bytes");
-            assert!(payload.len() > 0 && payload.len() < baseline * 3);
+            assert!(!payload.is_empty() && payload.len() < baseline * 3);
         }
     }
 

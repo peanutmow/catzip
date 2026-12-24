@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    name: build (${{ matrix.os }})
+    name: build (${{ matrix.asset }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -18,8 +18,19 @@ jobs:
         include:
           - os: windows-latest
             asset: catzip-windows-x64.zip
+          - os: windows-11-arm
+            asset: catzip-windows-arm64.zip
           - os: ubuntu-latest
             asset: catzip-linux-x64.tar.gz
+          - os: ubuntu-24.04-arm
+            asset: catzip-linux-arm64.tar.gz
+          - os: macos-26-intel
+            asset: catzip-macos-x64.tar.gz
+          - os: macos-26
+            asset: catzip-macos-arm64.tar.gz
+    env:
+      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -33,8 +44,39 @@ jobs:
       - name: Build catzip
         run: cargo build --release --locked --bin catzip
 
-      - name: Package (Linux)
-        if: runner.os == 'Linux'
+      - name: Sign Windows binary
+        if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $certPath = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          try {
+            [IO.File]::WriteAllBytes(
+              $certPath,
+              [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE)
+            )
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" `
+              -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if (-not $signtool) { throw 'signtool.exe was not found' }
+            & $signtool.FullName sign /fd SHA256 /td SHA256 `
+              /tr 'http://timestamp.digicert.com' `
+              /f $certPath /p $env:WINDOWS_CERTIFICATE_PASSWORD `
+              'target/release/catzip.exe'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $signature = Get-AuthenticodeSignature 'target/release/catzip.exe'
+            if ($signature.Status -ne 'Valid') {
+              throw "Authenticode signature is not valid: $($signature.Status) - $($signature.StatusMessage)"
+            }
+            Write-Output "Signed: $($signature.SignerCertificate.Subject)"
+          } finally {
+            if (Test-Path $certPath) { Remove-Item $certPath -Force }
+          }
+
+      - name: Package (macOS and Linux)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -79,7 +121,7 @@ jobs:
 
       - name: Generate checksums
         working-directory: dist
-        run: sha256sum catzip-linux-x64.tar.gz catzip-windows-x64.zip > SHA256SUMS
+        run: sha256sum catzip-* > SHA256SUMS
 
       - name: Publish release
         env:

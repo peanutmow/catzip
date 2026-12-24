@@ -262,7 +262,7 @@ fn digit_encode(data: &[u8], esc: u8) -> (Vec<u8>, Vec<u8>) {
                 e += 1;
             }
             let n = e - i;
-            if n >= DIGIT_MIN && n <= DIGIT_MAX_RUN {
+            if (DIGIT_MIN..=DIGIT_MAX_RUN).contains(&n) {
                 out.push(esc);
                 out.push(n as u8);
                 nums.extend_from_slice(&data[i..e]);
@@ -814,7 +814,7 @@ pub fn decode(data: &[u8]) -> Option<Vec<u8>> {
         ));
     }
     let bitmap_len = if flags & FLAG_CASE != 0 {
-        (nbits + 7) / 8
+        nbits.div_ceil(8)
     } else {
         0
     };

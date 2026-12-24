@@ -151,12 +151,7 @@ pub fn hit(x: i32, y: i32) -> Option<usize> {
         return None;
     }
     let advanced = app().advanced_shown;
-    for i in 0..items().len() {
-        if crate::ffi::hit(&cell(i, advanced), x, y) {
-            return Some(i);
-        }
-    }
-    None
+    (0..items().len()).find(|&i| crate::ffi::hit(&cell(i, advanced), x, y))
 }
 
 /// The bar's state: which cell is hot, which is held down, and the fade that is
@@ -361,11 +356,13 @@ mod tests {
 
     #[test]
     fn the_fade_arrives_leaves_and_stops_itself() {
-        let mut b = Bar::default();
         // A fill that has just started is still nearly invisible.
-        b.hot = Some(1);
-        b.prev = Some(0);
-        b.t0 = unsafe { GetTickCount64() };
+        let mut b = Bar {
+            hot: Some(1),
+            prev: Some(0),
+            t0: unsafe { GetTickCount64() },
+            ..Bar::default()
+        };
         assert!(b.fill_of(1) < 40, "the new fill has barely begun");
         assert!(b.fill_of(0) > 210, "the old one is still nearly there");
         // Long after the fade, the new cell is full and the old one is empty...

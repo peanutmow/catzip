@@ -247,6 +247,7 @@ fn read_uvar(b: &[u8], i: &mut usize) -> Option<u64> {
 /// Encode the body lane of a stamped log as templates, one id per line and one column per
 /// field slot. `None` when the body is not the shape: the caller must then leave the block
 /// to the lanes that already handle it.
+#[allow(clippy::needless_range_loop)]
 pub fn encode_body(body: &[u8]) -> Option<Vec<u8>> {
     if !worth_it(body) {
         return None;
@@ -365,6 +366,7 @@ fn write_column(out: &mut Vec<u8>, vals: &[&[u8]]) {
 /// wrong length - and the caller turns it into the block's error rather than writing a
 /// guess into an archive. The output is exactly `body_len` bytes or `None`; never a
 /// truncation, never a padding.
+#[allow(clippy::needless_range_loop)]
 pub fn decode_body(stream: &[u8], body_len: usize, n_lines: usize) -> Option<Vec<u8>> {
     let mut i = 0usize;
     let marker = *stream.first()?;

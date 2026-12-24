@@ -3227,7 +3227,7 @@ mod tests {
         let plain = encode_block(&text, &base);
         assert_eq!(plain[0], METHOD_LZ_MIX2);
 
-        let mut two = base.clone();
+        let mut two = base;
         two.lit_sse = true;
         let with_two = encode_block(&text, &two);
         assert_eq!(with_two[0], METHOD_LZ_MIX2_SSE, "two-input SSE id");
@@ -3240,7 +3240,7 @@ mod tests {
         decode_block(&with_two, &mut out, text.len()).expect("decode");
         assert_eq!(out, text, "two-input SSE must round-trip");
 
-        let mut three = two.clone();
+        let mut three = two;
         three.lit_mix_inputs = 3;
         let with_three = encode_block(&text, &three);
         assert_eq!(with_three[0], METHOD_LZ_MIX_SSE, "three-input SSE id");

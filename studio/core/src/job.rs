@@ -373,7 +373,7 @@ mod tests {
 
     /// A scratch directory that is writable from a POSIX-shell environment too:
     /// `std::env::temp_dir()` follows `TMPDIR`, and an MSYS shell sets it to
-    /// `/tmp`, which Windows resolves to `C:	mp` - a directory at the drive
+    /// `/tmp`, which Windows resolves to `C:\tmp` - a directory at the drive
     /// root, which needs elevation to create.
     fn scratch(name: &str) -> PathBuf {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

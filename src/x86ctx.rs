@@ -626,9 +626,7 @@ impl State {
         } else {
             3
         };
-        self.field_sign = if self.col == 0 {
-            sign
-        } else if self.field_sign == sign {
+        self.field_sign = if self.col == 0 || self.field_sign == sign {
             sign
         } else {
             3

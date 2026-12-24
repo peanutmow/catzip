@@ -405,7 +405,7 @@ mod tests {
     /// The encoder replaced `state / f` with a reciprocal, so the reciprocal has to be
     /// exact for every frequency the model can emit and every state the coder can hold
     /// - not "usually right": one wrong quotient moves a byte and the payload stops
-    /// being the same archive.
+    ///   being the same archive.
     ///
     /// The proof is in `div_mod_exact`'s doc comment (`q` overshoots by at most one, and
     /// a wrapped remainder is the tell); this test is the machine check. For each `f` it
@@ -582,19 +582,16 @@ mod tests {
     }
 
     fn roundtrip(data: &[u8]) {
-        match encode(data) {
-            Some(coded) => {
-                let mut back = Vec::new();
-                decode(&coded, &mut back, data.len()).expect("decode");
-                assert_eq!(back.len(), data.len(), "rANS round-trip changed the length");
-                if let Some(i) = back.iter().zip(data.iter()).position(|(a, b)| a != b) {
-                    panic!(
-                        "rANS round-trip differs at byte {i}: {:?} vs {:?}",
-                        back[i], data[i]
-                    );
-                }
+        if let Some(coded) = encode(data) {
+            let mut back = Vec::new();
+            decode(&coded, &mut back, data.len()).expect("decode");
+            assert_eq!(back.len(), data.len(), "rANS round-trip changed the length");
+            if let Some(i) = back.iter().zip(data.iter()).position(|(a, b)| a != b) {
+                panic!(
+                    "rANS round-trip differs at byte {i}: {:?} vs {:?}",
+                    back[i], data[i]
+                );
             }
-            None => {}
         }
     }
 
@@ -646,7 +643,7 @@ mod tests {
 
     #[test]
     fn refuses_tiny_blocks() {
-        assert!(encode(&vec![7u8; 100]).is_none());
+        assert!(encode(&[7u8; 100]).is_none());
     }
 
     // ------------------------------------------------- coded model header (13/14)
@@ -1506,6 +1503,12 @@ pub struct StructRole {
     phase: u8,
 }
 
+impl Default for StructRole {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StructRole {
     #[inline]
     pub fn new() -> Self {
@@ -1779,7 +1782,7 @@ macro_rules! small_struct_arm {
 
             #[inline]
             fn ctx_cls(
-                a: &[u8],
+                _a: &[u8],
                 b: &[u8],
                 i: usize,
                 split: usize,
@@ -2837,7 +2840,7 @@ mod adversarial_tests {
                     other.map(|v| v.len())
                 ),
             };
-            assert!(flags.iter().any(|&v| v == 1) && flags.iter().any(|&v| v == 0));
+            assert!(flags.contains(&1) && flags.contains(&0));
 
             let coded = encode4_pair_state(&st, &lit, &flags).expect("state should code");
             assert_eq!(coded[0] as usize, CTX_PAIR_STATE, "24 contexts");
@@ -2932,11 +2935,8 @@ mod round8_tests {
                 .unwrap_or_else(|| panic!("{total}/{run}: no map"));
             assert_eq!(map.len(), b.len(), "{total}/{run}: map length");
             assert_eq!(map[0], 1, "{total}/{run}: a run opens with a one");
-            assert!(
-                map.iter().any(|&v| v == 0),
-                "{total}/{run}: no run interior"
-            );
-            assert!(map.iter().any(|&v| v == 1), "{total}/{run}: no run opener");
+            assert!(map.contains(&0), "{total}/{run}: no run interior");
+            assert!(map.contains(&1), "{total}/{run}: no run opener");
         }
     }
 
@@ -3243,7 +3243,7 @@ mod round8_tests {
             );
             for extra in 1..=8usize {
                 let mut long = payload.clone();
-                long.extend(std::iter::repeat(0xAAu8).take(extra));
+                long.extend(std::iter::repeat_n(0xAAu8, extra));
                 let mut x = Vec::new();
                 let mut y = Vec::new();
                 assert!(

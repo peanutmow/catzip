@@ -317,19 +317,15 @@ fn find_ts(line: &[u8]) -> Option<usize> {
     if line.len() < TS_LEN {
         return None;
     }
-    for i in 0..=line.len() - TS_LEN {
-        if line[i + 4] == b'-'
+    (0..=line.len() - TS_LEN).find(|&i| {
+        line[i + 4] == b'-'
             && line[i + 7] == b'-'
             && line[i + 10] == b'T'
             && line[i + 13] == b':'
             && line[i + 16] == b':'
             && line[i + 19] == b'Z'
             && parse_ts_at(line, i).is_some()
-        {
-            return Some(i);
-        }
-    }
-    None
+    })
 }
 
 /// The seconds of a canonical `YYYY-MM-DDTHH:MM:SSZ` at byte `off` of `line`.

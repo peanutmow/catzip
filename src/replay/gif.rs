@@ -155,8 +155,8 @@ fn lzw_decode(payload: &[u8], mcs: u8) -> GResult<LzwDecoded> {
     let eoi = clear + 1;
     let mut suffix = vec![0u8; 4096];
     let mut prefix = vec![NO_CODE; 4096];
-    for i in 0..clear as usize {
-        suffix[i] = i as u8;
+    for (i, slot) in suffix.iter_mut().take(clear as usize).enumerate() {
+        *slot = i as u8;
     }
     let mut indices: Vec<u8> = Vec::new();
     let mut clears: Vec<u32> = Vec::new();
@@ -401,7 +401,7 @@ pub const EXT_LABELS: [u8; 4] = [0x01, 0xf9, 0xfe, 0xff];
 pub const GIF_MAGICS: [&[u8; 6]; 2] = [b"GIF89a", b"GIF87a"];
 
 pub fn is_gif_magic(m: &[u8]) -> bool {
-    m.len() >= 6 && GIF_MAGICS.iter().any(|g| &m[..6] == &g[..])
+    m.len() >= 6 && GIF_MAGICS.iter().any(|g| m[..6] == g[..])
 }
 
 /// Walk one sub-block chain. Returns (sizes including the terminating 0, its start, its end).

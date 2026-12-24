@@ -11,6 +11,10 @@
 //! this thread as a posted message.
 
 #![windows_subsystem = "windows"]
+// Win32 FFI types mirror the names and shapes in the Windows headers.
+#![allow(clippy::upper_case_acronyms)]
+// Some UI helpers and fields are retained for follow-up Studio features.
+#![allow(dead_code)]
 
 mod app;
 mod bar;

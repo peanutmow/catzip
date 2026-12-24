@@ -6,7 +6,7 @@
 
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue?style=flat-square)](LICENSE)
 [![Rust 1.82+](https://img.shields.io/badge/Rust-1.82%2B-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
-![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-4c1?style=flat-square)
+![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4c1?style=flat-square)
 [![Latest release](https://img.shields.io/github/v/release/peanutmow/catzip?style=flat-square)](https://github.com/peanutmow/catzip/releases/latest)
 [![npm](https://img.shields.io/npm/v/catzip?style=flat-square&logo=npm)](https://www.npmjs.com/package/catzip)
 [![CI](https://img.shields.io/github/actions/workflow/status/peanutmow/catzip/ci.yml?style=flat-square&label=CI)](https://github.com/peanutmow/catzip/actions/workflows/ci.yml)
@@ -88,19 +88,26 @@ Run `catzip --help` or `catzip <command> --help` for every flag.
 
 ## Download
 
-Prebuilt `catzip` binaries for **Windows x64** and **Linux x64** are attached to
-every [GitHub release](https://github.com/peanutmow/catzip/releases/latest):
+Prebuilt `catzip` binaries for **Windows, macOS, and Linux** on **x64 and ARM64**
+are attached to every [GitHub release](https://github.com/peanutmow/catzip/releases/latest):
 
-| Platform | Download |
-|---|---|
-| Windows x64 | [catzip-windows-x64.zip](https://github.com/peanutmow/catzip/releases/latest/download/catzip-windows-x64.zip) |
-| Linux x64 | [catzip-linux-x64.tar.gz](https://github.com/peanutmow/catzip/releases/latest/download/catzip-linux-x64.tar.gz) |
+| Platform | Architecture | Download |
+|---|---|---|
+| Windows | x64 | [catzip-windows-x64.zip](https://github.com/peanutmow/catzip/releases/latest/download/catzip-windows-x64.zip) |
+| Windows | ARM64 | [catzip-windows-arm64.zip](https://github.com/peanutmow/catzip/releases/latest/download/catzip-windows-arm64.zip) |
+| Linux | x64 | [catzip-linux-x64.tar.gz](https://github.com/peanutmow/catzip/releases/latest/download/catzip-linux-x64.tar.gz) |
+| Linux | ARM64 | [catzip-linux-arm64.tar.gz](https://github.com/peanutmow/catzip/releases/latest/download/catzip-linux-arm64.tar.gz) |
+| macOS | x64 | [catzip-macos-x64.tar.gz](https://github.com/peanutmow/catzip/releases/latest/download/catzip-macos-x64.tar.gz) |
+| macOS | ARM64 | [catzip-macos-arm64.tar.gz](https://github.com/peanutmow/catzip/releases/latest/download/catzip-macos-arm64.tar.gz) |
+
+These release archives contain `catzip`, the command-line tool and library CLI.
+CAT Studio is the separate graphical app and is not part of these archives.
 
 Each release also includes a [SHA256SUMS](https://github.com/peanutmow/catzip/releases/latest/download/SHA256SUMS)
 file. The website also hosts the original 0.1.0 archives; GitHub Releases is
 the canonical download location for new versions.
 
-The CLI is also available on npm for Windows x64 and Linux x64:
+The CLI is also available on npm for Windows, macOS, and Linux on x64 and ARM64:
 
 ```sh
 npm install -g catzip
@@ -128,13 +135,13 @@ cd studio/linux && cargo build --release    # Linux x64, needs GTK 3 development
 Tag a commit and push the tag:
 
 ```sh
-git tag v0.1.2
-git push origin v0.1.2
+git tag v0.1.3
+git push origin v0.1.3
 ```
 
-The `release` workflow runs the tests on Windows and Linux, builds `catzip` for
-both platforms, creates the archives and `SHA256SUMS`, and publishes them on
-[GitHub Releases](https://github.com/peanutmow/catzip/releases).
+The `release` workflow runs the tests on Windows, macOS, and Linux, builds
+`catzip` for x64 and ARM64, creates the archives and `SHA256SUMS`, and publishes
+them on [GitHub Releases](https://github.com/peanutmow/catzip/releases).
 
 ## Contributing
 

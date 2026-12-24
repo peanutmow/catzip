@@ -56,10 +56,10 @@ const PNG_SIG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 /// The fixed literal/length code lengths (RFC 1951 3.2.6).
 fn fixed_ll() -> Vec<u8> {
     let mut v = Vec::with_capacity(288);
-    v.extend(std::iter::repeat(8u8).take(144));
-    v.extend(std::iter::repeat(9u8).take(112));
-    v.extend(std::iter::repeat(7u8).take(24));
-    v.extend(std::iter::repeat(8u8).take(8));
+    v.extend(std::iter::repeat_n(8u8, 144));
+    v.extend(std::iter::repeat_n(9u8, 112));
+    v.extend(std::iter::repeat_n(7u8, 24));
+    v.extend(std::iter::repeat_n(8u8, 8));
     debug_assert_eq!(v.len(), 288);
     v
 }
@@ -350,9 +350,7 @@ impl Canon {
             }
         }
         let mut first = [0u64; 16];
-        for b in 1..=maxb {
-            first[b] = nxt[b];
-        }
+        first[1..(maxb + 1)].copy_from_slice(&nxt[1..(maxb + 1)]);
         let mut syms: Vec<Vec<u16>> = (0..16).map(|_| Vec::new()).collect();
         let mut codes = vec![None; lengths.len()];
         let mut used = 0u32;
@@ -516,7 +514,7 @@ fn le32(d: &[u8], p: usize) -> DResult<u32> {
     Ok(u32::from_le_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]]))
 }
 
-fn take<'a>(d: &'a [u8], p: usize, n: usize) -> DResult<&'a [u8]> {
+fn take(d: &[u8], p: usize, n: usize) -> DResult<&[u8]> {
     if n > d.len().saturating_sub(p) {
         return Err(DError::Truncated {
             at: p,
@@ -584,9 +582,8 @@ fn parse_deflate(data: &[u8], start: usize, limit: usize) -> DResult<Parse> {
                     let hdist = br.get(5)? as usize + 1;
                     let hclen = br.get(4)? as usize + 4;
                     let mut cl = [0u8; 19];
-                    for i in 0..hclen {
+                    for &slot in &CLORDER[..hclen] {
                         // hclen <= 19 and CLORDER covers exactly 19 entries.
-                        let slot = CLORDER[i];
                         cl[slot] = br.get(3)? as u8;
                     }
                     let clt = Canon::build(&cl, "code-length")?;
@@ -621,9 +618,7 @@ fn parse_deflate(data: &[u8], start: usize, limit: usize) -> DResult<Parse> {
                             }
                             17 => {
                                 let r = br.get(3)? as usize + 3;
-                                for _ in 0..r {
-                                    lens.push(0);
-                                }
+                                lens.resize(lens.len() + r, 0);
                                 clstream.push(ClTok {
                                     sym: 17,
                                     ex: (r - 3) as u16,
@@ -632,9 +627,7 @@ fn parse_deflate(data: &[u8], start: usize, limit: usize) -> DResult<Parse> {
                             }
                             _ => {
                                 let r = br.get(7)? as usize + 11;
-                                for _ in 0..r {
-                                    lens.push(0);
-                                }
+                                lens.resize(lens.len() + r, 0);
                                 clstream.push(ClTok {
                                     sym: 18,
                                     ex: (r - 11) as u16,
@@ -743,8 +736,8 @@ fn replay(blocks: &[Block], bound: Option<u64>) -> DResult<Vec<u8>> {
                 bw.put(blk.hlit as u32 - 257, 5)?;
                 bw.put(blk.hdist as u32 - 1, 5)?;
                 bw.put(blk.hclen as u32 - 4, 4)?;
-                for i in 0..blk.hclen as usize {
-                    bw.put(blk.cl[CLORDER[i]] as u32, 3)?;
+                for &slot in &CLORDER[..blk.hclen as usize] {
+                    bw.put(blk.cl[slot] as u32, 3)?;
                 }
                 let clt = Canon::build(&blk.cl, "code-length")?;
                 for t in &blk.clstream {
@@ -972,8 +965,8 @@ fn ser(data: &[u8], start: usize, kind: u8, limit: usize, window_ok: bool) -> DR
             put_uv(blk.hlit as u64, &mut o);
             put_uv(blk.hdist as u64, &mut o);
             put_uv(blk.hclen as u64, &mut o);
-            for i in 0..blk.hclen as usize {
-                o.push(blk.cl[CLORDER[i]]);
+            for &slot in &CLORDER[..blk.hclen as usize] {
+                o.push(blk.cl[slot]);
             }
             put_uv(blk.clstream.len() as u64, &mut o);
             for t in &blk.clstream {
@@ -1133,8 +1126,10 @@ fn zip_members(d: &[u8]) -> DResult<Vec<Member>> {
     Ok(mem)
 }
 
+type PngIdatRuns = (Vec<(usize, usize)>, Vec<usize>);
+
 /// Walk PNG chunks from `pos` to `limit`, returning the IDAT data runs and their lengths.
-fn png_idat_runs(d: &[u8], pos: usize, limit: usize) -> DResult<(Vec<(usize, usize)>, Vec<usize>)> {
+fn png_idat_runs(d: &[u8], pos: usize, limit: usize) -> DResult<PngIdatRuns> {
     let mut runs = Vec::new();
     let mut lens = Vec::new();
     let mut p = pos;
@@ -1520,14 +1515,10 @@ fn deser(
                         }
                     }
                     17 => {
-                        for _ in 0..(t.ex as usize + 3) {
-                            lens.push(0);
-                        }
+                        lens.resize(lens.len() + t.ex as usize + 3, 0);
                     }
                     18 => {
-                        for _ in 0..(t.ex as usize + 11) {
-                            lens.push(0);
-                        }
+                        lens.resize(lens.len() + t.ex as usize + 11, 0);
                     }
                     _ => return Err(DError::Container("code-length symbol past 18")),
                 }

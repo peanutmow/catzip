@@ -12,7 +12,11 @@ const { execFileSync } = require('child_process');
 const pkg = require('./package.json');
 
 const TARGETS = {
+  'darwin-arm64': { asset: 'catzip-macos-arm64.tar.gz', binary: 'catzip' },
+  'darwin-x64': { asset: 'catzip-macos-x64.tar.gz', binary: 'catzip' },
+  'linux-arm64': { asset: 'catzip-linux-arm64.tar.gz', binary: 'catzip' },
   'linux-x64': { asset: 'catzip-linux-x64.tar.gz', binary: 'catzip' },
+  'win32-arm64': { asset: 'catzip-windows-arm64.zip', binary: 'catzip.exe' },
   'win32-x64': { asset: 'catzip-windows-x64.zip', binary: 'catzip.exe' },
 };
 
@@ -35,7 +39,7 @@ async function main() {
   const target = TARGETS[key];
   if (!target) {
     throw new Error(
-      `Unsupported platform ${key}. The catzip npm package supports Windows x64 and Linux x64.`
+      `Unsupported platform ${key}. catzip supports Windows, macOS, and Linux on x64 and ARM64.`
     );
   }
 

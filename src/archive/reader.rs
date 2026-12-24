@@ -2464,7 +2464,7 @@ impl Archive {
             head,
             slots: workers,
         } = &mut *borrowed;
-        let mut f = head;
+        let f = head;
         let header_len = self.block_header_len();
         let mut chained = false;
         // A block primed from the archive's anchor is *not* a chain link: once the anchor
@@ -2472,7 +2472,7 @@ impl Archive {
         // flag. Only a predecessor-primed block serialises its neighbours.
         let mut needs_anchor = false;
         for &b in wanted {
-            let h = self.block_header_at(&mut f, b)?;
+            let h = self.block_header_at(f, b)?;
             if h.flags & format::BLOCK_FLAG_DICT_ANCHOR != 0 {
                 needs_anchor = true;
             } else if h.flags & format::BLOCK_FLAG_HISTORY != 0 {
@@ -2493,7 +2493,7 @@ impl Archive {
         let mut worst_mem: u64 = 0;
         let mut headers: Vec<(u64, format::BlockHeader)> = Vec::with_capacity(n);
         for &b in wanted {
-            let (off, h) = self.header_and_offset(&mut f, b)?;
+            let (off, h) = self.header_and_offset(f, b)?;
             headers.push((off, h));
             if h.codec == crate::codec::CODEC_CM || h.codec == crate::codec::CODEC_PQ {
                 let mut prefix = [0u8; 12];
@@ -2801,9 +2801,7 @@ impl Archive {
                 if first >= nblocks || group.count == 0 {
                     continue;
                 }
-                let want = first
-                    .checked_add(group.count as usize)
-                    .unwrap_or(usize::MAX);
+                let want = first.saturating_add(group.count as usize);
                 if want > nblocks {
                     group.count = (nblocks - first) as u32;
                 }
@@ -4090,6 +4088,7 @@ impl Archive {
     /// `Parents` documents and an earlier sweep attacked; it is not widened further by anything
     /// here, and the in-archive shape is still refused
     /// (a regression test).
+    #[allow(clippy::too_many_arguments)]
     fn extract_chunked(
         &self,
         selected: &[usize],
@@ -4330,7 +4329,7 @@ impl Archive {
             .select(&sel)
             .into_iter()
             .find(|&i| self.entries[i].kind == EntryKind::File)
-            .ok_or_else(|| Error::InvalidInput("no such member"))?;
+            .ok_or(Error::InvalidInput("no such member"))?;
         let e = &self.entries[idx];
         if e.size == 0 {
             return Ok(0);

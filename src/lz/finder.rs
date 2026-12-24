@@ -17,6 +17,8 @@
 
 pub const NO_POS: u32 = u32::MAX;
 
+type Ahead = (usize, (Option<usize>, Option<usize>, Option<usize>));
+
 pub struct MatchFinder {
     head: Vec<u32>,
     /// Most recent position for each 2-byte prefix; short matches only.
@@ -52,7 +54,7 @@ pub struct MatchFinder {
     /// A cache and nothing else: the value is a pure function of the position, never
     /// of the tables, so a stale entry can only cost a recomputation - `buckets()` is
     /// called whenever the position does not match.
-    ahead: Option<(usize, (Option<usize>, Option<usize>, Option<usize>))>,
+    ahead: Option<Ahead>,
     /// Window offset of the first indexable byte. Chains are indexed by
     /// `pos - origin`, so a block that follows a dictionary does not allocate or
     /// clear arrays sized by the dictionary: `origin` is the dictionary length in
