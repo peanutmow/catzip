@@ -34,6 +34,19 @@ CI runs the root test suite on Windows, macOS, and Linux for x64 and ARM64,
 checks formatting, lints the core and Studio crates, and builds CAT Studio
 where its platform toolkit is available.
 
+## Windows code signing
+
+The release workflow Authenticode-signs both Windows executables when these
+repository secrets are configured:
+
+- `WINDOWS_CERTIFICATE` — the base64-encoded PFX for a publicly trusted
+  code-signing certificate
+- `WINDOWS_CERTIFICATE_PASSWORD` — the PFX password
+
+The workflow signs with SHA-256, uses a DigiCert timestamp, and fails if
+`Get-AuthenticodeSignature` does not report `Valid`. Without the secrets, the
+workflow skips signing and produces unsigned binaries.
+
 ## Pull requests
 
 - Keep a pull request focused, and describe what changed and how you tested it.
