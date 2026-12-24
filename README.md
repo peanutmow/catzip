@@ -7,12 +7,14 @@
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue?style=flat-square)](LICENSE)
 [![Rust 1.82+](https://img.shields.io/badge/Rust-1.82%2B-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-4c1?style=flat-square)
+[![Latest release](https://img.shields.io/github/v/release/peanutmow/catzip?style=flat-square)](https://github.com/peanutmow/catzip/releases/latest)
+[![Release workflow](https://img.shields.io/github/actions/workflow/status/peanutmow/catzip/release.yml?style=flat-square&label=release)](https://github.com/peanutmow/catzip/actions/workflows/release.yml)
 [![Website](https://img.shields.io/badge/website-cat.alicemow.org-blueviolet?style=flat-square)](https://cat.alicemow.org)
 
-[![Download for Windows](https://img.shields.io/badge/Download-Windows%20x64-0078D6?style=for-the-badge)](https://cat.alicemow.org/downloads/catzip-0.1.0-windows-x64.zip)
-[![Download for Linux](https://img.shields.io/badge/Download-Linux%20x64-FCC624?style=for-the-badge)](https://cat.alicemow.org/downloads/catzip-0.1.0-linux-x64.tar.gz)
+[![Download for Windows](https://img.shields.io/badge/Download-Windows%20x64-0078D6?style=for-the-badge)](https://github.com/peanutmow/catzip/releases/latest/download/catzip-windows-x64.zip)
+[![Download for Linux](https://img.shields.io/badge/Download-Linux%20x64-FCC624?style=for-the-badge)](https://github.com/peanutmow/catzip/releases/latest/download/catzip-linux-x64.tar.gz)
 
-[Website](https://cat.alicemow.org) · [Source](https://github.com/peanutmow/catzip) · [License](LICENSE)
+[Releases](https://github.com/peanutmow/catzip/releases) · [Website](https://cat.alicemow.org) · [Source](https://github.com/peanutmow/catzip) · [License](LICENSE)
 
 </div>
 
@@ -67,25 +69,16 @@ Run `catzip --help` or `catzip <command> --help` for every flag.
 
 ## Download
 
-Prebuilt `catzip` binaries for **Windows x64** and **Linux x64** are available
-from [cat.alicemow.org](https://cat.alicemow.org):
+Prebuilt `catzip` binaries for **Windows x64** and **Linux x64** are attached to
+every [GitHub release](https://github.com/peanutmow/catzip/releases/latest):
 
 | Platform | Download |
 |---|---|
-| Windows x64 | [catzip-0.1.0-windows-x64.zip](https://cat.alicemow.org/downloads/catzip-0.1.0-windows-x64.zip) |
-| Linux x64 | [catzip-0.1.0-linux-x64.tar.gz](https://cat.alicemow.org/downloads/catzip-0.1.0-linux-x64.tar.gz) |
+| Windows x64 | [catzip-windows-x64.zip](https://github.com/peanutmow/catzip/releases/latest/download/catzip-windows-x64.zip) |
+| Linux x64 | [catzip-linux-x64.tar.gz](https://github.com/peanutmow/catzip/releases/latest/download/catzip-linux-x64.tar.gz) |
 
-Checksums are published in [SHA256SUMS](https://cat.alicemow.org/downloads/SHA256SUMS).
-
-<details>
-<summary>SHA-256 checksums for 0.1.0</summary>
-
-```text
-7009bc894647d8c005c8fcad9dc183102cadcc61a6537d2675182bc8e156f7f1  catzip-0.1.0-windows-x64.zip
-7d704604ca5612c191454d86873c2a4b9dca3eaf7518692941fd4269d39045f8  catzip-0.1.0-linux-x64.tar.gz
-```
-
-</details>
+Each release also includes a [SHA256SUMS](https://github.com/peanutmow/catzip/releases/latest/download/SHA256SUMS)
+file. The same binaries are offered at [cat.alicemow.org](https://cat.alicemow.org).
 
 ## Build from source
 
@@ -103,6 +96,19 @@ path:
 cd studio/win   && cargo build --release    # Windows x64
 cd studio/linux && cargo build --release    # Linux x64, needs GTK 3 development libraries
 ```
+
+### Publishing a release
+
+Tag a commit and push the tag:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The `release` workflow runs the tests on Windows and Linux, builds `catzip` for
+both platforms, creates the archives and `SHA256SUMS`, and publishes them on
+[GitHub Releases](https://github.com/peanutmow/catzip/releases).
 
 ## License
 
