@@ -8,44 +8,16 @@ rust-version = "1.82"
 description = "CAT: one archive format merged from the earlier format, CAT and the original engine"
 license = "AGPL-3.0-only"
 repository = "https://github.com/peanutmow/catzip"
-# What a published crate carries: the source, the tests, the probes, and the documents the
-# tests read. Everything else at the repository root stays out of the tarball - `studio/`
-# (its own package), `site/`, `adv/`, the benchmark suite (scripts, corpora and the raw results),
-# `the earlier format/`, `the earlier experiments/`, `cat/`, `inputs/` and the input-format reports. `the release notes`
-# documents the list; `a regression test
-# suite_reads` fails if a document the suite reads is missing from it.
-# Every root document is anchored with a leading `/`. Without it a bare `README.md` is a
-# gitignore-style pattern that matches *any* `README.md` at any depth, and the crate carried
-# fourteen of them - all of them extracted third-party test trees under `an earlier benchmark`, which is
-# gitignored and therefore invisible in `git status`. `cargo package --list` shows it; see
-# the release notes.
+# What a published crate carries: the library/CLI source and its licensing files.
+# Studio is a separate workspace and is not part of the catformat crate.
 include = [
     "/Cargo.toml",
     "/LICENSE",
     "/LICENSES/**",
-    "/src/**",
-    "/tests**",
-    "/measurement probes**",
-    "/the design notes",
-    "/the design notes",
-    "/the report",
-    "/the work log",
-    "/the measurement log",
     "/NOTICE.md",
     "/README.md",
-    "/the release notes",
-    "/the format specification",
-    "/the notes",
-    "/the ZPAQ comparison",
-    "/the earlier notes**",
+    "/src/**",
 ]
-
-# `a measurement probe` needs the ablation masks (`src/cm.rs::ablate`), which only exist
-# behind the `cm-ablate` feature. Without this entry `cargo test` builds the example and
-# fails on the unresolved import, which took the whole suite down once.
-[[example]]
-name = "deccm"
-required-features = ["cm-ablate"]
 
 [dependencies]
 
@@ -59,13 +31,12 @@ cm-ablate = []
 # Measurement only, NEVER a shipped build: exposes every shape of the `fast` token loop
 # through one seam, so a probe can time two of them in the same process, alternating, on
 # the same input. It changes no stream and no archive byte; it only makes the alternative
-# shapes reachable. See the earlier notes.
+# shapes reachable.
 token-ablate = []
 # Measurement only, NEVER a shipped build: the pair decoder's inner loop split into
 # variants and ablations, so a probe can price the per-symbol append and the
 # renormalisation branch against the loop they live in. Variant 0 is the shipped
-# loop; variants 2 and 4 decode different bytes by design. See
-# the earlier notes.
+# loop; variants 2 and 4 decode different bytes by design.
 rans-ablate = []
 
 [profile.release]

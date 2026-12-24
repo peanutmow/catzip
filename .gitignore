@@ -1,4 +1,33 @@
 # ---------------------------------------------------------------------------
+# Documentation: README.md and NOTICE.md are the only tracked Markdown files.
+# Research logs, reports, specs, benchmarks and site copy are not part of the
+# build tree and are ignored even if they are restored locally.
+# ---------------------------------------------------------------------------
+*.md
+!/README.md
+!/NOTICE.md
+
+# Non-build trees removed from the repository. Kept here so that local copies,
+# generated sites, caches and scratch never re-enter git.
+/the earlier notes
+/bench/
+/tests/
+/examples/
+/adv/
+/brand/
+/site/
+/site-cat/
+/.github/
+
+# Reference trees and input corpora kept outside the open-source tree
+/the earlier format/
+/the earlier experiments/
+/inputs/
+/cat/
+/cold dawn/
+/Archive-Format-Benchmark-*
+
+# ---------------------------------------------------------------------------
 # Build output and compiler artifacts
 # ---------------------------------------------------------------------------
 /target/
@@ -7,6 +36,7 @@
 **/*.rs.bk
 *.pdb
 *.profraw
+*.profdata
 perf.data
 perf.data.*
 callgrind.out.*
@@ -15,48 +45,31 @@ callgrind.out.*
 *.dll
 
 # ---------------------------------------------------------------------------
-# Local scratch and generated benchmark output
+# Local scratch, generated output and caches
 # ---------------------------------------------------------------------------
 /.tmp/
 *.tmp
 /slice/
 /w/
-/an earlier benchmark
-/an earlier benchmark
-/an earlier benchmark
-/benchmarks**/__pycache__/
-/benchmarks**/*.tmp
-/benchmarks**/tmp*/
 **/__pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
 venv/
 *.egg-info/
-__pycache__/
-
-# Generated archives and test scratch
 *.catzip
 *.cat
 *.bundle
 *.orig
 *.rej
-
-# Root-level one-off logs and marker files
-/*.log
-/*_done.txt
+*.log
+*_done.txt
 
 # ---------------------------------------------------------------------------
-# Site and app work directories
+# Site/app work directories, editors, OS metadata, local secrets
 # ---------------------------------------------------------------------------
-/site-cat/work/
-/site/downloads/
 /.cat-studio-*/
 .cat-studio-*/
-
-# ---------------------------------------------------------------------------
-# Editors, OS metadata, local secrets
-# ---------------------------------------------------------------------------
 .DS_Store
 Thumbs.db
 Desktop.ini
@@ -71,13 +84,3 @@ Desktop.ini
 *.key
 id_rsa*
 id_ed25519*
-
-# ---------------------------------------------------------------------------
-# Reference trees and input corpora kept outside the open-source tree
-# ---------------------------------------------------------------------------
-/the earlier format/
-/the earlier experiments/
-/inputs/
-/cat/
-/cold dawn/
-/Archive-Format-Benchmark-*

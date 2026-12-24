@@ -1,18 +1,3 @@
-# Keep the repository-only trees out of `git archive`, the way `Cargo.toml`'s
-# `[package] include` keeps them out of `cargo package`. See the release notes.
+# The Studio applications are separate Cargo workspaces and are not part of
+# the catformat crate package; keep them out of `git archive` too.
 /studio/** export-ignore
-/site/** export-ignore
-/site-cat/** export-ignore
-/brand/** export-ignore
-/adv/** export-ignore
-/bench/** export-ignore
-/the earlier format/** export-ignore
-/the earlier experiments/** export-ignore
-/cat/** export-ignore
-/inputs/** export-ignore
-/Archive-Format-Benchmark-* export-ignore
-/.tmp/** export-ignore
-/.cat-studio-* export-ignore
-/the notes export-ignore
-/the notes export-ignore
-/the notes export-ignore
