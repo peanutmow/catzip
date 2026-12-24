@@ -59,3 +59,10 @@ authors under `MIT OR Apache-2.0`. Those license texts are kept verbatim in
 [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt); their copyright and
 permission notices apply to the adapted files and must be preserved when those
 files are redistributed.
+
+## Third-party assets
+
+The program icons under `studio/win/assets/icons/` are rasterised from
+[Lucide](https://lucide.dev) glyphs (ISC License; some Feather-derived glyphs
+are MIT). The full notice is
+[`studio/win/assets/icons/NOTICE.txt`](studio/win/assets/icons/NOTICE.txt).
