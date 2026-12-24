@@ -1,0 +1,43 @@
+{
+  "name": "catzip",
+  "version": "0.1.1",
+  "description": "A block-based archive format and CLI that picks the right codec for every block.",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://cat.alicemow.org",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/peanutmow/catzip.git"
+  },
+  "bugs": {
+    "url": "https://github.com/peanutmow/catzip/issues"
+  },
+  "bin": {
+    "catzip": "bin/catzip.js"
+  },
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "files": [
+    "bin/catzip.js",
+    "install.js",
+    "README.md",
+    "LICENSE",
+    "NOTICE.md"
+  ],
+  "os": [
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "archive",
+    "compression",
+    "catzip",
+    "cli"
+  ]
+}

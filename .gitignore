@@ -12,6 +12,8 @@
 !/CHANGELOG.md
 !/BENCHMARKS.md
 !/.github/**/*.md
+!/npm/README.md
+!/npm/NOTICE.md
 
 # Non-build trees removed from the repository. Kept here so that local copies,
 # generated sites, caches and scratch never re-enter git.
@@ -62,6 +64,8 @@ venv/
 *.rej
 *.log
 *_done.txt
+/npm/bin/catzip
+/npm/bin/catzip.exe
 
 # ---------------------------------------------------------------------------
 # Site/app work directories, editors, OS metadata, local secrets
