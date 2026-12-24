@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Alice
 //! CAT format 1.13: header, footer, records, block headers.
 //!
-//! The layout is in `the format specification`; this module is the single place where its byte
+//! The layout is in `the format definition`; this module is the single place where its byte
 //! offsets live. Nothing here trusts a length or an offset it read: every field
 //! that reaches an allocation is bounded first, and every region has its own
 //! checksum.
@@ -79,7 +79,7 @@ pub const VERSION_MINOR_BCJ3: u16 = 11;
 /// ultra *stream* declares both before its first block, because a stream cannot patch its
 /// header; a file archive is raised to 1.12 only when a block actually sets the flag. No
 /// filter in this build asks for one, so every archive this writer emits for a file is
-/// byte-identical to the 1.11 writer's (`the format specification` §11).
+/// byte-identical to the 1.11 writer's (`the format definition` §11).
 pub const VERSION_MINOR_DEFLATE: u16 = 12;
 
 /// 1.13: a block may carry filter 12 (`TEXT`), the reversible dictionary transform in front
@@ -87,7 +87,7 @@ pub const VERSION_MINOR_DEFLATE: u16 = 12;
 /// 1.12 reader that meets id 12 has no way to tell "a filter I cannot invert" from "a corrupt
 /// index", and would report corruption on a sound archive. Raised **where the bit is
 /// declared**, exactly like 1.12 above: only a block that actually carries the filter moves
-/// the minor, so an archive that never does keeps every byte it had (`the format specification` §11).
+/// the minor, so an archive that never does keeps every byte it had (`the format definition` §11).
 ///
 /// The filter's transformed length rides on the flag 1.12 added
 /// ([`BLOCK_FLAG_TRANSFORM_LEN`]), so a text-transform block declares both
@@ -141,7 +141,7 @@ pub mod features {
     /// so this has to be a required bit and not a silent convention.
     pub const SPARSE_DIGESTS: u32 = 1 << 4;
     /// At least one payload uses codec 1's split coder with the *coded* model header,
-    /// methods 13 and 14 (the format specification §5.1.1.1, §5.1.1.2). Both methods are payload-internal
+    /// methods 13 and 14 (the format definition §5.1.1.1, §5.1.1.2). Both methods are payload-internal
     /// and neither changes the container, so without this bit two archives with the same
     /// version byte would behave differently under the same 1.7 reader: the one whose
     /// blocks happened to take method 13 would die at block decode with "unknown fast
@@ -168,7 +168,7 @@ pub mod features {
     /// A `dedup` entry names the entry it reuses by **index** (minor 9), instead of relying
     /// on a reader to find the original by `(size, content digest)`. Without a per-member
     /// digest table there is no content key left to look one up by, and a key that is a
-    /// digest is a weaker claim than an index anyway: `the format specification` §4 I6 says the entry reuses
+    /// digest is a weaker claim than an index anyway: `the format definition` §4 I6 says the entry reuses
     /// an *earlier entry's* bytes, so the archive may as well say which one.
     pub const DEDUP_BY_INDEX: u32 = 1 << 7;
     /// The block header is 12 bytes instead of 32 (minor 9): what a block has to say on its
@@ -312,7 +312,7 @@ pub const BLOCK_FLAG_DICT_ANCHOR: u16 = 1 << 1;
 pub const BLOCK_FLAG_TRANSFORM_LEN: u16 = 1 << 2;
 
 /// Every block flag bit this build defines. A writer MUST NOT set a bit outside it, and a
-/// reader MUST refuse one rather than ignore it (`the format specification` §5, §7).
+/// reader MUST refuse one rather than ignore it (`the format definition` §5, §7).
 ///
 /// This is the rule that lets `flags` grow at all, and it is the only field in the format
 /// for which a *silently ignored* bit is worse than a refused archive: the block's payload
@@ -488,7 +488,7 @@ impl BlockHeader {
 
     /// Parse a 1.9 block header: the flags and the payload digest come from these twelve
     /// bytes, everything else from the index descriptor the caller looked up, which is
-    /// where `the format specification` §5 now puts it.
+    /// where `the format definition` §5 now puts it.
     pub fn parse_lean(
         b: &[u8],
         block_index: u32,
@@ -521,7 +521,7 @@ impl BlockHeader {
         }
         if h.flags & !BLOCK_FLAG_KNOWN != 0 {
             return Err(Error::Unsupported(
-                "block header sets a flag bit this build does not define (the format specification §5)",
+                "block header sets a flag bit this build does not define",
             ));
         }
         Ok(h)
@@ -571,7 +571,7 @@ impl BlockHeader {
         // classification the header gives an unknown required-feature bit (see `Header::parse`).
         if h.flags & !BLOCK_FLAG_KNOWN != 0 {
             return Err(Error::Unsupported(
-                "block header sets a flag bit this build does not define (the format specification §5)",
+                "block header sets a flag bit this build does not define",
             ));
         }
         // The four reserved bytes sit *after* the checksum (which covers 0..24), so
@@ -599,7 +599,11 @@ pub fn record_at(buf: &[u8], pos: &mut usize) -> Result<(u8, usize, usize)> {
     *pos += 1;
     let len = read_varint(buf, pos)? as usize;
     let start = *pos;
-    if start.checked_add(len).map(|e| e > buf.len()).unwrap_or(true) {
+    if start
+        .checked_add(len)
+        .map(|e| e > buf.len())
+        .unwrap_or(true)
+    {
         return Err(Error::Truncated);
     }
     *pos = start + len;
@@ -647,8 +651,8 @@ mod tests {
     #[test]
     fn a_1_10_reader_refuses_a_1_11_header_while_a_1_11_reader_reads_both() {
         /// The feature word a 1.10 build knows: `KNOWN` without the 1.11 arrival.
-        const KNOWN_1_10: u32 = features::KNOWN
-            & !(features::BCJ3 | features::DEFLATE | features::TEXT);
+        const KNOWN_1_10: u32 =
+            features::KNOWN & !(features::BCJ3 | features::DEFLATE | features::TEXT);
         assert_eq!(
             KNOWN_1_10 | features::BCJ3 | features::DEFLATE | features::TEXT,
             features::KNOWN,
@@ -683,7 +687,11 @@ mod tests {
         // A 1.10 reader reads the 1.10 archive and refuses the 1.11 one at the header,
         // with the same classification `Header::parse` gives an unknown feature: a refusal
         // (`Unsupported`), never `Corrupt` - the archive is sound, the reader is older.
-        assert_eq!(old.required_features & !KNOWN_1_10, 0, "1.10 must read 1.10");
+        assert_eq!(
+            old.required_features & !KNOWN_1_10,
+            0,
+            "1.10 must read 1.10"
+        );
         assert_ne!(
             new.required_features & !KNOWN_1_10,
             0,
@@ -740,7 +748,11 @@ mod tests {
 
         // A 1.11 reader reads the 1.11 archive and refuses the 1.12 one at the header, as
         // `Unsupported` and never `Corrupt`: the archive is sound, the reader is older.
-        assert_eq!(old.required_features & !KNOWN_1_11, 0, "1.11 must read 1.11");
+        assert_eq!(
+            old.required_features & !KNOWN_1_11,
+            0,
+            "1.11 must read 1.11"
+        );
         assert_ne!(
             new.required_features & !KNOWN_1_11,
             0,
@@ -806,7 +818,11 @@ mod tests {
         assert_ne!(read.required_features & features::TEXT, 0);
 
         // A 1.12 reader reads the 1.12 archive and refuses the 1.13 one at the header.
-        assert_eq!(old.required_features & !KNOWN_1_12, 0, "1.12 must read 1.12");
+        assert_eq!(
+            old.required_features & !KNOWN_1_12,
+            0,
+            "1.12 must read 1.12"
+        );
         assert_ne!(
             new.required_features & !KNOWN_1_12,
             0,
@@ -840,14 +856,17 @@ mod tests {
         // has to be checked: flipping it does not move the CRC at all.
         let mut bad = b;
         bad[29] = 7;
-        assert!(BlockHeader::parse(&bad).is_err(), "reserved bytes must be zero");
+        assert!(
+            BlockHeader::parse(&bad).is_err(),
+            "reserved bytes must be zero"
+        );
         // A genuine header error still reports a checksum mismatch.
         let mut bad_crc = b;
         bad_crc[5] ^= 1;
         assert!(BlockHeader::parse(&bad_crc).is_err());
     }
 
-    /// the format specification §5: a flag bit this build does not define is a refusal, not an extension
+    /// the format definition §5: a flag bit this build does not define is a refusal, not an extension
     /// point, and the message has to name the flag so a user can tell "newer writer" from
     /// "damaged file". Every bit of the word is exercised, not a sample: a mask that
     /// covered, say, bit2 would pass a spot check and still ignore a later bit.
@@ -943,7 +962,10 @@ mod tests {
             b[10..12].copy_from_slice(&crc.to_le_bytes());
             BlockHeader::parse_lean(&b, 0, 4096, 1000, 1, 0)
         };
-        assert_eq!(lean(BLOCK_FLAG_TRANSFORM_LEN).unwrap().flags, BLOCK_FLAG_TRANSFORM_LEN);
+        assert_eq!(
+            lean(BLOCK_FLAG_TRANSFORM_LEN).unwrap().flags,
+            BLOCK_FLAG_TRANSFORM_LEN
+        );
         match lean(1 << 3) {
             Err(Error::Unsupported(msg)) => assert!(msg.contains("flag"), "{msg:?}"),
             other => panic!("the lean header must refuse bit3 too, got {other:?}"),

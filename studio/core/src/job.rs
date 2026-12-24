@@ -305,7 +305,12 @@ impl Drop for Handle {
     fn drop(&mut self) {
         // A window that closes mid-job must not leave a thread writing into a
         // file whose path nobody tracks: cancel it, and let it finish on its own.
-        if self.join.as_ref().map(|j| !j.is_finished()).unwrap_or(false) {
+        if self
+            .join
+            .as_ref()
+            .map(|j| !j.is_finished())
+            .unwrap_or(false)
+        {
             self.cancel.cancel();
         }
     }
@@ -332,7 +337,8 @@ pub fn spawn(
         .name(format!("catm-{label}").to_lowercase().replace(' ', "-"))
         .spawn(move || {
             let outcome = work(&ctx);
-            let outcome = if thread_cancel.is_cancelled() && !matches!(outcome, Outcome::Failed(_)) {
+            let outcome = if thread_cancel.is_cancelled() && !matches!(outcome, Outcome::Failed(_))
+            {
                 Outcome::Cancelled
             } else {
                 outcome
@@ -404,7 +410,10 @@ mod tests {
         assert!(matches!(events[1], Event::Progress(_)));
         assert!(matches!(events.last(), Some(Event::Done(Outcome::Info(_)))));
         assert_eq!(
-            events.iter().filter(|e| matches!(e, Event::Done(_))).count(),
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Done(_)))
+                .count(),
             1
         );
     }

@@ -102,7 +102,12 @@ pub fn paint_check(hwnd: HWND, s: &Surface) {
 
 /// # Safety
 /// `hwnd` must be a window of this program's check class.
-pub unsafe extern "system" fn wndproc_check(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) -> LRESULT {
+pub unsafe extern "system" fn wndproc_check(
+    hwnd: HWND,
+    msg: UINT,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
     // SAFETY: the caller's contract for every arm.
     unsafe {
         match msg {
@@ -190,7 +195,12 @@ fn toggle(hwnd: HWND) {
     // SAFETY: this window's own invalid rectangle and its parent's command queue.
     unsafe {
         InvalidateRect(hwnd, std::ptr::null(), 0);
-        PostMessageW(parent(hwnd), WM_COMMAND, GetDlgCtrlID(hwnd) as WPARAM, hwnd as LPARAM);
+        PostMessageW(
+            parent(hwnd),
+            WM_COMMAND,
+            GetDlgCtrlID(hwnd) as WPARAM,
+            hwnd as LPARAM,
+        );
     }
 }
 
@@ -222,7 +232,14 @@ pub unsafe extern "system" fn wndproc_progress(
     unsafe {
         match msg {
             WM_CREATE => {
-                set_state(hwnd, ProgressState { pos: 0, max: 1000, low: 0 });
+                set_state(
+                    hwnd,
+                    ProgressState {
+                        pos: 0,
+                        max: 1000,
+                        low: 0,
+                    },
+                );
                 0
             }
             WM_PAINT => {
@@ -266,17 +283,28 @@ mod tests {
 
     #[test]
     fn a_bar_fills_from_the_range_it_was_given() {
-        let state = ProgressState { pos: 500, max: 1000, low: 0 };
+        let state = ProgressState {
+            pos: 500,
+            max: 1000,
+            low: 0,
+        };
         let span = (state.max - state.low).max(1) as i64;
         let done = (state.pos - state.low).clamp(0, state.max - state.low) as i64;
-        assert_eq!(((200 * done) / span) as i32, 100, "half the bar at half the range");
+        assert_eq!(
+            ((200 * done) / span) as i32,
+            100,
+            "half the bar at half the range"
+        );
     }
 
     #[test]
     fn a_state_round_trips_through_the_window_that_holds_it() {
         // The state is a plain value; this checks the bytes survive the box, which
         // is all `user_data` promises.
-        let boxed = Box::new(CheckState { checked: true, hot: false });
+        let boxed = Box::new(CheckState {
+            checked: true,
+            hot: false,
+        });
         assert!(boxed.checked);
         let raw = Box::into_raw(boxed);
         // SAFETY: the pointer came from `Box::into_raw` above and is read once.

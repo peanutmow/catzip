@@ -159,9 +159,10 @@ impl Isse {
     #[inline]
     fn update(&mut self, cx: usize, x_stage: i32, x_prev: i32, p: u32, bit: u32) {
         let err = ((bit as i32) << 12) - (p as i32);
-        self.w[cx * 2] = (self.w[cx * 2] + ((err * x_stage) >> ISSE_SHIFT)).clamp(-(1 << 20), 1 << 20);
-        self.w[cx * 2 + 1] = (self.w[cx * 2 + 1] + ((err * x_prev) >> ISSE_SHIFT))
-            .clamp(-(1 << 20), 1 << 20);
+        self.w[cx * 2] =
+            (self.w[cx * 2] + ((err * x_stage) >> ISSE_SHIFT)).clamp(-(1 << 20), 1 << 20);
+        self.w[cx * 2 + 1] =
+            (self.w[cx * 2 + 1] + ((err * x_prev) >> ISSE_SHIFT)).clamp(-(1 << 20), 1 << 20);
     }
 }
 
@@ -481,7 +482,6 @@ impl Pq {
     }
 }
 
-
 #[inline]
 fn counts_of(state: u16) -> (u32, u32) {
     let pair = (state >> 4) as u32;
@@ -738,7 +738,9 @@ pub fn decode_block_primed(
                 None => return Err(Error::Corrupt("primed pq payload without its history")),
             };
             if d.len() < used {
-                return Err(Error::Corrupt("primed pq history shorter than the payload says"));
+                return Err(Error::Corrupt(
+                    "primed pq history shorter than the payload says",
+                ));
             }
             Some(&d[d.len() - used..])
         }
@@ -843,7 +845,11 @@ fn predict(m: &mut Pq) -> u32 {
     for ctx in 0..NCTX {
         let idx = m.blk[ctx] + m.path.min(15);
         m.idx[ctx] = idx;
-        let st = if m.hit[ctx] { m.blocks[ctx * m.per + idx] as usize } else { 0 };
+        let st = if m.hit[ctx] {
+            m.blocks[ctx * m.per + idx] as usize
+        } else {
+            0
+        };
         let p = sm_p(&m.sm, ctx * NSTATES + st);
         let x = tb.stretch(p);
         m.p_sm[ctx] = p;
@@ -880,7 +886,11 @@ fn update(m: &mut Pq, bit: u32) {
     for ctx in 0..NCTX {
         let idx = m.idx[ctx];
         let base = m.blk[ctx];
-        let st = if m.hit[ctx] { m.blocks[ctx * m.per + idx] } else { 0 };
+        let st = if m.hit[ctx] {
+            m.blocks[ctx * m.per + idx]
+        } else {
+            0
+        };
         sm_update(&mut m.sm, ctx * NSTATES + st as usize, bit);
         m.isse.update(
             ctx * 256 + (m.c0 as usize & 255),
@@ -916,8 +926,14 @@ mod tests {
         let mut x = 0x51ed_2abcu32;
         while data.len() < 96 << 10 {
             x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            data.extend_from_slice(format!("line {} of a file that repeats
-", x % 977).as_bytes());
+            data.extend_from_slice(
+                format!(
+                    "line {} of a file that repeats
+",
+                    x % 977
+                )
+                .as_bytes(),
+            );
         }
         data.truncate(96 << 10);
 
@@ -1019,7 +1035,11 @@ mod tests {
             }
             let mut out = Vec::new();
             match decode_block(&m, &mut out, text.len()) {
-                Ok(()) => assert_eq!(out.len(), text.len(), "mutation {i} returned a wrong length"),
+                Ok(()) => assert_eq!(
+                    out.len(),
+                    text.len(),
+                    "mutation {i} returned a wrong length"
+                ),
                 Err(_) => assert!(out.is_empty(), "mutation {i} left bytes behind on failure"),
             }
         }
@@ -1043,7 +1063,10 @@ mod tests {
         let enc = encode_block(&text, 18);
         let mut out = Vec::new();
         assert!(decode_block(&enc, &mut out, text.len() + 1).is_err());
-        assert!(out.is_empty(), "a failed decode must not leave bytes behind");
+        assert!(
+            out.is_empty(),
+            "a failed decode must not leave bytes behind"
+        );
 
         let mut bad = enc.clone();
         bad[1] = 99; // memory size out of range
@@ -1095,13 +1118,22 @@ mod tests {
         }
         // A real payload declares at least its own tables plus its two buffers.
         let data = b"the declaration must cover the buffers
-".repeat(2000);
+"
+        .repeat(2000);
         let enc = encode_block(&data, 20);
         assert!(declared_memory(&enc) >= declared_bytes(20, data.len() as u64));
         // A header too short to hold its fields, and one whose table size is out of range,
         // both report the ceiling so they can only ever reduce concurrency.
-        assert_eq!(declared_memory(&[METHOD_PQ]), u64::MAX, "a header with no fields");
-        assert_eq!(declared_memory(&[METHOD_PQ, 99, 1]), u64::MAX, "mem_bits out of range");
+        assert_eq!(
+            declared_memory(&[METHOD_PQ]),
+            u64::MAX,
+            "a header with no fields"
+        );
+        assert_eq!(
+            declared_memory(&[METHOD_PQ, 99, 1]),
+            u64::MAX,
+            "mem_bits out of range"
+        );
     }
 
     /// SPEC §5.1.4 fixes the method-54 header as `[54][mem][raw][dict]`. The document used to
@@ -1111,9 +1143,14 @@ mod tests {
     #[test]
     fn primed_header_is_mem_raw_dict_in_that_order() {
         let data = b"the header order is normative, not cosmetic
-".repeat(300);
+"
+        .repeat(300);
         let dict = &data[..data.len() / 2];
-        assert_ne!(dict.len(), data.len(), "the swapped case has to be distinguishable");
+        assert_ne!(
+            dict.len(),
+            data.len(),
+            "the swapped case has to be distinguishable"
+        );
 
         let enc = encode_block_primed(&data, 16, dict);
         let mut pos = 1usize;
@@ -1152,7 +1189,10 @@ mod tests {
             decode_block_primed(&swapped, &mut out, data.len(), Some(dict)).is_err(),
             "a dict_len-first header must be a length mismatch, not a decode"
         );
-        assert!(out.is_empty(), "a refused header must not leave bytes behind");
+        assert!(
+            out.is_empty(),
+            "a refused header must not leave bytes behind"
+        );
     }
 
     #[test]

@@ -230,14 +230,7 @@ fn pixbuf(icon: &Icon, red: u8, green: u8, blue: u8) -> Pixbuf {
     for y in 0..SIDE {
         for x in 0..SIDE {
             if icon[y] & (1u16 << (15 - x)) != 0 {
-                pixbuf.put_pixel(
-                    x as u32,
-                    y as u32,
-                    red,
-                    green,
-                    blue,
-                    u8::MAX,
-                );
+                pixbuf.put_pixel(x as u32, y as u32, red, green, blue, u8::MAX);
             }
         }
     }
@@ -265,7 +258,18 @@ mod tests {
 
     #[test]
     fn every_icon_is_sixteen_rows_of_sixteen_bits() {
-        for icon in [OPEN, ADD, EXTRACT_TO, EXTRACT_HERE, VIEW, TEST, VERIFY, INFO, REPAIR, FIND] {
+        for icon in [
+            OPEN,
+            ADD,
+            EXTRACT_TO,
+            EXTRACT_HERE,
+            VIEW,
+            TEST,
+            VERIFY,
+            INFO,
+            REPAIR,
+            FIND,
+        ] {
             assert_eq!(icon.len(), 16);
             assert!(icon.iter().any(|&row| row != 0), "no icon is blank");
         }

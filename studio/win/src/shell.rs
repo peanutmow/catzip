@@ -159,7 +159,8 @@ pub fn report(exe: &Path) -> Vec<String> {
         for class in verb.classes() {
             let key = key_for(verb, class);
             let label = get_value(&key).unwrap_or_else(|| "(absent)".to_string());
-            let command = get_value(&format!("{key}\\command")).unwrap_or_else(|| "(absent)".to_string());
+            let command =
+                get_value(&format!("{key}\\command")).unwrap_or_else(|| "(absent)".to_string());
             let want = cmdline::command_line_raw(exe, verb, target_for(class));
             let state = if command == want { "ok" } else { "differs" };
             out.push(format!("{state} HKCU\\{key} = {label:?} -> {command}"));

@@ -178,17 +178,17 @@ fn client() -> (i32, i32) {
 /// The list's whole region: under the path bar, above the status bar.
 pub fn area(width: i32, height: i32) -> RECT {
     let top = ui::list_top();
-    rect(
-        0,
-        top,
-        width,
-        (height - d(STATUS_HEIGHT)).max(top),
-    )
+    rect(0, top, width, (height - d(STATUS_HEIGHT)).max(top))
 }
 
 /// The header strip, which does not scroll.
 pub fn header(a: RECT) -> RECT {
-    rect(a.left, a.top, a.right, (a.top + d(HEADER_HEIGHT)).min(a.bottom))
+    rect(
+        a.left,
+        a.top,
+        a.right,
+        (a.top + d(HEADER_HEIGHT)).min(a.bottom),
+    )
 }
 
 /// The rows, scrolled.
@@ -210,7 +210,12 @@ pub fn scrollbar(a: RECT) -> RECT {
 /// The columns in force: Name, then four fixed ones. Name takes what is left,
 /// which is what makes a wider window show longer names.
 pub fn columns(width: i32) -> [(Column, i32, i32); 5] {
-    let fixed = [Column::Size, Column::Packed, Column::Ratio, Column::Modified];
+    let fixed = [
+        Column::Size,
+        Column::Packed,
+        Column::Ratio,
+        Column::Modified,
+    ];
     let fixed_width: i32 = fixed.iter().map(|c| ui::column_width(*c)).sum();
     let name = (width - d(SCROLLBAR_WIDTH) - fixed_width).max(d(160));
     let mut out = [(Column::Name, 0, name); 5];
@@ -307,7 +312,11 @@ pub fn paint(s: &Surface, pal: &Palette) {
             s.vline(*left, hd.top + d(6), hd.bottom - d(6), pal.border);
         }
         let right_aligned = matches!(col, Column::Size | Column::Packed | Column::Ratio);
-        let sort = a.view.as_ref().map(|v| v.sort).unwrap_or((Column::Name, true));
+        let sort = a
+            .view
+            .as_ref()
+            .map(|v| v.sort)
+            .unwrap_or((Column::Name, true));
         let arrow = if sort.0 == *col { Some(sort.1) } else { None };
         let arrow_w = if arrow.is_some() { d(20) } else { 0 };
         let text = if right_aligned {
@@ -366,7 +375,11 @@ pub fn paint(s: &Surface, pal: &Palette) {
         } else if a.rows.hot_row == Some(index) {
             s.fill(r, pal.hover);
         }
-        let ink = if selected { pal.selection_text } else { pal.text };
+        let ink = if selected {
+            pal.selection_text
+        } else {
+            pal.text
+        };
         // The row's glyph, at this DPI's size.
         let px = icons::size_for(d(16) as u32) as i32;
         s.icon(
@@ -374,7 +387,11 @@ pub fn paint(s: &Surface, pal: &Palette) {
             px,
             cols[0].1 + CELL_PAD,
             (r.top + r.bottom) / 2 - px / 2,
-            if selected { pal.selection_text } else { pal.dim },
+            if selected {
+                pal.selection_text
+            } else {
+                pal.dim
+            },
         );
         let texts = [
             row.name.clone(),
@@ -435,10 +452,16 @@ fn paint_scrollbar(s: &Surface, pal: &Palette, region: RECT, page: usize) {
     if total <= page.max(1) {
         return;
     }
-    let thumb_h = ((page as i64 * height as i64) / total as i64).clamp(d(24) as i64, height as i64) as i32;
+    let thumb_h =
+        ((page as i64 * height as i64) / total as i64).clamp(d(24) as i64, height as i64) as i32;
     let track = (height - thumb_h).max(1);
     let top = ((a.rows.top as i64 * track as i64) / (total - page) as i64) as i32;
-    let thumb = rect(sb.left + d(3), sb.top + top, sb.right - d(3), sb.top + top + thumb_h);
+    let thumb = rect(
+        sb.left + d(3),
+        sb.top + top,
+        sb.right - d(3),
+        sb.top + top + thumb_h,
+    );
     s.fill_rounded(thumb, pal.border, d(3));
 }
 
@@ -491,12 +514,7 @@ pub fn on_down(x: i32, y: i32) {
     }
     if let Some(row) = hit_row(x, y) {
         // SAFETY: a pure read of the modifier keys.
-        let (ctrl, shift) = unsafe {
-            (
-                GetKeyState(VK_CONTROL) < 0,
-                GetKeyState(VK_SHIFT) < 0,
-            )
-        };
+        let (ctrl, shift) = unsafe { (GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0) };
         if shift {
             a.rows.extend_to(row);
         } else if ctrl {
@@ -607,8 +625,11 @@ fn log_selection() {
         .rows
         .focus
         .and_then(|f| a.rows.visible.get(f).copied())
-        .and_then(|i| a.view.as_ref().and_then(|v| v.rows.get(i).map(|r| (i, r.name.clone()))))
-    {
+        .and_then(|i| {
+            a.view
+                .as_ref()
+                .and_then(|v| v.rows.get(i).map(|r| (i, r.name.clone())))
+        }) {
         Some(pair) => pair,
         None => return,
     };
@@ -644,10 +665,16 @@ mod tests {
         let mut s = state(10);
         s.select_only(2);
         s.extend_to(5);
-        assert_eq!(s.selected.iter().copied().collect::<Vec<_>>(), vec![2, 3, 4, 5]);
+        assert_eq!(
+            s.selected.iter().copied().collect::<Vec<_>>(),
+            vec![2, 3, 4, 5]
+        );
         // And back up, which replaces the range rather than growing it.
         s.extend_to(0);
-        assert_eq!(s.selected.iter().copied().collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(
+            s.selected.iter().copied().collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
         assert_eq!(s.anchor, Some(2), "the anchor does not move");
     }
 
@@ -686,7 +713,12 @@ mod tests {
             assert_eq!(cols[0].0, Column::Name);
             assert_eq!(cols[0].1, 0);
             for i in 1..5 {
-                assert_eq!(cols[i].1, cols[i - 1].2, "column {i} starts where {}", i - 1);
+                assert_eq!(
+                    cols[i].1,
+                    cols[i - 1].2,
+                    "column {i} starts where {}",
+                    i - 1
+                );
                 assert_eq!(cols[i].0, Column::ALL[i]);
             }
             assert!(cols[4].2 <= width, "the last column is inside the window");

@@ -201,7 +201,11 @@ impl Settings {
             profile: self.profile,
             threads: self.threads,
             memory: (self.memory_gib.max(1)) * GIB,
-            pool_memory: if self.pool_auto { None } else { Some(self.memory_gib.max(1) * GIB) },
+            pool_memory: if self.pool_auto {
+                None
+            } else {
+                Some(self.memory_gib.max(1) * GIB)
+            },
             dedupe: self.dedupe,
             words: self.words,
             recovery: self.recovery,
@@ -258,8 +262,15 @@ mod tests {
         let text = "advanced=1\nprofile=nonsense\nthreads=abc\ndedupe=0\ngarbage\n";
         let s = Settings::parse(text);
         assert!(s.advanced);
-        assert_eq!(s.profile, ProfileChoice::Balanced, "unknown profile keeps the default");
-        assert!(s.threads >= 1, "an unparsable thread count keeps the default");
+        assert_eq!(
+            s.profile,
+            ProfileChoice::Balanced,
+            "unknown profile keeps the default"
+        );
+        assert!(
+            s.threads >= 1,
+            "an unparsable thread count keeps the default"
+        );
         assert!(!s.dedupe);
     }
 

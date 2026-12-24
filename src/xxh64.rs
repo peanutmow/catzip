@@ -55,7 +55,7 @@ fn avalanche(mut h: u64) -> u64 {
 /// `copy_from_slice(&b[i..i + 8])` compiled to *only* when the optimiser could prove
 /// `i + 8 <= len` on every iteration. Measured on this box at a 1 MiB buffer, min of 21:
 /// 10.8-12.4 GB/s before and 15.5-18.0 after, depending on what the other tenants were doing
-/// (`a measurement probe`), for the same 64-bit value.
+/// (a measurement probe), for the same 64-bit value.
 #[inline(always)]
 fn stripe(v: &mut [u64; 4], c: &[u8]) {
     v[0] = round(v[0], u64::from_le_bytes(c[0..8].try_into().unwrap()));
@@ -273,7 +273,9 @@ mod tests {
 
     #[test]
     fn streaming_matches_one_shot() {
-        let data: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let data: Vec<u8> = (0..5000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
         for chunk in [1usize, 3, 7, 31, 32, 33, 64, 1000] {
             let mut h = Xxh64::new();
             for c in data.chunks(chunk) {

@@ -176,7 +176,11 @@ fn tables_from_freq(freq: &[[u32; 256]]) -> Tables {
         }
         cum.push(slots);
     }
-    Tables { dec, freq: freq.to_vec(), cum }
+    Tables {
+        dec,
+        freq: freq.to_vec(),
+        cum,
+    }
 }
 
 fn write_u32(out: &mut Vec<u8>, v: u32) {
@@ -187,15 +191,24 @@ fn read_u32(data: &[u8], at: usize) -> Result<u32> {
     if at + 4 > data.len() {
         return Err(Error::Corrupt("rans: truncated state"));
     }
-    Ok(u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]))
+    Ok(u32::from_le_bytes([
+        data[at],
+        data[at + 1],
+        data[at + 2],
+        data[at + 3],
+    ]))
 }
 
 /// Serialise the model sparsely: per context, how many symbols, then (symbol,
 /// frequency) pairs as varints.
 fn write_model(out: &mut Vec<u8>, freq: &[[u32; 256]]) {
     for table in freq.iter() {
-        let used: Vec<(usize, u32)> = table.iter().enumerate().filter(|(_, &f)| f > 0)
-            .map(|(s, &f)| (s, f)).collect();
+        let used: Vec<(usize, u32)> = table
+            .iter()
+            .enumerate()
+            .filter(|(_, &f)| f > 0)
+            .map(|(s, &f)| (s, f))
+            .collect();
         crate::varint::write_varint(out, used.len() as u64);
         for (s, f) in used {
             out.push(s as u8);
@@ -323,7 +336,9 @@ pub fn decode(payload: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<usize
 /// `total`. Shared by `tests` and `round8_tests`; `lit_run_flags` lives in the coder's
 /// module and is paid for by the tests that use it, not by the library.
 fn token_stream(total: usize, run: usize) -> (Vec<u8>, Vec<u8>) {
-    let lit: Vec<u8> = (0..total).map(|i| b"the quick brown fox  "[i % 20]).collect();
+    let lit: Vec<u8> = (0..total)
+        .map(|i| b"the quick brown fox  "[i % 20])
+        .collect();
     let mut st = Vec::new();
     let mut left = total;
     while left > 0 {
@@ -486,7 +501,10 @@ mod tests {
         }
         crate::varint::write_varint(&mut p, 1);
         let mut out = Vec::new();
-        assert!(decode(&p, &mut out, 1024).is_err(), "a half model must be refused");
+        assert!(
+            decode(&p, &mut out, 1024).is_err(),
+            "a half model must be refused"
+        );
     }
 
     /// A declared symbol count larger than the block the stream came from used to
@@ -496,7 +514,10 @@ mod tests {
         let data = vec![b'a'; 40_000];
         let coded = encode4(&data).expect("should code");
         let mut out = Vec::new();
-        assert!(decode4(&coded, &mut out, 16).is_err(), "bound must be enforced");
+        assert!(
+            decode4(&coded, &mut out, 16).is_err(),
+            "bound must be enforced"
+        );
         // ... and the real bound still decodes it.
         let mut ok = Vec::new();
         decode4(&coded, &mut ok, data.len()).expect("decode");
@@ -508,7 +529,11 @@ mod tests {
             Some(coded) => {
                 let mut back = Vec::new();
                 decode4(&coded, &mut back, data.len()).expect("decode4");
-                assert_eq!(back.len(), data.len(), "rans4 round-trip changed the length");
+                assert_eq!(
+                    back.len(),
+                    data.len(),
+                    "rans4 round-trip changed the length"
+                );
                 if let Some(i) = back.iter().zip(data.iter()).position(|(a, b)| a != b) {
                     panic!("rans4 round-trip differs at byte {i}");
                 }
@@ -531,10 +556,12 @@ mod tests {
         let text = b"the quick brown fox jumps over the lazy dog. ".repeat(2000);
         roundtrip4(&text);
         let mut x = 0xCAFE_F00Du32;
-        let rnd: Vec<u8> = (0..40_000).map(|_| {
-            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (x >> 24) as u8
-        }).collect();
+        let rnd: Vec<u8> = (0..40_000)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .collect();
         roundtrip4(&rnd);
     }
 
@@ -546,8 +573,12 @@ mod tests {
         let one = encode(&text).expect("single");
         let four = encode4(&text).expect("interleaved");
         let delta = four.len() as i64 - one.len() as i64;
-        assert!(delta.abs() <= one.len() as i64 / 1000,
-                "rans4 {} vs rans1 {} bytes", four.len(), one.len());
+        assert!(
+            delta.abs() <= one.len() as i64 / 1000,
+            "rans4 {} vs rans1 {} bytes",
+            four.len(),
+            one.len()
+        );
     }
 
     fn roundtrip(data: &[u8]) {
@@ -557,7 +588,10 @@ mod tests {
                 decode(&coded, &mut back, data.len()).expect("decode");
                 assert_eq!(back.len(), data.len(), "rANS round-trip changed the length");
                 if let Some(i) = back.iter().zip(data.iter()).position(|(a, b)| a != b) {
-                    panic!("rANS round-trip differs at byte {i}: {:?} vs {:?}", back[i], data[i]);
+                    panic!(
+                        "rANS round-trip differs at byte {i}: {:?} vs {:?}",
+                        back[i], data[i]
+                    );
                 }
             }
             None => {}
@@ -603,7 +637,11 @@ mod tests {
             data.push(if i % 5 == 0 { b'b' } else { b'a' });
         }
         let coded = encode(&data).expect("should code");
-        assert!(coded.len() * 4 < data.len(), "skewed stream should shrink 4x, got {}", coded.len());
+        assert!(
+            coded.len() * 4 < data.len(),
+            "skewed stream should shrink 4x, got {}",
+            coded.len()
+        );
     }
 
     #[test]
@@ -642,9 +680,15 @@ mod tests {
         let back = read_model_coded(&body, &mut at, 3).expect("model should read");
         assert_eq!(at, body.len(), "the reader must consume the header exactly");
         for c in 0..3 {
-            assert_eq!(back[c], freq[c], "context {c} must round-trip byte for byte");
+            assert_eq!(
+                back[c], freq[c],
+                "context {c} must round-trip byte for byte"
+            );
             let total: u64 = back[c].iter().map(|&v| v as u64).sum();
-            assert!(total == 0 || total == TOT as u64, "context {c} total {total}");
+            assert!(
+                total == 0 || total == TOT as u64,
+                "context {c} total {total}"
+            );
         }
     }
 
@@ -715,7 +759,10 @@ mod tests {
     fn coded_model_header_refuses_what_it_cannot_rebuild() {
         let mut at = 0usize;
         let err = read_model_coded(&[9u8], &mut at, 1).unwrap_err();
-        assert!(matches!(err, Error::Corrupt("rans: unknown model mode")), "{err:?}");
+        assert!(
+            matches!(err, Error::Corrupt("rans: unknown model mode")),
+            "{err:?}"
+        );
 
         let mut at = 0usize;
         let mut zero_bitmap = vec![M_BITMAP_FLAT];
@@ -730,7 +777,10 @@ mod tests {
         // truncated bitmap is an error rather than a short read.
         let mut at = 0usize;
         let err = read_model_coded(&[M_BITMAP_FLAT, 0xff], &mut at, 1).unwrap_err();
-        assert!(matches!(err, Error::Corrupt("rans: truncated bitmap")), "{err:?}");
+        assert!(
+            matches!(err, Error::Corrupt("rans: truncated bitmap")),
+            "{err:?}"
+        );
     }
 
     /// Method 13's body is the method 12 body under the decoded table, so the pair
@@ -752,7 +802,11 @@ mod tests {
             }
         }
         let empty: Vec<u8> = Vec::new();
-        for (a, b) in [(st.as_slice(), lit.as_slice()), (lit.as_slice(), st.as_slice()), (empty.as_slice(), lit.as_slice())] {
+        for (a, b) in [
+            (st.as_slice(), lit.as_slice()),
+            (lit.as_slice(), st.as_slice()),
+            (empty.as_slice(), lit.as_slice()),
+        ] {
             let legacy = encode4_pair(a, b).expect("legacy should code");
             let coded = encode4_pair_coded(a, b).expect("coded should code");
             assert!(
@@ -815,7 +869,8 @@ pub fn encode4(data: &[u8]) -> Option<Vec<u8>> {
     let tables = build_tables(&counts);
     let div = div_table(&tables.freq);
     let mut states = [RANS_L; ILV];
-    let mut bodies: [Vec<u8>; ILV] = std::array::from_fn(|_| Vec::with_capacity(data.len() / ILV + 16));
+    let mut bodies: [Vec<u8>; ILV] =
+        std::array::from_fn(|_| Vec::with_capacity(data.len() / ILV + 16));
     for i in (0..data.len()).rev() {
         let b = data[i];
         let prev = if i == 0 { 0u8 } else { data[i - 1] };
@@ -1338,7 +1393,11 @@ impl PairCtx for StateCtx {
         }
         let j = i - split;
         let p1 = if j == 0 { 0 } else { b[j - 1] };
-        let st = if j < first.len() { first[j] as usize } else { 0 };
+        let st = if j < first.len() {
+            first[j] as usize
+        } else {
+            0
+        };
         // SPEC §5.1.1.2 is `8 + (prev1 >> 5) + (first_of_run << 3)`: the fields are
         // *added*, not OR-ed. Writing `8 | ... | st << 3` is the same value as
         // `8 | (prev1 >> 5)` for both values of `st`, because `st << 3` is 8 and the
@@ -1388,7 +1447,11 @@ impl PairCtx for Order2Ctx {
         let j = i - split;
         let p1 = if j == 0 { 0 } else { b[j - 1] };
         let p2 = if j < 2 { 0 } else { b[j - 2] };
-        let st = if j < first.len() { first[j] as usize } else { 0 };
+        let st = if j < first.len() {
+            first[j] as usize
+        } else {
+            0
+        };
         // SPEC §5.1.1.2: `8 + (prev1 >> 5) + ((prev2 >> 7) << 3) + (first_of_run << 4)`.
         // The same OR-instead-of-add mistake as [`StateCtx`] was here, twice over: the
         // `prev2` bit lands on bit 3, which the base 8 already sets, and the
@@ -1542,7 +1605,11 @@ impl PairCtx for GramCtx {
     fn ctx_cls(_a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8], cls: &[u8]) -> usize {
         if i < split {
             let cur = cls.get(i).copied().unwrap_or(0);
-            let prev = if i == 0 { 0 } else { cls.get(i - 1).copied().unwrap_or(0) };
+            let prev = if i == 0 {
+                0
+            } else {
+                cls.get(i - 1).copied().unwrap_or(0)
+            };
             Self::struct_cls(prev, cur)
         } else {
             let j = i - split;
@@ -1580,7 +1647,11 @@ impl PairCtx for Gram8Ctx {
             (prev >> 5) as usize
         } else {
             let prev = if i == split {
-                if split == 0 { 0 } else { a[split - 1] }
+                if split == 0 {
+                    0
+                } else {
+                    a[split - 1]
+                }
             } else {
                 b[i - split - 1]
             };
@@ -1612,7 +1683,11 @@ impl PairCtx for Gram8Ctx {
     fn ctx_cls(a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8], cls: &[u8]) -> usize {
         if i < split {
             let cur = cls.get(i).copied().unwrap_or(0);
-            let prev = if i == 0 { 0 } else { cls.get(i - 1).copied().unwrap_or(0) };
+            let prev = if i == 0 {
+                0
+            } else {
+                cls.get(i - 1).copied().unwrap_or(0)
+            };
             Self::struct_cls(prev, cur)
         } else {
             Self::ctx(a, b, i, split, first)
@@ -1703,11 +1778,21 @@ macro_rules! small_struct_arm {
             }
 
             #[inline]
-            fn ctx_cls(a: &[u8], b: &[u8], i: usize, split: usize, first: &[u8],
-                       cls: &[u8]) -> usize {
+            fn ctx_cls(
+                a: &[u8],
+                b: &[u8],
+                i: usize,
+                split: usize,
+                first: &[u8],
+                cls: &[u8],
+            ) -> usize {
                 if i < split {
                     let cur = cls.get(i).copied().unwrap_or(0);
-                    let prev = if i == 0 { 0 } else { cls.get(i - 1).copied().unwrap_or(0) };
+                    let prev = if i == 0 {
+                        0
+                    } else {
+                        cls.get(i - 1).copied().unwrap_or(0)
+                    };
                     Self::struct_cls(prev, cur)
                 } else {
                     let j = i - split;
@@ -1898,7 +1983,12 @@ pub fn pair_costs4_with(a: &[u8], b: &[u8], first: &[u8], cls: &[u8]) -> [u64; 4
         c_o2[Order2Ctx::ctx(a, b, i, split, first)][sym] += 1;
         c_gram[GramCtx::ctx_cls(a, b, i, split, first, cls)][sym] += 1;
     }
-    [priced(&c_class), priced(&c_state), priced(&c_o2), priced(&c_gram)]
+    [
+        priced(&c_class),
+        priced(&c_state),
+        priced(&c_o2),
+        priced(&c_gram),
+    ]
 }
 
 /// The three literal rules priced in **one** pass over the split streams.
@@ -1940,12 +2030,7 @@ pub fn pair_costs3(a: &[u8], b: &[u8], first: &[u8]) -> [u64; 3] {
 ///
 /// Ratio-neutral by construction: the prices are the ones `pair_costs3` returns, and the
 /// map is the one `struct_classes_red` returns. One pass fewer, same bytes.
-pub fn pair_costs3_cls(
-    a: &[u8],
-    b: &[u8],
-    first: &[u8],
-    out_cls: &mut Vec<u8>,
-) -> [u64; 3] {
+pub fn pair_costs3_cls(a: &[u8], b: &[u8], first: &[u8], out_cls: &mut Vec<u8>) -> [u64; 3] {
     let split = a.len();
     let n = split + b.len();
     out_cls.clear();
@@ -1987,12 +2072,7 @@ pub fn pair_costs3_cls(
 ///
 /// The prices are the ones `pair_costs3` would return for these two rules; only the
 /// candidate set shrinks.
-pub fn pair_costs2_cls(
-    a: &[u8],
-    b: &[u8],
-    first: &[u8],
-    out_cls: &mut Vec<u8>,
-) -> [u64; 2] {
+pub fn pair_costs2_cls(a: &[u8], b: &[u8], first: &[u8], out_cls: &mut Vec<u8>) -> [u64; 2] {
     let split = a.len();
     let n = split + b.len();
     out_cls.clear();
@@ -2044,7 +2124,12 @@ pub fn pair_cost<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8]) -> u64 {
 }
 
 /// Encode `a ++ b` over [`ILV`] interleaved states under context rule `C`.
-fn encode_pair<C: PairCtx>(a: &[u8], b: &[u8], first: &[u8], coding: ModelCoding) -> Option<Vec<u8>> {
+fn encode_pair<C: PairCtx>(
+    a: &[u8],
+    b: &[u8],
+    first: &[u8],
+    coding: ModelCoding,
+) -> Option<Vec<u8>> {
     let classes = C::struct_classes(a).unwrap_or_default();
     encode_pair_cls::<C>(a, b, first, &classes, coding)
 }
@@ -2153,7 +2238,7 @@ fn peek(body: &[u8], pos: usize) -> u32 {
 /// The loop this replaces was `while state < RANS_L { state = state << 8 | next }`. It
 /// runs zero, one or two times, it is data-dependent on the decode itself, and on this
 /// box it is the single most expensive thing in the stage: deleting it outright (an
-/// ablation, `a measurement probe --features rans-ablate` variant 4) makes the pair decoder
+/// ablation, a measurement probe variant 4) makes the pair decoder
 /// **108 % faster on enwik8**, and the branchless form below recovers 17.2 % of that
 /// (the earlier notes §2).
 ///
@@ -2384,7 +2469,12 @@ pub fn encode4_pair_state(a: &[u8], b: &[u8], first: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Decoder counterpart of [`encode4_pair`] (method 12).
-pub fn decode4_pair(payload: &[u8], a: &mut Vec<u8>, b: &mut Vec<u8>, max_out: usize) -> Result<()> {
+pub fn decode4_pair(
+    payload: &[u8],
+    a: &mut Vec<u8>,
+    b: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<()> {
     decode_pair::<ClassCtx>(payload, a, b, max_out, ModelCoding::Legacy)
 }
 
@@ -2536,12 +2626,7 @@ pub fn decode4_pair_gram8(
 }
 
 /// [`encode4_pair_gram`] with the class map already derived, the form `fast` uses.
-pub fn encode4_pair_gram_cls(
-    a: &[u8],
-    b: &[u8],
-    first: &[u8],
-    cls: &[u8],
-) -> Option<Vec<u8>> {
+pub fn encode4_pair_gram_cls(a: &[u8], b: &[u8], first: &[u8], cls: &[u8]) -> Option<Vec<u8>> {
     encode_pair_cls::<GramCtx>(a, b, first, cls, ModelCoding::Coded)
 }
 
@@ -2660,7 +2745,11 @@ mod adversarial_tests {
             "Order2Ctx must use exactly its {} literal contexts",
             Order2Ctx::LIT
         );
-        assert_eq!(8 + Order2Ctx::LIT, Order2Ctx::N, "the table has no spare row");
+        assert_eq!(
+            8 + Order2Ctx::LIT,
+            Order2Ctx::N,
+            "the table has no spare row"
+        );
         assert_eq!(8 + StateCtx::LIT, StateCtx::N, "the table has no spare row");
     }
 
@@ -2673,7 +2762,9 @@ mod adversarial_tests {
     fn method_14_state_bit_separates_two_distributions() {
         let st: Vec<u8> = vec![0x41; 4];
         let n = 40_000usize;
-        let lit: Vec<u8> = (0..n).map(|j| if j % 2 == 0 { b'a' } else { b'b' }).collect();
+        let lit: Vec<u8> = (0..n)
+            .map(|j| if j % 2 == 0 { b'a' } else { b'b' })
+            .collect();
         let mut flags = vec![0u8; n];
         for (j, f) in flags.iter_mut().enumerate() {
             *f = (j % 2) as u8;
@@ -2702,8 +2793,14 @@ mod adversarial_tests {
             encode4_pair_state(&st, &lit, &[]).is_none(),
             "an empty state map is not something the reader can derive"
         );
-        assert!(encode4_pair_state(&st, &lit, &short).is_none(), "a short map");
-        assert!(encode4_pair_o2(&st, &lit, &[]).is_none(), "an empty map, order 2");
+        assert!(
+            encode4_pair_state(&st, &lit, &short).is_none(),
+            "a short map"
+        );
+        assert!(
+            encode4_pair_o2(&st, &lit, &[]).is_none(),
+            "an empty map, order 2"
+        );
         // ... and the map the reader does derive is accepted, and round-trips.
         if let Some(flags) = crate::fast::lit_run_flags(&st, lit.len()) {
             if flags.len() == lit.len() {
@@ -2745,8 +2842,7 @@ mod adversarial_tests {
             let coded = encode4_pair_state(&st, &lit, &flags).expect("state should code");
             assert_eq!(coded[0] as usize, CTX_PAIR_STATE, "24 contexts");
             let (mut a, mut b) = (Vec::new(), Vec::new());
-            decode4_pair_state(&coded, &mut a, &mut b, st.len() + lit.len())
-                .expect("decode state");
+            decode4_pair_state(&coded, &mut a, &mut b, st.len() + lit.len()).expect("decode state");
             assert_eq!(a, st, "{total}/{run}: state structure half");
             assert_eq!(b, lit, "{total}/{run}: state literal half");
 
@@ -2836,7 +2932,10 @@ mod round8_tests {
                 .unwrap_or_else(|| panic!("{total}/{run}: no map"));
             assert_eq!(map.len(), b.len(), "{total}/{run}: map length");
             assert_eq!(map[0], 1, "{total}/{run}: a run opens with a one");
-            assert!(map.iter().any(|&v| v == 0), "{total}/{run}: no run interior");
+            assert!(
+                map.iter().any(|&v| v == 0),
+                "{total}/{run}: no run interior"
+            );
             assert!(map.iter().any(|&v| v == 1), "{total}/{run}: no run opener");
         }
     }
@@ -2959,7 +3058,11 @@ mod round8_tests {
             "{tag}: the two-pass decode disagrees with the per-symbol rule"
         );
         assert_eq!(fb, rb, "{tag}: literal half (reference)");
-        assert_eq!(fa.len() + fb.len(), a.len() + b.len(), "{tag}: decoded length");
+        assert_eq!(
+            fa.len() + fb.len(),
+            a.len() + b.len(),
+            "{tag}: decoded length"
+        );
         true
     }
 
@@ -3013,8 +3116,12 @@ mod round8_tests {
                 // Method 12's legacy model header and 13's coded one: the split is the
                 // thing under test here, so it is what varies.
                 for (coding, name) in [(ModelCoding::Legacy, "12"), (ModelCoding::Coded, "13")] {
-                    if agree::<ClassCtx>(a, b, coding, &format!("{tag} method {name} split={split}"))
-                    {
+                    if agree::<ClassCtx>(
+                        a,
+                        b,
+                        coding,
+                        &format!("{tag} method {name} split={split}"),
+                    ) {
                         if name == "12" {
                             ran12 += 1;
                         } else {
@@ -3034,8 +3141,15 @@ mod round8_tests {
             let (st, lit) = token_stream(N + run, run);
             for tag in ["state", "o2"] {
                 let ok = match tag {
-                    "state" => agree::<StateCtx>(&st, &lit, ModelCoding::Coded, &format!("state run={run}")),
-                    _ => agree::<Order2Ctx>(&st, &lit, ModelCoding::Coded, &format!("o2 run={run}")),
+                    "state" => agree::<StateCtx>(
+                        &st,
+                        &lit,
+                        ModelCoding::Coded,
+                        &format!("state run={run}"),
+                    ),
+                    _ => {
+                        agree::<Order2Ctx>(&st, &lit, ModelCoding::Coded, &format!("o2 run={run}"))
+                    }
                 };
                 if ok {
                     ran14 += 1;
@@ -3123,7 +3237,10 @@ mod round8_tests {
                     Err(_) => panic!("method {name}: prefix of {cut} bytes panicked"),
                 }
             }
-            assert!(checked > 100, "method {name}: only {checked} prefixes checked");
+            assert!(
+                checked > 100,
+                "method {name}: only {checked} prefixes checked"
+            );
             for extra in 1..=8usize {
                 let mut long = payload.clone();
                 long.extend(std::iter::repeat(0xAAu8).take(extra));

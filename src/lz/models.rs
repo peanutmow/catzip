@@ -1161,7 +1161,10 @@ mod tests {
         for ctx in 0..JOINT_CTXS {
             pm.w[ctx] = 256;
         }
-        assert_eq!(price_literal_pmix::<2>(row, row, row, &pm, None, byte), single);
+        assert_eq!(
+            price_literal_pmix::<2>(row, row, row, &pm, None, byte),
+            single
+        );
         // A fresh APM is the identity until it learns (`apm_is_the_identity_until_
         // it_learns`), so including it cannot move the price either.
         let apm = Apm::new();

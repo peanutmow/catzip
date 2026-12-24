@@ -59,7 +59,7 @@ pub struct MatchFinder {
     /// dictionary blocks and `0` otherwise. Distances stay in window
     /// coordinates, so they are unaffected.
     origin: usize,
-    /// Chain nodes visited by `find`, for `a measurement probe`. Compiled in
+    /// Chain nodes visited by `find`, for a measurement probe. Compiled in
     /// only with the `probe-stats` feature: a release build pays nothing.
     #[cfg(feature = "probe-stats")]
     probes: std::cell::Cell<u64>,
@@ -163,7 +163,10 @@ impl MatchFinder {
         if i < self.origin {
             return NO_POS;
         }
-        self.prev_long.get(i - self.origin).copied().unwrap_or(NO_POS)
+        self.prev_long
+            .get(i - self.origin)
+            .copied()
+            .unwrap_or(NO_POS)
     }
 
     /// Issue the three table reads the *next* search will make.
@@ -298,11 +301,7 @@ impl MatchFinder {
     /// Link `pos` into the chains through buckets already computed by
     /// [`MatchFinder::buckets`].
     #[inline]
-    fn link(
-        &mut self,
-        pos: usize,
-        buckets: (Option<usize>, Option<usize>, Option<usize>),
-    ) {
+    fn link(&mut self, pos: usize, buckets: (Option<usize>, Option<usize>, Option<usize>)) {
         let (h2, h8, h4) = buckets;
         let i = pos - self.origin;
         if let Some(h) = h4 {
@@ -855,10 +854,16 @@ mod tests {
             // entry is a match that really is there.
             let mut last = (0u32, 0u32);
             for &(l, d) in out.iter() {
-                assert!(l > last.0 && d > last.1, "frontier not monotone at {pos}: {out:?}");
+                assert!(
+                    l > last.0 && d > last.1,
+                    "frontier not monotone at {pos}: {out:?}"
+                );
                 assert!(d as usize <= pos, "distance past the start at {pos}");
                 let n = MatchFinder::match_len(&data, pos - d as usize, pos, 273);
-                assert_eq!(n, l as usize, "candidate does not hold at {pos}: {l} at {d}");
+                assert_eq!(
+                    n, l as usize,
+                    "candidate does not hold at {pos}: {l} at {d}"
+                );
                 last = (l, d);
             }
         }

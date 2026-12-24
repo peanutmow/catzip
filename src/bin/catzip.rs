@@ -148,10 +148,10 @@ OPTIONS (compress)
                       cannot shrink
       --huff          put the fast lane's token stream through a canonical Huffman
                       stage: +11.7 % pooled ratio (3.088 -> 3.450) for 10-20 % of
-                      decode, so it is off by default (the work log, attempt 8)
+                      decode, so it is off by default
       --wide          let the fast lane name distances past 64 KiB through a three-byte
                       offset escape: +0.3 % of ratio on top of --huff on the tuning
-                      corpora, so it is off by default too (attempt 10)
+                      corpora, so it is off by default too
       --rans          put the token stream through the order-1 rANS stage. On by
                       default for `extra fast` (+12.5 % pooled ratio, 3.088 -> 3.475, for
                       21-31 % of decode); this flag turns it on for the other
@@ -427,7 +427,10 @@ fn progress_line(label: &str, p: Progress, elapsed: Duration, spin: u64) -> Stri
         if percent < 100.0 && rate > 0.0 {
             let eta = total.saturating_sub(p.bytes_done) as f64 / rate;
             if eta.is_finite() && eta < 359_999.0 {
-                line.push_str(&format!("  ETA {}", clock(Duration::from_secs(eta.ceil() as u64))));
+                line.push_str(&format!(
+                    "  ETA {}",
+                    clock(Duration::from_secs(eta.ceil() as u64))
+                ));
             }
         }
     }
@@ -652,7 +655,11 @@ fn main() -> ExitCode {
 /// `list`/`test`/`info` used to do) is how `catzip list a.catzip b.catzip` lists the wrong
 /// archive and still exits 0, and how `catzip test a.catzip --bogus` passes a typo off as
 /// a successful run.
-fn parse_single(args: &[String], cmd: &str, flags: &[&str]) -> Result<(PathBuf, Vec<usize>), String> {
+fn parse_single(
+    args: &[String],
+    cmd: &str,
+    flags: &[&str],
+) -> Result<(PathBuf, Vec<usize>), String> {
     let mut archive: Option<PathBuf> = None;
     let mut seen: Vec<usize> = Vec::new();
     let mut paths_only = false;
@@ -685,7 +692,9 @@ fn parse_single(args: &[String], cmd: &str, flags: &[&str]) -> Result<(PathBuf, 
 
 fn take_value(args: &[String], i: &mut usize, name: &str) -> Result<String, String> {
     *i += 1;
-    args.get(*i).cloned().ok_or_else(|| format!("{name} needs a value"))
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("{name} needs a value"))
 }
 
 fn cmd_compress(args: &[String]) -> ExitCode {
@@ -746,7 +755,8 @@ fn cmd_compress(args: &[String]) -> ExitCode {
                     }
                     if opts.blocks.is_some() {
                         return Err(
-                            "-b/--block-size and --blocks both fix the block geometry; pick one".into(),
+                            "-b/--block-size and --blocks both fix the block geometry; pick one"
+                                .into(),
                         );
                     }
                     opts.block_size = Some(n as usize);
@@ -759,7 +769,8 @@ fn cmd_compress(args: &[String]) -> ExitCode {
                     }
                     if opts.block_size.is_some() {
                         return Err(
-                            "-b/--block-size and --blocks both fix the block geometry; pick one".into(),
+                            "-b/--block-size and --blocks both fix the block geometry; pick one"
+                                .into(),
                         );
                     }
                     opts.blocks = Some(n);
@@ -797,7 +808,9 @@ fn cmd_compress(args: &[String]) -> ExitCode {
                 // the later flag won and the caller could not tell which archive it got.
                 "--dedupe-chunks" => {
                     if opts.no_dedupe_chunks {
-                        return Err("--dedupe-chunks and --no-dedupe-chunks are mutually exclusive".into());
+                        return Err(
+                            "--dedupe-chunks and --no-dedupe-chunks are mutually exclusive".into(),
+                        );
                     }
                     opts.dedupe_chunks = true;
                 }
@@ -814,7 +827,9 @@ fn cmd_compress(args: &[String]) -> ExitCode {
                 }
                 "--hash-bits" => {
                     let v = take_value(args, &mut i, "--hash-bits")?;
-                    let n: u32 = v.parse().map_err(|_| "hash bits must be 12..24".to_string())?;
+                    let n: u32 = v
+                        .parse()
+                        .map_err(|_| "hash bits must be 12..24".to_string())?;
                     if !(12..=24).contains(&n) {
                         return Err("hash bits must be 12..24".into());
                     }
@@ -822,7 +837,9 @@ fn cmd_compress(args: &[String]) -> ExitCode {
                 }
                 "--no-dedupe-chunks" => {
                     if opts.dedupe_chunks {
-                        return Err("--dedupe-chunks and --no-dedupe-chunks are mutually exclusive".into());
+                        return Err(
+                            "--dedupe-chunks and --no-dedupe-chunks are mutually exclusive".into(),
+                        );
                     }
                     opts.no_dedupe_chunks = true;
                 }
@@ -941,10 +958,7 @@ fn cmd_compress(args: &[String]) -> ExitCode {
                 (None, true) => "--profile".to_string(),
                 (None, false) => "default".to_string(),
             };
-            text.push_str(&format!(
-                "  profile: {} ({origin})\n",
-                opts.profile.name()
-            ));
+            text.push_str(&format!("  profile: {} ({origin})\n", opts.profile.name()));
             if s.dedup_saved_bytes > 0 {
                 text.push_str(&format!(
                     "  dedupe: {} bytes of exact duplicates reused\n",
@@ -1037,9 +1051,11 @@ fn cmd_extract(args: &[String]) -> ExitCode {
                     decode_memory = Some(n);
                 }
                 _ if a.starts_with('-') => {
-                    return Err(format!("unknown option {a}
+                    return Err(format!(
+                        "unknown option {a}
 
-try `catzip --help`"))
+try `catzip --help`"
+                    ))
                 }
                 _ => {
                     if archive.is_none() {
@@ -1110,7 +1126,11 @@ try `catzip --help`"))
             Err(e) => fail_err(&e),
         };
     }
-    let label = if verify_only { "Verifying" } else { "Extracting" };
+    let label = if verify_only {
+        "Verifying"
+    } else {
+        "Extracting"
+    };
     let live = progress_wanted(progress_choice).then(|| LiveProgress::start(label));
     let callback = live
         .as_ref()
@@ -1189,7 +1209,8 @@ fn list_into(w: &mut impl Write, ar: &Archive, long: bool) -> Result<(), Error> 
         };
         r.map_err(|e| Error::io(format!("write stdout: {e}"), &e))?;
     }
-    w.flush().map_err(|e| Error::io(format!("write stdout: {e}"), &e))
+    w.flush()
+        .map_err(|e| Error::io(format!("write stdout: {e}"), &e))
 }
 
 /// Write a command's stdout text; `code` is the exit code when the write lands.
@@ -1258,13 +1279,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             }
         }
     } else {
-        match ar.extract_with_progress(
-            std::path::Path::new("."),
-            &[],
-            threads,
-            true,
-            callback,
-        ) {
+        match ar.extract_with_progress(std::path::Path::new("."), &[], threads, true, callback) {
             Ok(r) => {
                 if let Some(live) = live {
                     live.finish(true);
@@ -1436,18 +1451,9 @@ fn info_text(ar: &Archive, archive: &std::path::Path) -> String {
             catformat::archive::format::features::BLOCK_DIGESTS,
             "block-digests",
         ),
-        (
-            catformat::archive::format::features::FAST_LZ4,
-            "fast-lz4",
-        ),
-        (
-            catformat::archive::format::features::BCJ2,
-            "bcj2",
-        ),
-        (
-            catformat::archive::format::features::BCJ3,
-            "bcj3",
-        ),
+        (catformat::archive::format::features::FAST_LZ4, "fast-lz4"),
+        (catformat::archive::format::features::BCJ2, "bcj2"),
+        (catformat::archive::format::features::BCJ3, "bcj3"),
         (
             catformat::archive::format::features::DEDUP_BY_INDEX,
             "dedup-by-index",
@@ -1463,10 +1469,7 @@ fn info_text(ar: &Archive, archive: &std::path::Path) -> String {
         // The capability bits a *filter* is declared under. They were missing from this
         // list, so `info` on an archive that carries one printed a feature word that did not
         // mention the id the block actually uses - the one thing this line is read for.
-        (
-            catformat::archive::format::features::DEFLATE,
-            "deflate",
-        ),
+        (catformat::archive::format::features::DEFLATE, "deflate"),
         (catformat::archive::format::features::TEXT, "text"),
     ];
     let mut names: Vec<String> = known
@@ -1610,7 +1613,14 @@ mod tests {
     #[test]
     fn the_synopsis_names_every_command_and_the_version_flag() {
         for cmd in [
-            "compress", "extract", "list", "test", "info", "repair", "--version", "--help",
+            "compress",
+            "extract",
+            "list",
+            "test",
+            "info",
+            "repair",
+            "--version",
+            "--help",
         ] {
             assert!(USAGE_BODY.contains(cmd), "the synopsis is missing {cmd}");
         }
@@ -1662,7 +1672,10 @@ mod level_tests {
         // `None` is what leaves `ultra`'s automatic passes on, and it is why 9 is the
         // smallest one.
         for n in 0..9 {
-            assert!(level_target(n).1.is_some(), "level {n} must pin its geometry");
+            assert!(
+                level_target(n).1.is_some(),
+                "level {n} must pin its geometry"
+            );
         }
     }
 }

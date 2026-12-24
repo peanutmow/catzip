@@ -159,12 +159,19 @@ mod tests {
     #[test]
     fn a_path_is_quoted_only_when_it_must_be() {
         assert_eq!(quote(Path::new(r"C:\w\a.catzip")), r"C:\w\a.catzip");
-        assert_eq!(quote(Path::new(r"C:\my work\a.catzip")), r#""C:\my work\a.catzip""#);
+        assert_eq!(
+            quote(Path::new(r"C:\my work\a.catzip")),
+            r#""C:\my work\a.catzip""#
+        );
     }
 
     #[test]
     fn the_verb_runs_this_program_with_a_flag_and_a_path() {
-        let cmd = command_line(Path::new(r"C:\Program Files\CAT Manager\catm.exe"), Verb::Extract, Path::new(r"C:\my work\a.catzip"));
+        let cmd = command_line(
+            Path::new(r"C:\Program Files\CAT Manager\catm.exe"),
+            Verb::Extract,
+            Path::new(r"C:\my work\a.catzip"),
+        );
         assert_eq!(
             cmd,
             r#""C:\Program Files\CAT Manager\catm.exe" --extract "C:\my work\a.catzip""#
@@ -213,7 +220,10 @@ mod tests {
 
     #[test]
     fn the_shell_switches_are_recognised() {
-        assert_eq!(Args::parse(["catm.exe".into(), ARG_SHELL_ADD.into()]).shell, Some(true));
+        assert_eq!(
+            Args::parse(["catm.exe".into(), ARG_SHELL_ADD.into()]).shell,
+            Some(true)
+        );
         assert_eq!(
             Args::parse(["catm.exe".into(), ARG_SHELL_REMOVE.into()]).shell,
             Some(false)

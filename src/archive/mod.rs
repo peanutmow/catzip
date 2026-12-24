@@ -6,7 +6,7 @@
 //! - [`Writer`]/[`create`] to build an archive,
 //! - [`Archive`] to list, test, extract one member or everything.
 //!
-//! The format itself is specified in `the format specification`.
+//! The format itself is specified in `the format definition`.
 
 pub mod entry;
 pub mod format;
@@ -20,10 +20,16 @@ pub use entry::{Entry, EntryKind};
 pub use index::{BlockDesc, Index};
 pub use progress::{Progress, ProgressCallback};
 pub use reader::{Archive, ExtractReport, RecoveryGroup, RepairReport};
-pub use writer::{create, create_stream, default_threads, plan_threads, Options, Summary, PLAN_WIDTH};
+pub use writer::{
+    create, create_stream, default_threads, plan_threads, Options, Summary, PLAN_WIDTH,
+};
 
 /// Library-level convenience: compress `inputs` into `archive`.
-pub fn compress(archive: &std::path::Path, inputs: &[std::path::PathBuf], opts: &Options) -> crate::Result<Summary> {
+pub fn compress(
+    archive: &std::path::Path,
+    inputs: &[std::path::PathBuf],
+    opts: &Options,
+) -> crate::Result<Summary> {
     writer::create(archive, inputs, opts)
 }
 
@@ -36,7 +42,7 @@ pub use crate::codec::Profile;
 /// hide it behind, so the count is measured rather than reasoned about: the question
 /// "does a `-T 1` run still pay for the pipeline" is answered by how many threads it
 /// spawns, and each one can then be priced against the in-process spawn floor
-/// (`a measurement probe floor`). Diagnostic only; the answer is one relaxed atomic load at
+/// (a measurement probe). Diagnostic only; the answer is one relaxed atomic load at
 /// a site that is about to create a thread.
 pub(crate) mod spawn_trace {
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -377,12 +383,12 @@ const NO_FOLLOW_CREATE: bool = false;
 ///
 /// So the create is opened with [`FILE_FLAG_OPEN_REPARSE_POINT`] (`O_NOFOLLOW` on unix):
 /// whatever is at the member's name, the create may not follow it. That is the same rule
-/// the format specification §6 states - "MUST NOT write through a symlink while creating a member" - and it
+/// the format definition §6 states - "MUST NOT write through a symlink while creating a member" - and it
 /// is strictly stronger than the stat it replaces, because there is no longer a window
 /// between the question and the create for a link to appear in.
 ///
 /// What it is *not*: a test for anything else. A destination that is somebody's second name
-/// is still replaced (the format specification §9: an extraction overwrites its destinations, and tar does
+/// is still replaced (the format definition §9: an extraction overwrites its destinations, and tar does
 /// the same), and a member name that is a directory still fails with the same `create
 /// <path>: ...` error it did before. Only the reparse-point case changes behaviour, and it
 /// keeps its exact message: the classification costs one `symlink_metadata`, and only on
@@ -390,7 +396,7 @@ const NO_FOLLOW_CREATE: bool = false;
 /// The refusal for a reparse point at a member's own destination.
 ///
 /// A destination that is somebody's second name is a filesystem obstruction, not damage in
-/// the archive: `the format specification` §9 forbids writing through it, and `Error::Path` is the class that
+/// the archive: `the format definition` §9 forbids writing through it, and `Error::Path` is the class that
 /// says so - exit 1, the path named, and no claim that the archive is corrupt. A valid
 /// archive cannot name a file where it stored a symlink (§4 I5), so a reparse point here is
 /// always the destination's.
@@ -458,7 +464,7 @@ pub(crate) fn create_member(path: &std::path::Path) -> crate::Result<std::fs::Fi
 ///   in it, and whichever renamed last left an archive neither had produced;
 /// * reader: a `<dest>.catzip-partial` that was a hard link to a user file emptied that file
 ///   and left the member's bytes in it - a 53-byte `keep.bin` came out as the member's own
-///   35 bytes, as a second name for the extracted `a.txt` (`a regression test`).
+///   35 bytes, as a second name for the extracted `a.txt` (a regression test).
 ///
 /// So a staging name is *taken*, never opened: whatever is there is unlinked first, and
 /// the new file is created with `create_new`, which cannot adopt a name that appears in
@@ -468,7 +474,7 @@ pub(crate) fn create_member(path: &std::path::Path) -> crate::Result<std::fs::Fi
 ///
 /// A *destination* name is deliberately not this function's business: a 1.9 extraction
 /// writes the member itself with `File::create`, and replacing a destination that is
-/// somebody's second name is what an extraction says it does (the format specification §9; tar does the
+/// somebody's second name is what an extraction says it does (the format definition §9; tar does the
 /// same). The staging name is the one name a run promises to own.
 ///
 /// On Windows the new file is also opened with `FILE_SHARE_READ` alone, which is what
@@ -562,7 +568,7 @@ pub(crate) fn open_staging_for_write(path: &std::path::Path) -> std::io::Result<
 
 /// The staging name is a claim, and the claim is what a *handle* enforces.
 ///
-/// `a regression test` proves the end-to-end half (a hard link at the name keeps its
+/// a regression test proves the end-to-end half (a hard link at the name keeps its
 /// bytes, a directory refuses the run, two runs into one destination produce one archive).
 /// These two are the half underneath it, which nothing pinned before: the share mode the
 /// staging file is opened with is the only thing on Windows that makes "the file at this
@@ -616,10 +622,7 @@ mod tests {
             unlink.is_err(),
             "a staging name this run took was unlinked out from under it: {unlink:?}"
         );
-        let create = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&p);
+        let create = fs::OpenOptions::new().write(true).create_new(true).open(&p);
         assert!(
             create.is_err(),
             "a second run created the name a first run still holds"

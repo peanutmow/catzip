@@ -171,7 +171,10 @@ mod tests {
         for c in ALL {
             assert_eq!(ProfileChoice::from_key(c.key()), Some(c));
         }
-        assert_eq!(ProfileChoice::from_key("fastplus"), Some(ProfileChoice::FastPlus));
+        assert_eq!(
+            ProfileChoice::from_key("fastplus"),
+            Some(ProfileChoice::FastPlus)
+        );
         assert_eq!(ProfileChoice::from_key("ultra"), Some(ProfileChoice::Ultra));
         assert_eq!(ProfileChoice::from_key(""), None);
     }

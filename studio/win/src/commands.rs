@@ -11,8 +11,8 @@ use std::path::PathBuf;
 
 use catm_core::job::{Event, Handle, Sink};
 use catm_core::ops;
-use catm_core::Cancel;
 use catm_core::profile::ProfileChoice;
+use catm_core::Cancel;
 
 use crate::app::{app, file_name, message_box, trace, write_dump};
 use crate::dialogs;
@@ -97,7 +97,10 @@ fn finish(outcome: catm_core::Outcome) {
             set_window_text(a.hwnd, &title);
             fill_list();
             a.open_ms = unsafe { (GetTickCount64)().saturating_sub(a.start_tick) };
-            trace(&format!("rows {}", a.view.as_ref().map(|v| v.rows.len()).unwrap_or(0)));
+            trace(&format!(
+                "rows {}",
+                a.view.as_ref().map(|v| v.rows.len()).unwrap_or(0)
+            ));
             if let Some(i) = a.hook_select.take() {
                 ui::select_row(i);
                 update_status();
@@ -211,7 +214,9 @@ fn finish(outcome: catm_core::Outcome) {
 /// The overwrite prompt, for the screenshot harness's `prompt` state.
 fn prompt_hook() {
     let a = app();
-    let Some(dest) = a.hook_dest.clone() else { return };
+    let Some(dest) = a.hook_dest.clone() else {
+        return;
+    };
     let plan = match a.view.as_ref() {
         Some(view) => ops::plan_extract(view, &dest, &[]),
         None => return,
@@ -219,7 +224,10 @@ fn prompt_hook() {
     if plan.conflicts.is_empty() {
         return;
     }
-    trace(&format!("overwrite-prompt {} conflict(s)", plan.conflicts.len()));
+    trace(&format!(
+        "overwrite-prompt {} conflict(s)",
+        plan.conflicts.len()
+    ));
     let text = format!(
         "{} of the {} file(s) to extract already exist in\n{}\n\n\
          Yes: replace them\nNo: keep them and extract the rest\nCancel: extract nothing",
@@ -255,7 +263,11 @@ pub fn command(cmd: usize) {
         CMD_EXTRACT_TO => dialogs::show_extract_dialog(),
         CMD_EXTRACT_HERE => {
             let Some(path) = a.path.clone() else {
-                message_box("Extract here", "No archive is open.", MB_OK | MB_ICONINFORMATION);
+                message_box(
+                    "Extract here",
+                    "No archive is open.",
+                    MB_OK | MB_ICONINFORMATION,
+                );
                 return;
             };
             let dest = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -282,7 +294,12 @@ pub fn command(cmd: usize) {
             trace("test");
             let progress = dialogs::show_progress_dialog("Testing the archive");
             a.progress = Some(progress);
-            let handle = ops::test(path, a.settings.threads, sink_for(a.dispatch), Cancel::new());
+            let handle = ops::test(
+                path,
+                a.settings.threads,
+                sink_for(a.dispatch),
+                Cancel::new(),
+            );
             start(handle);
             dialogs::run_modal(a.progress.as_ref().unwrap().hwnd);
         }
@@ -291,8 +308,12 @@ pub fn command(cmd: usize) {
             trace("verify-stored");
             let progress = dialogs::show_progress_dialog("Hashing stored payloads");
             a.progress = Some(progress);
-            let handle =
-                ops::verify_stored(path, a.settings.threads, sink_for(a.dispatch), Cancel::new());
+            let handle = ops::verify_stored(
+                path,
+                a.settings.threads,
+                sink_for(a.dispatch),
+                Cancel::new(),
+            );
             start(handle);
             dialogs::run_modal(a.progress.as_ref().unwrap().hwnd);
         }
@@ -348,7 +369,11 @@ pub fn command(cmd: usize) {
             let message = match result {
                 Ok(()) => format!(
                     "Context-menu entries {} for this user.",
-                    if a.settings.shell_menu { "added" } else { "removed" }
+                    if a.settings.shell_menu {
+                        "added"
+                    } else {
+                        "removed"
+                    }
                 ),
                 Err(e) => e,
             };
@@ -400,7 +425,9 @@ pub fn start_progress_hook() {
         }
         return;
     }
-    let Some(corpus) = a.hook_sources.first().cloned() else { return };
+    let Some(corpus) = a.hook_sources.first().cloned() else {
+        return;
+    };
     let dest = a
         .hook_dest
         .clone()
@@ -423,7 +450,9 @@ pub fn start_progress_hook() {
 /// The `failed` state needs a file that cannot be opened as an archive.
 pub fn start_failed_hook() {
     let a = app();
-    let Some(path) = a.hook_archive.clone() else { return };
+    let Some(path) = a.hook_archive.clone() else {
+        return;
+    };
     let handle = ops::open(path, sink_for(a.dispatch), Cancel::new());
     start(handle);
 }

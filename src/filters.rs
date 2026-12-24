@@ -24,7 +24,7 @@
 //! The ids below are the *payload-internal* ones: a codec method that carries a
 //! filter byte (the legacy `METHOD_*_FILTERED` variants) writes one of these, and
 //! `cm`/`fast`/`lz` validate it with [`is_known`]. They are **not** the ids in a
-//! block header: the container's filter byte follows `the format specification` §5.2 and
+//! block header: the container's filter byte follows `the format definition` §5.2 and
 //! `crate::codec::{FILTER_NONE, FILTER_BCJ, FILTER_RECORDS, FILTER_PREV}`.
 //!
 //! The two disagree at 2..4 (`DELTA2`/`DELTA4`/`WORDS` here, `RECORDS` and the
@@ -131,7 +131,7 @@ pub const FILTER_BCJ2: u8 = 9;
 /// derive id 9's site list from the filtered bytes, and a writer that silently converted
 /// more sites under the same id would produce an archive that decodes to the wrong bytes
 /// on a conforming 1.10 reader. Id 10 is refused at the header by such a reader through
-/// `features::BCJ3`, which is the rule the format specification §5.2 states.
+/// `features::BCJ3`, which is the rule the format definition §5.2 states.
 ///
 /// Length-preserving and payload-free, like ids 1 and 9: only operand bytes change.
 pub const FILTER_BCJ3: u8 = 10;
@@ -172,7 +172,7 @@ pub fn is_known(id: u8) -> bool {
 /// five, so this - not [`is_known`] - is the right check for the CM/LZ/FAST method
 /// headers. Using `is_known` there accepted `[10][4]...` and decoded the filtered
 /// bytes as if they were plain, which is a silent misdecode of a hostile block and
-/// the one thing the format specification §5.2 forbids.
+/// the one thing the format definition §5.2 forbids.
 pub fn is_in_place(id: u8) -> bool {
     matches!(
         id,
@@ -194,7 +194,14 @@ mod hostile_filter_tests {
             assert!(is_known(id), "id {id} is a known filter");
             assert!(!is_in_place(id), "id {id} cannot be inverted in place");
         }
-        for id in [FILTER_NONE, FILTER_X86, FILTER_DELTA2, FILTER_DELTA4, FILTER_BCJ2, FILTER_BCJ3] {
+        for id in [
+            FILTER_NONE,
+            FILTER_X86,
+            FILTER_DELTA2,
+            FILTER_DELTA4,
+            FILTER_BCJ2,
+            FILTER_BCJ3,
+        ] {
             assert!(is_in_place(id), "id {id} must stay accepted");
         }
     }
@@ -207,9 +214,14 @@ mod hostile_filter_tests {
         let mut header = vec![2u8]; // two columns
         header.extend_from_slice(&u32::MAX.to_le_bytes()); // nrows
         header.extend_from_slice(&0u32.to_le_bytes()); // prefix
-        header.extend_from_slice(b"a,b
-");
-        assert!(column_decode(&header).is_none(), "an impossible row count must be refused");
+        header.extend_from_slice(
+            b"a,b
+",
+        );
+        assert!(
+            column_decode(&header).is_none(),
+            "an impossible row count must be refused"
+        );
     }
 
     /// `ncol` is read straight out of the payload and may be 64, and `mask >> ncol` is
@@ -237,7 +249,10 @@ mod hostile_filter_tests {
                     column_delta_decode(&payload)
                 };
                 if header == COLUMN_DELTA_HEADER && mask != 0 {
-                    assert!(decoded.is_none(), "mask {mask:#x} over 64 columns must be refused");
+                    assert!(
+                        decoded.is_none(),
+                        "mask {mask:#x} over 64 columns must be refused"
+                    );
                 }
             }
         }
@@ -253,7 +268,10 @@ mod hostile_filter_tests {
         mz[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
         mz.resize(0x40 + 24, 0);
         mz[0x40..0x44].copy_from_slice(b"PE\0\0");
-        assert!(!is_managed_assembly(&mz), "a header with no optional part is not managed");
+        assert!(
+            !is_managed_assembly(&mz),
+            "a header with no optional part is not managed"
+        );
         mz.extend_from_slice(&[0x0b, 0x01]);
         let _ = is_managed_assembly(&mz);
     }
@@ -261,7 +279,7 @@ mod hostile_filter_tests {
 
 /// XOR `data` against `reference` (self-inverse, so encode and decode are the same
 /// call). Returns `false`, changing nothing, when `reference` is shorter than `data`:
-/// a partial XOR leaves the tail as filtered bytes, which is the one outcome the format specification
+/// a partial XOR leaves the tail as filtered bytes, which is the one outcome the format definition
 /// §5.2 forbids. Both callers check the length first, so this is the belt to their
 /// braces - but a `pub` function whose failure mode is a half-inverted block is a trap.
 #[must_use]
@@ -1251,8 +1269,7 @@ pub fn x86_bcj(data: &mut [u8], decode: bool) {
 /// x86-64: the displacement is an address, not a value, so the same table or global is
 /// reached from every site that uses it.
 const RIP_OPCODES: [u8; 16] = [
-    0x01, 0x03, 0x21, 0x23, 0x29, 0x2B, 0x31, 0x33, 0x39, 0x3B, 0x85, 0x87, 0x89, 0x8B, 0x8D,
-    0xFF,
+    0x01, 0x03, 0x21, 0x23, 0x29, 0x2B, 0x31, 0x33, 0x39, 0x3B, 0x85, 0x87, 0x89, 0x8B, 0x8D, 0xFF,
 ];
 
 /// Position of the ModRM byte of a RIP-relative instruction starting at `p`, or `None`.
@@ -1361,7 +1378,7 @@ pub fn x86_bcj2(data: &mut [u8], decode: bool) {
 /// is an exact bijection. `5` is what [`x86_bcj2`] ships.
 ///
 /// Measurement hook, not a format: a filter id may only name all three. It exists so one
-/// build can price every subset on the same block (`a measurement probe`).
+/// build can price every subset on the same block (a measurement probe).
 #[doc(hidden)]
 pub fn x86_bcj2_classes(data: &mut [u8], decode: bool, classes: u8) {
     let second = ((classes & 2) >> 1) | ((classes & 4) >> 1);
@@ -1397,12 +1414,12 @@ pub fn x86_bcj2_classes(data: &mut [u8], decode: bool, classes: u8) {
 const RIP_0F: &[u8] = &[
     0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, // movups/movss/movupd/movsd/unpck
     0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, // movaps/movapd/cvtpi2ps/ucomiss
-    0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D,
-    0x4E, 0x4F, // cmovcc r, r/m
+    0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E,
+    0x4F, // cmovcc r, r/m
     0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E,
     0x5F, // sqrtps .. divpd, and/andn/or/xor/add/mul/cvt/sub/min/max
-    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D,
-    0x6E, 0x6F, // punpck/pack/pcmp/movd/movq/movdqa
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E,
+    0x6F, // punpck/pack/pcmp/movd/movq/movdqa
     0x74, 0x75, 0x76, // pcmpeq
     0x7E, 0x7F, // movd/movq/movdqu stores
     0xAF, // imul r, r/m
@@ -1493,14 +1510,22 @@ impl<'a> ColumnSplit<'a> {
         // may have been cut anywhere, so its comma count says nothing.
         let second_nl = data[first_nl..].iter().position(|&b| b == b'\n')? + first_nl + 1;
         let prefix = &data[..first_nl];
-        let ncol = data[first_nl..second_nl - 1].iter().filter(|&&b| b == b',').count() + 1;
+        let ncol = data[first_nl..second_nl - 1]
+            .iter()
+            .filter(|&&b| b == b',')
+            .count()
+            + 1;
         if !(2..=64).contains(&ncol) {
             return None;
         }
         let mut rows: Vec<&[u8]> = Vec::with_capacity(1024);
         let mut at = first_nl;
         while at < data.len() {
-            let Some(end) = data[at..].iter().position(|&b| b == b'\n').map(|p| at + p + 1) else {
+            let Some(end) = data[at..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|p| at + p + 1)
+            else {
                 break;
             };
             let line = &data[at..end - 1];
@@ -1536,7 +1561,9 @@ impl<'a> ColumnSplit<'a> {
     fn write(&self, only: u64, out: &mut Vec<u8>) -> Option<u64> {
         let delta = only != 0;
         let cols: Vec<Vec<&'a [u8]>> = if delta {
-            (0..self.ncol).map(|c| self.column(c)).collect::<Option<Vec<_>>>()?
+            (0..self.ncol)
+                .map(|c| self.column(c))
+                .collect::<Option<Vec<_>>>()?
         } else {
             Vec::new()
         };
@@ -1759,7 +1786,11 @@ pub fn column_delta_decode(encoded: &[u8]) -> Option<Vec<u8>> {
     if encoded.len() < COLUMN_DELTA_HEADER {
         return None;
     }
-    let mask = u64::from_le_bytes(encoded[COLUMN_HEADER..COLUMN_DELTA_HEADER].try_into().ok()?);
+    let mask = u64::from_le_bytes(
+        encoded[COLUMN_HEADER..COLUMN_DELTA_HEADER]
+            .try_into()
+            .ok()?,
+    );
     column_inverse(encoded, COLUMN_DELTA_HEADER, mask)
 }
 
@@ -2161,8 +2192,13 @@ mod tests {
         for i in 0..40_000u32 {
             text.extend_from_slice(b"the quick brown fox jumps over the lazy dog ");
             if i % 7 == 0 {
-                text.extend_from_slice(format!("identifier_{i} value_{i}
-").as_bytes());
+                text.extend_from_slice(
+                    format!(
+                        "identifier_{i} value_{i}
+"
+                    )
+                    .as_bytes(),
+                );
             }
         }
         text.extend_from_slice(&[0u8; 64]);
@@ -2196,7 +2232,15 @@ mod tests {
     #[test]
     fn one_byte_word_codes_round_trip() {
         let mut prose = Vec::new();
-        let words = ["the", "of", "and", "compression", "archive", "format", "block"];
+        let words = [
+            "the",
+            "of",
+            "and",
+            "compression",
+            "archive",
+            "format",
+            "block",
+        ];
         let mut x = 0x2545_F491u32;
         while prose.len() < 200_000 {
             x ^= x << 13;
@@ -2240,7 +2284,10 @@ mod tests {
                 "binary must round-trip when the transform takes it"
             );
         } else {
-            assert_eq!(enc, binary, "a declining transform returns the block unchanged");
+            assert_eq!(
+                enc, binary,
+                "a declining transform returns the block unchanged"
+            );
         }
 
         // Truncated and malformed streams are refusals, not panics.
@@ -2249,7 +2296,7 @@ mod tests {
             let _ = words_decode_1b(&enc[..cut]);
         }
         let mut bad = enc.clone();
-        bad[1] = bad[0];  // escape byte equal to a declared code byte
+        bad[1] = bad[0]; // escape byte equal to a declared code byte
         assert!(words_decode_1b(&bad).is_none() || words_decode_1b(&bad).is_some());
     }
 
@@ -2514,13 +2561,16 @@ mod tests {
             match r % 13 {
                 0 | 1 => {
                     v.push(if r & 2 == 0 { 0xE8 } else { 0xE9 });
-                    let d: u32 =
-                        (r >> 8) % 8192 + if r & 4 == 0 { 0 } else { 0xFFFF_E000 };
+                    let d: u32 = (r >> 8) % 8192 + if r & 4 == 0 { 0 } else { 0xFFFF_E000 };
                     v.extend_from_slice(&d.to_le_bytes());
                 }
                 2 | 3 => {
                     v.push(0x48);
-                    v.push(*RIP_OPCODES.get((r >> 5) as usize % RIP_OPCODES.len()).unwrap());
+                    v.push(
+                        *RIP_OPCODES
+                            .get((r >> 5) as usize % RIP_OPCODES.len())
+                            .unwrap(),
+                    );
                     v.push(0x05);
                     v.extend_from_slice(&((r >> 3) % 65_536).to_le_bytes());
                 }
@@ -2560,9 +2610,15 @@ mod tests {
         let frames: [&[u8]; 5] = [
             &[0x48, 0x0F, 0x10, 0x05, 0x11, 0x22, 0x33, 0x44, 0x90],
             &[0x0F, 0x28, 0x05, 0xFF, 0xFF, 0xFF, 0xFF, 0x90],
-            &[0x4C, 0x8D, 0x05, 0x05, 0x00, 0x00, 0x00, 0x0F, 0x8B, 0x05, 0x77, 0x11],
-            &[0xE8, 0x01, 0x02, 0x03, 0x00, 0xE9, 0xFE, 0xFF, 0xFF, 0xFF, 0x90, 0x90],
-            &[0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x0F, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00],
+            &[
+                0x4C, 0x8D, 0x05, 0x05, 0x00, 0x00, 0x00, 0x0F, 0x8B, 0x05, 0x77, 0x11,
+            ],
+            &[
+                0xE8, 0x01, 0x02, 0x03, 0x00, 0xE9, 0xFE, 0xFF, 0xFF, 0xFF, 0x90, 0x90,
+            ],
+            &[
+                0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x0F, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00,
+            ],
         ];
         for (f, frame) in frames.iter().enumerate() {
             for n in 0..=frame.len() {
@@ -2666,7 +2722,13 @@ mod tests {
     fn bcj3_is_bcj2_plus_the_0f_class() {
         let mut cases: Vec<(&str, Vec<u8>)> = vec![
             ("pe", pseudo_executable(20_000)),
-            ("rip-only", bcj3_soup(8_000, 0xDEAD_BEEF).iter().map(|b| b & 0xF0).collect()),
+            (
+                "rip-only",
+                bcj3_soup(8_000, 0xDEAD_BEEF)
+                    .iter()
+                    .map(|b| b & 0xF0)
+                    .collect(),
+            ),
         ];
         // A stream with no `0F` byte at all: the two ids must agree byte for byte.
         let mut no0f = Vec::new();
@@ -2680,7 +2742,10 @@ mod tests {
             let mut b = data.clone();
             x86_bcj3(&mut b, false);
             if name == "no-0f" {
-                assert_eq!(a, b, "{name}: with no 0F byte the two ids must be identical");
+                assert_eq!(
+                    a, b,
+                    "{name}: with no 0F byte the two ids must be identical"
+                );
             }
             // The composition is pinned: BCJ2's output with the 0F pass on top.
             let mut c = a.clone();
@@ -2709,85 +2774,85 @@ mod tests {
     fn bcj_window_skip_matches_byte_scan() {
         // The pre-skip scan, verbatim, so the oracle cannot drift from the claim.
         #[allow(clippy::all)]
-    fn byte_scan(data: &mut [u8], decode: bool) {
-        const MASK_TO_BIT_NUMBER: [u32; 5] = [0, 1, 2, 2, 3];
-        let size = data.len();
-        if size < 5 {
-            return;
-        }
-        let now_pos: u32 = 0;
-        let mut prev_mask: u32 = 0;
-        let mut prev_pos: u32 = now_pos.wrapping_sub(5);
-        let limit = size - 5;
-        let mut buffer_pos = 0usize;
-
-        while buffer_pos <= limit {
-            let b0 = data[buffer_pos];
-            if b0 != 0xE8 && b0 != 0xE9 {
-                buffer_pos += 1;
-                continue;
+        fn byte_scan(data: &mut [u8], decode: bool) {
+            const MASK_TO_BIT_NUMBER: [u32; 5] = [0, 1, 2, 2, 3];
+            let size = data.len();
+            if size < 5 {
+                return;
             }
-            let here = now_pos.wrapping_add(buffer_pos as u32);
-            let offset = here.wrapping_sub(prev_pos);
-            prev_pos = here;
-            if offset > 5 {
-                prev_mask = 0;
-            } else {
-                for _ in 0..offset {
-                    prev_mask &= 0x77;
-                    prev_mask <<= 1;
+            let now_pos: u32 = 0;
+            let mut prev_mask: u32 = 0;
+            let mut prev_pos: u32 = now_pos.wrapping_sub(5);
+            let limit = size - 5;
+            let mut buffer_pos = 0usize;
+
+            while buffer_pos <= limit {
+                let b0 = data[buffer_pos];
+                if b0 != 0xE8 && b0 != 0xE9 {
+                    buffer_pos += 1;
+                    continue;
                 }
-            }
-
-            let b = data[buffer_pos + 4];
-            if test_ms_byte(b) && (prev_mask >> 1) <= 4 && (prev_mask >> 1) != 3 {
-                let mut src = ((b as u32) << 24)
-                    | ((data[buffer_pos + 3] as u32) << 16)
-                    | ((data[buffer_pos + 2] as u32) << 8)
-                    | (data[buffer_pos + 1] as u32);
-
-                let mut dest;
-                loop {
-                    let pos_plus = now_pos.wrapping_add(buffer_pos as u32).wrapping_add(5);
-                    dest = if decode {
-                        src.wrapping_sub(pos_plus)
-                    } else {
-                        src.wrapping_add(pos_plus)
-                    };
-                    if prev_mask == 0 {
-                        break;
+                let here = now_pos.wrapping_add(buffer_pos as u32);
+                let offset = here.wrapping_sub(prev_pos);
+                prev_pos = here;
+                if offset > 5 {
+                    prev_mask = 0;
+                } else {
+                    for _ in 0..offset {
+                        prev_mask &= 0x77;
+                        prev_mask <<= 1;
                     }
-                    let i = MASK_TO_BIT_NUMBER[(prev_mask >> 1) as usize];
-                    let bb = (dest >> (24 - i * 8)) as u8;
-                    if !test_ms_byte(bb) {
-                        break;
-                    }
-                    // The reference relies on a 32-bit shift here; make the edge
-                    // case (i == 0) explicitly defined: it masks nothing.
-                    let bits = 32 - i * 8;
-                    let mask = if bits >= 32 {
-                        u32::MAX
-                    } else {
-                        (1u32 << bits) - 1
-                    };
-                    src = dest ^ mask;
                 }
-                let hi = ((dest >> 24) & 1).wrapping_sub(1);
-                data[buffer_pos + 4] = !hi as u8;
-                data[buffer_pos + 3] = (dest >> 16) as u8;
-                data[buffer_pos + 2] = (dest >> 8) as u8;
-                data[buffer_pos + 1] = dest as u8;
-                buffer_pos += 5;
-                prev_mask = 0;
-            } else {
-                buffer_pos += 1;
-                prev_mask |= 1;
-                if test_ms_byte(b) {
-                    prev_mask |= 0x10;
+
+                let b = data[buffer_pos + 4];
+                if test_ms_byte(b) && (prev_mask >> 1) <= 4 && (prev_mask >> 1) != 3 {
+                    let mut src = ((b as u32) << 24)
+                        | ((data[buffer_pos + 3] as u32) << 16)
+                        | ((data[buffer_pos + 2] as u32) << 8)
+                        | (data[buffer_pos + 1] as u32);
+
+                    let mut dest;
+                    loop {
+                        let pos_plus = now_pos.wrapping_add(buffer_pos as u32).wrapping_add(5);
+                        dest = if decode {
+                            src.wrapping_sub(pos_plus)
+                        } else {
+                            src.wrapping_add(pos_plus)
+                        };
+                        if prev_mask == 0 {
+                            break;
+                        }
+                        let i = MASK_TO_BIT_NUMBER[(prev_mask >> 1) as usize];
+                        let bb = (dest >> (24 - i * 8)) as u8;
+                        if !test_ms_byte(bb) {
+                            break;
+                        }
+                        // The reference relies on a 32-bit shift here; make the edge
+                        // case (i == 0) explicitly defined: it masks nothing.
+                        let bits = 32 - i * 8;
+                        let mask = if bits >= 32 {
+                            u32::MAX
+                        } else {
+                            (1u32 << bits) - 1
+                        };
+                        src = dest ^ mask;
+                    }
+                    let hi = ((dest >> 24) & 1).wrapping_sub(1);
+                    data[buffer_pos + 4] = !hi as u8;
+                    data[buffer_pos + 3] = (dest >> 16) as u8;
+                    data[buffer_pos + 2] = (dest >> 8) as u8;
+                    data[buffer_pos + 1] = dest as u8;
+                    buffer_pos += 5;
+                    prev_mask = 0;
+                } else {
+                    buffer_pos += 1;
+                    prev_mask |= 1;
+                    if test_ms_byte(b) {
+                        prev_mask |= 0x10;
+                    }
                 }
             }
         }
-    }
 
         let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
         // Every short length against four fills, which covers the `size < 5` return,
@@ -2823,7 +2888,11 @@ mod tests {
             while v.len() < 20_000 {
                 let r = next();
                 v.push(if (r as u32 % 100) < dense {
-                    if r & 1 == 0 { 0xE8 } else { 0xE9 }
+                    if r & 1 == 0 {
+                        0xE8
+                    } else {
+                        0xE9
+                    }
                 } else {
                     r
                 });
@@ -2839,7 +2908,8 @@ mod tests {
                 let mut want = orig.clone();
                 byte_scan(&mut want, decode);
                 assert_eq!(
-                    got, want,
+                    got,
+                    want,
                     "window skip changed the {decode} output of a {what} case of {} bytes",
                     orig.len()
                 );
@@ -3090,10 +3160,22 @@ mod word_tests {
         assert_eq!(column_delta_decode(&delta).unwrap(), data);
         // Columns: id (digits), created_at (digits + `:`), name (no digits in the layout
         // template - `userN` ends in a digit but not at a fixed position), amount (digits).
-        let mask = u64::from_le_bytes(delta[COLUMN_HEADER..COLUMN_DELTA_HEADER].try_into().unwrap());
+        let mask = u64::from_le_bytes(
+            delta[COLUMN_HEADER..COLUMN_DELTA_HEADER]
+                .try_into()
+                .unwrap(),
+        );
         assert_eq!(mask & 1, 1, "id is all digits");
-        assert_eq!(mask >> 1 & 1, 1, "created_at is digits and fixed separators");
-        assert_eq!(mask >> 2 & 1, 0, "the name column has no fixed digit layout");
+        assert_eq!(
+            mask >> 1 & 1,
+            1,
+            "created_at is digits and fixed separators"
+        );
+        assert_eq!(
+            mask >> 2 & 1,
+            0,
+            "the name column has no fixed digit layout"
+        );
         assert_eq!(mask >> 3 & 1, 1, "amount is all digits");
         assert_eq!(mask >> 4, 0, "no bit above ncol");
     }
@@ -3110,8 +3192,14 @@ mod word_tests {
         assert!(data.len() > 512);
         assert!(column_encode(&data).is_some());
         // `alpha0`..`alpha59` are not one width, so neither column has a layout.
-        assert!(column_delta_samples(&data, 16 << 10).is_none(), "no column is offered");
-        assert!(column_delta_encode(&data, 0b11).is_none(), "a dead transform must not be recorded");
+        assert!(
+            column_delta_samples(&data, 16 << 10).is_none(),
+            "no column is offered"
+        );
+        assert!(
+            column_delta_encode(&data, 0b11).is_none(),
+            "a dead transform must not be recorded"
+        );
     }
 
     #[test]
@@ -3120,7 +3208,11 @@ mod word_tests {
         let mut delta = column_delta_encode(&data, 0b1011).expect("a table");
         // ncol is the first byte; a bit at or above it names a column that is not there.
         let ncol = delta[0] as u32;
-        let mut mask = u64::from_le_bytes(delta[COLUMN_HEADER..COLUMN_DELTA_HEADER].try_into().unwrap());
+        let mut mask = u64::from_le_bytes(
+            delta[COLUMN_HEADER..COLUMN_DELTA_HEADER]
+                .try_into()
+                .unwrap(),
+        );
         mask |= 1 << ncol;
         delta[COLUMN_HEADER..COLUMN_DELTA_HEADER].copy_from_slice(&mask.to_le_bytes());
         assert!(column_delta_decode(&delta).is_none());

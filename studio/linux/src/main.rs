@@ -18,7 +18,7 @@
 //! GTK3 development libraries and no cross toolchain, so it has never been
 //! through `cargo build`. `studio/core` was built and tested there; this
 //! front-end was not, and the earlier notes says so rather than implying a
-//! green build it does not have. `studio/linux/README.md` lists how to build it
+//! green build it does not have. `the Linux notes` lists how to build it
 //! and which gtk-rs calls to look at first if the compiler disagrees.
 
 mod icons;
@@ -63,7 +63,11 @@ const BUTTONS: [(usize, &str, &str); 9] = [
     (CMD_TEST, "_Test", "Test"),
     (CMD_VERIFY, "_Verify stored", "Verify stored"),
     (CMD_INFO, "_Info", "Info"),
-    (CMD_REPAIR, "_Repair to a new name...", "Repair to a new name..."),
+    (
+        CMD_REPAIR,
+        "_Repair to a new name...",
+        "Repair to a new name...",
+    ),
     (CMD_FIND, "Fi_nd...", "Find..."),
 ];
 
@@ -158,7 +162,9 @@ impl App {
     /// The dump the harness reads instead of guessing what the window shows. The
     /// keys are the Windows build's; `hc` has no meaning on GTK and is 0.
     fn write_dump(&self) {
-        let Some(path) = self.dump.as_ref() else { return };
+        let Some(path) = self.dump.as_ref() else {
+            return;
+        };
         let selected = self
             .tree
             .selection()
@@ -321,13 +327,11 @@ fn start_job(a: &mut App, handle: Handle) {
 fn on_event(ui: &AppRef, event: Event) {
     match event {
         Event::Phase(text) => {
-            {
-                let mut a = ui.borrow_mut();
-                a.phase = text.clone();
-                a.trace(&format!("phase {text}"));
-                if let Some(progress) = a.progress.as_ref() {
-                    progress.phase.set_text(&text);
-                }
+            let mut a = ui.borrow_mut();
+            a.phase = text.clone();
+            a.trace(&format!("phase {text}"));
+            if let Some(progress) = a.progress.as_ref() {
+                progress.phase.set_text(&text);
             }
         }
         Event::Progress(progress) => {
@@ -621,7 +625,12 @@ fn show_view(ui: &AppRef, preview: &PreviewText) {
 fn show_find(ui: &AppRef) {
     let (dialog, area) = dialog_shell(ui, "Find", 400, 130);
     area.set_spacing(8);
-    area.pack_start(&gtk::Label::with_mnemonic("_Name contains:"), false, false, 0);
+    area.pack_start(
+        &gtk::Label::with_mnemonic("_Name contains:"),
+        false,
+        false,
+        0,
+    );
     let entry = gtk::Entry::new();
     area.pack_start(&entry, false, false, 0);
     dialog.add_button("_Cancel", gtk::ResponseType::Cancel);
@@ -685,13 +694,22 @@ fn show_extract_dialog(ui: &AppRef) {
             a.settings
                 .last_dir
                 .clone()
-                .or_else(|| a.path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())))
+                .or_else(|| {
+                    a.path
+                        .as_ref()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                })
                 .unwrap_or_else(|| PathBuf::from(".")),
             a.path.clone(),
         )
     };
     let Some(archive) = archive else {
-        message(ui, gtk::MessageType::Info, "Extract to", "No archive is open.");
+        message(
+            ui,
+            gtk::MessageType::Info,
+            "Extract to",
+            "No archive is open.",
+        );
         return;
     };
     let chooser = gtk::FileChooserDialog::new(
@@ -992,9 +1010,7 @@ fn show_add_dialog(ui: &AppRef, sources: Vec<PathBuf>) {
                 settings.timings = check.active();
             }
             settings.recovery = match (&recovery, &recovery_blocks) {
-                (Some(check), Some(spin)) if check.active() => {
-                    Some((spin.value() as u32).max(1))
-                }
+                (Some(check), Some(spin)) if check.active() => Some((spin.value() as u32).max(1)),
                 _ => None,
             };
             settings.block_mib = size.as_ref().and_then(|combo| match combo.active() {
@@ -1288,7 +1304,12 @@ fn main() {
     let dump = env("CATM_DUMP").map(PathBuf::from);
     let state = env("CATM_STATE").unwrap_or_default();
     let mut sources: Vec<PathBuf> = env("CATM_SOURCES")
-        .map(|list| list.split(';').filter(|p| !p.is_empty()).map(PathBuf::from).collect())
+        .map(|list| {
+            list.split(';')
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
         .unwrap_or_default();
     sources.extend(args.add.clone());
 
@@ -1382,7 +1403,9 @@ fn main() {
         hook_state: state.clone(),
         hook_select: env("CATM_SELECT").and_then(|v| v.parse().ok()),
         hook_sources: sources,
-        hook_archive: env("CATM_ARCHIVE").map(PathBuf::from).or_else(|| args.open.clone()),
+        hook_archive: env("CATM_ARCHIVE")
+            .map(PathBuf::from)
+            .or_else(|| args.open.clone()),
         hook_dest: env("CATM_DEST").map(PathBuf::from),
         send: send.clone(),
     };
@@ -1403,7 +1426,12 @@ fn main() {
     let archive = gtk::Menu::new();
     let tools = gtk::Menu::new();
     let help = gtk::Menu::new();
-    for (label, menu) in [("_File", &file), ("_Archive", &archive), ("_Tools", &tools), ("_Help", &help)] {
+    for (label, menu) in [
+        ("_File", &file),
+        ("_Archive", &archive),
+        ("_Tools", &tools),
+        ("_Help", &help),
+    ] {
         let item = gtk::MenuItem::with_mnemonic(label);
         item.set_submenu(Some(menu));
         menubar.append(&item);
@@ -1583,7 +1611,9 @@ fn main() {
         });
     }
 
-    ui.borrow_mut().advanced_item.set_active(ui.borrow().advanced_shown);
+    ui.borrow_mut()
+        .advanced_item
+        .set_active(ui.borrow().advanced_shown);
     {
         let mut a = ui.borrow_mut();
         apply_advanced(&mut a);

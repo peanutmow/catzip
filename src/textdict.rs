@@ -48,7 +48,7 @@
 //! [`decode`] restores the input exactly or returns `None`; every length is checked, no index
 //! is taken without a bound, and a table entry that runs past the end of the stream is refused
 //! rather than read. The block filter calls it and compares the result with the block, so a
-//! transform that could not reproduce its input never reaches an archive (`the format specification` §5.2,
+//! transform that could not reproduce its input never reaches an archive (`the format definition` §5.2,
 //! "never partially applied").
 
 use crate::varint::{read_varint, write_varint};
@@ -96,7 +96,12 @@ pub struct Config {
 impl Config {
     /// The dictionary alone, at a given size.
     pub const fn dict(dict_max: usize) -> Config {
-        Config { dict_max, case: false, digit: false, space: false }
+        Config {
+            dict_max,
+            case: false,
+            digit: false,
+            space: false,
+        }
     }
 
     pub const fn flags(&self) -> u8 {
@@ -123,7 +128,12 @@ impl Config {
 /// The numbers behind each field are in the earlier notes (section 2.131) and in the round's own
 /// table; the short version is that the three folds and the dictionary were priced one at a
 /// time on the same pool and only the ones that came out negative are on.
-pub const SHIPPED: Config = Config { dict_max: 128, case: false, digit: true, space: true };
+pub const SHIPPED: Config = Config {
+    dict_max: 128,
+    case: false,
+    digit: true,
+    space: true,
+};
 
 /// A byte value that is rare in `data` and not in `taken`.
 ///
@@ -471,7 +481,10 @@ fn choose(data: &[u8], cfg: &Config) -> (Vec<Entry>, u8) {
         if gain <= cost {
             break;
         }
-        entries.push(Entry { word: word.to_vec(), code: Code::One(v) });
+        entries.push(Entry {
+            word: word.to_vec(),
+            code: Code::One(v),
+        });
         wi += 1;
         bi += 1;
     }
@@ -485,7 +498,10 @@ fn choose(data: &[u8], cfg: &Config) -> (Vec<Entry>, u8) {
         if word.len() <= 2 || (count as u64) * (word.len() as u64 - 2) <= word.len() as u64 + 1 {
             continue;
         }
-        entries.push(Entry { word: word.to_vec(), code: Code::Two(j) });
+        entries.push(Entry {
+            word: word.to_vec(),
+            code: Code::Two(j),
+        });
         j += 1;
     }
     // Three-byte codes: the same test one byte wider, which pays from four bytes up.
@@ -496,7 +512,10 @@ fn choose(data: &[u8], cfg: &Config) -> (Vec<Entry>, u8) {
         if word.len() <= 3 || (count as u64) * (word.len() as u64 - 3) <= word.len() as u64 + 1 {
             continue;
         }
-        entries.push(Entry { word: word.to_vec(), code: Code::Three(k) });
+        entries.push(Entry {
+            word: word.to_vec(),
+            code: Code::Three(k),
+        });
         k += 1;
     }
     (entries, esc)
@@ -509,9 +528,18 @@ fn choose(data: &[u8], cfg: &Config) -> (Vec<Entry>, u8) {
 /// carry nothing but the word: their code is their position in their class.
 fn dict_header(entries: &[Entry], esc: u8) -> Vec<u8> {
     let mut h = vec![esc];
-    let one: Vec<&Entry> = entries.iter().filter(|e| matches!(e.code, Code::One(_))).collect();
-    let two: Vec<&Entry> = entries.iter().filter(|e| matches!(e.code, Code::Two(_))).collect();
-    let three: Vec<&Entry> = entries.iter().filter(|e| matches!(e.code, Code::Three(_))).collect();
+    let one: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| matches!(e.code, Code::One(_)))
+        .collect();
+    let two: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| matches!(e.code, Code::Two(_)))
+        .collect();
+    let three: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| matches!(e.code, Code::Three(_)))
+        .collect();
     write_varint(&mut h, one.len() as u64);
     for e in one {
         let Code::One(b) = e.code else { continue };
@@ -775,9 +803,21 @@ pub fn decode(data: &[u8]) -> Option<Vec<u8>> {
             words.push(data[pos..end].to_vec());
             pos = end;
         }
-        dict = Some((esc, Dict { one, words, two, three_base }));
+        dict = Some((
+            esc,
+            Dict {
+                one,
+                words,
+                two,
+                three_base,
+            },
+        ));
     }
-    let bitmap_len = if flags & FLAG_CASE != 0 { (nbits + 7) / 8 } else { 0 };
+    let bitmap_len = if flags & FLAG_CASE != 0 {
+        (nbits + 7) / 8
+    } else {
+        0
+    };
     // The tails were appended by the folds, so the dictionary pass saw them too and the
     // inverse has to run over them before they are cut back off - in the reverse of the
     // order they were written: the digit stream first, then the case bitmap.
@@ -832,7 +872,12 @@ mod tests {
     fn round_trip(data: &[u8], cfg: &Config) {
         let enc = encode(data, cfg);
         let dec = decode(&enc).expect("decode");
-        assert_eq!(dec, data, "round trip failed for {cfg:?} on {} bytes", data.len());
+        assert_eq!(
+            dec,
+            data,
+            "round trip failed for {cfg:?} on {} bytes",
+            data.len()
+        );
     }
 
     #[test]
@@ -855,13 +900,25 @@ mod tests {
         d.extend_from_slice(&[0, 0, 0, 255, 255, 0x7f]);
         d.extend_from_slice(b"The The The The the 0000000 123456789012345 \t\t\t   ");
         for dict in [0usize, 1, 8, 4096] {
-            round_trip(&d, &Config { dict_max: dict, case: true, digit: true, space: true });
+            round_trip(
+                &d,
+                &Config {
+                    dict_max: dict,
+                    case: true,
+                    digit: true,
+                    space: true,
+                },
+            );
         }
     }
 
     #[test]
     fn a_block_with_no_words_still_round_trips() {
-        for d in [vec![0u8; 5000], vec![0xffu8; 5000], (0..5000u32).map(|i| i as u8).collect()] {
+        for d in [
+            vec![0u8; 5000],
+            vec![0xffu8; 5000],
+            (0..5000u32).map(|i| i as u8).collect(),
+        ] {
             for dict in [1usize, 64] {
                 round_trip(&d, &Config::dict(dict));
             }
@@ -871,7 +928,12 @@ mod tests {
     /// A flags byte of 0 names no pass, so it is damage rather than an identity transform.
     #[test]
     fn an_empty_encoding_is_refused() {
-        let cfg = Config { dict_max: 0, case: false, digit: false, space: false };
+        let cfg = Config {
+            dict_max: 0,
+            case: false,
+            digit: false,
+            space: false,
+        };
         assert_eq!(encode(b"anything", &cfg), vec![0u8]);
         assert!(decode(&[0u8]).is_none());
     }
@@ -918,8 +980,17 @@ mod tests {
     fn the_case_pass_makes_the_two_capitalisations_one_stream() {
         let a = b"The Cat sat on the MAT.".to_vec();
         let b = b"the cat sat on the MAT.".to_vec();
-        let cfg = Config { dict_max: 0, case: true, digit: false, space: false };
-        assert_eq!(case_encode(&a).0, case_encode(&b).0, "folding must unite the two forms");
+        let cfg = Config {
+            dict_max: 0,
+            case: true,
+            digit: false,
+            space: false,
+        };
+        assert_eq!(
+            case_encode(&a).0,
+            case_encode(&b).0,
+            "folding must unite the two forms"
+        );
         assert_eq!(decode(&encode(&a, &cfg)).unwrap(), a);
         assert_eq!(decode(&encode(&b, &cfg)).unwrap(), b);
     }
@@ -940,7 +1011,12 @@ mod tests {
             d.push((x >> 24) as u8);
         }
         let enc = encode(&d, &Config::dict(256));
-        assert!(enc.len() <= d.len() + 256, "grew {} -> {}", d.len(), enc.len());
+        assert!(
+            enc.len() <= d.len() + 256,
+            "grew {} -> {}",
+            d.len(),
+            enc.len()
+        );
         assert_eq!(decode(&enc).unwrap(), d);
     }
 

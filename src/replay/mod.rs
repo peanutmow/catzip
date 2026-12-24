@@ -464,7 +464,7 @@ pub fn read_container(buf: &[u8], expected_len: usize) -> Result<Vec<u8>, String
 /// cases on purpose: the block carries no container ([`ReplayError::NotApplicable`], i.e. no
 /// zip, no PNG IDAT and no GIF - never guessed at), or the container this build wrote does not
 /// rebuild the block byte for byte. The second is the self-check every filter with a
-/// non-trivial inverse runs at *encode* time (`the format specification` §5.2, "never partially applied"), and
+/// non-trivial inverse runs at *encode* time (`the format definition` §5.2, "never partially applied"), and
 /// it is what lets the writer record the id without a second thought.
 ///
 /// The walk is dropped before the inverse allocates, so the peak is the container plus one
@@ -494,7 +494,7 @@ pub fn apply(data: &[u8]) -> Option<Vec<u8>> {
 /// Does a block of `raw` bytes whose filtered payload is `container` bytes fit the two header
 /// fields the archive has to declare it in?
 ///
-/// Two limits, both from `the format specification` §8. The **declared** transformed length is refused by
+/// Two limits, both from `the format definition` §8. The **declared** transformed length is refused by
 /// [`crate::archive::reader`]'s `declared_transform_len` above `MAX_BLOCK_RAW`, because it is
 /// the number a decoder sizes a buffer from. And `stored_len` - the varint plus the coded
 /// payload - is refused above `MAX_BLOCK_STORED`; the encoder only ever keeps a coded payload
@@ -547,10 +547,7 @@ mod tests {
         assert!(declaration_fits(raw, raw + raw / 4));
         assert!(!declaration_fits(raw, MAX_BLOCK_RAW as usize + 1));
         assert!(declaration_fits(raw, MAX_BLOCK_RAW as usize));
-        assert!(!declaration_fits(
-            MAX_BLOCK_STORED as usize - 8,
-            raw
-        ));
+        assert!(!declaration_fits(MAX_BLOCK_STORED as usize - 8, raw));
         assert!(declaration_fits(MAX_BLOCK_STORED as usize - 16, raw));
         // 1.16x a 64 MiB block is 76 MiB: the shape this rule exists for.
         let big = 64 << 20;
@@ -565,10 +562,7 @@ mod tests {
             .map(|i| b"the quick brown fox jumps over the lazy dog\n"[(i % 44) as usize])
             .collect();
         assert!(!looks_replayable(&text));
-        assert!(matches!(
-            walk(&text, Options::default()),
-            Ok(Walk { .. })
-        ));
+        assert!(matches!(walk(&text, Options::default()), Ok(Walk { .. })));
         let w = walk(&text, Options::default()).unwrap();
         assert!(w.segments.is_empty(), "text must yield no segments");
         assert!(apply(&text).is_none(), "and the filter must decline it");

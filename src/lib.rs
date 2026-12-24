@@ -21,17 +21,17 @@ pub mod varint;
 pub mod cm;
 pub mod fast;
 pub mod filters;
+pub mod huff;
 pub mod jsonkeys;
 pub mod logts;
 pub mod ltpl;
 pub mod lz;
-pub mod huff;
 pub mod pq;
 pub mod rans;
 pub mod rc;
 pub mod recdate;
-pub mod rectab;
 pub mod records;
+pub mod rectab;
 pub mod scratch;
 pub mod stats;
 pub mod x86ctx;
@@ -53,7 +53,7 @@ pub mod xxh64;
 
 /// The container replay: filter id 11's forward transform and its inverse.
 ///
-/// It lives in the library, not in the measurement probes, because the archive *and* the probes must run
+/// It lives in the library, not in an example binary, because the archive *and* the probes must run
 /// one implementation: the filter is recorded on a block only where this module's inverse has
 /// already reproduced it, and a probe that restated the same file with a second copy could
 /// prove a container the writer does not actually write.

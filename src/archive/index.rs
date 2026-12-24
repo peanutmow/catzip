@@ -22,7 +22,7 @@ pub struct BlockDesc {
 }
 
 /// What the index's digest table holds, which is a property of the *archive's* version and
-/// therefore travels beside the bytes rather than inside them (`the format specification` §5.5).
+/// therefore travels beside the bytes rather than inside them (`the format definition` §5.5).
 ///
 /// The table is the one part of the index that is not compressible and not derivable, so its
 /// shape is also the biggest per-member cost in a small archive: eight bytes for every entry
@@ -131,7 +131,7 @@ impl Index {
         if layout == DigestLayout::PerBlock {
             // The table is exactly one slot per block and the count is not carried, so the
             // payload's length is the only thing that says how long it is - and a table of
-            // the wrong length is a refusal, never a table read one slot off (`the format specification`
+            // the wrong length is a refusal, never a table read one slot off (`the format definition`
             // §5.5). The two shapes a broken or hostile writer produces are named apart:
             // a short table leaves a *named block* without a digest, which is why the
             // refusal says which one, and a long one names no block because none is
@@ -142,11 +142,11 @@ impl Index {
                 if tail < need {
                     return Err(Error::Block {
                         index: (tail / 8) as u64,
-                        what: "the index's digest table has no slot for this block (the format specification §5.5)",
+                        what: "the index's digest table has no slot for this block",
                     });
                 }
                 return Err(Error::Corrupt(
-                    "the index's digest table is longer than the block count (the format specification §5.5)",
+                    "the index's digest table is longer than the block count",
                 ));
             }
             let mut digests = Vec::with_capacity(nblocks as usize);
@@ -237,8 +237,20 @@ mod tests {
     fn a_per_block_table_is_implied_by_the_block_count() {
         let idx = Index {
             blocks: vec![
-                BlockDesc { record_offset: 30, raw_len: 4096, stored_len: 1000, codec: 2, filter: 0 },
-                BlockDesc { record_offset: 5000, raw_len: 4096, stored_len: 900, codec: 2, filter: 0 },
+                BlockDesc {
+                    record_offset: 30,
+                    raw_len: 4096,
+                    stored_len: 1000,
+                    codec: 2,
+                    filter: 0,
+                },
+                BlockDesc {
+                    record_offset: 5000,
+                    raw_len: 4096,
+                    stored_len: 900,
+                    codec: 2,
+                    filter: 0,
+                },
             ],
             digests: vec![0xAA, 0xBB],
             layout: DigestLayout::PerBlock,
@@ -267,8 +279,20 @@ mod tests {
     fn starts_are_prefix_sums() {
         let idx = Index {
             blocks: vec![
-                BlockDesc { record_offset: 0, raw_len: 10, stored_len: 5, codec: 0, filter: 0 },
-                BlockDesc { record_offset: 9, raw_len: 20, stored_len: 9, codec: 0, filter: 0 },
+                BlockDesc {
+                    record_offset: 0,
+                    raw_len: 10,
+                    stored_len: 5,
+                    codec: 0,
+                    filter: 0,
+                },
+                BlockDesc {
+                    record_offset: 9,
+                    raw_len: 20,
+                    stored_len: 9,
+                    codec: 0,
+                    filter: 0,
+                },
             ],
             digests: vec![],
             layout: DigestLayout::Dense,

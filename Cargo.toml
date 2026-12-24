@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Alice
 [package]
 name = "catformat"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.82"
 description = "CAT: a block-based archive format with per-block codec choice"

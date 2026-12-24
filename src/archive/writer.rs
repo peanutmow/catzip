@@ -60,7 +60,7 @@ pub const PLAN_WIDTH: usize = 24;
 /// `-T` is a scheduling knob: it must buy speed and nothing else, or two runs of the same
 /// command on the same input produce two different archives and no benchmark row can be
 /// compared across the flag. Measured before that rule: 23 of the 51 (corpus, lane) pairs
-/// in `an earlier benchmark` had a different ratio at `-T 1` and `-T 24`,
+/// in an earlier benchmark had a different ratio at `-T 1` and `-T 24`,
 /// `enwik8 max` by 3.5 % - 32 MiB blocks at one thread against 8.3 MiB at twenty-four.
 ///
 /// Testing hook: `CAT_PLAN_THREADS` pins the width the plan assumes, the same way
@@ -114,7 +114,10 @@ fn thread_sized_block(
     };
     let target = ((plan_width.max(1) as u64) / lanes).max(1);
     let cap = profile.block_size();
-    debug_assert!(cap >= speed_floor, "the profile cap is below the plan's floor");
+    debug_assert!(
+        cap >= speed_floor,
+        "the profile cap is below the plan's floor"
+    );
     if total_bytes.div_ceil(cap as u64) >= target {
         return cap;
     }
@@ -714,11 +717,7 @@ fn walk_always_spawn() -> bool {
 /// Order is preserved exactly - levels are enumerated in parallel but children
 /// are sorted by name, and `emit` flattens depth-first - so the archive is
 /// byte-identical to the serial walk's.
-fn walk_parallel(
-    inputs: &[PathBuf],
-    outputs: &[PathBuf],
-    threads: usize,
-) -> Result<Vec<Scanned>> {
+fn walk_parallel(inputs: &[PathBuf], outputs: &[PathBuf], threads: usize) -> Result<Vec<Scanned>> {
     let mut roots: Vec<(PathBuf, String)> = Vec::with_capacity(inputs.len());
     for input in inputs {
         roots.push((input.clone(), root_name(input)?));
@@ -762,9 +761,8 @@ fn walk_parallel(
         };
         let parts: Vec<&[PathBuf]> = level.chunks(chunk).collect();
         // One chunk means no second pair of hands; a one-path chunk means no work.
-        let share_out = |part: &&[PathBuf]| {
-            walk_always_spawn() || (parts.len() > 1 && part.len() > 1)
-        };
+        let share_out =
+            |part: &&[PathBuf]| walk_always_spawn() || (parts.len() > 1 && part.len() > 1);
         std::thread::scope(|s| {
             // Spawn first, so the chunks left on this thread run beside the threads
             // rather than in front of them.
@@ -847,7 +845,7 @@ const DEDUPE_MIN_REMOVED_PCT: u64 = 5;
 /// spends 44.8 ms of 45.5 in `read` and 0.0 ms in `hash`; on a 4 MiB corpus of four 1 MiB
 /// members, where every member has a content key, it spends 1.5 and 0.4.
 ///
-/// Measured (`an earlier benchmark`, paired, `-T 1`, min of nine): the phase saturates at eight
+/// Measured (an earlier benchmark, paired, `-T 1`, min of nine): the phase saturates at eight
 /// workers - `tree` 45.5 -> 9.1 ms between `-T 1` and `-T 8`, `smallfiles` 51.3 -> 9.8 -
 /// and does not improve past that, because the filter driver serialises metadata work. Eight
 /// is therefore the cap: below `-T` it never narrows the pass, above it never oversubscribes
@@ -1004,7 +1002,8 @@ fn similar_slices(a: &[u8], b: &[u8]) -> u32 {
 fn similar_files(a: &Path, b: &Path) -> Result<u32> {
     const PREFIX: u64 = 8 << 20;
     fn head(path: &Path) -> Result<Vec<u8>> {
-        let f = File::open(path).map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
+        let f =
+            File::open(path).map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
         let mut buf = Vec::with_capacity(1 << 20);
         f.take(PREFIX)
             .read_to_end(&mut buf)
@@ -1026,7 +1025,8 @@ fn hash_file_probed(path: &Path, probe: Option<(&mut DupProbe, u64)>) -> Result<
         DG_MEMBERS.fetch_add(1, Ordering::Relaxed);
     }
     let t_open = dg_now(on);
-    let mut f = File::open(path).map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
+    let mut f =
+        File::open(path).map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
     let mut h = Xxh64::new();
     // Sized to the file, capped at the old figure: a tree of small files was paying a
     // 1 MiB allocation, and a 1 MiB first touch of it, to read a few kilobytes - 1723
@@ -1211,7 +1211,6 @@ impl DupProbe {
             (self.hits * 1000 / self.samples) as u32
         }
     }
-
 }
 
 /// Bytes of physical memory, or `None` where the machine will not say.
@@ -1219,7 +1218,7 @@ impl DupProbe {
 /// Standard library only, so no dependency is added for one number: a Windows FFI to
 /// `GlobalMemoryStatusEx` in `kernel32`, and `/proc/meminfo`'s `MemTotal` elsewhere. A
 /// `None` is not an error - [`pool_budget`] then keeps the caller's figure, which is
-/// exactly the pre-an earlier sweep behaviour on a target that cannot report memory.
+/// exactly the previous behaviour on a target that cannot report memory.
 ///
 /// **The one `unsafe` in this crate, and it is per-item.** `src/lib.rs:11` is
 /// `#![deny(unsafe_code)]` and the library rules say "no `unsafe`"; the only way to ask
@@ -1299,7 +1298,7 @@ const POOL_BUDGET_MAX: u64 = 16 << 30;
 ///
 /// `--pool-memory` when set, else a quarter of physical memory clamped to
 /// [`POOL_BUDGET_MIN`]..[`POOL_BUDGET_MAX`], else - on a machine that cannot report its
-/// memory - the `memory` figure the caller passed, which is the pre-an earlier sweep behaviour.
+/// memory - the `memory` figure the caller passed, which is the previous behaviour.
 ///
 /// `memory` is **not** a ceiling on this figure and the floor is why: the pool shipped at
 /// exactly 4 GiB whatever the machine had, so a quarter of a small box still rounds up to
@@ -1413,7 +1412,8 @@ impl PhaseTrace {
             return;
         }
         let now = Instant::now();
-        self.marks.push((what, now.duration_since(self.at).as_secs_f64() * 1e3));
+        self.marks
+            .push((what, now.duration_since(self.at).as_secs_f64() * 1e3));
         self.at = now;
     }
 
@@ -1541,13 +1541,13 @@ static POOL_AVAIL_NS: AtomicUsize = AtomicUsize::new(0);
 /// Four clocks, all per process (they accumulate across archives, like `POOL_*`, so a
 /// one-archive CLI run is the case they are meant for):
 ///
-/// * `feed`  the producer's `next_block`, which on the caller's thread is the read. With
+/// * `feed` the producer's `next_block`, which on the caller's thread is the read. With
 ///   the pipeline thread on, this thread only *waits* on the bounded channel, so `feed`
 ///   is then the exposed read time rather than the read time.
 /// * `enc`   `encode_window`: the whole window, so it includes the emitting this thread
 ///   does while the pool is still working. It is the window's wall clock, not a stage of
 ///   its own, and that is the number a pipeline change has to move.
-/// * `emit`  the sum of the per-block emit work: header format, `write_all` of every
+/// * `emit` the sum of the per-block emit work: header format, `write_all` of every
 ///   payload, the digests, the parity. Summed across blocks, so with the streamed emit it
 ///   can exceed `enc` only if the emitter were the only thing running.
 /// * `spawn` the part of the window spent inside `std::thread::scope` spawning the
@@ -1564,7 +1564,7 @@ static STAGE_SPAWN_NS: AtomicUsize = AtomicUsize::new(0);
 ///
 /// `enc` is one worker's whole block: `codec::encode_with_history` and then
 /// [`block_digests`]' two XXH64 passes. They are different resources - a parse with a
-/// match copy against a linear memory walk - and an earlier sweep's "the encode is 5-12 % of a
+/// match copy against a linear memory walk - and an earlier sweep "the encode is 5-12 % of a
 /// pack" was a statement about their sum. Pricing them apart is what lets the container's
 /// share be subtracted before a codec change is judged, and it is the pair of numbers a
 /// checksum change has to move.
@@ -1691,7 +1691,7 @@ fn encode_and_digest(
 /// Which cross-block window the `balanced` lane uses, read once (an earlier sweep).
 ///
 /// The default is `""`: `balanced` blocks stay independent and the archive is
-/// byte-identical to the pre-an earlier sweep build. `chain` (an earlier sweep's measured arm) primes block *i* with
+/// byte-identical to the previous build. `chain` (an earlier sweep's measured arm) primes block *i* with
 /// the raw previous block - the contract `mid` and `max` already use (`BLOCK_FLAG_HISTORY`,
 /// decoded in order) - and `anchor` primes every block with the archive's first block
 /// (the `ultra` contract, which still decodes in parallel).
@@ -1738,7 +1738,9 @@ where
     // the serial schedule, 2 relaxes the target from `2n <= threads` to `n <= threads`
     // (one candidate per core rather than one per spare core). An unset or unknown
     // value is the shipped policy.
-    let policy = std::env::var("CAT_INBLOCK").ok().and_then(|v| v.parse::<u32>().ok());
+    let policy = std::env::var("CAT_INBLOCK")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
     let mut knobs = knobs;
     knobs.parallel = threads > 1
         && match policy {
@@ -1755,8 +1757,10 @@ where
     let xwin = xwin_mode();
     let xwin_bal = profile == Profile::Balanced && !xwin.is_empty() && xwin != "off";
     let history_for = |i: usize| -> Option<(u32, &[u8])> {
-        if !(matches!(profile, Profile::Max | Profile::Mid | Profile::MidFast | Profile::Ultra)
-            || (series && profile == Profile::Fast)
+        if !(matches!(
+            profile,
+            Profile::Max | Profile::Mid | Profile::MidFast | Profile::Ultra
+        ) || (series && profile == Profile::Fast)
             || xwin_bal)
         {
             return None;
@@ -1811,7 +1815,7 @@ where
     // policy a free variable, and `CAT_CLAIM` is the seam that puts both policies in one
     // binary so they can be measured against each other in one window:
     //
-    //   0 (default)  the shared queue: one `fetch_add` per block, and a channel to publish
+    //   0 (default) the shared queue: one `fetch_add` per block, and a channel to publish
     //                the payload to the emitting thread.
     //   1            a per-worker stride: worker `w` takes blocks `w, w + workers, ...`,
     //                collects them in its own `Vec` and hands it back at join. No atomic,
@@ -2211,7 +2215,9 @@ impl<'a> BlockFeed<'a> {
                     // half-filled buffer alone and reported this at the end of the pass;
                     // the same condition is an error here because there is no buffer to
                     // leave behind.
-                    return Err(Error::io_text("internal: block plan and data pass disagree"));
+                    return Err(Error::io_text(
+                        "internal: block plan and data pass disagree",
+                    ));
                 }
             }
             // The open member is taken out of `self` for the duration of the fill: the
@@ -2708,7 +2714,7 @@ struct DataWriter<'a> {
     pos: u64,
     blocks: Vec<BlockDesc>,
     /// XXH64 of every block's *decoded* bytes, in block order: the index's digest table as
-    /// of 1.9 (`the format specification` §5.5). Hashed here, while the bytes are in hand, so a reader never
+    /// of 1.9 (`the format definition` §5.5). Hashed here, while the bytes are in hand, so a reader never
     /// has to trust a member's span for it.
     raw_digests: Vec<u64>,
     per_codec: [usize; 5],
@@ -2806,7 +2812,7 @@ impl<'a> DataWriter<'a> {
         if self.used_fast_lz4 {
             // A capability, not a version: the minor stays at 10, because a 1.9 reader that
             // meets the bit refuses at the header either way, and an archive that never
-            // chooses method 15 does not carry it (the format specification §11.1).
+            // chooses method 15 does not carry it (the format definition §11.1).
             required |= features::FAST_LZ4;
         }
         if self.used_bcj2 {
@@ -2837,13 +2843,13 @@ impl<'a> DataWriter<'a> {
         if self.used_coded_model {
             // A capability, not a version: the minor stays where it is, because a 1.7
             // reader that meets the bit refuses at the header either way, and an archive
-            // that never chooses method 13/14 does not carry it at all (the format specification §11.1).
+            // that never chooses method 13/14 does not carry it at all (the format definition §11.1).
             required |= features::FAST_SPLIT_CODED;
         }
         if self.used_anchor {
             // No feature bit of its own: an anchor block is a history block that names
             // block 0, so `HISTORY` above covers it, and the flag bit itself is refused by
-            // any reader that does not define it (`format::BLOCK_FLAG_KNOWN`, the format specification §5).
+            // any reader that does not define it (`format::BLOCK_FLAG_KNOWN`, the format definition §5).
             minor = minor.max(format::VERSION_MINOR_ANCHOR);
         }
         self.out.flush().map_err(io)?;
@@ -3255,7 +3261,7 @@ pub const REC_SHARD: usize = 16 * 1024;
 /// question a new point has to answer is whether any corpus's minimum is at it. Two were at
 /// sizes this list did not contain. Measured at `-p ultra` on the benchmark corpora, archive
 /// bytes against the 64/8 MiB pair (`the measurement log`'s tables are whole-corpus; these are the
-/// `an earlier benchmark` copies):
+/// an earlier benchmark copies):
 ///
 /// | corpus | 64 MiB (auto before) | 4 MiB | 2 MiB | 1 MiB |
 /// |---|---:|---:|---:|---:|
@@ -3421,7 +3427,9 @@ pub fn create(archive: &Path, inputs: &[PathBuf], opts: &Options) -> Result<Summ
         )
     })?;
     let mut summary = written?;
-    summary.archive_bytes = fs::metadata(archive).map(|m| m.len()).unwrap_or(summary.archive_bytes);
+    summary.archive_bytes = fs::metadata(archive)
+        .map(|m| m.len())
+        .unwrap_or(summary.archive_bytes);
     Ok(summary)
 }
 
@@ -3524,8 +3532,8 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
     // the wrapper keeps the maximum per pass and gives the caller the mean. With one
     // geometry the pass already reports exact block counts, so it is left untouched.
     let progress_parent = opts.progress.clone();
-    let progress_slots: Option<Arc<Vec<AtomicU64>>> =
-        (progress_parent.is_set() && sizes.len() > 1).then(|| {
+    let progress_slots: Option<Arc<Vec<AtomicU64>>> = (progress_parent.is_set() && sizes.len() > 1)
+        .then(|| {
             Arc::new(
                 (0..sizes.len())
                     .map(|_| AtomicU64::new(0))
@@ -3549,10 +3557,8 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
                     o.progress = ProgressCallback::new(move |p| {
                         let before = slots[pass].fetch_max(p.bytes_done, Ordering::Relaxed);
                         if p.bytes_done > before {
-                            let sum: u64 = slots
-                                .iter()
-                                .map(|slot| slot.load(Ordering::Relaxed))
-                                .sum();
+                            let sum: u64 =
+                                slots.iter().map(|slot| slot.load(Ordering::Relaxed)).sum();
                             parent.call(Progress {
                                 bytes_done: (sum / progress_passes).min(total),
                                 bytes_total: Some(total),
@@ -3578,8 +3584,13 @@ fn create_dual_geometry(archive: &Path, inputs: &[PathBuf], opts: &Options) -> R
                         // the name belongs to someone else.
                         Err(e) => return Err(e),
                     };
-                    match write_archive(Sink::File(&mut f), Some(tmp.as_path()), &outputs, inputs, &o)
-                    {
+                    match write_archive(
+                        Sink::File(&mut f),
+                        Some(tmp.as_path()),
+                        &outputs,
+                        inputs,
+                        &o,
+                    ) {
                         Ok(summary) => Ok((tmp, summary)),
                         Err(e) => {
                             drop(f);
@@ -3765,16 +3776,17 @@ fn write_archive(
     }
     // The largest group of equal-sized large members, and their size. Ties go to the
     // smaller size so the choice does not depend on hash-map iteration order.
-    let (series_size, series_len) = big_sizes
-        .iter()
-        .map(|(&size, &count)| (size, count))
-        .fold((0u64, 0u32), |acc, x| {
-            if x.1 > acc.1 || (x.1 == acc.1 && x.0 < acc.0) {
-                x
-            } else {
-                acc
-            }
-        });
+    let (series_size, series_len) =
+        big_sizes
+            .iter()
+            .map(|(&size, &count)| (size, count))
+            .fold((0u64, 0u32), |acc, x| {
+                if x.1 > acc.1 || (x.1 == acc.1 && x.0 < acc.0) {
+                    x
+                } else {
+                    acc
+                }
+            });
     // The fast lane asks for the probe only when the corpus has a shape that could be a
     // series at all. The probe path is serial and gives up the small-file cache, and `fast`
     // is the lane whose whole point is pack speed: a corpus with no group
@@ -3852,10 +3864,8 @@ fn write_archive(
         .filter(|s| s.kind == EntryKind::File && s.size <= KEEP_MAX_FILE)
         .map(|s| s.size)
         .sum();
-    let keep_small = !want_probe
-        && small_total > 0
-        && small_total <= KEEP_MAX_TOTAL
-        && keep_cache_on();
+    let keep_small =
+        !want_probe && small_total > 0 && small_total <= KEEP_MAX_TOTAL && keep_cache_on();
     let mut kept: Vec<Option<Vec<u8>>> = if keep_small {
         vec![None; scanned.len()]
     } else {
@@ -3936,10 +3946,8 @@ fn write_archive(
                     {
                         let err = &err;
                         s.spawn(move || {
-                            for ((d, sf), &needed) in dslice
-                                .iter_mut()
-                                .zip(sslice.iter())
-                                .zip(nslice.iter())
+                            for ((d, sf), &needed) in
+                                dslice.iter_mut().zip(sslice.iter()).zip(nslice.iter())
                             {
                                 if sf.kind != EntryKind::File || !needed {
                                     continue;
@@ -4050,9 +4058,8 @@ fn write_archive(
     // the documented way to trade it for speed (measured on `json`: 2.7x faster
     // for 0.4 % ratio). An explicit `-b` or `-l` always wins.
     let total_bytes: u64 = scanned.iter().map(|s| s.size).sum();
-    let auto_block = !matches!(opts.block_size, Some(_))
-        && opts.blocks.is_none()
-        && opts.level.is_none();
+    let auto_block =
+        !matches!(opts.block_size, Some(_)) && opts.blocks.is_none() && opts.level.is_none();
     // `fast` and `balanced` only: they are LZ on every block, so splitting one
     // big block into several changes throughput and nothing else. `mid` is
     // excluded on purpose - splitting a 32 MiB executable block into 1.3 MiB ones
@@ -4080,13 +4087,13 @@ fn write_archive(
     // 64 KiB windows, which costs one megabyte of reads and no extra pass.
     let copies_itself =
         if auto_block && matches!(opts.profile, Profile::Mid | Profile::MidFast | Profile::Max) {
-        // Two shapes of the same thing: several snapshot files, which the walk's own
-        // cross-file coverage already measures, and one file that repeats at its own version
-        // length, which the alignment test below catches.
-        most_copied_pm >= 500 || long_range_dup_pm(&scanned, total_bytes) >= 20
-    } else {
-        false
-    };
+            // Two shapes of the same thing: several snapshot files, which the walk's own
+            // cross-file coverage already measures, and one file that repeats at its own version
+            // length, which the alignment test below catches.
+            most_copied_pm >= 500 || long_range_dup_pm(&scanned, total_bytes) >= 20
+        } else {
+            false
+        };
     let speed_floor = match opts.profile {
         // The floor `fastest`'s 1 MiB cap is thread-sized down to: a corpus too small to
         // fill the pool with 1 MiB blocks keeps the old 256 KiB geometry and its old pack
@@ -4182,14 +4189,12 @@ fn write_archive(
             let n = n as u64;
             ((total_bytes + n - 1) / n).max(1) as usize
         }
-        _ => opts
-            .block_size
-            .unwrap_or_else(|| match opts.level {
-                Some(0) => 4 << 20,
-                Some(1..=3) => 1 << 20,
-                Some(8..=9) => 8 << 20,
-                _ => opts.profile.block_size().min(thread_sized),
-            }),
+        _ => opts.block_size.unwrap_or_else(|| match opts.level {
+            Some(0) => 4 << 20,
+            Some(1..=3) => 1 << 20,
+            Some(8..=9) => 8 << 20,
+            _ => opts.profile.block_size().min(thread_sized),
+        }),
     }
     .clamp(64 << 10, format::MAX_BLOCK_RAW as usize);
     // ---- plan -------------------------------------------------------------
@@ -4241,7 +4246,10 @@ fn write_archive(
         && (opts.block_size.is_none() || opts.series_align)
         && opts.blocks.is_none()
         && opts.level.is_none()
-        && matches!(opts.profile, Profile::Max | Profile::Mid | Profile::MidFast | Profile::Ultra);
+        && matches!(
+            opts.profile,
+            Profile::Max | Profile::Mid | Profile::MidFast | Profile::Ultra
+        );
     // `balanced` is excluded on purpose: the per-version cut is what the ratio lanes want
     // (their payloads delta against a whole version and prime from it), but the LZ lane
     // starts every block cold, so cutting at a version boundary throws away the model and
@@ -4350,7 +4358,7 @@ fn write_archive(
                     // 1.9 writes this instead of the span: the entry it reuses, by
                     // index. It is what lets the index stop carrying a content digest
                     // per member - the reader no longer has to find the original by
-                    // hashing every member it walks past (`the format specification` §4 I6).
+                    // hashing every member it walks past (`the format definition` §4 I6).
                     e.dedup_original = Some(prev as u32);
                     dedup_saved += s.size;
                 } else {
@@ -4636,12 +4644,15 @@ fn write_archive(
         // is decided below, before this header, and covered by `meta_coded` for both sinks.
         // Promising the capability anyway made a streamed archive differ from the file's in
         // this word (offset 12) and in the header CRC that covers it, which is what
-        // `streaming_writes_the_same_archive_a_file_would` reports (`a regression test`).
+        // `streaming_writes_the_same_archive_a_file_would` reports (a regression test).
         // The one way the lane can reach `balanced` is the `CAT_XWIN` seam, which hands it
         // a history prefix; the block still has to look incompressible for the lane to be
         // offered, so this holds for every shipped configuration and `Profile::Balanced`
         // belongs back in this list only if that seam ships.
-        if matches!(opts.profile, Profile::Fast | Profile::Mid | Profile::MidFast) {
+        if matches!(
+            opts.profile,
+            Profile::Fast | Profile::Mid | Profile::MidFast
+        ) {
             feats |= features::FAST_SPLIT_CODED;
         }
         // The same promise for the two profiles that reach methods 13/14 through a
@@ -4723,7 +4734,7 @@ fn write_archive(
     let mut prev_path = String::new();
     let mut prev_mtime = 0i64;
     // Where the last member with content ended: the compact record continues from here
-    // rather than repeating a block id and an absolute offset (1.9, `the format specification` §4). The
+    // rather than repeating a block id and an absolute offset (1.9, `the format definition` §4). The
     // chain is the members with a span of their own, in entry order - never a `dedup` copy,
     // whose fields name the entry it reuses, and never a directory or a symlink.
     let mut prev_span: Option<crate::archive::entry::PrevSpan> = None;
@@ -4993,7 +5004,7 @@ fn write_archive(
     // that add up (102.6 + 157.5 = 260.1) rather than overlap, while `CAT_POOL_TRACE` puts
     // the pool's worker-busy at **52.4 %**. The cores were never the constraint; the
     // schedule was. Overlapping the read alone is worth **-4.5 %** of the pack there,
-    // `-6.4 %` on `silesia`, `-2.2 %` on `enwik8` (`an earlier benchmark`, 9 paired reps against
+    // `-6.4 %` on `silesia`, `-2.2 %` on `enwik8` (an earlier benchmark, 9 paired reps against
     // this box's 1.9-3.1 % control band, `-T 24`).
     //
     // So the rule is the plan's size: a helper thread runs when there is more than one
@@ -5002,16 +5013,18 @@ fn write_archive(
     // same cells the old rule covered - and the depth bound below still keeps a ratio lane
     // with no spare memory on the schedule it was measured on.
     //
-    // The earlier neutral reading (`an earlier benchmark`: -1.8 % +- 2.0 and +3.1 % +- 6.7
+    // The earlier neutral reading (an earlier benchmark: -1.8 % +- 2.0 and +3.1 % +- 6.7
     // at `-T 24`) was taken on corpora of 10-60 MB, where the three stages are a few
-    // milliseconds each and the spawn costs as much as the overlap; `an earlier benchmark`
+    // milliseconds each and the spawn costs as much as the overlap; an earlier benchmark
     // reproduces that on the same sizes (six corpora 10-53 MB, -3.9 % to +2.9 %) and finds
     // the effect on the 100-412 MB ones. Both readings are right; only one of them was
     // measured on a corpus big enough to see the schedule.
     //
     // `CAT_PIPE` is the seam: `0` runs the same code on the calling thread, `1` forces the
     // thread on at any width. An unset or unknown value is the shipped policy.
-    let pipe = std::env::var("CAT_PIPE").ok().and_then(|v| v.parse::<u32>().ok());
+    let pipe = std::env::var("CAT_PIPE")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(threads);
@@ -5052,7 +5065,7 @@ fn write_archive(
     // it. And the schedule: the third exclusion used to be "at or above the machine's core
     // count", on a measurement taken at 10-63 MB (`-T 24`: bigrand 1.000, media 1.052) where
     // the write is a few milliseconds. Re-measured on the corpora where the stage is long
-    // enough to matter (`an earlier benchmark`, 9 paired reps, `-T 24`), the write behind the
+    // enough to matter (an earlier benchmark, 9 paired reps, `-T 24`), the write behind the
     // encode is worth **-8.7 %** of the pack on `media`, **-6.7 %** on `silesia`, `-1.8 %`
     // on `enwik8` and `-2.4 %` on `bigrand`, against this box's 0.4-3.1 % control band, so the
     // line is drawn where the read's is: more than one window of work, not core count.
@@ -5061,7 +5074,9 @@ fn write_archive(
     // thread at any width. Unset or unknown is the shipped policy.
     let file_backed = matches!(dw.out.sink_mut(), Some(Sink::File(_)));
     let emit_depth = emit_queue_depth(
-        std::env::var("CAT_EMIT").ok().and_then(|v| v.parse::<u32>().ok()),
+        std::env::var("CAT_EMIT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok()),
         file_backed,
         worth_a_thread,
         block_raw.len(),
@@ -5138,7 +5153,8 @@ fn write_archive(
                         let t = stages.then(Instant::now);
                         let msg = rx.recv();
                         if let Some(t) = t {
-                            STAGE_FEED_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
+                            STAGE_FEED_NS
+                                .fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
                         }
                         let Ok(msg) = msg else { break };
                         seal(msg?, dw, pending, pending_mem)?;
@@ -5340,7 +5356,9 @@ fn write_archive(
     // result must not turn a finished archive into an error. `create` re-reads the
     // length from the final path once the archive is in place.
     let archive_bytes = match archive {
-        Some(p) => fs::metadata(p).map(|m| m.len()).unwrap_or(pos + format::FOOTER_BYTES as u64),
+        Some(p) => fs::metadata(p)
+            .map(|m| m.len())
+            .unwrap_or(pos + format::FOOTER_BYTES as u64),
         None => pos + format::FOOTER_BYTES as u64,
     };
 
@@ -5410,7 +5428,11 @@ mod block_pool_tests {
         let p = pool();
         pool_give(&p, Vec::with_capacity(1024));
         let got = pool_take(&p, 64 << 10);
-        assert!(got.capacity() >= 64 << 10, "capacity {} is short", got.capacity());
+        assert!(
+            got.capacity() >= 64 << 10,
+            "capacity {} is short",
+            got.capacity()
+        );
     }
 
     /// The pool is bounded both in count and in per-buffer size, so a pack cannot pin the
@@ -5444,7 +5466,7 @@ mod pool_tests {
     ///
     /// `--pool-memory` wins outright; without it a quarter of this machine's RAM, clamped
     /// to 4..16 GiB; and on a target that cannot report memory it is the caller's `--memory`
-    /// figure - the pre-an earlier sweep behaviour, which is what keeps the fallback exact rather than a
+    /// figure - the previous behaviour, which is what keeps the fallback exact rather than a
     /// guess. The clamp matters in both directions: below 4 GiB a ratio lane's window would
     /// be narrower than the 4 blocks `max` already ran, and above 16 GiB every profile is
     /// thread-bound so the extra budget buys nothing
@@ -5460,10 +5482,16 @@ mod pool_tests {
         let adaptive = super::pool_budget(1 << 30, None);
         match super::physical_memory() {
             Some(total) => assert_eq!(adaptive, (total / 4).clamp(4 << 30, 16 << 30)),
-            None => assert_eq!(adaptive, 1 << 30, "no figure from the machine: use --memory"),
+            None => assert_eq!(
+                adaptive,
+                1 << 30,
+                "no figure from the machine: use --memory"
+            ),
         }
-        assert!((4 << 30..=16 << 30).contains(&super::pool_budget(1 << 30, None))
-            || super::physical_memory().is_none());
+        assert!(
+            (4 << 30..=16 << 30).contains(&super::pool_budget(1 << 30, None))
+                || super::physical_memory().is_none()
+        );
     }
 
     /// The pool is `--memory / per_block` blocks in flight, so a charge that is too high
@@ -5567,18 +5595,35 @@ mod emit_tests {
         want.extend_from_slice(&big);
         let got = fs::read(&path).unwrap();
         let _ = fs::remove_file(&path);
-        assert_eq!(got.len(), want.len(), "the thread wrote a different number of bytes");
-        assert!(got == want, "the thread wrote the jobs out of order or short");
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "the thread wrote a different number of bytes"
+        );
+        assert!(
+            got == want,
+            "the thread wrote the jobs out of order or short"
+        );
 
         let held = pool.lock().unwrap();
-        assert_eq!(held.len(), 1, "the recycled payload has to come back to the pool");
+        assert_eq!(
+            held.len(),
+            1,
+            "the recycled payload has to come back to the pool"
+        );
         // It comes back with its bytes still in it and its capacity intact; the clear is
         // `pool_take`'s job, and that is the next assertion.
-        assert!(held[0].capacity() >= 300 << 10, "the capacity has to survive");
+        assert!(
+            held[0].capacity() >= 300 << 10,
+            "the capacity has to survive"
+        );
         drop(held);
         let got = super::pool_take(&pool, 1024);
         assert_eq!(got.len(), 0, "a buffer taken from the pool arrives empty");
-        assert!(got.capacity() >= 300 << 10, "and keeps the capacity it was given back with");
+        assert!(
+            got.capacity() >= 300 << 10,
+            "and keeps the capacity it was given back with"
+        );
     }
 
     /// A buffer the window still holds is *not* the writer thread's to recycle: it writes
@@ -5598,7 +5643,11 @@ mod emit_tests {
         .unwrap();
         drop(tx);
         writer_thread(BufWriter::new(f), rx, pool.clone()).expect("writer thread");
-        assert_eq!(fs::read(&path).unwrap().len(), 3 + 8192, "the bytes still went out");
+        assert_eq!(
+            fs::read(&path).unwrap().len(),
+            3 + 8192,
+            "the bytes still went out"
+        );
         assert_eq!(
             pool.lock().unwrap().len(),
             0,
@@ -5614,7 +5663,10 @@ mod emit_tests {
     fn a_profile_that_keeps_history_is_never_queued() {
         assert!(keeps_history(Profile::Max, false));
         assert!(keeps_history(Profile::Mid, false));
-        assert!(keeps_history(Profile::Fast, true), "a series plan makes `fast` keep it");
+        assert!(
+            keeps_history(Profile::Fast, true),
+            "a series plan makes `fast` keep it"
+        );
         assert!(!keeps_history(Profile::Fast, false));
         for p in [Profile::Fastest, Profile::Balanced, Profile::Ultra] {
             assert!(!keeps_history(p, false), "{p:?} must not hold a block back");
@@ -5636,24 +5688,42 @@ mod emit_tests {
     #[test]
     fn the_policy_needs_a_file_and_work_to_run_behind() {
         let (p, w) = (Profile::Fastest, 4);
-        assert_eq!(emit_queue_depth(None, false, true, 8, p, false, w), None, "stream sink");
+        assert_eq!(
+            emit_queue_depth(None, false, true, 8, p, false, w),
+            None,
+            "stream sink"
+        );
         // The third rule is the caller's "is there work to hide a write behind", and the
         // caller now answers it from the plan (more than one window) rather than from core
         // count - see `write_archive`. `false` still has to mean no thread.
-        assert_eq!(emit_queue_depth(None, true, false, 8, p, false, w), None,
-                   "nothing to overlap");
-        assert_eq!(emit_queue_depth(None, true, true, 1, p, false, w), None, "one block");
-        assert_eq!(emit_queue_depth(Some(0), true, true, 8, p, false, w), None, "seam off");
+        assert_eq!(
+            emit_queue_depth(None, true, false, 8, p, false, w),
+            None,
+            "nothing to overlap"
+        );
+        assert_eq!(
+            emit_queue_depth(None, true, true, 1, p, false, w),
+            None,
+            "one block"
+        );
+        assert_eq!(
+            emit_queue_depth(Some(0), true, true, 8, p, false, w),
+            None,
+            "seam off"
+        );
         assert_eq!(emit_queue_depth(None, true, true, 8, p, false, w), Some(w));
         // The seam can force it on for a measurement, and still not onto a stream.
-        assert_eq!(emit_queue_depth(Some(1), true, false, 8, p, false, w), Some(w));
+        assert_eq!(
+            emit_queue_depth(Some(1), true, false, 8, p, false, w),
+            Some(w)
+        );
         assert_eq!(emit_queue_depth(Some(1), false, true, 8, p, false, w), None);
     }
 }
 
 /// The window is one number with two jobs: keep the pool fed, and stay inside the memory
 /// budget the plan charged. It is a pure function, so the pins below are exact rather than
-/// statistical - the *speed* of a schedule is a measurement (see `an earlier benchmark`), but its
+/// statistical - the *speed* of a schedule is a measurement (see an earlier benchmark), but its
 /// shape is not.
 #[cfg(test)]
 mod window_tests {
@@ -5703,9 +5773,21 @@ mod window_tests {
         assert_eq!(speed_window(24, 8, 10, 100_000), 10, "memory binds");
         assert_eq!(speed_window(24, 8, 100_000, 7), 7, "the archive binds");
         assert_eq!(speed_window(8, 8, 100_000, 100_000), 64, "-T x 8 binds");
-        assert_eq!(speed_window(0, 8, 100_000, 100_000), 1, "a zero thread count");
-        assert_eq!(speed_window(1, 8, 0, 0), 1, "never zero, whatever it is handed");
-        assert_eq!(speed_window(8, 0, 1024, 200), 8, "a multiplier of zero is one block");
+        assert_eq!(
+            speed_window(0, 8, 100_000, 100_000),
+            1,
+            "a zero thread count"
+        );
+        assert_eq!(
+            speed_window(1, 8, 0, 0),
+            1,
+            "never zero, whatever it is handed"
+        );
+        assert_eq!(
+            speed_window(8, 0, 1024, 200),
+            8,
+            "a multiplier of zero is one block"
+        );
         // Monotone in the multiplier: a wider window is never narrower.
         for threads in [1usize, 3, 8, 24] {
             for blocks in [1usize, 17, 200, 4096] {
@@ -5766,7 +5848,11 @@ mod prep_tests {
         assert_eq!(prep_workers(1), cap, "one worker must still be a floor");
         assert_eq!(prep_workers(0), cap, "zero workers is still one worker");
         for t in 2..=cap {
-            assert_eq!(prep_workers(t), cap, "-T {t} is below the cap and must not bind");
+            assert_eq!(
+                prep_workers(t),
+                cap,
+                "-T {t} is below the cap and must not bind"
+            );
         }
         assert_eq!(
             prep_workers(cap + 1),
@@ -5787,7 +5873,11 @@ mod prep_tests {
         assert_eq!(prep_workers(8), 3);
         assert_eq!(prep_workers(1), 3);
         std::env::set_var("CAT_PREP", "not-a-number");
-        assert_eq!(prep_workers(1), cap, "an unparseable seam is the shipped policy");
+        assert_eq!(
+            prep_workers(1),
+            cap,
+            "an unparseable seam is the shipped policy"
+        );
         match old {
             Some(v) => std::env::set_var("CAT_PREP", v),
             None => std::env::remove_var("CAT_PREP"),
@@ -5990,7 +6080,10 @@ mod dup_probe_tests {
             edited >= 200,
             "an edited copy must score as one, got {edited} pm"
         );
-        assert!(stranger < 200, "unrelated files must not, got {stranger} pm");
+        assert!(
+            stranger < 200,
+            "unrelated files must not, got {stranger} pm"
+        );
     }
 }
 
@@ -6007,7 +6100,13 @@ mod header_patch_tests {
     use super::*;
     use crate::archive::format::{features, Header, HEADER_BYTES};
 
-    fn patched(declared: u32, declared_minor: u16, history: bool, pq: bool, anchor: bool) -> Header {
+    fn patched(
+        declared: u32,
+        declared_minor: u16,
+        history: bool,
+        pq: bool,
+        anchor: bool,
+    ) -> Header {
         patched_full(declared, declared_minor, history, pq, anchor, false)
     }
 
@@ -6121,7 +6220,11 @@ mod header_patch_tests {
         // The patch never writes an older version than the one this build emits, so a
         // filter-9-only archive carries the 1.11 minor with the `BCJ2` bit and no `BCJ3`.
         assert_eq!(h.minor, format::VERSION_MINOR_BCJ3);
-        assert_ne!(features::KNOWN & features::BCJ2, 0, "KNOWN must accept the bit");
+        assert_ne!(
+            features::KNOWN & features::BCJ2,
+            0,
+            "KNOWN must accept the bit"
+        );
         // And an archive with no filter-9 block keeps the word and the version it had.
         let plain = patched_full(
             features::BLOCK_DIGESTS,
@@ -6151,7 +6254,11 @@ mod header_patch_tests {
         );
         assert_ne!(h.required_features & features::BCJ3, 0, "BCJ3 missing");
         assert_eq!(h.minor, format::VERSION_MINOR_BCJ3);
-        assert_ne!(features::KNOWN & features::BCJ3, 0, "KNOWN must accept the bit");
+        assert_ne!(
+            features::KNOWN & features::BCJ3,
+            0,
+            "KNOWN must accept the bit"
+        );
         // And a block that took id 9 does not declare id 10.
         let nine = patched_full3(
             features::BLOCK_DIGESTS,
@@ -6186,7 +6293,11 @@ mod header_patch_tests {
                 h.required_features
             );
             if history {
-                assert_ne!(h.required_features & features::HISTORY, 0, "HISTORY missing");
+                assert_ne!(
+                    h.required_features & features::HISTORY,
+                    0,
+                    "HISTORY missing"
+                );
             }
             if pq {
                 assert_ne!(h.required_features & features::PQ, 0, "PQ missing");
@@ -6200,7 +6311,11 @@ mod header_patch_tests {
             }
             // The metadata version is a floor, never a ceiling: the patch may raise the
             // minor, never lower it, or a 1.4 packed region would be read as a 1.3 one.
-            assert!(h.minor >= minor, "the patch lowered the minor to {}", h.minor);
+            assert!(
+                h.minor >= minor,
+                "the patch lowered the minor to {}",
+                h.minor
+            );
         }
     }
 
@@ -6220,7 +6335,11 @@ mod header_patch_tests {
     /// for every archive that was not already non-conforming.
     #[test]
     fn a_patch_with_nothing_declared_is_byte_identical_to_the_old_rebuild() {
-        for (history, pq, anchor) in [(true, false, false), (false, true, false), (true, true, true)] {
+        for (history, pq, anchor) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
             let h = patched(0, format::VERSION_MINOR_META, history, pq, anchor);
             // Every archive this version writes declares the 1.9 digest bits and the 1.10
             // minor, so they are part of the rebuilt word even when nothing late was used:
@@ -6229,8 +6348,7 @@ mod header_patch_tests {
                 | features::DEDUP_BY_INDEX
                 | features::LEAN_BLOCKS
                 | features::SPAN_CONTINUATION;
-            let mut want_minor =
-                format::VERSION_MINOR_META.max(format::VERSION_MINOR_BCJ3);
+            let mut want_minor = format::VERSION_MINOR_META.max(format::VERSION_MINOR_BCJ3);
             if history {
                 want |= features::HISTORY;
                 want_minor = want_minor.max(format::VERSION_MINOR_HISTORY);
@@ -6242,8 +6360,14 @@ mod header_patch_tests {
             if anchor {
                 want_minor = want_minor.max(format::VERSION_MINOR_ANCHOR);
             }
-            assert_eq!(h.required_features, want, "history={history} pq={pq} anchor={anchor}");
-            assert_eq!(h.minor, want_minor, "history={history} pq={pq} anchor={anchor}");
+            assert_eq!(
+                h.required_features, want,
+                "history={history} pq={pq} anchor={anchor}"
+            );
+            assert_eq!(
+                h.minor, want_minor,
+                "history={history} pq={pq} anchor={anchor}"
+            );
         }
     }
 }
@@ -6275,7 +6399,11 @@ mod trial_sizes_tests {
         assert_eq!(ultra_trial_sizes(mid as u64, false), vec![big, small]);
         // media 10,678,530 and binaries 15,174,110 are above it, so all three arms differ.
         for total in [10_678_530u64, 15_174_110] {
-            assert_eq!(ultra_trial_sizes(total, false), ULTRA_GEOMETRIES.to_vec(), "{total}");
+            assert_eq!(
+                ultra_trial_sizes(total, false),
+                ULTRA_GEOMETRIES.to_vec(),
+                "{total}"
+            );
         }
         // Above the trial cap the profile keeps its own geometry alone.
         assert_eq!(ultra_trial_sizes(ULTRA_TRIAL_MAX + 1, false), vec![big]);
@@ -6346,7 +6474,12 @@ mod own_output_tests {
             );
         }
         let dir = dest.parent().unwrap();
-        for other in ["out.catzip.bak", "out.catzip.geom1", "other.catzip", "out.catzip.part2"] {
+        for other in [
+            "out.catzip.bak",
+            "out.catzip.geom1",
+            "other.catzip",
+            "out.catzip.part2",
+        ] {
             assert!(
                 !is_own_output(&dir.join(other), &outputs),
                 "{other} is a real member name and must not be skipped"
@@ -6377,9 +6510,15 @@ mod own_output_tests {
         }
         // The reverse spelling: the caller typed `d/out.catzip` while the input root was `./d`.
         let plain = own_outputs(Path::new("somewhere/d/out.catzip"));
-        assert!(is_own_output(Path::new("./somewhere/d/out.catzip.part"), &plain));
+        assert!(is_own_output(
+            Path::new("./somewhere/d/out.catzip.part"),
+            &plain
+        ));
         // A sibling name is still a real member.
-        assert!(!is_own_output(Path::new("./somewhere/d/out.catzip.bak"), &plain));
+        assert!(!is_own_output(
+            Path::new("./somewhere/d/out.catzip.bak"),
+            &plain
+        ));
     }
 
     /// The `..` half of the same defect: `..` is not a component `components()` folds, so
@@ -6398,7 +6537,10 @@ mod own_output_tests {
                 "{member} resolves to the same file this run writes"
             );
         }
-        assert!(!is_own_output(Path::new("../adv-probe/d/out.catzip.bak"), &outputs));
+        assert!(!is_own_output(
+            Path::new("../adv-probe/d/out.catzip.bak"),
+            &outputs
+        ));
     }
 
     /// Windows resolves `OUT.catzip` and `out.catzip` to one file, so a previous archive stored

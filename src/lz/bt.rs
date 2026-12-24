@@ -417,7 +417,10 @@ impl BtFinder {
                 return;
             }
             let len = Self::common_prefix(data, c, pos, len0.min(len1), limit);
-            crate::stats::bump(crate::stats::Counter::FinderCmpBytes, (len - len0.min(len1)) as u64);
+            crate::stats::bump(
+                crate::stats::Counter::FinderCmpBytes,
+                (len - len0.min(len1)) as u64,
+            );
             if report {
                 budget -= 1;
                 // The walk's `len` starts from `len0.min(len1)`, so it is only as
@@ -686,7 +689,11 @@ mod tests {
         let mut seed = 987654321u32;
         for _ in 0..3000 {
             seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
-            data.push(if seed % 5 == 0 { b'x' } else { (seed >> 13) as u8 });
+            data.push(if seed % 5 == 0 {
+                b'x'
+            } else {
+                (seed >> 13) as u8
+            });
         }
         for depth in [1u32, 2, 3, 8, 16] {
             let mut bt = BtFinder::new(data.len(), data.len(), 273, depth, 0);
@@ -718,12 +725,18 @@ mod tests {
                     let pair = bt.son[i];
                     if pair[0] != NIL {
                         let c = pair[0] as usize;
-                        assert!(before(c, i), "depth {depth}: left child {c} does not sort before {i}");
+                        assert!(
+                            before(c, i),
+                            "depth {depth}: left child {c} does not sort before {i}"
+                        );
                         stack.push(c);
                     }
                     if pair[1] != NIL {
                         let c = pair[1] as usize;
-                        assert!(!before(c, i), "depth {depth}: right child {c} sorts before parent {i}");
+                        assert!(
+                            !before(c, i),
+                            "depth {depth}: right child {c} sorts before parent {i}"
+                        );
                         stack.push(c);
                     }
                 }
@@ -743,7 +756,11 @@ mod tests {
             seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
             // Mix repeats and noise: repeats give long matches, noise forces
             // divergence and therefore real splices.
-            data.push(if seed % 3 == 0 { b'a' + (seed >> 16) as u8 % 4 } else { (seed >> 8) as u8 });
+            data.push(if seed % 3 == 0 {
+                b'a' + (seed >> 16) as u8 % 4
+            } else {
+                (seed >> 8) as u8
+            });
         }
         let mut bt = BtFinder::new(data.len(), data.len(), 273, 1_000_000, 0);
         let mut out = Vec::new();
@@ -794,7 +811,11 @@ mod tests {
                 seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
                 // Mostly repeat the page body, with a counter that breaks the tie at
                 // a different byte on every page.
-                data.push(if seed % 64 == 0 { (page >> 16) as u8 } else { (seed >> 17) as u8 % 7 + b'a' });
+                data.push(if seed % 64 == 0 {
+                    (page >> 16) as u8
+                } else {
+                    (seed >> 17) as u8 % 7 + b'a'
+                });
             }
         }
         let mut bt = BtFinder::new(data.len(), data.len(), 273, 16, 0);
@@ -807,7 +828,10 @@ mod tests {
             for &(len, dist) in &out {
                 let (l, d) = (len as usize, dist as usize);
                 assert!(d <= pos, "pos {pos}: distance {d} points forward");
-                assert!(pos - d + l <= data.len(), "pos {pos}: len {l} runs past the end");
+                assert!(
+                    pos - d + l <= data.len(),
+                    "pos {pos}: len {l} runs past the end"
+                );
                 assert!(
                     data[pos - d..pos - d + l] == data[pos..pos + l],
                     "pos {pos}: fabricated match len {l} dist {d}"

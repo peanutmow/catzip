@@ -78,7 +78,7 @@ pub const METHOD_LZ_WORDS_1B: u8 = 7;
 /// stay frozen at the parameters their writers used. An old archive keeps
 /// decoding, and the codec may evolve its model behind one extra byte.
 ///
-/// `params` bit layout, and the same table is in `the format specification` 5.1.2: bits 0..=3 are the
+/// `params` bit layout, and the same table is in `the format definition` 5.1.2: bits 0..=3 are the
 /// literal context bits (`lc`), bits 4..=5 the literal *position* bits (`lp`, which
 /// nothing writes yet), bit 6 the literal mixture (methods 27-30 only: a decoder
 /// rejects it on 26, and rejects it without bit 7 because the mixture reads the
@@ -664,26 +664,48 @@ impl<'a> Enc<'a> {
             // instead of branching per bit inside the mixture.
             let a1: &mut [crate::rc::Prob; LIT_SIZE] =
                 (&mut self.m.lit[ctx..ctx + LIT_SIZE]).try_into().unwrap();
-            let a2: &mut [crate::rc::Prob; LIT_SIZE] = (&mut self.m.lit2
-                [base..base + LIT_SIZE])
+            let a2: &mut [crate::rc::Prob; LIT_SIZE] = (&mut self.m.lit2[base..base + LIT_SIZE])
                 .try_into()
                 .unwrap();
-            let a3: &mut [crate::rc::Prob; LIT_SIZE] = (&mut self.m.lit3
-                [jbase..jbase + LIT_SIZE])
+            let a3: &mut [crate::rc::Prob; LIT_SIZE] = (&mut self.m.lit3[jbase..jbase + LIT_SIZE])
                 .try_into()
                 .unwrap();
             match (self.pmix.n, self.lit_sse) {
                 (3, true) => encode_literal_pmix::<3, true>(
-                    &mut self.rc, a1, a2, a3, &mut self.pmix, &mut self.apm, byte,
+                    &mut self.rc,
+                    a1,
+                    a2,
+                    a3,
+                    &mut self.pmix,
+                    &mut self.apm,
+                    byte,
                 ),
                 (3, false) => encode_literal_pmix::<3, false>(
-                    &mut self.rc, a1, a2, a3, &mut self.pmix, &mut self.apm, byte,
+                    &mut self.rc,
+                    a1,
+                    a2,
+                    a3,
+                    &mut self.pmix,
+                    &mut self.apm,
+                    byte,
                 ),
                 (_, true) => encode_literal_pmix::<2, true>(
-                    &mut self.rc, a1, a2, a3, &mut self.pmix, &mut self.apm, byte,
+                    &mut self.rc,
+                    a1,
+                    a2,
+                    a3,
+                    &mut self.pmix,
+                    &mut self.apm,
+                    byte,
                 ),
                 (_, false) => encode_literal_pmix::<2, false>(
-                    &mut self.rc, a1, a2, a3, &mut self.pmix, &mut self.apm, byte,
+                    &mut self.rc,
+                    a1,
+                    a2,
+                    a3,
+                    &mut self.pmix,
+                    &mut self.apm,
+                    byte,
                 ),
             }
         } else if self.mixed_literals && match_byte.is_none() {
@@ -951,11 +973,7 @@ pub fn encode_tokenised_words_block(tokenised: &[u8], raw_len: usize, p: &LzPara
 }
 
 /// [`encode_tokenised_words_block`] over a one-byte-code token stream.
-pub fn encode_tokenised_words_block_1b(
-    tokenised: &[u8],
-    raw_len: usize,
-    p: &LzParams,
-) -> Vec<u8> {
+pub fn encode_tokenised_words_block_1b(tokenised: &[u8], raw_len: usize, p: &LzParams) -> Vec<u8> {
     tokenised_wrapper(METHOD_LZ_WORDS_1B, tokenised, raw_len, p)
 }
 
@@ -1777,8 +1795,12 @@ impl<'a> Snapshot<'a> {
         let prev = if pos > 0 { data[pos - 1] } else { 0 };
         let prev2 = if pos > 1 { data[pos - 2] } else { 0 };
         let ctx = self.lit_offset(prev, pos);
-        self.coder
-            .bare_price(lit_row(&self.lit[ctx..ctx + LIT_SIZE]), prev, prev2, data[pos])
+        self.coder.bare_price(
+            lit_row(&self.lit[ctx..ctx + LIT_SIZE]),
+            prev,
+            prev2,
+            data[pos],
+        )
     }
 
     /// The [`Snapshot::price_literal_at`] total for a `bare` already computed by
@@ -1835,7 +1857,7 @@ fn slot_of(state: usize, slots: usize) -> usize {
         },
         // The twelve states group into six classes. Finer than this the parse does
         // not change: with one node per state (slots = 12) the output is identical
-        // to six, measured after an earlier sweep's "8 slots == 6" reading turned out to be
+        // to six, measured after an earlier sweep "8 slots == 6" reading turned out to be
         // vacuous - `slot_of` only ever returned 0..5, so slots 6 and 7 were
         // allocated and never written. The saturation is real:
         // `GodotSharp.dll` gives 1,019,824 B at slots=1, 999,161 at 3,
@@ -1907,7 +1929,12 @@ fn relax_run(
 ) {
     let mut at = at_first;
     crate::stats::bump(crate::stats::Counter::RelaxRunCalls, 1);
-    for (l2, &len_cost) in prices.iter().enumerate().skip(MIN_MATCH).take_while(|(l2, _)| *l2 <= max_len) {
+    for (l2, &len_cost) in prices
+        .iter()
+        .enumerate()
+        .skip(MIN_MATCH)
+        .take_while(|(l2, _)| *l2 <= max_len)
+    {
         crate::stats::bump(crate::stats::Counter::RelaxRunLengths, 1);
         let cost = base.saturating_add(len_cost);
         if cost < costs[at] {
@@ -2042,7 +2069,7 @@ fn dp_chunk(
                 snap.price_literal_at(data, pos, ps, Some(lit_rep0), state)
             };
             let c = cur.saturating_add(lit_price);
-            //  marks a literal for the backward pass (which keys on it);
+            // marks a literal for the backward pass (which keys on it);
             // it is never read forward, and a short rep - the other one-byte token
             // - is a match and carries .
             relax(
@@ -2603,12 +2630,18 @@ fn decode_inner(
         }
         let mut tokenised = Vec::with_capacity(tok_len as usize);
         // Bounded: a payload of repeated `METHOD_LZ_WORDS` bytes used to recurse once
-    // per layer and overflow the stack instead of returning an error. One wrapper is
-    // all the encoder ever writes.
-    if depth >= 1 {
-        return Err(Error::Corrupt("nested word-wrapper payload"));
-    }
-    decode_inner(&payload[hpos..], &mut tokenised, tok_len as usize, 0, depth + 1)?;
+        // per layer and overflow the stack instead of returning an error. One wrapper is
+        // all the encoder ever writes.
+        if depth >= 1 {
+            return Err(Error::Corrupt("nested word-wrapper payload"));
+        }
+        decode_inner(
+            &payload[hpos..],
+            &mut tokenised,
+            tok_len as usize,
+            0,
+            depth + 1,
+        )?;
         let expanded = if words_1b {
             crate::filters::words_decode_1b(&tokenised)
         } else {
@@ -2725,27 +2758,23 @@ fn decode_inner(
                 {
                     let a1: &mut [crate::rc::Prob; LIT_SIZE] =
                         (&mut m.lit[ctx..ctx + LIT_SIZE]).try_into().unwrap();
-                    let a2: &mut [crate::rc::Prob; LIT_SIZE] = (&mut m.lit2
-                        [base..base + LIT_SIZE])
-                        .try_into()
-                        .unwrap();
-                    let a3: &mut [crate::rc::Prob; LIT_SIZE] = (&mut m.lit3
-                        [jbase..jbase + LIT_SIZE])
-                        .try_into()
-                        .unwrap();
+                    let a2: &mut [crate::rc::Prob; LIT_SIZE] =
+                        (&mut m.lit2[base..base + LIT_SIZE]).try_into().unwrap();
+                    let a3: &mut [crate::rc::Prob; LIT_SIZE] =
+                        (&mut m.lit3[jbase..jbase + LIT_SIZE]).try_into().unwrap();
                     match (pmix.n, lit_sse) {
                         (3, true) => {
                             decode_literal_pmix::<3, true>(&mut rc, a1, a2, a3, &mut pmix, &mut apm)
                         }
-                        (3, false) => {
-                            decode_literal_pmix::<3, false>(&mut rc, a1, a2, a3, &mut pmix, &mut apm)
-                        }
+                        (3, false) => decode_literal_pmix::<3, false>(
+                            &mut rc, a1, a2, a3, &mut pmix, &mut apm,
+                        ),
                         (_, true) => {
                             decode_literal_pmix::<2, true>(&mut rc, a1, a2, a3, &mut pmix, &mut apm)
                         }
-                        (_, false) => {
-                            decode_literal_pmix::<2, false>(&mut rc, a1, a2, a3, &mut pmix, &mut apm)
-                        }
+                        (_, false) => decode_literal_pmix::<2, false>(
+                            &mut rc, a1, a2, a3, &mut pmix, &mut apm,
+                        ),
                     }
                 }
             } else if mixed_literals && match_byte.is_none() {
@@ -2990,7 +3019,10 @@ mod tests {
         let mut p = LzParams::balanced();
         p.lit_mix = true;
         let mut payload = encode_block(&text, &p);
-        assert_eq!(payload[0], METHOD_LZ_MIX2, "lit_mix selects the two-input mix");
+        assert_eq!(
+            payload[0], METHOD_LZ_MIX2,
+            "lit_mix selects the two-input mix"
+        );
         assert_ne!(payload[1] & PARAMS_MIXED_LITERALS, 0);
         payload[1] &= !PARAMS_MIXED_LITERALS;
         let mut out = Vec::new();
@@ -3188,7 +3220,7 @@ mod tests {
     fn estimation_stage_round_trips_declares_itself_and_never_expands() {
         let text = b"the estimation stage refines the mixture, and the decoder mirrors it.
 "
-            .repeat(300);
+        .repeat(300);
         let mut base = LzParams::balanced();
         base.lit_mix = true;
         base.lit_mix_inputs = 2;
@@ -3725,5 +3757,4 @@ mod dict_tests {
         let mut out = Vec::new();
         assert!(decode_block_with_dicts(&enc, &mut out, block.len(), &|_| Some(short)).is_err());
     }
-
 }

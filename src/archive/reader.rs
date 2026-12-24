@@ -17,10 +17,10 @@ use crate::codec;
 use crate::error::{Error, Result};
 use crate::xxh64::Xxh64;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// How many blocks a single history chain may span. A chain is always walked one
 /// block at a time, so this only bounds the work a forged archive can ask for.
@@ -111,7 +111,7 @@ pub struct Archive {
 /// `random`, 11/11 on `binaries`), 512 KiB level with the control control, and 1 MiB winning
 /// by 16 % - so 1 MiB was deliberately left on the threaded side.
 ///
-/// That 16 % does not reproduce. It was measured with `a measurement probe`'s arms in a fixed
+/// That 16 % does not reproduce. It was measured with a measurement probe's arms in a fixed
 /// order, and the control control of the same run prices the last arm's advantage at 7.8 %
 /// (`t1probe floor` says the spawn itself is 74 us, so 8 spawns of a five-block corpus
 /// cannot be worth 16 %). With the order rotated by rep (`--rotate`) the same comparison
@@ -227,7 +227,10 @@ impl CdcMap {
         if start >= end || self.ids.is_empty() {
             return;
         }
-        let mut i = self.starts.partition_point(|&s| s <= start).saturating_sub(1);
+        let mut i = self
+            .starts
+            .partition_point(|&s| s <= start)
+            .saturating_sub(1);
         while i < self.ids.len() && self.starts[i] < end {
             let cs = self.starts[i];
             let ce = self.starts[i + 1];
@@ -295,7 +298,7 @@ struct Span {
 /// worker's own live block is paid for. The limit used to be `budget / 2` with a 4 MiB
 /// floor and no charge at all for the workers, so a chunk-mapped archive held one decoded
 /// block per thread *plus* a cached one. Measured on the fixture in
-/// `a regression test`:
+/// a regression test:
 /// 237.9 MiB live at `--memory 128M -T 8` on 64 MiB blocks.
 #[derive(Default)]
 struct BlockCache {
@@ -336,7 +339,6 @@ impl BlockCache {
             ..Default::default()
         }
     }
-
 
     /// The lock that serializes this block's decode.
     fn slot(&mut self, block: usize) -> Arc<Mutex<()>> {
@@ -426,7 +428,7 @@ fn check_chunk_offsets(map: &CdcMap, total_raw: u64) -> Result<()> {
             .ok_or(Error::Corrupt("chunk record overflows the decoded stream"))?;
         if end > total_raw {
             return Err(Error::Corrupt(
-                "chunk record lies outside the decoded stream (the format specification §8)",
+                "chunk record lies outside the decoded stream",
             ));
         }
     }
@@ -463,7 +465,7 @@ fn check_block_offsets(
     Ok(())
 }
 
-/// Name the block an error is about (`the format specification` §5.5, §9).
+/// Name the block an error is about (`the format definition` §5.5, §9).
 ///
 /// A 1.9 archive proves its content per *block*, so a damaged block is the failure a reader
 /// reports most often - and "corrupt compressed stream: block content digest mismatch" on an
@@ -485,7 +487,7 @@ fn about_block(block: usize, e: Error) -> Error {
 /// The transformed length a block declared, and how many bytes of its stored payload the
 /// declaration takes: `(length, skip)`, or `None` when the block declares nothing.
 ///
-/// `BLOCK_FLAG_TRANSFORM_LEN` (the format specification §5): a block that sets bit2 begins its **stored**
+/// `BLOCK_FLAG_TRANSFORM_LEN` (the format definition §5): a block that sets bit2 begins its **stored**
 /// bytes - the bytes `stored_len` counts and the stored digest covers - with an unsigned
 /// LEB128 varint holding the length its payload is transformed to, i.e. what the codec
 /// produces before the inverse filter maps it back onto `raw_len`. The varint is
@@ -518,7 +520,7 @@ fn declared_transform_len(
 /// carry bytes no record explains - before the first block, after the last, or in a
 /// hole between two - and those bytes were read by nobody except `recovery_map`,
 /// which only `repair` calls. One archive was `ok` to `list`, `test`, `extract` and
-/// `info` and "record runs past the block region" to `repair`; the format specification §2 allows
+/// `info` and "record runs past the block region" to `repair`; the format definition §2 allows
 /// nothing between the regions but records, so the verdict has to be decided once,
 /// here, where every command sees it.
 ///
@@ -541,7 +543,8 @@ fn check_data_tiling(
         // Longest record header: one kind byte plus a ten-byte varint.
         let want = ((data_end - at).min(11)) as usize;
         let mut hdr = [0u8; 11];
-        f.read_exact(&mut hdr[..want]).map_err(|_| Error::Truncated)?;
+        f.read_exact(&mut hdr[..want])
+            .map_err(|_| Error::Truncated)?;
         let kind = hdr[0];
         let mut p = 1usize;
         let len = crate::varint::read_varint(&hdr[..want], &mut p)?;
@@ -639,7 +642,7 @@ fn unpack_meta_pack(mb: Vec<u8>) -> Result<Vec<u8>> {
 /// whose sum does not fit: a plain `+` then panics in a build with overflow checks on (which is
 /// what `cargo test` runs) and *wraps* in the release build, handing the next continuation an
 /// end that lies before the member it continues - the one thing an unsigned delta cannot
-/// express (`the format specification` §4, `a regression test`). Refusing is what the surrounding
+/// express (format definition §4, a regression test). Refusing is what the surrounding
 /// record parsers already do for the same field pair.
 fn chain_end(e: &Entry) -> Result<crate::archive::entry::PrevSpan> {
     let end = e
@@ -680,7 +683,7 @@ fn walk_metadata(
                 prev_path.push_str(&e.path);
                 prev_mtime = e.mtime;
                 // The full record states its span outright, and it is now the member a
-                // following continuation continues (`the format specification` §4). A directory, a symlink,
+                // following continuation continues (`the format definition` §4). A directory, a symlink,
                 // an empty file and a copy have no span of their own and leave the chain
                 // where it was, exactly as the compact form does.
                 if e.kind == EntryKind::File && !e.dedup && e.size > 0 {
@@ -720,7 +723,10 @@ fn walk_metadata(
                     ));
                 }
                 let want = u64::from_le_bytes(
-                    mb.get(q..q + 8).ok_or(Error::Truncated)?.try_into().unwrap(),
+                    mb.get(q..q + 8)
+                        .ok_or(Error::Truncated)?
+                        .try_into()
+                        .unwrap(),
                 );
                 if crate::xxh64::xxh64(&mb[..meta_record_start]) != want {
                     return Err(Error::Corrupt("metadata checksum mismatch"));
@@ -747,7 +753,7 @@ fn walk_metadata(
 /// Before 1.9 a dedup entry carried a copy of that span, and a reader that wanted to know
 /// *which* member it was a copy of had to find it by `(size, content digest)` - a lookup
 /// that only worked because the index also carried a digest per member. The entry now names
-/// the original by index, which is the claim `the format specification` §4 I6 actually makes, and this is
+/// the original by index, which is the claim `the format definition` §4 I6 actually makes, and this is
 /// where it is turned into the span every later path (`spans`, the chunk-map walk, the
 /// zero-length rule) already understands.
 ///
@@ -760,7 +766,9 @@ fn resolve_dedup_spans(entries: &mut [Entry]) -> Result<()> {
             continue;
         };
         if !entries[i].dedup {
-            return Err(Error::Corrupt("dedup original on a member that is not a copy"));
+            return Err(Error::Corrupt(
+                "dedup original on a member that is not a copy",
+            ));
         }
         let original = original as usize;
         if original >= i {
@@ -1002,7 +1010,10 @@ impl DecodeCrew {
             });
         }
         Ok(DecodeCrew {
-            link: Mutex::new(CrewLink { jobs, done: done_rx }),
+            link: Mutex::new(CrewLink {
+                jobs,
+                done: done_rx,
+            }),
             workers: n,
         })
     }
@@ -1134,7 +1145,10 @@ impl Block {
     /// A block whose bytes came out of a path that builds whole `Vec`s (a decode chain,
     /// the anchor wave): exactly its own length, no slack, nothing to recycle into.
     fn from_vec(v: Vec<u8>) -> Self {
-        Self { len: v.len(), buf: v }
+        Self {
+            len: v.len(),
+            buf: v,
+        }
     }
 
     /// Give the recycled buffer back before the caller allocates a block somewhere else.
@@ -1205,7 +1219,7 @@ enum WriteMode {
 /// [`WriteMode::Stage`] is the same contract on the way out. It costs one rename per member,
 /// and for a 1.9 archive (`WriteMode::Direct`) it buys nothing: the block digest is checked
 /// before the member's first byte, so the rename only delays a file whose bytes are already
-/// proved. What a refusal leaves behind in that mode is documented in the format specification §9.
+/// proved. What a refusal leaves behind in that mode is documented in the format definition §9.
 struct Staged {
     mode: WriteMode,
     /// One flag per entry: set when this run creates the member's file, cleared when the
@@ -1217,7 +1231,7 @@ struct Staged {
     /// four times - on the create, on the "has this run created it yet" question, on the
     /// timestamp and on the finish - plus a second map for the timestamps. On a flat
     /// 8,000-member archive removing them was 1.14x at `-T 1` and 1.20x at `-T 24` of the
-    /// whole extraction (`an earlier benchmark`, the same build with the maps replaced by the
+    /// whole extraction (an earlier benchmark, the same build with the maps replaced by the
     /// four bare filesystem calls). Nothing the maps *held* was expensive: every member's
     /// destination is known from the entries before a worker starts, so it is resolved
     /// once up front ([`Staged::dests`]) and read without a lock, and "has it been
@@ -1273,11 +1287,11 @@ impl Staged {
     /// In [`WriteMode::Stage`] the path is the staging file `<dest>.catzip-partial`, and
     /// creating it is a claim on that *name*: [`take_staging`] unlinks whatever is already
     /// there and creates the file with `create_new`, so a leftover from a killed run is
-    /// replaced (its bytes are nobody's, and `a regression test` requires the
+    /// replaced (its bytes are nobody's, and a regression test requires the
     /// replacement) while a second name for a user file - a hard link, a symlink - keeps
     /// its bytes instead of being truncated through. `File::create` here did the opposite:
     /// a 53-byte user file sitting at `<dest>.catzip-partial` was emptied and handed the
-    /// member's 35 bytes, and `extract` reported success (`a regression test`).
+    /// member's 35 bytes, and `extract` reported success (a regression test).
     ///
     /// In [`WriteMode::Direct`] the path is the destination itself, and a destination is
     /// the caller's to replace - the extraction says so - so this is a plain create and it
@@ -1285,7 +1299,7 @@ impl Staged {
     /// having a staging name: `<dest>.catzip-partial` is a name this run promises to own,
     /// `<dest>` is one it admits to overwriting. The create is
     /// [`crate::archive::create_member`], which refuses a reparse point at that name as
-    /// part of opening it (the format specification §6), so no separate stat precedes it.
+    /// part of opening it (the format definition §6), so no separate stat precedes it.
     fn create(&self, i: usize, dest: &Path) -> Result<File> {
         let path = self.write_path(dest);
         let f = match self.mode {
@@ -1318,7 +1332,7 @@ impl Staged {
     /// The member's last byte is written: it is whole, and nothing will be written to it
     /// again. In [`WriteMode::Direct`] it is already at its destination and this is what
     /// takes it off the list a refusal deletes - a member that finished stays on disk even
-    /// when a block later in the archive fails (the format specification §9). In [`WriteMode::Stage`] the
+    /// when a block later in the archive fails (the format definition §9). In [`WriteMode::Stage`] the
     /// member is still a staging file and `commit` moves it, so the flag stays set.
     fn finish(&self, i: usize) {
         if self.mode == WriteMode::Direct {
@@ -1369,7 +1383,7 @@ impl Staged {
             // is the last chance to remove this one. Without it, a destination that cannot
             // be replaced (a directory, a file another process holds open) leaves
             // `<dest>.catzip-partial` behind for good, which is the case the staging design
-            // exists to prevent. `a regression test`:
+            // exists to prevent. a regression test:
             // `a_failed_rename_still_deletes_its_staging_file`.
             let _ = fs::remove_file(&part);
             return Err(Error::io(
@@ -1386,7 +1400,7 @@ impl Staged {
     /// touched. In [`WriteMode::Direct`] it is the members this run had started writing -
     /// the one whose block failed, and any other member in flight - so a refused extraction
     /// leaves no half-written file behind. A member that finished before the failure stays:
-    /// its bytes came from blocks that verified, and that is the trade the format specification §9 documents.
+    /// its bytes came from blocks that verified, and that is the trade the format definition §9 documents.
     fn discard(&self) {
         let dests = self.dests.lock().unwrap();
         for (i, made) in self.made.iter().enumerate() {
@@ -1412,8 +1426,7 @@ fn apply_mtime(f: &File, mtime: i64) {
         return;
     }
     let t = if mtime >= 0 {
-        std::time::SystemTime::UNIX_EPOCH
-            .checked_add(std::time::Duration::from_secs(mtime as u64))
+        std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(mtime as u64))
     } else {
         std::time::SystemTime::UNIX_EPOCH
             .checked_sub(std::time::Duration::from_secs(mtime.unsigned_abs()))
@@ -1425,8 +1438,8 @@ fn apply_mtime(f: &File, mtime: i64) {
 
 impl Archive {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut f = File::open(path)
-            .map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
+        let mut f =
+            File::open(path).map_err(|e| Error::io(format!("open {}: {e}", path.display()), &e))?;
         let len = f
             .metadata()
             .map_err(|e| Error::io(format!("stat {}: {e}", path.display()), &e))?
@@ -1460,7 +1473,7 @@ impl Archive {
         if end_meta > len || end_index > len || footer.meta_off < format::HEADER_BYTES as u64 {
             return Err(Error::Corrupt("metadata or index outside the file"));
         }
-        // the format specification §2: the index region ends where the footer begins, so the three numbers
+        // the format definition §2: the index region ends where the footer begins, so the three numbers
         // have to add up. Without this a re-signed footer could declare an index region
         // longer than the record it holds - the extra bytes being the footer's own tail -
         // and the archive opened, with the surplus silently ignored.
@@ -1482,7 +1495,7 @@ impl Archive {
         if kind != kinds::INDEX {
             return Err(Error::Corrupt("index record has the wrong kind"));
         }
-        // the format specification §2: the index region is one INDEX record, and its bytes are the
+        // the format definition §2: the index region is one INDEX record, and its bytes are the
         // record's. `record_at` accepts a record *shorter* than the region that holds
         // it, so anything after the record was read, covered by no checksum, and
         // ignored - eight bytes appended to the index region left `list`, `test`,
@@ -1513,7 +1526,7 @@ impl Archive {
         if index.blocks.len() as u64 != footer.block_count {
             return Err(Error::Corrupt("index block count does not match footer"));
         }
-        // The data region is the only place a block may live (the format specification §2: header,
+        // The data region is the only place a block may live (the format definition §2: header,
         // metadata, data, index, footer, in that order), and `end_meta`/`index_off`
         // are where it starts and ends. Nothing checked a block's `record_offset`
         // against them: a re-signed index could name a byte anywhere in the file -
@@ -1531,7 +1544,7 @@ impl Archive {
         // blocks - or between the last block and the index - were never looked at by
         // any command except `repair`, which walks the region for its parity records
         // (`recovery_map`): one archive was `ok` to `list`, `test` and `extract` and
-        // "record runs past the block region" to `repair`. the format specification §2 allows nothing
+        // "record runs past the block region" to `repair`. the format definition §2 allows nothing
         // between the regions but records, so check the tiling once, here, and every
         // command shares the verdict.
         check_data_tiling(&mut f, &index, end_meta, footer.index_off, header_len)?;
@@ -1551,9 +1564,7 @@ impl Archive {
         // A block table is exactly one slot per block; `Index::decode` refuses any other
         // length, and this is the cross-check against the footer's block count.
         if per_block && index.digests.len() != index.blocks.len() {
-            return Err(Error::Corrupt(
-                "index does not carry one digest per block",
-            ));
+            return Err(Error::Corrupt("index does not carry one digest per block"));
         }
 
         // metadata
@@ -1608,10 +1619,7 @@ impl Archive {
         // The table is exactly the members that have content (1.8), exactly the entries
         // (before it), or exactly the blocks (1.9). Either way a short or long table is a
         // refusal.
-        let file_members = entries
-            .iter()
-            .filter(|e| e.kind == EntryKind::File)
-            .count() as u64;
+        let file_members = entries.iter().filter(|e| e.kind == EntryKind::File).count() as u64;
         if per_block {
             // already checked against the block list above
         } else if sparse {
@@ -1629,7 +1637,7 @@ impl Archive {
         let starts = index.block_starts();
         let total_raw = *starts.last().unwrap_or(&0);
         // A stored path may name a Windows device when the archive declares
-        // `EXOTIC_PATHS` (the format specification §6). That is a *storage* fact, not a decode hazard:
+        // `EXOTIC_PATHS` (the format definition §6). That is a *storage* fact, not a decode hazard:
         // listing, testing and verifying such an archive are all sound, because nothing
         // is created. The refusal belongs where a file would be created, which is
         // `pathsafe::destination` - it is a platform rule, not a format one.
@@ -1648,9 +1656,10 @@ impl Archive {
                 e.digest = 0;
             } else if sparse {
                 if e.kind == EntryKind::File {
-                    e.digest = *index.digests.get(slot).ok_or(Error::Corrupt(
-                        "digest table shorter than the file members",
-                    ))?;
+                    e.digest = *index
+                        .digests
+                        .get(slot)
+                        .ok_or(Error::Corrupt("digest table shorter than the file members"))?;
                     slot += 1;
                 }
             } else {
@@ -1660,7 +1669,7 @@ impl Archive {
                     .ok_or(Error::Corrupt("digest table shorter than the entry count"))?;
             }
         }
-        // The other half of the `EXOTIC_PATHS` rule (the format specification §6): the bit is a permission,
+        // The other half of the `EXOTIC_PATHS` rule (the format definition §6): the bit is a permission,
         // not an assertion. A member that needs it while the header does not carry it makes
         // the archive contradict itself - the one thing a reader must not paper over, since
         // an extractor decides from the bit whether a name is safe to create. The converse
@@ -1680,7 +1689,7 @@ impl Archive {
 
         // Two members with one name would make extraction order-dependent: the second
         // `File::create` truncates what the first wrote, and both of them overwrite
-        // whatever was already at that path. the format specification §4 invariant I5 forbids it ("two
+        // whatever was already at that path. the format definition §4 invariant I5 forbids it ("two
         // entries MUST NOT have the same `path`"), and `writer.rs` refuses the input,
         // so no archive this crate wrote can reach here - a hand-built, third-party or
         // re-signed one can, and the member path is an instruction to write a file.
@@ -1697,9 +1706,11 @@ impl Archive {
         // logical stream, so the map has to be there whenever the feature is on.
         let cdc = find_cdc_map(&region)?;
         if header.required_features & format::features::CDC != 0 && cdc.is_none() {
-            return Err(Error::Corrupt("archive declares chunk dedupe without a map"));
+            return Err(Error::Corrupt(
+                "archive declares chunk dedupe without a map",
+            ));
         }
-        // the format specification §8: a chunk record names a byte range of the *decoded block stream*, and
+        // the format definition §8: a chunk record names a byte range of the *decoded block stream*, and
         // nothing bounded it against that stream. `CdcMap::new` only checks the lengths (they
         // have to add up to `logical_len`), so a re-signed map could put a chunk at
         // `u64::MAX - 4` and every span it produced was arithmetic the reader could not do:
@@ -1762,15 +1773,13 @@ impl Archive {
                         // 1.9 names the entry itself, so the original's start is one
                         // lookup; before it the only key was `(size, content digest)`.
                         let s = match e.dedup_original {
-                            Some(o) => *logical.get(o as usize).ok_or(Error::Corrupt(
-                                "duplicate member without its original",
-                            ))?,
+                            Some(o) => *logical
+                                .get(o as usize)
+                                .ok_or(Error::Corrupt("duplicate member without its original"))?,
                             None => by_content
                                 .get(&(e.size, e.digest))
                                 .copied()
-                                .ok_or(Error::Corrupt(
-                                    "duplicate member without its original",
-                                ))?,
+                                .ok_or(Error::Corrupt("duplicate member without its original"))?,
                         };
                         logical.push(s);
                         continue;
@@ -1880,7 +1889,7 @@ impl Archive {
     /// from the descriptor (`LEAN_BLOCKS`), so `BlockHeader` is assembled here rather than
     /// read. The two checks below - the block's own index and its lengths - are what a
     /// 32-byte header could make against the index; with a lean header there is no second
-    /// copy left to disagree, which is the trade the format specification §5 names.
+    /// copy left to disagree, which is the trade the format definition §5 names.
     fn block_header_at(&self, f: &mut File, block: usize) -> Result<format::BlockHeader> {
         self.block_header_at_inner(f, block)
             .map_err(|e| about_block(block, e))
@@ -1917,7 +1926,7 @@ impl Archive {
             }
             h
         };
-        // the format specification §5.3.1: bit1 says "my history is the archive's first block", so it
+        // the format definition §5.3.1: bit1 says "my history is the archive's first block", so it
         // is meaningless without bit0 ("I have history") and impossible on block 0
         // itself. Neither combination was checked, and a reader that honours bit1 while
         // ignoring bit0 primes from the wrong dictionary - a decode that is silently
@@ -1930,7 +1939,7 @@ impl Archive {
                 return Err(Error::Corrupt("block 0 cannot name itself an anchor"));
             }
         }
-        // the format specification §5, §7: a flag bit announces a feature the header has to declare, because
+        // the format definition §5, §7: a flag bit announces a feature the header has to declare, because
         // that declaration is what an older reader refuses. The mask in
         // `BlockHeader::parse` covers bits this build does not define; this is the direction
         // no checksum covers - a block that *uses* a feature the header does not declare.
@@ -2053,10 +2062,7 @@ impl Archive {
         let t_read = read_on.then(std::time::Instant::now);
         let payload = scratch.fill(f, h.stored_len as usize)?;
         if let Some(t) = t_read {
-            crate::archive::extract_prof::span(
-                &crate::archive::extract_prof::READ_NS,
-                t.elapsed(),
-            );
+            crate::archive::extract_prof::span(&crate::archive::extract_prof::READ_NS, t.elapsed());
         }
         // `CAT_DEC_PROFILE`: the span of this block's decode, and the one full pass over
         // the block's *compressed* bytes that every decode pays before a codec runs.
@@ -2105,15 +2111,10 @@ impl Archive {
             self.check_block_digest_known(h, h.stored_digest)?;
             dst.set_owned(raw);
             if let Some(t) = t_dec {
-                crate::archive::dec_prof::span(
-                    &crate::archive::dec_prof::TOTAL_NS,
-                    t.elapsed(),
-                );
+                crate::archive::dec_prof::span(&crate::archive::dec_prof::TOTAL_NS, t.elapsed());
                 crate::archive::dec_prof::BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                crate::archive::dec_prof::OUT_BYTES.fetch_add(
-                    u64::from(h.raw_len),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                crate::archive::dec_prof::OUT_BYTES
+                    .fetch_add(u64::from(h.raw_len), std::sync::atomic::Ordering::Relaxed);
             }
             return Ok(());
         }
@@ -2143,7 +2144,7 @@ impl Archive {
         } else {
             // Not the in-place lane: hand the recycled buffer back *before* the codec
             // allocates the one it will use, so a 64 MiB block under a 4 MiB budget does
-            // not cost two of them - `a regression test` measures exactly that.
+            // not cost two of them - a regression test measures exactly that.
             dst.release();
             // The buffer the codec assembles into is sized to what it has to *produce*: a
             // declared transformed length can be larger than the block (a filter that
@@ -2360,7 +2361,7 @@ impl Archive {
         // The anchor a `BLOCK_FLAG_DICT_ANCHOR` block primes from, and whether what is
         // in here *is* block 0.
         //
-        // the format specification §5.3.1 names the reference exactly - "the window is block 0's last
+        // the format definition §5.3.1 names the reference exactly - "the window is block 0's last
         // `min(len, 16 MiB)` bytes" - and this used to prime an anchored block from the
         // run's first block, which is block 0 only when the chain walks all the way back
         // to it. A run that starts anywhere else (block 2 below and a plain history block
@@ -2800,7 +2801,9 @@ impl Archive {
                 if first >= nblocks || group.count == 0 {
                     continue;
                 }
-                let want = first.checked_add(group.count as usize).unwrap_or(usize::MAX);
+                let want = first
+                    .checked_add(group.count as usize)
+                    .unwrap_or(usize::MAX);
                 if want > nblocks {
                     group.count = (nblocks - first) as u32;
                 }
@@ -2970,7 +2973,8 @@ impl Archive {
                 let at = self.index.blocks[*b].record_offset + self.block_header_len();
                 w.seek(SeekFrom::Start(at))
                     .map_err(|e| Error::io(format!("seek: {e}"), &e))?;
-                w.write_all(bytes).map_err(|e| Error::io(format!("write: {e}"), &e))?;
+                w.write_all(bytes)
+                    .map_err(|e| Error::io(format!("write: {e}"), &e))?;
                 report.fixed.push(*b);
             }
         }
@@ -3016,7 +3020,10 @@ impl Archive {
         }
         for (soff, len, foff) in placed {
             let end = soff + len;
-            let mut b = self.starts.partition_point(|&s| s <= soff).saturating_sub(1);
+            let mut b = self
+                .starts
+                .partition_point(|&s| s <= soff)
+                .saturating_sub(1);
             while b + 1 < self.starts.len() && self.starts[b] < end {
                 let bstart = self.starts[b];
                 let a = soff.max(bstart);
@@ -3040,7 +3047,7 @@ impl Archive {
     /// How a member reaches its destination is decided once, by the archive's own
     /// integrity model: 1.9 proves a member through the blocks that hold it, before their
     /// bytes are written, so the member is written in place; 1.0-1.8 can only prove it
-    /// afterwards, so it is staged and renamed. See [`WriteMode`] and the format specification §9 for what a
+    /// afterwards, so it is staged and renamed. See [`WriteMode`] and the format definition §9 for what a
     /// refusal leaves behind in each.
     pub fn extract(
         &self,
@@ -3097,7 +3104,7 @@ impl Archive {
     ) -> Result<ExtractReport> {
         let t0 = Instant::now();
         let selected = self.select(selectors);
-        // the format specification §4 invariant I5 is enforced for *identical* paths in `open`; a
+        // the format definition §4 invariant I5 is enforced for *identical* paths in `open`; a
         // case-insensitive destination collapses names that differ only in case into one
         // file, and the second member silently overwrote the first while both digests
         // verified. Decide it before anything is created, so a refusal leaves no partial
@@ -3265,7 +3272,7 @@ impl Archive {
         //
         // Directories, never files: a member's file still appears only when its first
         // verified block does, so a refused archive still leaves no member behind
-        // (the format specification §9, the earlier notes).
+        // (the format definition §9, the earlier notes).
         //
         // The same pass resolves every member's *destination*: the parent directory
         // proved and created, then the member's own path built, once each, here, on this
@@ -3273,7 +3280,7 @@ impl Archive {
         // - no allocation, no filesystem question, no lock. The member's own name is
         // still checked, by the create itself: `create_member` opens with
         // `FILE_FLAG_OPEN_REPARSE_POINT`, so the open is what refuses a link there
-        // (the format specification §6) and there is no window between a question and the create.
+        // (the format definition §6) and there is no window between a question and the create.
         let mut dests_guard = staged.dests.lock().unwrap();
         dests_guard.resize(self.entries.len(), PathBuf::new());
         if !verify_only {
@@ -3399,7 +3406,7 @@ impl Archive {
         // get written. That is the whole of the extract curve's inversion, and it is not
         // a codec effect: `binaries` extracts at 622 MB/s at `-T 4` (six chunks), 577 at
         // `-T 8` (three) and 457 at `-T 24` (one), measured best-of-5 in one session
-        // (`an earlier benchmark`, `an earlier benchmark`).
+        // (an earlier benchmark, an earlier benchmark).
         //
         // So the chunk is also capped so the walk keeps at least `MIN_CHUNKS` of them. The
         // cap can only bind when the archive has fewer than `MIN_CHUNKS * threads` blocks,
@@ -3437,7 +3444,8 @@ impl Archive {
         } else {
             threads.max(1).min(by_bytes).min(by_overlap).max(1)
         };
-        let chunk_at = |i: usize| -> Vec<usize> { wanted[i..(i + window).min(wanted.len())].to_vec() };
+        let chunk_at =
+            |i: usize| -> Vec<usize> { wanted[i..(i + window).min(wanted.len())].to_vec() };
         // The decode workers' handles and payload buffers, opened once for the whole walk
         // rather than once per chunk: see `DecodePool`. Never more of them than the walk has
         // blocks - a 13-file corpus packed at 64 KiB is 11 blocks and does not need a
@@ -3461,7 +3469,7 @@ impl Archive {
         // the pool is one worker either way, so nothing is won by moving the work, and
         // what is paid is two thread creations per block.
         //
-        // Measured at one worker with `a measurement probe` (in-process, five arms
+        // Measured at one worker with a measurement probe (in-process, five arms
         // interleaved inside a rep, median of the per-rep paired ratio, the control control
         // beside it), 256 KiB blocks: json 0.4075 faster 21/21 (control 1.77 faster 4/21),
         // csv 0.4360 21/21, tree 0.4768 21/21, canterbury 0.2886 21/21, binaries 0.8463
@@ -3489,7 +3497,9 @@ impl Archive {
         // decode thread, bit 1 the write threads, so the two are priced apart at any
         // width. An unset or unparsable value is the shipped policy above; it changes
         // *when* a write happens and never which bytes land where.
-        let xpipe = std::env::var("CAT_XPIPE").ok().and_then(|v| v.parse::<u32>().ok());
+        let xpipe = std::env::var("CAT_XPIPE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok());
         let pipeline_decode = match xpipe {
             Some(v) => v & 1 != 0,
             None => handoff_is_worth_a_thread,
@@ -3505,7 +3515,7 @@ impl Archive {
         // thread had other work, and it never has: the decode of the next chunk, when the
         // pipeline above is on, was already handed to its own thread before this point.
         //
-        // Measured in-process (`a measurement probe extract --rotate`, one binary, the arms
+        // Measured in-process (a measurement probe, one binary, the arms
         // are `CAT_XPIPE`'s bits, 13 reps, paired per-rep ratio with the control control
         // beside it), 64 MiB at 1 MiB blocks. `CAT_XPIPE=2` is this handoff alone - decode
         // on the calling thread, one write thread per chunk, nothing else - against the
@@ -3568,7 +3578,7 @@ impl Archive {
             // was how it was written: a scoped spawn before the write and a `join` after
             // it, once per chunk. That is 7 spawn-and-join pairs for the 8 chunks of a
             // 60-block archive at `-T 8`, and what it costs is not the decode - it is the
-            // scheduler. `a measurement probe floor` prices one scoped spawn-and-join at
+            // scheduler. a measurement probe prices one scoped spawn-and-join at
             // 53 us on an idle box and 82,466 us in the starved window an earlier sweep sampled,
             // and `CAT_EXTRACT_PROF`'s `late=` reports exactly the part of the wait that
             // the decode had already finished for: on `bigrand` at `-T 8` it is the whole
@@ -3577,7 +3587,7 @@ impl Archive {
             // So it is a queue. One channel message carries a chunk to a thread that
             // already exists, and the result comes back the same way, which is 2 us
             // against a spawn's 53 (`t1probe floor`, `chan_msg_256k_us`). A thread is
-            // created only where it buys parallelism, which is an earlier sweep's rule for the
+            // created only where it buys parallelism, which is an earlier sweep rule for the
             // walk applied to the one handoff that still spawned per unit of work.
             //
             // Nothing about *which* bytes are written by *which* thread changes: the
@@ -3621,15 +3631,14 @@ impl Archive {
             };
             let prof_d = crate::archive::extract_prof::on();
             let t_dec0 = std::time::Instant::now();
-            let mut cur_raw =
-                self.read_blocks_parallel(
-                    &cur_chunk,
-                    threads,
-                    self.budget.0,
-                    pool,
-                    crew_ref,
-                    &mut spare,
-                )?;
+            let mut cur_raw = self.read_blocks_parallel(
+                &cur_chunk,
+                threads,
+                self.budget.0,
+                pool,
+                crew_ref,
+                &mut spare,
+            )?;
             if prof_d {
                 crate::archive::extract_prof::span(
                     &crate::archive::extract_prof::DECODE_NS,
@@ -3775,7 +3784,7 @@ impl Archive {
                                 }
                                 // Whole, and nothing writes to it again: in the
                                 // direct mode this keeps it on disk if a later block
-                                // is refused (the format specification §9).
+                                // is refused (the format definition §9).
                                 staged.finish(sl.entry);
                                 // A complete member is not cached. Its handle has
                                 // no next slice to serve - this walk pushes a
@@ -3794,9 +3803,7 @@ impl Archive {
                             // close in a batch of `cache_cap`, for a handle no
                             // later slice will ever ask for.
                             if sl.file_off + sl.len != self.entries[sl.entry].size {
-                                shard
-                                    .cached
-                                    .insert(sl.entry, (f, sl.file_off + sl.len));
+                                shard.cached.insert(sl.entry, (f, sl.file_off + sl.len));
                             }
                         }
                     }
@@ -4028,8 +4035,8 @@ impl Archive {
     /// question. A map whose runs alternate between more blocks than the cache holds
     /// makes the reader decode a whole block per run - 4 KiB of member per 8 MiB of
     /// decode, measured at 1,024 decodes and 8 MiB of decode per 8 KiB of member on a
-    /// two-block fixture (`a regression test` at the time, now
-    /// `a regression test`).
+    /// two-block fixture (a regression test at the time, now
+    /// a regression test).
     /// Memory stays inside the budget throughout, so the budget never refuses anything;
     /// the run simply does not finish. On the CM lanes, where a block decodes at a few
     /// MB/s, an archive of a few hundred kilobytes is hours.
@@ -4040,12 +4047,7 @@ impl Archive {
     /// small cache forces) - and beyond that the run is refused with the reason named
     /// instead of running until somebody kills it.
     fn decode_work_cap(&self) -> u64 {
-        let total: u64 = self
-            .index
-            .blocks
-            .iter()
-            .map(|b| u64::from(b.raw_len))
-            .sum();
+        let total: u64 = self.index.blocks.iter().map(|b| u64::from(b.raw_len)).sum();
         4 * total + (256 << 20)
     }
 
@@ -4087,7 +4089,7 @@ impl Archive {
     /// swapped for a link by another process between the pass and the write - is the one
     /// `Parents` documents and an earlier sweep attacked; it is not widened further by anything
     /// here, and the in-archive shape is still refused
-    /// (`a regression test`).
+    /// (a regression test).
     fn extract_chunked(
         &self,
         selected: &[usize],
@@ -4131,7 +4133,7 @@ impl Archive {
         // 64 MiB each, `format::MAX_BLOCK_RAW` / `MAX_BLOCK_STORED`) and both are alive at
         // the same time, so the budget has to buy them before it buys a worker. Otherwise
         // `-T 8` on 64 MiB blocks holds eight blocks nobody paid for, which is what
-        // `a regression test`
+        // a regression test
         // measures. The widest block in the archive is the honest unit for this: a chunk map
         // may point any member at any block, so no smaller slice of the index is a bound.
         let (widest_raw, widest_stored) = self.widest_block();
@@ -4154,7 +4156,7 @@ impl Archive {
         // touched its parent.
         //
         // Directories, never files: a member's file still appears only when its first span
-        // arrives, so a refused archive still leaves no member behind (the format specification §9). What it
+        // arrives, so a refused archive still leaves no member behind (the format definition §9). What it
         // can leave is the empty directories this pass created, which §9.1 states for the
         // block path and which is now also true here.
         //
@@ -4215,8 +4217,9 @@ impl Archive {
                                 }
                                 if let Some(f) = f.as_mut() {
                                     if sp.file_off != at {
-                                        f.seek(SeekFrom::Start(sp.file_off))
-                                            .map_err(|err| Error::io_text(format!("seek: {err}")))?;
+                                        f.seek(SeekFrom::Start(sp.file_off)).map_err(|err| {
+                                            Error::io_text(format!("seek: {err}"))
+                                        })?;
                                     }
                                     f.write_all(&block[a..z])
                                         .map_err(|err| Error::io_text(format!("write: {err}")))?;
@@ -4396,7 +4399,7 @@ impl Archive {
         // with it.
         let keeps_history = self.header.required_features & format::features::HISTORY != 0;
         let mut prev: Option<Vec<u8>> = None;
-        // The block a `BLOCK_FLAG_DICT_ANCHOR` block primes from. the format specification §5.3.1 names it
+        // The block a `BLOCK_FLAG_DICT_ANCHOR` block primes from. the format definition §5.3.1 names it
         // exactly - "the window is block 0's last `min(len, 16 MiB)` bytes" - so it is
         // **block 0**, not the first block of this walk.
         //
@@ -4405,7 +4408,7 @@ impl Archive {
         // that also carries anchored blocks) filled the anchor from its own root, and the
         // anchored block below decoded against the wrong reference - a conforming archive
         // refused on its entry digest, and an archive that referenced the run's root
-        // accepted. `cpp_anchored_fixture` in `a regression test` is that shape;
+        // accepted. `cpp_anchored_fixture` in a regression test is that shape;
         // nothing this writer emits mixes the two, which is why no corpus could show it.
         let mut anchor_raw: Option<Vec<u8>> = None;
         // Whether `anchor_raw` really is block 0. Block 0 itself is decoded on demand.
@@ -4519,8 +4522,12 @@ fn make_symlink(target: &str, dest: &Path) -> Result<()> {
 fn make_symlink(target: &str, dest: &Path) -> Result<()> {
     // Windows needs Developer Mode or a privilege; report it instead of silently
     // writing a regular file with the link text.
-    std::os::windows::fs::symlink_file(target, dest)
-        .map_err(|e| Error::io(format!("symlink {}: {e} (needs Developer Mode)", dest.display()), &e))
+    std::os::windows::fs::symlink_file(target, dest).map_err(|e| {
+        Error::io(
+            format!("symlink {}: {e} (needs Developer Mode)", dest.display()),
+            &e,
+        )
+    })
 }
 
 /// Read one byte, or `None` at a clean end of file.
@@ -4544,7 +4551,7 @@ fn read_u8<R: io::Read>(r: &mut R) -> Result<Option<u8>> {
 /// region was computed from a length the writer never used.
 ///
 /// The encoding is canonical here for the same reason it is in
-/// [`crate::varint::read_varint`], and the format specification §1 makes it normative: a writer MUST
+/// [`crate::varint::read_varint`], and the format definition §1 makes it normative: a writer MUST
 /// use the shortest form and a reader MUST reject a longer one, "so the encoding is
 /// canonical and two archives that decode to the same records have the same bytes".
 /// No encoder in this tree writes a longer form (`write_varint` cannot), so the check
@@ -4697,7 +4704,7 @@ mod tests {
         assert!(decode_slots(8 << 30, 1 << 30) > decode_slots(2 << 30, 1 << 30));
     }
 
-    /// the format specification §1: "A *writer* MUST use the shortest form and a *reader* MUST reject a
+    /// the format definition §1: "A *writer* MUST use the shortest form and a *reader* MUST reject a
     /// longer one for the same value - a redundant final group of zero, i.e. `0x80
     /// 0x00` for 0 - so the encoding is canonical and two archives that decode to the
     /// same records have the same bytes." The in-memory reader enforces that
@@ -4706,10 +4713,10 @@ mod tests {
     #[test]
     fn a_non_canonical_stream_varint_is_refused() {
         for bytes in [
-            vec![0x80u8, 0x00],           // 0 written as 0x80 0x00
-            vec![0x82, 0x00],             // 2 written as 0x82 0x00
-            vec![0x81, 0x80, 0x00],       // 1 written with two redundant groups
-            vec![0xff, 0xff, 0x00],       // 16383 written with a redundant group
+            vec![0x80u8, 0x00],     // 0 written as 0x80 0x00
+            vec![0x82, 0x00],       // 2 written as 0x82 0x00
+            vec![0x81, 0x80, 0x00], // 1 written with two redundant groups
+            vec![0xff, 0xff, 0x00], // 16383 written with a redundant group
         ] {
             let mut c = io::Cursor::new(bytes.clone());
             match read_varint_stream(&mut c) {
@@ -4758,7 +4765,9 @@ mod payload_scratch_tests {
     fn scratch_file(tag: &str, body: &[u8]) -> std::fs::File {
         // Beside the crate, not in `temp_dir()`: under a POSIX shell on Windows `TEMP`
         // is `/tmp`, which the Windows API cannot create a file in.
-        let dir = std::env::current_dir().unwrap().join(".tmp/payload-scratch");
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(".tmp/payload-scratch");
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join(format!("{}-{tag}.bin", std::process::id()));
         fs::write(&p, body).unwrap();
@@ -4776,7 +4785,11 @@ mod payload_scratch_tests {
         let mut f = scratch_file("grow", &[7u8; 32]);
         let mut s = PayloadScratch::new();
         assert_eq!(s.fill(&mut f, 8).unwrap(), &[7u8; 8]);
-        assert_eq!(s.buf.len(), 8, "the buffer keeps the largest block it has read");
+        assert_eq!(
+            s.buf.len(),
+            8,
+            "the buffer keeps the largest block it has read"
+        );
         f.seek(SeekFrom::Start(8)).unwrap();
         assert_eq!(s.fill(&mut f, 3).unwrap(), &[7u8; 3]);
         assert_eq!(s.buf.len(), 8, "a smaller read must not re-zero the buffer");
@@ -4890,7 +4903,7 @@ mod dedup_tests {
         e
     }
 
-    /// `the format specification` §4 I6 as the record now states it: an *earlier* file entry, the same
+    /// `the format definition` §4 I6 as the record now states it: an *earlier* file entry, the same
     /// size, so the member's bytes are the ones it names. The span every later path uses
     /// is taken from that entry.
     #[test]
@@ -4915,7 +4928,10 @@ mod dedup_tests {
         let mut d = file("dir", 0, 0);
         d.kind = EntryKind::Dir;
         let mut at_dir = vec![d, copy("b", 0, 0)];
-        assert!(resolve_dedup_spans(&mut at_dir).is_err(), "original is a directory");
+        assert!(
+            resolve_dedup_spans(&mut at_dir).is_err(),
+            "original is a directory"
+        );
         // a different size
         let mut sizes = vec![file("a", 10, 0), copy("b", 11, 0)];
         assert!(resolve_dedup_spans(&mut sizes).is_err(), "size differs");
@@ -4967,7 +4983,10 @@ mod dedup_tests {
         let staged = Staged::new(WriteMode::Direct, 2);
         let dest = dir.join("a.bin");
         let f = staged.create(0, &dest).unwrap();
-        assert!(dest.exists(), "a direct member is created at its destination");
+        assert!(
+            dest.exists(),
+            "a direct member is created at its destination"
+        );
         assert!(
             staged.is_made(0),
             "a created member is one a refusal has to delete"
@@ -4979,7 +4998,7 @@ mod dedup_tests {
         staged.finish(0);
         assert!(
             !staged.is_made(0),
-            "a whole member stays on disk when a later block is refused (the format specification §9)"
+            "a whole member stays on disk when a later block is refused"
         );
         drop(f);
         let _ = fs::remove_dir_all(&dir);
@@ -5157,7 +5176,7 @@ mod chain_tests {
     /// A plain `+` here panics in a build with overflow checks (`cargo test`'s default, which
     /// is where an earlier sweep found it) and *wraps* in the release build: `16 + (u64::MAX - 11)`
     /// becomes `4`, so a following continuation - an unsigned delta added to this end
-    /// (`the format specification` §4) - would be coded into the middle of the members before it, which is the
+    /// (`the format definition` §4) - would be coded into the middle of the members before it, which is the
     /// one direction the format says it cannot express.
     #[test]
     fn a_span_end_that_does_not_fit_is_refused_rather_than_wrapped() {

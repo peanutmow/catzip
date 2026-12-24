@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Alice
 //! The GIF LZW segment: a `DFL1` record kind that restates a GIF as structure + palette pixels.
 //!
-//! Shared by `a measurement probe` and `a measurement probe` through `#[path]`, so the
+//! Shared by a measurement probe and a measurement probe through `#[path]`, so the
 //! gzip/zip/PNG half of the container probe and this half are one program with one container
 //! and one error discipline.
 //!
@@ -498,7 +498,9 @@ pub fn parse_gif(data: &[u8], start: usize) -> GResult<Parsed> {
                     .get(p)
                     .ok_or(GifError::Malformed("truncated LZW minimum code size"))?;
                 if !(2..=8).contains(&mcs) {
-                    return Err(GifError::NotApplicable("LZW minimum code size is out of range"));
+                    return Err(GifError::NotApplicable(
+                        "LZW minimum code size is out of range",
+                    ));
                 }
                 p += 1;
                 let (sizes, chain_off, end) = sub_block_chain(data, p)
@@ -528,7 +530,11 @@ pub fn parse_gif(data: &[u8], start: usize) -> GResult<Parsed> {
                         whole,
                     )
                 } else {
-                    (payload.get(whole).copied().unwrap_or(0), used as u8, whole + 1)
+                    (
+                        payload.get(whole).copied().unwrap_or(0),
+                        used as u8,
+                        whole + 1,
+                    )
                 };
                 let extra_tail = payload.get(extra_from..).unwrap_or(&[]).to_vec();
                 // The writer's self-check: replay and compare before this frame is recorded.
@@ -714,7 +720,8 @@ pub fn build_segment(
             .iter()
             .all(|f| f.w > 0 && f.h > 0 && f.indices.len() == f.w as usize * f.h as usize);
     let mut skel: Vec<u8> = Vec::with_capacity(gif.len());
-    let mut index_blob: Vec<u8> = Vec::with_capacity(parsed.frames.iter().map(|f| f.indices.len()).sum());
+    let mut index_blob: Vec<u8> =
+        Vec::with_capacity(parsed.frames.iter().map(|f| f.indices.len()).sum());
     let mut prev = 0usize;
     for f in &parsed.frames {
         let rel = f.chain_off - parsed.start;
@@ -814,14 +821,19 @@ struct FrameRec {
 /// result must be exactly that long - the same contract `deser` gives the deflate kinds.
 pub fn rebuild_segment(payload: &[u8], clen: usize) -> GResult<Vec<u8>> {
     let mut i = 0usize;
-    let skel_len = get_uv(payload, &mut i).ok_or(GifError::Malformed("truncated payload"))? as usize;
-    let index_len = get_uv(payload, &mut i).ok_or(GifError::Malformed("truncated payload"))? as usize;
-    let n_frames = get_uv(payload, &mut i).ok_or(GifError::Malformed("truncated payload"))? as usize;
+    let skel_len =
+        get_uv(payload, &mut i).ok_or(GifError::Malformed("truncated payload"))? as usize;
+    let index_len =
+        get_uv(payload, &mut i).ok_or(GifError::Malformed("truncated payload"))? as usize;
+    let n_frames =
+        get_uv(payload, &mut i).ok_or(GifError::Malformed("truncated payload"))? as usize;
     if n_frames == 0 || n_frames > 1 << 16 {
         return Err(GifError::Malformed("absurd frame count"));
     }
     let run = *payload.get(i).ok_or(GifError::Malformed("truncated run"))?;
-    let gflags = *payload.get(i + 1).ok_or(GifError::Malformed("truncated flags"))?;
+    let gflags = *payload
+        .get(i + 1)
+        .ok_or(GifError::Malformed("truncated flags"))?;
     i += 2;
     if gflags & !G_PREDICT_UP != 0 {
         return Err(GifError::Malformed("unknown segment flag"));
@@ -833,10 +845,18 @@ pub fn rebuild_segment(payload: &[u8], clen: usize) -> GResult<Vec<u8>> {
         if index_count > (64 << 20) {
             return Err(GifError::Malformed("index count beyond the block bound"));
         }
-        let flags = *payload.get(i).ok_or(GifError::Malformed("truncated flags"))?;
-        let mcs = *payload.get(i + 1).ok_or(GifError::Malformed("truncated code size"))?;
-        let tail_byte = *payload.get(i + 2).ok_or(GifError::Malformed("truncated tail"))?;
-        let tail_used = *payload.get(i + 3).ok_or(GifError::Malformed("truncated tail"))?;
+        let flags = *payload
+            .get(i)
+            .ok_or(GifError::Malformed("truncated flags"))?;
+        let mcs = *payload
+            .get(i + 1)
+            .ok_or(GifError::Malformed("truncated code size"))?;
+        let tail_byte = *payload
+            .get(i + 2)
+            .ok_or(GifError::Malformed("truncated tail"))?;
+        let tail_used = *payload
+            .get(i + 3)
+            .ok_or(GifError::Malformed("truncated tail"))?;
         i += 4;
         if flags & !(F_CANON_SUBBLOCKS | F_CANON_CLEARS | F_EXTRA_TAIL) != 0 {
             return Err(GifError::Malformed("unknown frame flag"));
@@ -858,7 +878,8 @@ pub fn rebuild_segment(payload: &[u8], clen: usize) -> GResult<Vec<u8>> {
         if flags & F_CANON_CLEARS != 0 {
             clears.push(0);
         } else {
-            let n = get_uv(payload, &mut i).ok_or(GifError::Malformed("truncated clears"))? as usize;
+            let n =
+                get_uv(payload, &mut i).ok_or(GifError::Malformed("truncated clears"))? as usize;
             if n > 1 << 22 {
                 return Err(GifError::Malformed("absurd clear count"));
             }
@@ -871,7 +892,8 @@ pub fn rebuild_segment(payload: &[u8], clen: usize) -> GResult<Vec<u8>> {
         }
         let mut extra_tail = Vec::new();
         if flags & F_EXTRA_TAIL != 0 {
-            let n = get_uv(payload, &mut i).ok_or(GifError::Malformed("truncated tail len"))? as usize;
+            let n =
+                get_uv(payload, &mut i).ok_or(GifError::Malformed("truncated tail len"))? as usize;
             if n > 1 << 20 {
                 return Err(GifError::Malformed("absurd LZW tail"));
             }
@@ -906,24 +928,33 @@ pub fn rebuild_segment(payload: &[u8], clen: usize) -> GResult<Vec<u8>> {
     let mut out: Vec<u8> = Vec::with_capacity(clen);
     let mut ip = 0usize;
     let mut p = 0usize;
-    let magic = skel.get(p..p + 6).ok_or(GifError::Malformed("truncated skeleton"))?;
+    let magic = skel
+        .get(p..p + 6)
+        .ok_or(GifError::Malformed("truncated skeleton"))?;
     if !is_gif_magic(magic) {
         return Err(GifError::Malformed("skeleton is not a GIF"));
     }
     out.extend_from_slice(magic);
     p += 6;
-    let lsd = skel.get(p..p + 7).ok_or(GifError::Malformed("truncated skeleton"))?;
+    let lsd = skel
+        .get(p..p + 7)
+        .ok_or(GifError::Malformed("truncated skeleton"))?;
     let packed = lsd[4];
     out.extend_from_slice(lsd);
     p += 7;
     if packed & 0x80 != 0 {
         let n = 3usize << ((packed & 7) + 1);
-        out.extend_from_slice(skel.get(p..p + n).ok_or(GifError::Malformed("truncated GCT"))?);
+        out.extend_from_slice(
+            skel.get(p..p + n)
+                .ok_or(GifError::Malformed("truncated GCT"))?,
+        );
         p += n;
     }
     let mut fi = 0usize;
     loop {
-        let intro = *skel.get(p).ok_or(GifError::Malformed("truncated skeleton"))?;
+        let intro = *skel
+            .get(p)
+            .ok_or(GifError::Malformed("truncated skeleton"))?;
         match intro {
             0x3b => {
                 out.push(0x3b);
@@ -931,7 +962,9 @@ pub fn rebuild_segment(payload: &[u8], clen: usize) -> GResult<Vec<u8>> {
                 break;
             }
             0x21 => {
-                let label = *skel.get(p + 1).ok_or(GifError::Malformed("truncated ext"))?;
+                let label = *skel
+                    .get(p + 1)
+                    .ok_or(GifError::Malformed("truncated ext"))?;
                 if !EXT_LABELS.contains(&label) {
                     return Err(GifError::Malformed("unknown extension label"));
                 }
@@ -941,7 +974,9 @@ pub fn rebuild_segment(payload: &[u8], clen: usize) -> GResult<Vec<u8>> {
                 p = end;
             }
             0x2c => {
-                let desc = skel.get(p..p + 10).ok_or(GifError::Malformed("truncated desc"))?;
+                let desc = skel
+                    .get(p..p + 10)
+                    .ok_or(GifError::Malformed("truncated desc"))?;
                 let ipacked = desc[9];
                 if ipacked & 0x40 != 0 {
                     return Err(GifError::Malformed("interlaced frame in the skeleton"));
@@ -953,16 +988,19 @@ pub fn rebuild_segment(payload: &[u8], clen: usize) -> GResult<Vec<u8>> {
                 if ipacked & 0x80 != 0 {
                     let n = 3usize << ((ipacked & 7) + 1);
                     out.extend_from_slice(
-                        skel.get(p..p + n).ok_or(GifError::Malformed("truncated LCT"))?,
+                        skel.get(p..p + n)
+                            .ok_or(GifError::Malformed("truncated LCT"))?,
                     );
                     p += n;
                 }
-                let mcs = *skel.get(p).ok_or(GifError::Malformed("truncated code size"))?;
+                let mcs = *skel
+                    .get(p)
+                    .ok_or(GifError::Malformed("truncated code size"))?;
                 out.push(mcs);
                 p += 1;
-                let f = recs
-                    .get(fi)
-                    .ok_or(GifError::Malformed("more frames than the segment table holds"))?;
+                let f = recs.get(fi).ok_or(GifError::Malformed(
+                    "more frames than the segment table holds",
+                ))?;
                 fi += 1;
                 if f.mcs != mcs {
                     return Err(GifError::Malformed(

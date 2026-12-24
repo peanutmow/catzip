@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Alice
 //! The deflate-stream re-encoder: kinds 1 and 2 of the container replay (filter id 11).
 //!
-//! This is `a measurement probe`'s parser and container, moved here unchanged so the
+//! This is a measurement probe's parser and container, moved here unchanged so the
 //! archive and the probe are one implementation rather than two that can drift. The probe
 //! keeps its reporting and its synthetic battery and calls [`discover`], [`rebuild`] and
 //! [`skeleton_len`], which is the same three-function surface it proved before the move.
@@ -25,8 +25,8 @@ use std::fmt;
 
 /// First length of each length code 257..=285.
 const LENBASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-    131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 /// Extra bits carried by each length code 257..=285.
 const LENEXT: [u8; 29] = [
@@ -47,7 +47,9 @@ const DISTEXT: [u8; 30] = [
 /// The order in which code-length code lengths are transmitted.
 /// The RFC 1951 code-length alphabet order. `pub` because the probe's synthetic battery
 /// builds a dynamic header with it; nothing in the archive path reads it.
-pub const CLORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+pub const CLORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
 /// The PNG signature.
 const PNG_SIG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -162,7 +164,10 @@ impl fmt::Display for DError {
                 "stream produces {produced} bytes, container declares {declared}"
             ),
             DError::PayloadMismatch { used, declared } => {
-                write!(f, "payload consumed {used} bytes, container declared {declared}")
+                write!(
+                    f,
+                    "payload consumed {used} bytes, container declared {declared}"
+                )
             }
             DError::Container(why) => write!(f, "bad container: {why}"),
             DError::RoundTrip { detail } => write!(f, "round trip failed: {detail}"),
@@ -823,7 +828,11 @@ fn validate(blocks: &[Block], declared_out: Option<u64>, window_ok: bool) -> DRe
                 Tok::Match { li, e } => {
                     let base = match LENBASE.get(li as usize) {
                         Some(&v) => v as u64,
-                        None => return Err(DError::LengthCodeTooLarge { sym: 257 + li as u16 }),
+                        None => {
+                            return Err(DError::LengthCodeTooLarge {
+                                sym: 257 + li as u16,
+                            })
+                        }
                     };
                     let len = base + e as u64;
                     let d = match blk.syms.get(i + 1) {
@@ -839,10 +848,7 @@ fn validate(blocks: &[Block], declared_out: Option<u64>, window_ok: bool) -> DRe
                         _ => return Err(DError::Container("length symbol without a distance")),
                     };
                     if d > produced && !window_ok {
-                        return Err(DError::DistancePastOutput {
-                            dist: d,
-                            produced,
-                        });
+                        return Err(DError::DistancePastOutput { dist: d, produced });
                     }
                     produced += len;
                     i += 2;
@@ -943,7 +949,11 @@ struct SerOut {
 /// probe.py's `ser`: the header (zlib's 2 bytes for kind 2), the block count, the blocks,
 /// and the trailing 4 Adler-32 bytes for kind 2.
 fn ser(data: &[u8], start: usize, kind: u8, limit: usize, window_ok: bool) -> DResult<SerOut> {
-    let hdr: &[u8] = if kind == 2 { take(data, start, 2)? } else { &[] };
+    let hdr: &[u8] = if kind == 2 {
+        take(data, start, 2)?
+    } else {
+        &[]
+    };
     let p = parse_deflate(data, start + hdr.len(), limit)?;
     let mut o = Vec::with_capacity(64);
     o.extend_from_slice(hdr);
@@ -1060,7 +1070,9 @@ fn rfind(h: &[u8], n: &[u8]) -> Option<usize> {
     if n.len() > h.len() {
         return None;
     }
-    (0..=h.len() - n.len()).rev().find(|&i| &h[i..i + n.len()] == n)
+    (0..=h.len() - n.len())
+        .rev()
+        .find(|&i| &h[i..i + n.len()] == n)
 }
 
 /// probe.py's central-directory walk, with the local header's signature checked and every
@@ -1302,11 +1314,10 @@ pub fn build_stream(d: &[u8]) -> DResult<Stream> {
         InputKind::Zip => {
             let mem = zip_members(d)?;
             for m in &mem {
-                let window_end = m
-                    .ds
-                    .checked_add(m.csize)
-                    .ok_or(DError::Container("member size overflow"))?
-                    .min(d.len());
+                let window_end =
+                    m.ds.checked_add(m.csize)
+                        .ok_or(DError::Container("member size overflow"))?
+                        .min(d.len());
                 if m.method == 8 {
                     let seg = raw_segment(d, m.ds, m.csize, window_end)?;
                     // The central directory declares an uncompressed size; a filter that
@@ -1360,7 +1371,9 @@ pub fn build_stream(d: &[u8]) -> DResult<Stream> {
         }
     }
     if segs.is_empty() {
-        return Err(DError::NotApplicable("no deflate segment in this container"));
+        return Err(DError::NotApplicable(
+            "no deflate segment in this container",
+        ));
     }
     segs.sort_by_key(|s| s.off);
     // Overlapping segments would make the literal layout ambiguous.
@@ -1522,7 +1535,9 @@ fn deser(
             let hlit = blk.hlit as usize;
             let hdist = blk.hdist as usize;
             if lens.len() < hlit + hdist {
-                return Err(DError::Container("code-length stream is short of hlit+hdist"));
+                return Err(DError::Container(
+                    "code-length stream is short of hlit+hdist",
+                ));
             }
             blk.ll = lens[..hlit].to_vec();
             blk.dd = lens[hlit..hlit + hdist].to_vec();
@@ -1560,10 +1575,7 @@ fn deser(
                         return Err(DError::DistanceCodeTooLarge { ds: ds as u16 });
                     }
                     let de = c.uv()? as u16;
-                    syms.push(Tok::Dist {
-                        ds: ds as u8,
-                        de,
-                    });
+                    syms.push(Tok::Dist { ds: ds as u8, de });
                 }
                 2 => {
                     syms.push(Tok::End);
@@ -1702,7 +1714,9 @@ pub fn read_stream(buf: &[u8]) -> DResult<Vec<u8>> {
     }
     out.extend_from_slice(take(litblob, litpos, litblob.len() - litpos)?);
     if out.len() != orig_size {
-        return Err(DError::Container("rebuilt size differs from the declared size"));
+        return Err(DError::Container(
+            "rebuilt size differs from the declared size",
+        ));
     }
     Ok(out)
 }
@@ -1758,7 +1772,12 @@ pub fn discover(d: &[u8]) -> Result<Discovered, DError> {
 
 /// Rebuild one record's bytes. `skl` is the skeleton prefix length the container's table
 /// declares for a kind-2 record, and `bound` is the remaining output budget.
-pub fn rebuild(kind: u8, payload: &[u8], skl: usize, bound: Option<u64>) -> Result<Vec<u8>, DError> {
+pub fn rebuild(
+    kind: u8,
+    payload: &[u8],
+    skl: usize,
+    bound: Option<u64>,
+) -> Result<Vec<u8>, DError> {
     if skl > payload.len() {
         return Err(DError::Container("payload shorter than its skeleton"));
     }

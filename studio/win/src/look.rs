@@ -218,7 +218,10 @@ mod tests {
         assert!(!light.dark && dark.dark);
         assert!(light.bg.r > 0xc0, "the light chrome is light");
         assert!(dark.bg.r < 0x40, "the dark chrome is dark");
-        assert!(light.text.r < 0x40 && dark.text.r > 0xc0, "and so is the text");
+        assert!(
+            light.text.r < 0x40 && dark.text.r > 0xc0,
+            "and so is the text"
+        );
         // Every fill in a mode must differ from the other mode's, or a control
         // would be invisible in one of them.
         for (l, d) in [
@@ -235,7 +238,12 @@ mod tests {
     fn text_on_a_fill_is_readable_in_both_modes() {
         let a = accent_from(None);
         for palette in [Palette::light(a), Palette::dark(a)] {
-            for fill in [palette.bg, palette.surface, palette.selection, palette.accent] {
+            for fill in [
+                palette.bg,
+                palette.surface,
+                palette.selection,
+                palette.accent,
+            ] {
                 let on = fill.on();
                 let luma = |c: Rgb| (c.r as i32 + c.g as i32 + c.b as i32) / 3;
                 assert!(
@@ -288,7 +296,9 @@ mod tests {
         let palette = Palette::light(accent_from(None));
         assert_eq!(palette.button_fill(0, false), None);
         assert_eq!(palette.button_fill(0, true), Some(palette.active));
-        let half = palette.button_fill(128, false).expect("a hovered button has a fill");
+        let half = palette
+            .button_fill(128, false)
+            .expect("a hovered button has a fill");
         assert_ne!(half, palette.bg);
         assert_eq!(palette.button_fill(255, false), Some(palette.hover));
     }

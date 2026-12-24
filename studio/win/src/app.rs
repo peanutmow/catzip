@@ -160,7 +160,10 @@ pub fn file_name(p: &std::path::Path) -> String {
 pub fn write_dump() {
     let a = app();
     let Some(path) = a.dump.clone() else { return };
-    let selected = crate::ui::selected_members().first().cloned().unwrap_or_default();
+    let selected = crate::ui::selected_members()
+        .first()
+        .cloned()
+        .unwrap_or_default();
     let text = format!(
         "title={}\nstate={}\ndpi={}\nhc={}\nrows={}\nselected={}\nadvanced={}\nphase={}\nopen_ms={}\narchive={}\n",
         window_text(a.hwnd),

@@ -117,9 +117,15 @@ mod tests {
         // 0 is the one value whose encoding may end in a zero group, and then only as a
         // single byte.
         let mut pos = 0;
-        assert_eq!(read_varint(&[0x80, 0x00], &mut pos), Err(Error::Corrupt("non-canonical varint")));
+        assert_eq!(
+            read_varint(&[0x80, 0x00], &mut pos),
+            Err(Error::Corrupt("non-canonical varint"))
+        );
         let mut pos = 0;
-        assert_eq!(read_varint(&[0x80, 0x81, 0x00], &mut pos), Err(Error::Corrupt("non-canonical varint")));
+        assert_eq!(
+            read_varint(&[0x80, 0x81, 0x00], &mut pos),
+            Err(Error::Corrupt("non-canonical varint"))
+        );
         // The canonical forms are untouched.
         let mut pos = 0;
         assert_eq!(read_varint(&[0x00], &mut pos), Ok(0));
@@ -129,6 +135,9 @@ mod tests {
         let mut pos = 0;
         let mut ten = vec![0xFFu8; 9];
         ten.push(0x02);
-        assert_eq!(read_varint(&ten, &mut pos), Err(Error::Corrupt("varint overflow")));
+        assert_eq!(
+            read_varint(&ten, &mut pos),
+            Err(Error::Corrupt("varint overflow"))
+        );
     }
 }

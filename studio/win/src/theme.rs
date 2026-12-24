@@ -246,15 +246,15 @@ impl DarkApi {
 /// Make the rest of this process dark (or light), which is a process-wide switch.
 pub fn set_process_dark(dark: bool) {
     let Some(api) = DarkApi::load() else { return };
-    api.set_preferred(if dark { PAM_FORCE_DARK } else { PAM_FORCE_LIGHT });
-    api.flush_menus();
-    // The menus are rebuilt from the theme on the next open, which is why the
-    // caller re-sets the window text afterwards.
     api.set_preferred(if dark {
         PAM_FORCE_DARK
     } else {
-        PAM_DEFAULT
+        PAM_FORCE_LIGHT
     });
+    api.flush_menus();
+    // The menus are rebuilt from the theme on the next open, which is why the
+    // caller re-sets the window text afterwards.
+    api.set_preferred(if dark { PAM_FORCE_DARK } else { PAM_DEFAULT });
 }
 
 /// Ask for one window's dark variant, and, when it is a list or a toolbar, for the
@@ -395,7 +395,12 @@ pub fn field_ctl(hdc: HDC) -> LRESULT {
 
 /// `WM_ERASEBKGND`: the window's own face.
 pub fn erase_face(hwnd: HWND, hdc: HDC) -> LRESULT {
-    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
     // SAFETY: a live window, a RECT by pointer, the device context given with the
     // message.
     unsafe {
@@ -449,10 +454,30 @@ pub fn draw_button(dis: &DRAWITEMSTRUCT) -> bool {
         // The edge, one pixel, so a flat button still reads as a button.
         let brush = CreateSolidBrush(edge.to_colorref());
         for line in [
-            RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.top + 1 },
-            RECT { left: rc.left, top: rc.bottom - 1, right: rc.right, bottom: rc.bottom },
-            RECT { left: rc.left, top: rc.top, right: rc.left + 1, bottom: rc.bottom },
-            RECT { left: rc.right - 1, top: rc.top, right: rc.right, bottom: rc.bottom },
+            RECT {
+                left: rc.left,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.top + 1,
+            },
+            RECT {
+                left: rc.left,
+                top: rc.bottom - 1,
+                right: rc.right,
+                bottom: rc.bottom,
+            },
+            RECT {
+                left: rc.left,
+                top: rc.top,
+                right: rc.left + 1,
+                bottom: rc.bottom,
+            },
+            RECT {
+                left: rc.right - 1,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            },
         ] {
             FillRect(dis.hDC, &line, brush);
         }
@@ -505,9 +530,7 @@ fn button_text(hwnd: HWND) -> String {
 
 /// A colour moved up or down by `by` (positive is lighter), clamped.
 pub fn shade(colour: DWORD, by: i32) -> DWORD {
-    let f = |c: u32| -> u32 {
-        ((c as i32 + by).clamp(0, 255)) as u32
-    };
+    let f = |c: u32| -> u32 { ((c as i32 + by).clamp(0, 255)) as u32 };
     let r = colour & 0xff;
     let g = (colour >> 8) & 0xff;
     let b = (colour >> 16) & 0xff;

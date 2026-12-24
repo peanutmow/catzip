@@ -61,7 +61,11 @@ pub fn open(path: PathBuf, sink: Sink, cancel: Cancel) -> Handle {
             Err(e) => return Outcome::Failed(error::describe(Doing::Open, &e)),
         };
         let view = opened.view;
-        ctx.log(format!("open {} -> {} rows", path.display(), view.rows.len()));
+        ctx.log(format!(
+            "open {} -> {} rows",
+            path.display(),
+            view.rows.len()
+        ));
         Outcome::Opened(Box::new(view))
     })
 }
@@ -120,7 +124,13 @@ impl AddOptions {
 }
 
 /// Create `dest` from `sources`.
-pub fn add(dest: PathBuf, sources: Vec<PathBuf>, opts: AddOptions, sink: Sink, cancel: Cancel) -> Handle {
+pub fn add(
+    dest: PathBuf,
+    sources: Vec<PathBuf>,
+    opts: AddOptions,
+    sink: Sink,
+    cancel: Cancel,
+) -> Handle {
     job::spawn("Add", sink, cancel.clone(), move |ctx| {
         add_run(&dest, &sources, &opts, ctx)
     })
@@ -281,7 +291,11 @@ impl Counting<'_> {
         self.ctx.progress(
             self.written,
             Some(est),
-            format!("{} of about {} written", crate::fmt::group(self.written), crate::fmt::group(est)),
+            format!(
+                "{} of about {} written",
+                crate::fmt::group(self.written),
+                crate::fmt::group(est)
+            ),
         );
         // Report at most every 2 % of the estimate, and never more often than
         // every 100 ms. No timer: the clock is only read when a write happens.
@@ -474,7 +488,10 @@ fn selected_rows<'a>(view: &'a ArchiveView, members: &'a [String]) -> Vec<&'a Ro
     dirs.dedup();
     if !dirs.is_empty() {
         for r in &view.rows {
-            if r.is_file() && dirs.iter().any(|d| r.name.starts_with(d.as_str())) && !wanted.contains(r.name.as_str()) {
+            if r.is_file()
+                && dirs.iter().any(|d| r.name.starts_with(d.as_str()))
+                && !wanted.contains(r.name.as_str())
+            {
                 chosen.push(r);
             }
         }
@@ -534,7 +551,11 @@ fn extract_run(
     verify_only: bool,
     ctx: &Ctx,
 ) -> Outcome {
-    let doing = if verify_only { Doing::Verify } else { Doing::Extract };
+    let doing = if verify_only {
+        Doing::Verify
+    } else {
+        Doing::Extract
+    };
     ctx.phase(if verify_only {
         "Testing the archive"
     } else {
@@ -668,7 +689,8 @@ fn extract_run(
             // Size the next chunk from the time this one took, so a cancel lands
             // inside CHUNK_TARGET_SECS whatever the profile or the machine is.
             if idx == 1 && chunk_blocks > 0 {
-                let per_block = (chunk_started.elapsed().as_secs_f64() / chunk_blocks as f64).max(1e-6);
+                let per_block =
+                    (chunk_started.elapsed().as_secs_f64() / chunk_blocks as f64).max(1e-6);
                 blocks_per_chunk = ((CHUNK_TARGET_SECS / per_block).ceil() as usize).clamp(1, 512);
                 queue = chunk_by_block(&rows[done_rows..], blocks_per_chunk);
                 idx = 0;
@@ -1092,7 +1114,11 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .starts_with(STAGING_PREFIX));
-        assert!(part.file_name().unwrap().to_string_lossy().ends_with("out.catzip"));
+        assert!(part
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("out.catzip"));
     }
 
     #[test]

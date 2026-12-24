@@ -66,7 +66,7 @@ pub struct Entry {
     pub link: String,
     /// Per-entry content digest: computed on write, read from the index.
     ///
-    /// A 1.9 archive carries no per-member table (`the format specification` §5.5), so a reader leaves this
+    /// A 1.9 archive carries no per-member table (`the format definition` §5.5), so a reader leaves this
     /// zero and every member's bytes are covered by its blocks' digests instead. The writer
     /// still fills it: it is how the packing pass proves that a member did not change between
     /// the digest pass and the pass that read its bytes.
@@ -148,7 +148,7 @@ impl Entry {
         // A `dedup` entry has no span of its own: it reuses an earlier entry's bytes, and
         // before 1.9 a reader found that entry by `(size, content digest)`. The index of the
         // entry says the same thing in one varint and does not need a digest table to be
-        // looked up in, which is what lets a 1.9 archive stop carrying one (`the format specification` §4 I6).
+        // looked up in, which is what lets a 1.9 archive stop carrying one (`the format definition` §4 I6).
         match self.dedup_original {
             Some(original) if dedup_by_index => {
                 write_varint(out, original as u64);
@@ -159,7 +159,10 @@ impl Entry {
                 // where the span used to be, so an entry with no original would be read
                 // back as a different member. The reader refuses it either way (the entry
                 // it named has the wrong kind, size or position), never silently.
-                debug_assert!(false, "a dedup entry needs dedup_original under DEDUP_BY_INDEX");
+                debug_assert!(
+                    false,
+                    "a dedup entry needs dedup_original under DEDUP_BY_INDEX"
+                );
                 write_varint(out, 0);
             }
             _ => match same_block {
@@ -246,11 +249,7 @@ impl Entry {
                 .ok_or(Error::Corrupt("entry offset overflow"))?;
             (prev.block, offset, None)
         } else {
-            (
-                read_varint(buf, &mut p)?,
-                read_varint(buf, &mut p)?,
-                None,
-            )
+            (read_varint(buf, &mut p)?, read_varint(buf, &mut p)?, None)
         };
         let link_len = read_varint(buf, &mut p)? as usize;
         if link_len > format::MAX_PATH_BYTES {
@@ -281,9 +280,7 @@ impl Entry {
         if path_len == 0 || path_len > format::MAX_PATH_BYTES {
             return Err(Error::Corrupt("entry path length out of range"));
         }
-        let path_bytes = buf
-            .get(p..p + path_len)
-            .ok_or(Error::Truncated)?;
+        let path_bytes = buf.get(p..p + path_len).ok_or(Error::Truncated)?;
         p += path_len;
         let path = std::str::from_utf8(path_bytes)
             .map_err(|_| Error::Corrupt("entry path is not UTF-8"))?
@@ -443,8 +440,9 @@ mod compact_tests {
             let mut buf = Vec::new();
             let prev_span = spans.then(|| PrevSpan::new(prev_block, prev_end));
             want.encode_compact(&mut buf, &prev_path, prev_mtime, dedup_by_index, prev_span);
-            let got = Entry::decode_compact(&buf, &prev_path, prev_mtime, dedup_by_index, prev_span)
-                .expect("decode");
+            let got =
+                Entry::decode_compact(&buf, &prev_path, prev_mtime, dedup_by_index, prev_span)
+                    .expect("decode");
             assert_eq!(got.path, want.path);
             assert_eq!(got.kind, want.kind);
             assert_eq!(got.size, want.size);
@@ -546,14 +544,20 @@ mod compact_tests {
         let got = Entry::decode_compact(&new, &a.path, a.mtime, true, None).unwrap();
         assert!(got.dedup);
         assert_eq!(got.dedup_original, Some(7));
-        assert_eq!((got.first_block, got.first_offset), (0, 0), "no span of its own");
+        assert_eq!(
+            (got.first_block, got.first_offset),
+            (0, 0),
+            "no span of its own"
+        );
         // The same bytes read as a 1.8 entry are a different record: the original index
         // would be the block and the link length would come from what follows it.
-        assert!(Entry::decode_compact(&new, &a.path, a.mtime, false, None).is_err()
-            || Entry::decode_compact(&new, &a.path, a.mtime, false, None)
-                .unwrap()
-                .dedup_original
-                .is_none());
+        assert!(
+            Entry::decode_compact(&new, &a.path, a.mtime, false, None).is_err()
+                || Entry::decode_compact(&new, &a.path, a.mtime, false, None)
+                    .unwrap()
+                    .dedup_original
+                    .is_none()
+        );
     }
 
     #[test]
@@ -595,7 +599,13 @@ mod span_tests {
         let mut plain = Vec::new();
         b.encode_compact(&mut plain, &a.path, a.mtime, true, None);
         let mut continued = Vec::new();
-        b.encode_compact(&mut continued, &a.path, a.mtime, true, Some(PrevSpan::new(2, 18)));
+        b.encode_compact(
+            &mut continued,
+            &a.path,
+            a.mtime,
+            true,
+            Some(PrevSpan::new(2, 18)),
+        );
         assert!(
             continued.len() < plain.len(),
             "the continuation form must be smaller: {} vs {}",
@@ -625,14 +635,8 @@ mod span_tests {
         let mut buf = Vec::new();
         next_block.encode_compact(&mut buf, &a.path, a.mtime, true, Some(PrevSpan::new(2, 18)));
         assert_eq!(buf[0] & COMPACT_FLAG_SAME_BLOCK, 0);
-        let got = Entry::decode_compact(
-            &buf,
-            &a.path,
-            a.mtime,
-            true,
-            Some(PrevSpan::new(2, 18)),
-        )
-        .expect("decode");
+        let got = Entry::decode_compact(&buf, &a.path, a.mtime, true, Some(PrevSpan::new(2, 18)))
+            .expect("decode");
         assert_eq!((got.first_block, got.first_offset), (3, 0));
 
         // A dedup copy has no span: the bit must not appear, and a record that sets it on
@@ -645,7 +649,10 @@ mod span_tests {
         assert_eq!(buf[0] & COMPACT_FLAG_SAME_BLOCK, 0);
         let mut forged = buf.clone();
         forged[0] |= COMPACT_FLAG_SAME_BLOCK;
-        assert!(Entry::decode_compact(&forged, &a.path, a.mtime, true, Some(PrevSpan::new(2, 18))).is_err());
+        assert!(
+            Entry::decode_compact(&forged, &a.path, a.mtime, true, Some(PrevSpan::new(2, 18)))
+                .is_err()
+        );
     }
 
     /// A directory has no bytes, so it can never continue a block.

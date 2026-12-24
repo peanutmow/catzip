@@ -5,7 +5,7 @@
 //! The container already collapses *identical files* (size + XXH64). What it cannot
 //! do is collapse the parts of two files that are identical when a few hundred bytes
 //! were inserted, which is what a version series, a rotated log directory or a
-//! source tree with build artefacts looks like. Measured with `a measurement probe`
+//! source tree with build artefacts looks like. Measured with a measurement probe
 //! on this project's corpora, that duplication is 25–70 % of the input, and after
 //! the coder has had its say it is still worth 28.8 % of the archive on the 112 MB
 //! source tree and 47.8 % on the log corpus at `balanced`.
@@ -48,7 +48,7 @@ use crate::varint::{read_varint, write_varint};
 /// It was chosen because the per-chunk map overhead (single-digit bytes) stayed far below
 /// the duplication it removed, and that is still the right shape of trade: on a version
 /// series that really repeats itself the stage removes 34.4 % of the stream for a 2,982 B
-/// map on 8,063,578 B (a synthesised eight-version text series, `a measurement probe`) and
+/// map on 8,063,578 B (a synthesised eight-version text series, a measurement probe) and
 /// 51.0 % for 3,160 B on an incompressible one.
 ///
 /// What the knob is **not** free of, measured (GOAL_LOG an earlier sweep): the gear mask decides on
@@ -57,7 +57,7 @@ use crate::varint::{read_varint, write_varint};
 /// chunks over 6,934,716 B - a mean of 21.0 KiB at a documented 8 KiB target - and at mask
 /// widths 14 and 16 more than half the chunks run into the 32 KiB ceiling. A "2 KiB
 /// target" is therefore worth 5.1 KiB of observed mean chunk, not 2. Do not pick this
-/// constant by reading the mask; measure the cuts (`a measurement probe`).
+/// constant by reading the mask; measure the cuts (a measurement probe).
 pub const DEFAULT_AVG: usize = 8 << 10;
 
 /// No chunk is smaller than this, so a stream of cut points cannot produce slivers.
@@ -102,7 +102,7 @@ impl Chunker {
     ///
     /// [`Chunker::with_avg`] derives all three from one target, which is what the
     /// shipping writer asks for. This one exists so the three can be priced apart -
-    /// `a measurement probe` sweeps them - and so a caller that has measured a geometry
+    /// a measurement probe sweeps them - and so a caller that has measured a geometry
     /// can name it. It is additive: nothing in the shipping path calls it.
     pub fn with_params(min: usize, max: usize, mask_bits: u32) -> Self {
         let min = min.clamp(1, MAX_CHUNK);
@@ -273,7 +273,8 @@ impl Builder {
             self.hash = (self.hash << 1).wrapping_add(self.chunker.gear[b as usize]);
             self.pending.push(b);
             let len = self.pending.len();
-            if len >= self.chunker.min && (self.hash & self.chunker.mask == 0 || len >= self.chunker.max)
+            if len >= self.chunker.min
+                && (self.hash & self.chunker.mask == 0 || len >= self.chunker.max)
             {
                 self.close_chunk()?;
             }
@@ -323,7 +324,7 @@ impl Builder {
     /// because the container must not store a map that costs more than it saves. That
     /// makes the interesting negatives invisible: a caller cannot tell "the stream had no
     /// repetition at all" from "it had some and the map was a byte too expensive". This
-    /// returns the counts either way, so `a measurement probe` (and a future decline note)
+    /// returns the counts either way, so a measurement probe (and a future decline note)
     /// can say which. Nothing in the shipping writer calls it.
     pub fn finish_any(mut self) -> Result<Chunked> {
         if !self.pending.is_empty() {
@@ -382,7 +383,9 @@ pub fn rebuild(
     // `MAX_CHUNK` bytes.
     let cap = (ids.len() as u64).saturating_mul(MAX_CHUNK as u64);
     if logical_len as u64 > cap {
-        return Err(Error::Corrupt("chunk map declares more than its chunks can hold"));
+        return Err(Error::Corrupt(
+            "chunk map declares more than its chunks can hold",
+        ));
     }
     let mut out = Vec::with_capacity(logical_len);
     for &id in ids {
@@ -427,7 +430,7 @@ fn decode_table_at(buf: &[u8], p: &mut usize) -> Result<Vec<ChunkRef>> {
             .checked_add(read_varint(buf, p)?)
             .ok_or(Error::Corrupt("chunk offset overflows"))?;
         let len = read_varint(buf, p)?;
-        // the format specification §5.4: a chunk is 1..=128 KiB. Zero used to be accepted, which makes
+        // the format definition §5.4: a chunk is 1..=128 KiB. Zero used to be accepted, which makes
         // a map whose ids point at empty chunks - a shape no writer can produce and a
         // reader must refuse.
         if len == 0 || len > MAX_CHUNK as u64 {
@@ -590,7 +593,9 @@ mod tests {
             data.extend_from_slice(&unit);
         }
         let c = Chunker::default();
-        let chunked = build(&data, &c).expect("build").expect("repeated data dedupes");
+        let chunked = build(&data, &c)
+            .expect("build")
+            .expect("repeated data dedupes");
         assert!(
             chunked.unique.len() < data.len() / 2,
             "unique {} should be far below input {}",
@@ -633,15 +638,33 @@ mod tests {
         };
         // Drop the last id: the rebuild must refuse rather than write a short file.
         let short = &chunked.ids[..chunked.ids.len() - 1];
-        assert!(rebuild(&chunked.unique, &chunked.table, short, chunked.logical_len as usize).is_err());
+        assert!(rebuild(
+            &chunked.unique,
+            &chunked.table,
+            short,
+            chunked.logical_len as usize
+        )
+        .is_err());
         // An id past the table.
         let mut bad = chunked.ids.clone();
         *bad.last_mut().unwrap() = chunked.table.len() as u32 + 7;
-        assert!(rebuild(&chunked.unique, &chunked.table, &bad, chunked.logical_len as usize).is_err());
+        assert!(rebuild(
+            &chunked.unique,
+            &chunked.table,
+            &bad,
+            chunked.logical_len as usize
+        )
+        .is_err());
         // A table entry whose length runs past the unique stream.
         let mut table = chunked.table.clone();
         table[0].offset = chunked.unique.len() as u64;
-        assert!(rebuild(&chunked.unique, &table, &chunked.ids, chunked.logical_len as usize).is_err());
+        assert!(rebuild(
+            &chunked.unique,
+            &table,
+            &chunked.ids,
+            chunked.logical_len as usize
+        )
+        .is_err());
     }
 
     #[test]
@@ -690,7 +713,7 @@ mod tests {
         }
     }
 
-    /// the format specification §5.4 pins the chunker because it decides which bytes an archive stores
+    /// the format definition §5.4 pins the chunker because it decides which bytes an archive stores
     /// twice, so its parameters are part of the format and not tunables. This test is the
     /// other half of that sentence: the derived values the spec quotes have to be the ones
     /// the code computes, `gear[0]` has to be the *post-round* state (reading "started at
@@ -765,7 +788,7 @@ mod tests {
         // Every chunk unique, so `finish` hands back nothing - the right answer for the
         // container and a useless one for a report. `finish_any` has to say how many
         // chunks there were and that none of them repeated, which is what
-        // `a measurement probe` prints for a corpus with no duplication in it.
+        // a measurement probe prints for a corpus with no duplication in it.
         let data = pseudo(200 << 10, 99);
         let c = Chunker::default();
         assert!(
@@ -777,7 +800,11 @@ mod tests {
         let all = b.finish_any().expect("finish_any");
         assert!(all.table.len() > 1, "the stream must cut into chunks");
         assert_eq!(all.table.len(), all.ids.len(), "nothing was repeated");
-        assert_eq!(all.unique.len(), data.len(), "the unique stream is the input");
+        assert_eq!(
+            all.unique.len(),
+            data.len(),
+            "the unique stream is the input"
+        );
         assert_eq!(all.saved, 0);
         assert!(!all.pays(), "a map that saves nothing may not pay");
         // And on a stream that *does* pay, it agrees with `finish`.

@@ -33,24 +33,60 @@ mod ui;
 use std::path::PathBuf;
 
 use catm_core::ops;
-use catm_core::Cancel;
 use catm_core::settings::Settings;
 use catm_core::shell::Args;
+use catm_core::Cancel;
 
 use app::{app, d, install, trace, write_dump};
 use ffi::*;
 use ui::*;
 
 const ACCELS: [ACCEL; 9] = [
-    ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'O' as u16, cmd: CMD_OPEN as u16 },
-    ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'N' as u16, cmd: CMD_ADD as u16 },
-    ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'E' as u16, cmd: CMD_EXTRACT_TO as u16 },
-    ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'H' as u16, cmd: CMD_EXTRACT_HERE as u16 },
-    ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'T' as u16, cmd: CMD_TEST as u16 },
-    ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'I' as u16, cmd: CMD_INFO as u16 },
-    ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'F' as u16, cmd: CMD_FIND as u16 },
-    ACCEL { fVirt: FVIRTKEY, key: VK_F3 as u16, cmd: CMD_FIND as u16 },
-    ACCEL { fVirt: FVIRTKEY, key: VK_F5 as u16, cmd: CMD_INFO as u16 },
+    ACCEL {
+        fVirt: FCONTROL | FVIRTKEY,
+        key: b'O' as u16,
+        cmd: CMD_OPEN as u16,
+    },
+    ACCEL {
+        fVirt: FCONTROL | FVIRTKEY,
+        key: b'N' as u16,
+        cmd: CMD_ADD as u16,
+    },
+    ACCEL {
+        fVirt: FCONTROL | FVIRTKEY,
+        key: b'E' as u16,
+        cmd: CMD_EXTRACT_TO as u16,
+    },
+    ACCEL {
+        fVirt: FCONTROL | FVIRTKEY,
+        key: b'H' as u16,
+        cmd: CMD_EXTRACT_HERE as u16,
+    },
+    ACCEL {
+        fVirt: FCONTROL | FVIRTKEY,
+        key: b'T' as u16,
+        cmd: CMD_TEST as u16,
+    },
+    ACCEL {
+        fVirt: FCONTROL | FVIRTKEY,
+        key: b'I' as u16,
+        cmd: CMD_INFO as u16,
+    },
+    ACCEL {
+        fVirt: FCONTROL | FVIRTKEY,
+        key: b'F' as u16,
+        cmd: CMD_FIND as u16,
+    },
+    ACCEL {
+        fVirt: FVIRTKEY,
+        key: VK_F3 as u16,
+        cmd: CMD_FIND as u16,
+    },
+    ACCEL {
+        fVirt: FVIRTKEY,
+        key: VK_F5 as u16,
+        cmd: CMD_INFO as u16,
+    },
 ];
 
 // ------------------------------------------------------------------ procs
@@ -330,12 +366,7 @@ unsafe extern "system" fn wndproc_main(hwnd: HWND, msg: UINT, w: WPARAM, l: LPAR
         }
         WM_KEYDOWN => {
             // SAFETY: a pure read of the modifier keys.
-            let (ctrl, shift) = unsafe {
-                (
-                    GetKeyState(VK_CONTROL) < 0,
-                    GetKeyState(VK_SHIFT) < 0,
-                )
-            };
+            let (ctrl, shift) = unsafe { (GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0) };
             if list::on_key(w & 0xffff, ctrl, shift) {
                 return 0;
             }
@@ -509,7 +540,10 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as DWORD,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES
+                | ICC_BAR_CLASSES
+                | ICC_PROGRESS_CLASS
+                | ICC_STANDARD_CLASSES,
         };
         InitCommonControlsEx(&icc);
     }
@@ -561,9 +595,8 @@ fn main() {
             .ok()
     });
     let dump_path = app::env("CATM_DUMP").map(PathBuf::from);
-    let dpi_override = app::env("CATM_DPI").and_then(|v| {
-        v.trim_end_matches('%').trim().parse::<u32>().ok()
-    });
+    let dpi_override =
+        app::env("CATM_DPI").and_then(|v| v.trim_end_matches('%').trim().parse::<u32>().ok());
     let hc_forced = app::env("CATM_HC").map(|v| v == "1").unwrap_or(false);
     let advanced_forced = app::env("CATM_ADVANCED").map(|v| v == "1").unwrap_or(false);
     let mut settings = Settings::load();
@@ -582,7 +615,9 @@ fn main() {
     sources.extend(args.add.clone());
 
     let state = app::env("CATM_STATE").unwrap_or_default();
-    let archive = app::env("CATM_ARCHIVE").map(PathBuf::from).or_else(|| args.open.clone());
+    let archive = app::env("CATM_ARCHIVE")
+        .map(PathBuf::from)
+        .or_else(|| args.open.clone());
     let dest = app::env("CATM_DEST").map(PathBuf::from);
     let select = app::env("CATM_SELECT").and_then(|v| v.parse::<usize>().ok());
 
@@ -642,7 +677,10 @@ fn main() {
     let progress_class = wide(controls::PROGRESS_CLASS);
     let cursor = unsafe { LoadCursorW(std::ptr::null_mut(), 32512 as *const u16) };
     for (class, proc_) in [
-        (dispatch_class.as_ptr(), wndproc_dispatch as unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT),
+        (
+            dispatch_class.as_ptr(),
+            wndproc_dispatch as unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT,
+        ),
         (main_class.as_ptr(), wndproc_main),
         (dlg_class.as_ptr(), wndproc_dialog),
         (menu_class.as_ptr(), menu::wndproc_popup),
@@ -694,7 +732,11 @@ fn main() {
             title.as_ptr(),
             // A frame of our own: no caption, a thick frame for the resize
             // border, and both boxes so minimise and maximise work.
-            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
+            WS_POPUP
+                | WS_THICKFRAME
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_SYSMENU
                 | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -742,10 +784,7 @@ fn main() {
     fill_list();
     trace(&format!(
         "start dpi={} hc={} state={} advanced={}",
-        a.dpi,
-        a.hc as u8,
-        a.hook_state,
-        a.advanced_shown as u8
+        a.dpi, a.hc as u8, a.hook_state, a.advanced_shown as u8
     ));
 
     if a.hook_state == "advanced-on" && !a.advanced_shown {

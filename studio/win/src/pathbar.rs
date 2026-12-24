@@ -67,7 +67,12 @@ pub fn field(width: i32) -> RECT {
     let top = crate::ui::path_top();
     let left = d(12) + d(16) + d(10);
     let right = width - d(12) - browse_width() - d(8);
-    rect(left, top + d(6), right.max(left + d(40)), top + d(PATH_HEIGHT) - d(6))
+    rect(
+        left,
+        top + d(6),
+        right.max(left + d(40)),
+        top + d(PATH_HEIGHT) - d(6),
+    )
 }
 
 pub fn browse(width: i32) -> RECT {
@@ -87,13 +92,20 @@ fn browse_width() -> i32 {
 
 /// The button under a client point, if any.
 pub fn hit_browse(x: i32, y: i32, width: i32) -> bool {
-    y >= crate::ui::path_top() && y < crate::ui::path_top() + d(PATH_HEIGHT) && hit(&browse(width), x, y)
+    y >= crate::ui::path_top()
+        && y < crate::ui::path_top() + d(PATH_HEIGHT)
+        && hit(&browse(width), x, y)
 }
 
 /// The drop zone's area: what the list would fill.
 pub fn empty_area(width: i32, height: i32) -> RECT {
     let top = crate::ui::list_top();
-    rect(0, top, width, (height - d(crate::look::STATUS_HEIGHT)).max(top))
+    rect(
+        0,
+        top,
+        width,
+        (height - d(crate::look::STATUS_HEIGHT)).max(top),
+    )
 }
 
 /// The three buttons of the drop zone, side by side under its text.
@@ -166,7 +178,13 @@ pub fn paint(s: &Surface, pal: &Palette) {
     }
     s.stroke_rounded(b, pal.border, d(BUTTON_RADIUS));
     let icon_x = b.left + d(8);
-    s.icon("open", px, icon_x, (b.top + b.bottom) / 2 - px / 2, pal.text);
+    s.icon(
+        "open",
+        px,
+        icon_x,
+        (b.top + b.bottom) / 2 - px / 2,
+        pal.text,
+    );
     s.text(
         rect(icon_x + px + d(6), b.top, b.right - d(6), b.bottom),
         "Browse",
@@ -190,7 +208,12 @@ fn paint_empty(s: &Surface, pal: &Palette, width: i32, height: i32) {
     s.icon("drop", glyph, cx - glyph / 2, cy - d(104), pal.dim);
 
     s.text(
-        rect(area.left + d(20), cy - d(44), area.right - d(20), cy - d(16)),
+        rect(
+            area.left + d(20),
+            cy - d(44),
+            area.right - d(20),
+            cy - d(16),
+        ),
         "Drop files or folders here to add them to a new archive",
         pal.text,
         DT_CENTER | DT_END_ELLIPSIS,

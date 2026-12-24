@@ -153,10 +153,7 @@ impl Surface {
             let top = r.top + y;
             let bottom = r.bottom - 1 - y;
             self.fill(rect(r.left + inset, top, r.left + inset + 1, top + 1), c);
-            self.fill(
-                rect(r.right - 1 - inset, top, r.right - inset, top + 1),
-                c,
-            );
+            self.fill(rect(r.right - 1 - inset, top, r.right - inset, top + 1), c);
             let _ = h;
             self.fill(
                 rect(r.left + inset, bottom, r.left + inset + 1, bottom + 1),
@@ -239,9 +236,8 @@ impl Surface {
         let wide: Vec<u16> = s.encode_utf16().collect();
         let mut size = POINT::default();
         // SAFETY: a slice and its length, and a local out-parameter.
-        let ok = unsafe {
-            GetTextExtentPoint32W(self.hdc, wide.as_ptr(), wide.len() as i32, &mut size)
-        };
+        let ok =
+            unsafe { GetTextExtentPoint32W(self.hdc, wide.as_ptr(), wide.len() as i32, &mut size) };
         if ok == 0 {
             0
         } else {
@@ -368,7 +364,12 @@ pub fn rounded_spans(r: RECT, radius: i32) -> Vec<RECT> {
         } else {
             0
         };
-        out.push(rect(r.left + inset, r.top + y, r.right - inset, r.top + y + 1));
+        out.push(rect(
+            r.left + inset,
+            r.top + y,
+            r.right - inset,
+            r.top + y + 1,
+        ));
     }
     out
 }

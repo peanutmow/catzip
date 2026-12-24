@@ -62,7 +62,7 @@ const PQ_MEM_BITS: u32 = 29;
 /// archives. Charging on the cheap gate alone is worse than not charging: `tree`,
 /// `smallfiles` and `versioned` all clear 20 newlines/KiB, so `max` would go from a
 /// 12-block window to 2 for a lane that mostly declines. The measured `max` overrun
-/// (`an earlier benchmark`, 5149 MB) is the CM wave, not this lane, and that is
+/// (an earlier benchmark, 5149 MB) is the CM wave, not this lane, and that is
 /// what the per-block charge below fixes.
 pub fn pq_block_memory(profile: Profile, data: &[u8]) -> u64 {
     let runs = profile == Profile::Ultra && data.len() >= (4 << 20);
@@ -82,14 +82,14 @@ pub const FILTER_RECORDS: u8 = 2;
 /// frozen forever, so an unknown one means the archive is damaged or hostile.
 pub const CODEC_MAX: u8 = CODEC_PQ;
 /// The CSV columnar transform, applied to a *whole block* on the LZ lanes below
-/// `mid` (`the format specification` §5.2). Same id as `filters::FILTER_COLUMN`; the CM lane codes
+/// `mid` (`the format definition` §5.2). Same id as `filters::FILTER_COLUMN`; the CM lane codes
 /// the same transform as a method (71), not as a block filter.
 pub const FILTER_COLUMN: u8 = filters::FILTER_COLUMN;
 
 /// The x86-64 long-window branch converter (`filters::x86_bcj2`): filter 1 plus every
 /// RIP-relative displacement, so a 64-bit image's table and global addresses become small
 /// numbers near zero instead of four bytes of address SSP. New in this revision, so a
-/// reader that predates it refuses the block at this id (the format specification §5.2) rather than
+/// reader that predates it refuses the block at this id (the format definition §5.2) rather than
 /// mis-decoding it.
 pub const FILTER_BCJ2: u8 = filters::FILTER_BCJ2;
 
@@ -99,7 +99,7 @@ pub const FILTER_BCJ2: u8 = filters::FILTER_BCJ2;
 /// see them. Offered at `ultra` as a *third* candidate beside ids 1 and 9 and compared on
 /// the payload each one produces, so a block where the extra class is a cost keeps id 9 or
 /// id 1. New in this revision: a reader that predates it refuses the block at this id
-/// (the format specification §5.2) rather than mis-decoding it.
+/// (the format definition §5.2) rather than mis-decoding it.
 pub const FILTER_BCJ3: u8 = filters::FILTER_BCJ3;
 
 /// The reversible text transform ([`crate::textdict`]): frequent words become short codes,
@@ -116,7 +116,7 @@ pub const FILTER_BCJ3: u8 = filters::FILTER_BCJ3;
 /// derived from `raw_len` the way ids 7 and 8 derive theirs. That is what
 /// `format::BLOCK_FLAG_TRANSFORM_LEN` (1.12) is for: the transformed length travels in front
 /// of the codec payload as a varint, inside the block, and the reader hands it to the codec
-/// as the length to produce (`the format specification` §5.2.1).
+/// as the length to produce (`the format definition` §5.2.1).
 pub const FILTER_TEXT: u8 = 12;
 
 /// The same transform plus a per-column decimal delta (`filters::FILTER_COLUMN_DELTA`).
@@ -125,7 +125,7 @@ pub const FILTER_TEXT: u8 = 12;
 /// the coded length from the id alone.
 pub const FILTER_COLUMN_DELTA: u8 = filters::FILTER_COLUMN_DELTA;
 
-/// The container replay: filter **11**, `the format specification` §5.2. Every deflate stream in the block (a
+/// The container replay: filter **11**, `the format definition` §5.2. Every deflate stream in the block (a
 /// zip member, a PNG's IDAT runs, a gzip body) and every GIF's LZW code stream is restated as
 /// its symbols and pixels inside one container (`crate::replay`), so the codec sees what the
 /// entropy stage behind it already spent instead of the bytes it spent.
@@ -143,7 +143,7 @@ pub const FILTER_COLUMN_DELTA: u8 = filters::FILTER_COLUMN_DELTA;
 /// the codec does with it, so there is no other rule that would do.
 pub const FILTER_REPLAY: u8 = 11;
 
-/// Highest filter id `the format specification` §5.2 defines. Anything above it is damage or a hostile
+/// Highest filter id `the format definition` §5.2 defines. Anything above it is damage or a hostile
 /// archive, not a filter from a newer build - the same argument as `CODEC_MAX`. Note this
 /// is the bound a header is *checked* against, not the set this build inverts: ids 3, 4
 /// and 5 are inside it, are never emitted, and `decode_with_dict` refuses them as
@@ -338,8 +338,8 @@ impl Profile {
     pub fn block_size(self) -> usize {
         match self {
             // 1 MiB, and an earlier sweep measured both directions of it (paired, interleaved,
-            // -T 24, control arm same-binary/same-lane: `an earlier benchmark`,
-            // instrument `an earlier benchmark`).
+            // -T 24, control arm same-binary/same-lane: an earlier benchmark,
+            // instrument an earlier benchmark).
             //
             // Against the 256 KiB this profile shipped with, in the *same* binary:
             //
@@ -750,7 +750,10 @@ fn column_choice(data: &[u8], fp: &fast::FastParams) -> Option<(u8, Vec<u8>, Vec
     let mut best: Option<(u8, Vec<u8>, Vec<u8>)> = None;
     if let Some(plain) = filters::column_encode(data) {
         // Self-verify: the inverse must reproduce the block, or the filter is not used.
-        if filters::column_decode(&plain).map(|b| b == data).unwrap_or(false) {
+        if filters::column_decode(&plain)
+            .map(|b| b == data)
+            .unwrap_or(false)
+        {
             let coded = fast::encode_block(&plain, fp);
             if coded.len() < raw.len() {
                 best = Some((FILTER_COLUMN, plain, coded));
@@ -760,7 +763,10 @@ fn column_choice(data: &[u8], fp: &fast::FastParams) -> Option<(u8, Vec<u8>, Vec
     if mask != 0 {
         if let Some(delta) = filters::column_delta_encode(data, mask) {
             // Same rule for this form: its own inverse, or it does not exist.
-            if filters::column_delta_decode(&delta).map(|b| b == data).unwrap_or(false) {
+            if filters::column_delta_decode(&delta)
+                .map(|b| b == data)
+                .unwrap_or(false)
+            {
                 let coded = fast::encode_block(&delta, fp);
                 // Strictly smaller, against the raw block or against the plain form: id 8's
                 // payload is id 7's bytes plus the eight-byte mask, so a tie is a loss.
@@ -812,7 +818,10 @@ fn column_choice_margins(data: &[u8]) -> Option<(u8, Vec<u8>)> {
     if mask != 0 {
         if let Some(delta) = filters::column_delta_encode(data, mask) {
             // Same rule for the second form: its own inverse, or it does not exist.
-            if filters::column_delta_decode(&delta).map(|b| b == data).unwrap_or(false) {
+            if filters::column_delta_decode(&delta)
+                .map(|b| b == data)
+                .unwrap_or(false)
+            {
                 let delta_n = fast::encode_block(&delta, &fast::FastParams::fast()).len();
                 // When the plain form is also viable the delta has to be *strictly*
                 // smaller: its payload carries the same bytes plus eight more (the column
@@ -918,7 +927,7 @@ fn column_delta_mask(data: &[u8]) -> u64 {
 ///
 /// The self-verify is a decode of the whole block, a few hundred MB/s against the CM lane's
 /// single digits: it costs nothing next to a lane pass, and it is what keeps a transform that
-/// cannot reproduce the block out of an archive (`the format specification` §5.2, "never partially applied").
+/// cannot reproduce the block out of an archive (`the format definition` §5.2, "never partially applied").
 fn text_transform(data: &[u8]) -> Option<Vec<u8>> {
     let t = crate::textdict::encode(data, &crate::textdict::SHIPPED);
     if crate::textdict::decode(&t).as_deref() != Some(data) {
@@ -1059,7 +1068,7 @@ pub fn apply_filter(filter: u8, data: &[u8]) -> Option<Vec<u8>> {
 ///
 /// The inverse is run once here and compared, exactly as `apply_filter` does for BCJ: a
 /// transform that cannot reproduce the block must be refused at *encode* time, never
-/// discovered at extraction (the format specification §5.2, "never partially applied").
+/// discovered at extraction (the format definition §5.2, "never partially applied").
 pub fn bcj2_transform(data: &[u8]) -> Option<Vec<u8>> {
     let mut v = data.to_vec();
     filters::x86_bcj2(&mut v, false);
@@ -1075,7 +1084,7 @@ pub fn bcj2_transform(data: &[u8]) -> Option<Vec<u8>> {
 ///
 /// The same contract as [`bcj2_transform`]: the inverse is run once and compared, so a
 /// transform that cannot reproduce the block is refused at *encode* time and never
-/// discovered at extraction (the format specification §5.2).
+/// discovered at extraction (the format definition §5.2).
 pub fn bcj3_transform(data: &[u8]) -> Option<Vec<u8>> {
     let mut v = data.to_vec();
     filters::x86_bcj3(&mut v, false);
@@ -1118,7 +1127,6 @@ pub enum WordMode {
     Force,
 }
 
-
 /// an earlier sweep spike: is the cross-block window in `anchor` mode? Same variable the writer reads
 /// (`writer::xwin_mode`), so the flag the payload reports matches the prefix it used.
 
@@ -1144,7 +1152,11 @@ fn xwin_greedy_gain(data: &[u8], history: &[u8]) -> bool {
 
 fn xwin_anchor() -> bool {
     static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *A.get_or_init(|| std::env::var("CAT_XWIN").map(|v| v == "anchor").unwrap_or(false))
+    *A.get_or_init(|| {
+        std::env::var("CAT_XWIN")
+            .map(|v| v == "anchor")
+            .unwrap_or(false)
+    })
 }
 
 /// Encode one block at `profile`, with no history prefix.
@@ -1377,11 +1389,7 @@ fn encode_form(
                     Reason::FastWon,
                 )
             } else {
-                (
-                    lz::encode_block(&delta, &lz_max()),
-                    CODEC_LZ,
-                    Reason::LzWon,
-                )
+                (lz::encode_block(&delta, &lz_max()), CODEC_LZ, Reason::LzWon)
             };
             // The delta is cheap for LZ; CM can still win on the residual, but it
             // costs a full pass, so it is only tried when the block is small. `ultra`
@@ -1393,8 +1401,10 @@ fn encode_form(
             } else {
                 4 << 20
             };
-            if matches!(profile, Profile::Max | Profile::Mid | Profile::MidFast | Profile::Ultra)
-                && delta.len() <= delta_cm_cap
+            if matches!(
+                profile,
+                Profile::Max | Profile::Mid | Profile::MidFast | Profile::Ultra
+            ) && delta.len() <= delta_cm_cap
             {
                 let mut cmp = cm::CmParams::max();
                 cmp.mem_bits = cm_mem_bits(profile, data.len());
@@ -1446,7 +1456,10 @@ fn encode_form(
                 .hash_bits
                 .unwrap_or(fast::DEFAULT_HASH_BITS)
                 .clamp(12, 24),
-            depth: knobs.depth.unwrap_or(fast::FastParams::fast().depth).clamp(1, 4096),
+            depth: knobs
+                .depth
+                .unwrap_or(fast::FastParams::fast().depth)
+                .clamp(1, 4096),
             ..fast::FastParams::fast()
         }
     };
@@ -1462,8 +1475,9 @@ fn encode_form(
     // On the LZ lanes a table is transposed, and *which* of the two column ids is used is
     // a size decision on the bytes that differ (`column_choice`).
     let column = match profile {
-        Profile::Fast if base == FILTER_NONE && tabular_sniff(data) => column_choice(data, &fp)
-            .map(|(id, v, coded)| (id, v, Some(coded))),
+        Profile::Fast if base == FILTER_NONE && tabular_sniff(data) => {
+            column_choice(data, &fp).map(|(id, v, coded)| (id, v, Some(coded)))
+        }
         Profile::Balanced | Profile::FastPlus if base == FILTER_NONE && tabular_sniff(data) => {
             column_choice_margins(data).map(|(id, v)| (id, v, None))
         }
@@ -1641,9 +1655,11 @@ fn encode_form(
         // a whole extra pass for no decision. The profile's contract is one parse, so the
         // word lane is off there, `--words` or not (README: the flag is documented for the
         // two lanes that compare).
-        WordMode::Auto | WordMode::Force => !matches!(profile, Profile::Fastest)
-            && (matches!(words, WordMode::Force)
-                || matches!(profile, Profile::Fast | Profile::Balanced)),
+        WordMode::Auto | WordMode::Force => {
+            !matches!(profile, Profile::Fastest)
+                && (matches!(words, WordMode::Force)
+                    || matches!(profile, Profile::Fast | Profile::Balanced))
+        }
     };
     // The word lane is the fast lane's one pass that runs before any candidate is
     // compared, so it is the one that needs an admission test rather than a size
@@ -1672,9 +1688,7 @@ fn encode_form(
     // one column; the token pass cannot pay there (csv at `fast`: 3,572,848 B either way for
     // 299 -> 434 ms), so the column case keeps the collapse gate even on `fast`.
     let forced = matches!(words, WordMode::Force)
-        || (matches!(words, WordMode::Auto)
-            && profile == Profile::Fast
-            && filter != FILTER_COLUMN);
+        || (matches!(words, WordMode::Auto) && profile == Profile::Fast && filter != FILTER_COLUMN);
     let mut tokenised: Option<(Vec<u8>, bool)> = None;
     if tries_words {
         let (one, two_len) = filters::words_encode_1b_with_two_len(&filtered);
@@ -1731,8 +1745,7 @@ fn encode_form(
     // series - `mid` packs `versioned` in 10.6 s because six of its seven blocks are
     // recognised as copies before the model runs. Skipped, `json` grew 12,254 B and
     // `versioned`'s blocks all took the trial. `CAT_MF_FAST=0` is the arm that shows it.
-    let fast_lane = (!matches!(profile, Profile::Balanced | Profile::FastPlus)
-        || incompressible)
+    let fast_lane = (!matches!(profile, Profile::Balanced | Profile::FastPlus) || incompressible)
         || (profile == Profile::MidFast && midfast_keep_fast_lane());
     let fast_payload = if fast_lane {
         // `fastest` asks for the token lane and nothing else: no column trial, no word
@@ -1748,73 +1761,73 @@ fn encode_form(
         if profile == Profile::Fastest {
             fast::encode_block_stored(&filtered, &fp).unwrap_or_default()
         } else {
-        // `huff` is opt-in (CLI `--huff`): the token stream goes through the Huffman
-        // stage. `wide` is opt-in too (`--wide`): the same stream with a distance
-        // escape past 64 KiB. `rans` is ON for the `fast` profile by decision (the
-        // owner chose ratio over decode on 2025-12-08): it is worth +12.5 % of pooled
-        // ratio (3.088 -> 3.475, 24 threads, medians of 3) for 21-31 % of in-memory
-        // decode, while the extract path moves 170.4 -> 171.5 MB/s because it is I/O
-        // bound. Other profiles keep it off so no other lane's ratio or decode moves.
-        // The two candidates are pure functions of `filtered` and the token stream, and
-        // the winner is decided by `payload.len()` - so they may run side by side, and
-        // the archive cannot change. On the text corpora the word lane is forced on
-        // every block, so this is two full token+rANS passes that used to queue.
-        let best = match &tokenised {
-            Some((tok, one)) if knobs.parallel => {
-                let flat = &filtered;
-                std::thread::scope(|s| {
-                    let tok_h = s.spawn(|| {
-                        let t = if *one {
-                            fast::encode_tokenised_block_1b(tok, flat.len(), &fp)
-                        } else {
-                            fast::encode_tokenised_block(tok, flat.len(), &fp)
+            // `huff` is opt-in (CLI `--huff`): the token stream goes through the Huffman
+            // stage. `wide` is opt-in too (`--wide`): the same stream with a distance
+            // escape past 64 KiB. `rans` is ON for the `fast` profile by decision (the
+            // owner chose ratio over decode on 2025-12-08): it is worth +12.5 % of pooled
+            // ratio (3.088 -> 3.475, 24 threads, medians of 3) for 21-31 % of in-memory
+            // decode, while the extract path moves 170.4 -> 171.5 MB/s because it is I/O
+            // bound. Other profiles keep it off so no other lane's ratio or decode moves.
+            // The two candidates are pure functions of `filtered` and the token stream, and
+            // the winner is decided by `payload.len()` - so they may run side by side, and
+            // the archive cannot change. On the text corpora the word lane is forced on
+            // every block, so this is two full token+rANS passes that used to queue.
+            let best = match &tokenised {
+                Some((tok, one)) if knobs.parallel => {
+                    let flat = &filtered;
+                    std::thread::scope(|s| {
+                        let tok_h = s.spawn(|| {
+                            let t = if *one {
+                                fast::encode_tokenised_block_1b(tok, flat.len(), &fp)
+                            } else {
+                                fast::encode_tokenised_block(tok, flat.len(), &fp)
+                            };
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some(t)
+                            }
+                        });
+                        let mut best = match column_payload.take() {
+                            Some(p) => p,
+                            None => fast::encode_block(flat, &fp),
                         };
-                        if t.is_empty() {
-                            None
-                        } else {
-                            Some(t)
+                        if let Some(Some(t)) = tok_h.join().ok() {
+                            if t.len() < best.len() {
+                                best = t;
+                            }
                         }
-                    });
+                        best
+                    })
+                }
+                _ => {
                     let mut best = match column_payload.take() {
                         Some(p) => p,
-                        None => fast::encode_block(flat, &fp),
+                        None => fast::encode_block(&filtered, &fp),
                     };
-                    if let Some(Some(t)) = tok_h.join().ok() {
-                        if t.len() < best.len() {
+                    if let Some((tok, one)) = &tokenised {
+                        let t = if *one {
+                            fast::encode_tokenised_block_1b(tok, filtered.len(), &fp)
+                        } else {
+                            fast::encode_tokenised_block(tok, filtered.len(), &fp)
+                        };
+                        if !t.is_empty() && t.len() < best.len() {
                             best = t;
                         }
                     }
                     best
-                })
-            }
-            _ => {
-                let mut best = match column_payload.take() {
-                    Some(p) => p,
-                    None => fast::encode_block(&filtered, &fp),
-                };
-                if let Some((tok, one)) = &tokenised {
-                    let t = if *one {
-                        fast::encode_tokenised_block_1b(tok, filtered.len(), &fp)
-                    } else {
-                        fast::encode_tokenised_block(tok, filtered.len(), &fp)
-                    };
-                    if !t.is_empty() && t.len() < best.len() {
-                        best = t;
-                    }
                 }
-                best
-            }
-        };
-        // `fast` used to re-encode a table the column gate had already refused here, on
-        // the theory that the gate prices both forms with `rans` off while the payload
-        // codes with it on, so the gate could turn down a form the payload would have
-        // taken. It cost a full encode plus a transposition round-trip on every table
-        // block - and it bought nothing that could be measured: on the `versioned`
-        // corpus at `--profile fast` the archive is byte-identical with and without it,
-        // and across the six quick corpora the same. A second chance is only worth
-        // paying for when the gate's two prices were close (`column_choice` rejects at
-        // 2 %); that is a margin plumbed out of the gate, not an unconditional encode.
-        best
+            };
+            // `fast` used to re-encode a table the column gate had already refused here, on
+            // the theory that the gate prices both forms with `rans` off while the payload
+            // codes with it on, so the gate could turn down a form the payload would have
+            // taken. It cost a full encode plus a transposition round-trip on every table
+            // block - and it bought nothing that could be measured: on the `versioned`
+            // corpus at `--profile fast` the archive is byte-identical with and without it,
+            // and across the six quick corpora the same. A second chance is only worth
+            // paying for when the gate's two prices were close (`column_choice` rejects at
+            // 2 %); that is a margin plumbed out of the gate, not an unconditional encode.
+            best
         } // end of the arbitration between candidates: `fastest` returned before it
     } else {
         // C2: the fast lane is skipped - no payload, and `fast_wins` below
@@ -1983,9 +1996,7 @@ fn encode_form(
                 }
                 _ => {
                     let mut lz_payload = match use_hist {
-                        Some((id, hist)) => {
-                            lz::encode_dict_block(&filtered, &lp(), hist, id)
-                        }
+                        Some((id, hist)) => lz::encode_dict_block(&filtered, &lp(), hist, id),
                         None => lz::encode_block(&filtered, &lp()),
                     };
                     // A gated block has no LZ payload at all, and the tokenised candidate is a
@@ -2212,8 +2223,7 @@ fn encode_form(
             let (lz_payload, lz_history, pq_payload) = std::thread::scope(|s| {
                 let pq_join = if pq_candidate {
                     Some(s.spawn(|| {
-                        let _guard =
-                            crate::archive::progress::enter_meter_opt(work_meter.clone());
+                        let _guard = crate::archive::progress::enter_meter_opt(work_meter.clone());
                         // The trial that decides whether this pass is worth running, now
                         // on the thread that would run it. `ultra` never paid for it (the
                         // old `&&` short-circuited on the profile first, `pq_candidate`
@@ -2240,135 +2250,161 @@ fn encode_form(
                     None
                 };
                 let (lz, hist) = match use_history {
-                Some((id, hist)) => (
-                    Some(lz::encode_dict_block(&filtered, &lz_max(), hist, id)),
-                    true,
-                ),
-                // ---------------------------------------------------------------
-                // An earlier sweep buildB (`CAT_MID_SPEED=gate|both`): the DP content gate.
-                //
-                // Shipped order is `greedy -> (CM) -> maybe DP` for a *text* block and
-                // `DP -> CM` for every other block, so on anything `cm_candidate` calls
-                // non-text the 8-25 % DP parse is paid before the thing that usually
-                // wins has even been priced. the earlier notes §1.2 measures how often
-                // that can pay: at `mid` the LZ lane wins **41,228 B of a 52.3 MB**
-                // pooled archive (0.079 %, all of it `versioned`), while CM takes
-                // >= 99.2 % of every corpus. So the order is reversed here for *every*
-                // block - one cheap greedy probe, then the CM trial, then the DP parse
-                // only where its measured 8-15 % recoverable gain could still overtake
-                // CM. A block the probe cannot shrink to 98 % is still hopeless
-                // (`lz_is_hopeless` below) and still skips both expensive passes.
-                // An earlier sweep buildB (`CAT_MID_SPEED=cm`): CM-only. The LZ lane is kept on the
-                // two classes it wins (see `mid_cm_only`) and not paid for elsewhere.
-                None if cm_possible
-                    && matches!(profile, Profile::Mid | Profile::MidFast)
-                    && mid_cm_only() =>
-                {
-                    let fast_decisive = !fast_payload.is_empty()
-                        && fast_payload.len().saturating_mul(20) < data.len();
-                    let fast_hopeless = fast_payload.len().saturating_mul(100) >= data.len() * 98;
-                    if fast_hopeless {
-                        // Already-coded data: no CM pass reaches it either, so neither
-                        // expensive lane is run and the block keeps the token lane.
-                        (None, false)
-                    } else if fast_decisive {
-                        // A copy of data the archive holds (`versioned`'s snapshots).
-                        (Some(lz::encode_block(&filtered, &lz::LzParams::greedy())), false)
-                    } else {
-                        let mut cmp = cm::CmParams::max();
-                        cmp.mem_bits = cm_mem_bits(profile, data.len());
-                        let (cm_try, cm_warm, cm_anch) = cm_dense_payload(
-                            profile, data, &filtered, &cmp, filter, history, knobs.level,
-                            knobs.cm_tables,
-                        );
-                        cm_primed |= cm_warm;
-                        cm_anchor = cm_anch;
-                        cm_payload = Some(cm_try);
-                        (None, false)
-                    }
-                }
-                None if cm_possible && profile == Profile::Mid && mid_gate() => {
-                    let greedy = lz::encode_block(&filtered, &lz::LzParams::greedy());
-                    let greedy_decisive = greedy.len().saturating_mul(20) < data.len();
-                    let greedy_hopeless = greedy.len().saturating_mul(100) >= data.len() * 98;
-                    if greedy_decisive || greedy_hopeless {
-                        // 20:1 already (a duplicate page) or not 98 % (already coded
-                        // data): no CM pass reaches either, so the probe is the answer.
-                        (if greedy_decisive { Some(greedy) } else { None }, false)
-                    } else {
-                        let mut cmp = cm::CmParams::max();
-                        cmp.mem_bits = cm_mem_bits(profile, data.len());
-                        // The DP∥CM arm: the parse has to start before the CM trial's
-                        // size is known, so it is spawned optimistically and discarded
-                        // afterwards when the gate turns it down. A block that keeps it
-                        // pays `max(CM, DP)` instead of `CM + DP`.
-                        let dp_join = if mid_s2() {
-                            let f = &filtered;
-                            Some(s.spawn(move || lz_ratio_parse(profile, f)))
-                        } else {
-                            None
-                        };
-                        let (cm_try, cm_warm, cm_anch) = cm_dense_payload(
-                            profile, data, &filtered, &cmp, filter, history, knobs.level,
-                            knobs.cm_tables,
-                        );
-                        cm_primed |= cm_warm;
-                        cm_anchor = cm_anch;
-                        let decided = cm_try.len() < greedy.len();
-                        // The gate. `greedy <= CM * (1 + g)` is the only case where the
-                        // DP parse can still win the block, because DP beats greedy by at
-                        // most `g` percent.
-                        let dp_could_win = greedy.len().saturating_mul(100)
-                            <= cm_try.len().saturating_mul(100 + dp_max_gain_pct());
-                        let dp_out = match dp_join {
-                            Some(j) => {
-                                let d = j.join().ok();
-                                if dp_could_win { d } else { None }
-                            }
-                            None => {
-                                if dp_could_win {
-                                    Some(lz_ratio_parse(profile, &filtered))
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-                        cm_payload = Some(cm_try);
-                        let _ = decided;
-                        (dp_out.or(Some(greedy)), false)
-                    }
-                }
-                None if text_candidate && cm_possible => {
-                    let greedy = lz::encode_block(&filtered, &lz::LzParams::greedy());
-                    if greedy.len().saturating_mul(20) > data.len() {
-                        let mut cmp = cm::CmParams::max();
-                        cmp.mem_bits = cm_mem_bits(profile, data.len());
-                        let (cm_try, cm_warm, cm_anch) = cm_dense_payload(
-                            profile, data, &filtered, &cmp, filter, history, knobs.level,
-                            knobs.cm_tables,
-                        );
-                        cm_primed |= cm_warm;
-                        // CM has to be ahead by more than the DP parse can recover
-                        // (the same 10 % the greedy pre-pass is built around, plus a
-                        // margin) before the full LZ pass is skipped.
-                        let decisive = cm_try.len().saturating_mul(100)
-                            < greedy.len().saturating_mul(88);
-                        let decided = cm_try.len() < greedy.len();
-                        cm_payload = Some(cm_try);
-                        cm_anchor = cm_anch;
-                        if decided && decisive {
+                    Some((id, hist)) => (
+                        Some(lz::encode_dict_block(&filtered, &lz_max(), hist, id)),
+                        true,
+                    ),
+                    // ---------------------------------------------------------------
+                    // An earlier sweep buildB (`CAT_MID_SPEED=gate|both`): the DP content gate.
+                    //
+                    // Shipped order is `greedy -> (CM) -> maybe DP` for a *text* block and
+                    // `DP -> CM` for every other block, so on anything `cm_candidate` calls
+                    // non-text the 8-25 % DP parse is paid before the thing that usually
+                    // wins has even been priced. the earlier notes §1.2 measures how often
+                    // that can pay: at `mid` the LZ lane wins **41,228 B of a 52.3 MB**
+                    // pooled archive (0.079 %, all of it `versioned`), while CM takes
+                    // >= 99.2 % of every corpus. So the order is reversed here for *every*
+                    // block - one cheap greedy probe, then the CM trial, then the DP parse
+                    // only where its measured 8-15 % recoverable gain could still overtake
+                    // CM. A block the probe cannot shrink to 98 % is still hopeless
+                    // (`lz_is_hopeless` below) and still skips both expensive passes.
+                    // An earlier sweep buildB (`CAT_MID_SPEED=cm`): CM-only. The LZ lane is kept on the
+                    // two classes it wins (see `mid_cm_only`) and not paid for elsewhere.
+                    None if cm_possible
+                        && matches!(profile, Profile::Mid | Profile::MidFast)
+                        && mid_cm_only() =>
+                    {
+                        let fast_decisive = !fast_payload.is_empty()
+                            && fast_payload.len().saturating_mul(20) < data.len();
+                        let fast_hopeless =
+                            fast_payload.len().saturating_mul(100) >= data.len() * 98;
+                        if fast_hopeless {
+                            // Already-coded data: no CM pass reaches it either, so neither
+                            // expensive lane is run and the block keeps the token lane.
                             (None, false)
-                        } else if decided {
-                            (Some(greedy), false)
+                        } else if fast_decisive {
+                            // A copy of data the archive holds (`versioned`'s snapshots).
+                            (
+                                Some(lz::encode_block(&filtered, &lz::LzParams::greedy())),
+                                false,
+                            )
+                        } else {
+                            let mut cmp = cm::CmParams::max();
+                            cmp.mem_bits = cm_mem_bits(profile, data.len());
+                            let (cm_try, cm_warm, cm_anch) = cm_dense_payload(
+                                profile,
+                                data,
+                                &filtered,
+                                &cmp,
+                                filter,
+                                history,
+                                knobs.level,
+                                knobs.cm_tables,
+                            );
+                            cm_primed |= cm_warm;
+                            cm_anchor = cm_anch;
+                            cm_payload = Some(cm_try);
+                            (None, false)
+                        }
+                    }
+                    None if cm_possible && profile == Profile::Mid && mid_gate() => {
+                        let greedy = lz::encode_block(&filtered, &lz::LzParams::greedy());
+                        let greedy_decisive = greedy.len().saturating_mul(20) < data.len();
+                        let greedy_hopeless = greedy.len().saturating_mul(100) >= data.len() * 98;
+                        if greedy_decisive || greedy_hopeless {
+                            // 20:1 already (a duplicate page) or not 98 % (already coded
+                            // data): no CM pass reaches either, so the probe is the answer.
+                            (if greedy_decisive { Some(greedy) } else { None }, false)
+                        } else {
+                            let mut cmp = cm::CmParams::max();
+                            cmp.mem_bits = cm_mem_bits(profile, data.len());
+                            // The DP∥CM arm: the parse has to start before the CM trial's
+                            // size is known, so it is spawned optimistically and discarded
+                            // afterwards when the gate turns it down. A block that keeps it
+                            // pays `max(CM, DP)` instead of `CM + DP`.
+                            let dp_join = if mid_s2() {
+                                let f = &filtered;
+                                Some(s.spawn(move || lz_ratio_parse(profile, f)))
+                            } else {
+                                None
+                            };
+                            let (cm_try, cm_warm, cm_anch) = cm_dense_payload(
+                                profile,
+                                data,
+                                &filtered,
+                                &cmp,
+                                filter,
+                                history,
+                                knobs.level,
+                                knobs.cm_tables,
+                            );
+                            cm_primed |= cm_warm;
+                            cm_anchor = cm_anch;
+                            let decided = cm_try.len() < greedy.len();
+                            // The gate. `greedy <= CM * (1 + g)` is the only case where the
+                            // DP parse can still win the block, because DP beats greedy by at
+                            // most `g` percent.
+                            let dp_could_win = greedy.len().saturating_mul(100)
+                                <= cm_try.len().saturating_mul(100 + dp_max_gain_pct());
+                            let dp_out = match dp_join {
+                                Some(j) => {
+                                    let d = j.join().ok();
+                                    if dp_could_win {
+                                        d
+                                    } else {
+                                        None
+                                    }
+                                }
+                                None => {
+                                    if dp_could_win {
+                                        Some(lz_ratio_parse(profile, &filtered))
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                            cm_payload = Some(cm_try);
+                            let _ = decided;
+                            (dp_out.or(Some(greedy)), false)
+                        }
+                    }
+                    None if text_candidate && cm_possible => {
+                        let greedy = lz::encode_block(&filtered, &lz::LzParams::greedy());
+                        if greedy.len().saturating_mul(20) > data.len() {
+                            let mut cmp = cm::CmParams::max();
+                            cmp.mem_bits = cm_mem_bits(profile, data.len());
+                            let (cm_try, cm_warm, cm_anch) = cm_dense_payload(
+                                profile,
+                                data,
+                                &filtered,
+                                &cmp,
+                                filter,
+                                history,
+                                knobs.level,
+                                knobs.cm_tables,
+                            );
+                            cm_primed |= cm_warm;
+                            // CM has to be ahead by more than the DP parse can recover
+                            // (the same 10 % the greedy pre-pass is built around, plus a
+                            // margin) before the full LZ pass is skipped.
+                            let decisive =
+                                cm_try.len().saturating_mul(100) < greedy.len().saturating_mul(88);
+                            let decided = cm_try.len() < greedy.len();
+                            cm_payload = Some(cm_try);
+                            cm_anchor = cm_anch;
+                            if decided && decisive {
+                                (None, false)
+                            } else if decided {
+                                (Some(greedy), false)
+                            } else {
+                                (Some(lz_ratio_parse(profile, &filtered)), false)
+                            }
                         } else {
                             (Some(lz_ratio_parse(profile, &filtered)), false)
                         }
-                    } else {
-                        (Some(lz_ratio_parse(profile, &filtered)), false)
                     }
-                }
-                None => (Some(lz_ratio_parse(profile, &filtered)), false),
-            };
+                    None => (Some(lz_ratio_parse(profile, &filtered)), false),
+                };
                 let pqv = pq_join.and_then(|j| j.join().ok()).flatten();
                 (lz, hist, pqv)
             });
@@ -2427,8 +2463,8 @@ fn encode_form(
             // ~1.00 on those too, never 0.9, so the trial is pure cost: the media
             // corpus held 2.758 at 104 s before this guard and 151 s with the
             // wider V5 model, for byte-identical output.
-            let lz_is_hopeless =
-                !best.payload.is_empty() && best.payload.len().saturating_mul(100) >= data.len() * 98;
+            let lz_is_hopeless = !best.payload.is_empty()
+                && best.payload.len().saturating_mul(100) >= data.len() * 98;
             // Everywhere else the lane is *added* as one more candidate, because the
             // content gate that decides `pq_replaces` is a proxy and a proxy can be
             // wrong: it excludes Silesia's mixed blocks, every source tree, and every
@@ -2441,7 +2477,10 @@ fn encode_form(
                 && !lz_is_decisive
                 && !lz_is_hopeless)
                 || (pq_forced && !pq_replaces);
-            if cm_payload.is_none() && cm_possible && !lz_is_decisive && !lz_is_hopeless
+            if cm_payload.is_none()
+                && cm_possible
+                && !lz_is_decisive
+                && !lz_is_hopeless
                 && !pq_replaces
             {
                 // Text blocks take the text path: model V4, adaptive counters,
@@ -2458,7 +2497,14 @@ fn encode_form(
                 let mut cmp = cm::CmParams::max();
                 cmp.mem_bits = cm_mem_bits(profile, data.len());
                 let (try_payload, try_warm, try_anch) = cm_dense_payload(
-                    profile, data, &filtered, &cmp, filter, history, knobs.level, knobs.cm_tables,
+                    profile,
+                    data,
+                    &filtered,
+                    &cmp,
+                    filter,
+                    history,
+                    knobs.level,
+                    knobs.cm_tables,
                 );
                 cm_primed |= try_warm;
                 cm_anchor = try_anch;
@@ -2491,7 +2537,11 @@ fn encode_form(
                         codec: if pq_selected { CODEC_PQ } else { CODEC_CM },
                         filter,
                         payload: cm_try,
-                        reason: if pq_selected { Reason::PqWon } else { Reason::CmWon },
+                        reason: if pq_selected {
+                            Reason::PqWon
+                        } else {
+                            Reason::CmWon
+                        },
                         history: if pq_selected { pq_primed } else { cm_primed },
                         anchor: cm_anchor,
                     };
@@ -2531,8 +2581,13 @@ fn cm_primary_price(profile: Profile, data: &[u8], bytes: &[u8]) -> usize {
     if !cm_candidate(data) {
         let mut wide = cm::CmParams::wide();
         wide.mem_bits = cmp.mem_bits;
-        return cm::encode_wide_best(bytes, &wide, profile == Profile::Ultra, profile == Profile::Ultra)
-            .len();
+        return cm::encode_wide_best(
+            bytes,
+            &wide,
+            profile == Profile::Ultra,
+            profile == Profile::Ultra,
+        )
+        .len();
     }
     let dense_text = matches!(profile, Profile::Max | Profile::Ultra) && digit_pct(data) <= 5;
     let big_match = data.len() >= (8 << 20);
@@ -2547,13 +2602,13 @@ fn cm_primary_price(profile: Profile, data: &[u8], bytes: &[u8]) -> usize {
     }
 }
 
-/// One model pass on `bytes`, exposed so the measurement probes in the measurement probes can price a
+/// One model pass on `bytes`, exposed so the measurement probes can price a
 /// candidate transform with the same lane the `ultra` filter votes compare on.
 ///
 /// It is [`cm_primary_price`] and nothing else: no path in the crate calls it, so it cannot
-/// change an archive byte. The probes that use it are `a measurement probe` (any file or
-/// slice through every candidate a vote considers), `a measurement probe` (a transform's
-/// configurations against the raw block) and `a measurement probe` (whether a block can
+/// change an archive byte. The probes that use it are a measurement probe (any file or
+/// slice through every candidate a vote considers), a measurement probe (a transform's
+/// configurations against the raw block) and a measurement probe (whether a block can
 /// reach a vote at all, which is a different question from whether the vote would accept it).
 pub fn price_primary(profile: Profile, data: &[u8], bytes: &[u8]) -> usize {
     cm_primary_price(profile, data, bytes)
@@ -2591,7 +2646,6 @@ pub fn price_primary(profile: Profile, data: &[u8], bytes: &[u8]) -> usize {
 /// the warm-up would otherwise start to rival decoding the block itself.
 pub(crate) const PRIME_TAIL_MAX: usize = 16 << 20;
 
-
 /// `anchor_for` and the `anchor` argument on [`encode_with_history`] are what a block
 /// would need to prime from the archive's first block at `max`; the mechanism is measured
 /// and declined there (the measurement log §2.111), so only `ultra` uses the anchor.
@@ -2619,16 +2673,16 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 
 /// How many CM candidates the profile offers per block, and what they hold together.
 ///
-    // `ultra` runs the columnar dated-table lane (95) where a table's date column is
-    // monotone *and* a whole field, the line-column family (82, 83, 84, 88, 89, 91, 92,
-    // 94 and 96) wherever the line-column trial asks, the line-pair lane (78) and its
-    // continuing-match twin (80) always, its
-    // second-layer twin (81) on big blocks, the bucketed pair (85 on blocks of 8 MiB and
-    // up, 86 below - one of the two, never both), the timestamp delta lanes (79 and its
-    // digit-plane sibling 90, on the same gate) where every line of the block is stamped,
-    // the record-date lane (87) where a table's date column is monotone, and the column
-    // lane (71) where its slice trial asks. The charge below is an upper bound: every gated
-    // lane is counted as if it ran.
+// `ultra` runs the columnar dated-table lane (95) where a table's date column is
+// monotone *and* a whole field, the line-column family (82, 83, 84, 88, 89, 91, 92,
+// 94 and 96) wherever the line-column trial asks, the line-pair lane (78) and its
+// continuing-match twin (80) always, its
+// second-layer twin (81) on big blocks, the bucketed pair (85 on blocks of 8 MiB and
+// up, 86 below - one of the two, never both), the timestamp delta lanes (79 and its
+// digit-plane sibling 90, on the same gate) where every line of the block is stamped,
+// the record-date lane (87) where a table's date column is monotone, and the column
+// lane (71) where its slice trial asks. The charge below is an upper bound: every gated
+// lane is counted as if it ran.
 /// `max` runs two (`cm_dense_payload`'s shorter arm), the primary lane being a pair
 /// lane whenever the block looks dense. `mid` runs two only when `CAT_MID_EFFORT` puts it
 /// back on the second pass; at the shipped effort it runs one, and it is charged one
@@ -2656,7 +2710,7 @@ pub fn cm_one_bytes(profile: Profile, len: usize) -> u64 {
 /// twice, and not once per id.
 ///
 /// An earlier sweep adds two. The twenty-fifth is method 97 - 92's lane plus the causal x86-64
-/// role context, one pair lane, no table of its own beyond the shared `t_long` (an earlier sweep's
+/// role context, one pair lane, no table of its own beyond the shared `t_long` (an earlier sweep
 /// own twenty-fourth is method 96, the JSON name-id lane, which is 94's model over a body
 /// whose member names are one byte each and holds no table beyond the shared one). The
 /// twenty-sixth is method 98, 92's lane at 2^28, the one candidate whose counter table is
@@ -2962,7 +3016,11 @@ fn wave_cost(profile: Profile, block_size: usize, allow: usize) -> u64 {
     // ids that could declare 2^28 - under-states a batch that holds all three by 512 MiB.
     if profile == Profile::Ultra {
         let big = block_size >= (8 << 20);
-        let huge = cm::candidate_bytes(cm_mem_bits(profile, block_size).saturating_add(1), big, true);
+        let huge = cm::candidate_bytes(
+            cm_mem_bits(profile, block_size).saturating_add(1),
+            big,
+            true,
+        );
         // A batch of one holds one wide lane, of two holds two, and of three or more holds
         // all three, so the wide term is `min(allow, 3)` and the narrow one is the rest.
         let wide = allow.min(3) as u64;
@@ -3028,7 +3086,9 @@ fn mid_effort_hook(profile: Profile) -> Option<u8> {
 /// always-on `third_sel` fallback buys on blocks where neither trial fires.
 fn mid_alt_gated(profile: Profile) -> bool {
     profile == Profile::Mid
-        && std::env::var("CAT_MID_ALT").map(|v| v == "gated").unwrap_or(false)
+        && std::env::var("CAT_MID_ALT")
+            .map(|v| v == "gated")
+            .unwrap_or(false)
 }
 
 /// Run candidate closures in batches of `allow` (`0` = all at once) and return their
@@ -3047,7 +3107,11 @@ fn run_wave(
     // when the next wave or a post-wave primed pass starts.
     crate::archive::progress::work_plan(jobs.len() as u64 * bytes_per_job);
     let meter = crate::archive::progress::current_meter();
-    let step = if allow == 0 { jobs.len().max(1) } else { allow.max(1) };
+    let step = if allow == 0 {
+        jobs.len().max(1)
+    } else {
+        allow.max(1)
+    };
     let mut out = Vec::with_capacity(jobs.len());
     let mut i = 0;
     while i < jobs.len() {
@@ -3156,7 +3220,7 @@ fn cm_dense_payload(
         // share measures the container's own overhead and not the data's compressibility.
         // On `media`'s 12,402,057 B container the wide lane reaches 80 %, and the pair
         // ladder still beats it by 21,569 B: measured on the real archive block, one block,
-        // 2^27/2^28, `an earlier benchmark*.csv` -
+        // 2^27/2^28, an earlier benchmark -
         //
         //   method 102 (what shipped)  9,921,659
         //   method 78, 2^27            9,914,806
@@ -3165,7 +3229,7 @@ fn cm_dense_payload(
         // so the early return is refused there.
         //
         // Which lane to offer instead is not a guess. The whole ladder was run on that
-        // container once, all 28 candidates (`an earlier benchmark`), and its
+        // container once, all 28 candidates (an earlier benchmark), and its
         // winner was **method 81** - the second mixer layer over the line-pair lane with the
         // continuing match model, a *narrow* pair lane, not the wide one - at 9,891,481 B
         // stored, archive **9,891,697 B** against 9,921,885 B for the tree without this
@@ -3175,7 +3239,7 @@ fn cm_dense_payload(
         // `cm_candidate_count` do not move, and no id, filter or bit is new), the ladder
         // itself offers it exactly when `big_match` holds, so the direct call mirrors that
         // gate, and it costs one pass instead of 28 - the two forms write the same payload
-        // byte for byte (`an earlier benchmark`), and §153.5 of the measurement log
+        // byte for byte (an earlier benchmark), and §153.5 of the measurement log
         // prices the pass. The wide lane is still a candidate compared by size, so a
         // container the lane does not win keeps the payload it had.
         if w.len() * 4 >= filtered.len() * 3 {
@@ -3260,10 +3324,7 @@ fn cm_dense_payload(
             std::thread::scope(|s| {
                 let line = s.spawn(|| line_trial_worth_it(filtered));
                 let column = s.spawn(|| column_trial_worth_it(filtered));
-                (
-                    line.join().unwrap_or(false),
-                    column.join().unwrap_or(false),
-                )
+                (line.join().unwrap_or(false), column.join().unwrap_or(false))
             })
         } else {
             (false, false)
@@ -3303,8 +3364,7 @@ fn cm_dense_payload(
         // either way.
         // CAT_MID_ALT=gated: skip the alt pass when both slice trials are false (the
         // shipped fallback would run third_sel — a full CM pass the trials just rejected).
-        let run_alt = effort >= 2
-            && !(mid_alt_gated(profile) && !second_kind && !column_worth);
+        let run_alt = effort >= 2 && !(mid_alt_gated(profile) && !second_kind && !column_worth);
         let here_job = || primary(filtered, dense_text);
         let alt_job = || alt(filtered);
         let mut jobs: Vec<&(dyn Fn() -> Vec<u8> + Sync)> = Vec::with_capacity(2);
@@ -3338,25 +3398,23 @@ fn cm_dense_payload(
         // charter is speed, `ultra` already offers the trade unconditionally, and the
         // payload that pays for it there is the same one. the measurement log §2.111.
         let anchor_used = false;
-        let (mut best, mut primed_used) = if profile != Profile::Max
-            || data.len() < PRIME_MIN_BLOCK
-            || cm_effort(level) < 3
-        {
-            (cold, false)
-        } else {
-            match dict.filter(|(_, h)| !h.is_empty()) {
-                Some((id, hist)) => {
-                    let tail = &hist[hist.len().saturating_sub(PRIME_TAIL_MAX)..];
-                    let primed = cm::encode_dict_pair_block(filtered, cmp, tail, id);
-                    if primed.len() < cold.len() {
-                        (primed, true)
-                    } else {
-                        (cold, false)
+        let (mut best, mut primed_used) =
+            if profile != Profile::Max || data.len() < PRIME_MIN_BLOCK || cm_effort(level) < 3 {
+                (cold, false)
+            } else {
+                match dict.filter(|(_, h)| !h.is_empty()) {
+                    Some((id, hist)) => {
+                        let tail = &hist[hist.len().saturating_sub(PRIME_TAIL_MAX)..];
+                        let primed = cm::encode_dict_pair_block(filtered, cmp, tail, id);
+                        if primed.len() < cold.len() {
+                            (primed, true)
+                        } else {
+                            (cold, false)
+                        }
                     }
+                    None => (cold, false),
                 }
-                None => (cold, false),
-            }
-        };
+            };
         // The line model pays at `max` too, on the same corpora and by the same margin as at
         // `ultra` (the measurement log §2.57), so the same candidate runs there - behind the same
         // slice trial, and compared by size, so a block that does not want it keeps what it
@@ -3495,14 +3553,14 @@ fn cm_dense_payload(
     // member names are one byte each. `jsonkeys::worth_it` is one allocation-free pass over
     // the first 8 KiB that answers yes only when the block starts with an object or array and
     // holds eight name occurrences and four distinct names, so every non-JSON block declines
-    // there and pays that pass and nothing more (`a measurement probe`: it fires on `json` and
+    // there and pays that pass and nothing more (a measurement probe: it fires on `json` and
     // on none of the other sixteen corpora). Compared by size, so a block where 94 still wins
     // keeps 94's payload byte for byte.
     let jk_worth = effort >= 3 && crate::jsonkeys::worth_it(filtered);
     let jk_job = || cm::encode_json_keys_block(filtered, cmp);
     // Method 78 plus the four switches no shipped byte could set: the column contexts
     // (`exp2` bit 7), a second first-layer mixer (bit 12), learned match confidence
-    // (bit 13) and the indirect word model (bit 14). An earlier sweep's dead-lane audit found them
+    // (bit 13) and the indirect word model (bit 14). An earlier sweep dead-lane audit found them
     // implemented and enabled by nothing, and together they are -1.81 % `tree`, -1.29 %
     // `canterbury`, -0.84 % `enwik8` on 1 MiB slices against 78 - every one of the eight
     // corpora smaller, so it is a candidate and not a replacement.
@@ -3664,8 +3722,7 @@ fn cm_dense_payload(
     }
     // The post-wave dictionary-primed pass and the two line passes are announced here,
     // before the wave starts, so every candidate shares one stable denominator.
-    let extra_passes = u64::from(dict_ok.is_some())
-        + if line_worth && effort >= 3 { 2 } else { 0 };
+    let extra_passes = u64::from(dict_ok.is_some()) + if line_worth && effort >= 3 { 2 } else { 0 };
     if extra_passes > 0 {
         crate::archive::progress::work_plan(extra_passes * filtered.len() as u64);
     }
@@ -3677,34 +3734,63 @@ fn cm_dense_payload(
     let ind = (effort >= 3).then(|| results.next().expect("line indirect"));
     let lp = (effort >= 3).then(|| results.next().expect("line pair"));
     let mm = (effort >= 3).then(|| results.next().expect("line pair, continuing match"));
-    let mm_bm = (effort >= 3 && big_match)
-        .then(|| results.next().expect("second layer, continuing match"));
-    let mm_bucket = (effort >= 3 && big_match)
-        .then(|| results.next().expect("line pair, continuing match, bucketed, 2^24"));
-    let mm_bucket_small = (effort >= 3 && !big_match)
-        .then(|| results.next().expect("line pair, continuing match, bucketed, 2^20"));
+    let mm_bm =
+        (effort >= 3 && big_match).then(|| results.next().expect("second layer, continuing match"));
+    let mm_bucket = (effort >= 3 && big_match).then(|| {
+        results
+            .next()
+            .expect("line pair, continuing match, bucketed, 2^24")
+    });
+    let mm_bucket_small = (effort >= 3 && !big_match).then(|| {
+        results
+            .next()
+            .expect("line pair, continuing match, bucketed, 2^20")
+    });
     let lc = lcol_worth.then(|| results.next().expect("line col"));
     let lc_mm = lcol_worth.then(|| results.next().expect("line col, continuing match"));
-    let lc_mm_wide =
-        lcol_worth.then(|| results.next().expect("line col, continuing match, wider"));
-    let lc_mm_wide_lr =
-        lcol_worth.then(|| results.next().expect("line col, continuing match, wider, per-context rate"));
+    let lc_mm_wide = lcol_worth.then(|| results.next().expect("line col, continuing match, wider"));
+    let lc_mm_wide_lr = lcol_worth.then(|| {
+        results
+            .next()
+            .expect("line col, continuing match, wider, per-context rate")
+    });
     let lc_layer = lcol_worth.then(|| results.next().expect("line col, bucket, layer, sparse"));
     let lc_mm_long = lcol_worth.then(|| results.next().expect("line col, wider, long contexts"));
-    let lc_mm_long_agree =
-        lcol_worth.then(|| results.next().expect("line col, wider, long contexts, agreement"));
-    let lc_mm_long_fine =
-        lcol_worth.then(|| results.next().expect("line col, wider, long contexts, finer state"));
-    let lc_mm_long_x86 =
-        lcol_worth.then(|| results.next().expect("line col, wider, long contexts, x86 roles"));
-    let lc_mm_long_x86_opsize = lcol_worth
-        .then(|| results.next().expect("line col, wider, long contexts, x86 roles, operand size"));
-    let lc_mm_long_x86_wide = lcol_worth
-        .then(|| results.next().expect("line col, wider, long contexts, x86 roles, 2^28 table"));
-    let lc_mm_long_wide =
-        lcol_worth.then(|| results.next().expect("line col, wider, long contexts, 2^28 table"));
-    let lc_mm_long_wide_lr = lcol_worth
-        .then(|| results.next().expect("line col, wider, long contexts, 2^28 table, per-context rate"));
+    let lc_mm_long_agree = lcol_worth.then(|| {
+        results
+            .next()
+            .expect("line col, wider, long contexts, agreement")
+    });
+    let lc_mm_long_fine = lcol_worth.then(|| {
+        results
+            .next()
+            .expect("line col, wider, long contexts, finer state")
+    });
+    let lc_mm_long_x86 = lcol_worth.then(|| {
+        results
+            .next()
+            .expect("line col, wider, long contexts, x86 roles")
+    });
+    let lc_mm_long_x86_opsize = lcol_worth.then(|| {
+        results
+            .next()
+            .expect("line col, wider, long contexts, x86 roles, operand size")
+    });
+    let lc_mm_long_x86_wide = lcol_worth.then(|| {
+        results
+            .next()
+            .expect("line col, wider, long contexts, x86 roles, 2^28 table")
+    });
+    let lc_mm_long_wide = lcol_worth.then(|| {
+        results
+            .next()
+            .expect("line col, wider, long contexts, 2^28 table")
+    });
+    let lc_mm_long_wide_lr = lcol_worth.then(|| {
+        results
+            .next()
+            .expect("line col, wider, long contexts, 2^28 table, per-context rate")
+    });
     let col = column_worth.then(|| results.next().expect("column lane"));
     let ts = ts_worth.then(|| results.next().expect("line timestamp"));
     let ts_lane = ts_worth.then(|| results.next().expect("line timestamp lane"));
@@ -4323,7 +4409,9 @@ fn midfast_keep_fast_lane() -> bool {
     static V: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
     match V.load(std::sync::atomic::Ordering::Relaxed) {
         u8::MAX => {
-            let on = std::env::var("CAT_MF_FAST").map(|v| v != "0").unwrap_or(true);
+            let on = std::env::var("CAT_MF_FAST")
+                .map(|v| v != "0")
+                .unwrap_or(true);
             V.store(on as u8, std::sync::atomic::Ordering::Relaxed);
             on
         }
@@ -4334,7 +4422,7 @@ fn midfast_keep_fast_lane() -> bool {
 fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
     // `midfast` takes 2^24. At 24 threads the pool plan can only run as many blocks as
     // their tables fit, so the cap was the binding constraint, not the CPU: priced on the
-    // pool against a `mid` control in the same queue (`an earlier benchmark`,
+    // pool against a `mid` control in the same queue (an earlier benchmark,
     // 2 reps, drift-corrected to the published 2.69), 2^26 gives 6.3348 @ 1.00x,
     // 2^25 6.2849 @ 1.46x, 2^24 6.2073 @ 1.58x, 2^23 6.1031 @ 1.74x of `mid`'s speed.
     // 2^24 is shipped: it clears the band it exists for (ratio > 5.672 and pack > 3.33
@@ -4347,7 +4435,10 @@ fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
         // Measurement hook (`CAT_MF_BITS=<16..26>`): price the cap without rebuilding.
         // The table size is declared in the payload, so an archive written under it
         // decodes without the variable set.
-        match std::env::var("CAT_MF_BITS").ok().and_then(|v| v.parse::<u32>().ok()) {
+        match std::env::var("CAT_MF_BITS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+        {
             Some(v) => v.clamp(16, 26),
             None => MIDFAST_MEM_BITS,
         }
@@ -4356,7 +4447,7 @@ fn cm_mem_bits(profile: Profile, len: usize) -> u32 {
     };
     // Testing hook: `CAT_CM_BITS` pins the table size so two settings can be
     // measured in one build, interleaved. Same purpose as `CM_EXP` in
-    // `a measurement probe`. A pinned size is declared in the payload as usual, so an
+    // a measurement probe. A pinned size is declared in the payload as usual, so an
     // archive written with it decodes without the variable set.
     if let Ok(v) = std::env::var("CAT_CM_BITS") {
         if let Ok(v) = v.parse::<u32>() {
@@ -4448,7 +4539,9 @@ fn bal_cm() -> bool {
     static V: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
     match V.load(std::sync::atomic::Ordering::Relaxed) {
         u8::MAX => {
-            let on = std::env::var("CAT_BAL_CM").map(|v| v == "1").unwrap_or(false);
+            let on = std::env::var("CAT_BAL_CM")
+                .map(|v| v == "1")
+                .unwrap_or(false);
             V.store(on as u8, std::sync::atomic::Ordering::Relaxed);
             on
         }
@@ -4486,11 +4579,11 @@ pub fn cm_candidate(data: &[u8]) -> bool {
 
 /// Refuse a container filter this build cannot invert, before any payload is decoded.
 ///
-/// `the format specification` §5.2 freezes twelve ids. Nine are inverted by [`decode_with_dict`]: NONE,
+/// `the format definition` §5.2 freezes twelve ids. Nine are inverted by [`decode_with_dict`]: NONE,
 /// BCJ, BCJ2, BCJ3, REPLAY, DELTA_PREV, COLUMN, COLUMN_DELTA and TEXT. DELTA2, DELTA4 and
 /// `UP` are reserved: no conforming writer emits them, so an archive that declares itself
 /// readable and then carries one is damaged, and the three are `Corrupt` - the same
-/// verdict as an id above [`FILTER_MAX`], and the rule `a regression test` pins end
+/// verdict as an id above [`FILTER_MAX`], and the rule a regression test pins end
 /// to end.
 ///
 /// `Unsupported` is deliberately *not* used here. Forward compatibility does not live
@@ -4519,11 +4612,11 @@ fn check_filter(filter: u8) -> Result<()> {
         // the codec for from the block header - which is how this id was accepted here and
         // then died on a length mismatch instead of decoding. No writer has ever emitted it
         // (`choose_filter` has no arm that returns 2), so an archive that names it is
-        // damage, and the format specification §5.2 lists it with 3, 4 and 5.
+        // damage, and the format definition §5.2 lists it with 3, 4 and 5.
         FILTER_RECORDS => Err(Error::Corrupt(
             "block filter 2 (RECORDS) is reserved: no writer emits it, so this is damage",
         )),
-        // `the format specification` §5.2's ids, spelled out: 3, 4 and 5. They are *not*
+        // `the format definition` §5.2's ids, spelled out: 3, 4 and 5. They are *not*
         // `filters::FILTER_DELTA2`/`FILTER_DELTA4`, which are the payload-internal
         // numbering (2 and 3) that `src/filters.rs:22` says disagrees with the
         // container's at 2..4. Matching the constants here refused ids 2 and 3 and let
@@ -4541,7 +4634,7 @@ fn check_filter(filter: u8) -> Result<()> {
         // It is `FILTER_REPLAY` now and is inverted above with every other implemented id, so
         // the only ids this arm still names are the reserved ones - and the next free id is
         // only free until a filter takes it, which is why the refusal is a `_` and the table
-        // in `the format specification` §5.2, not this match, is what says which ids exist.
+        // in `the format definition` §5.2, not this match, is what says which ids exist.
         _ => Err(Error::Corrupt("unknown block filter id")),
     }
 }
@@ -4582,7 +4675,13 @@ fn install_decoded(
 /// Decode one payload into `out`, which must end up exactly `expected_len` bytes
 /// longer. Any inconsistency is an error; `out` is rolled back on failure so a
 /// caller never sees a half block.
-pub fn decode(codec: u8, filter: u8, payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Result<()> {
+pub fn decode(
+    codec: u8,
+    filter: u8,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+    expected_len: usize,
+) -> Result<()> {
     decode_with_dict(codec, filter, payload, out, expected_len, None, None)
 }
 
@@ -4617,7 +4716,7 @@ pub fn decode_with_dict(
         // Filter 12's payload is shorter than the block, so its length is only knowable from
         // the block's own declaration. Without one the codec would be asked for `raw_len`
         // bytes it does not have - a length mismatch deep inside a decoder instead of the
-        // rule that failed - so the filter refuses here (`the format specification` §5.2.1).
+        // rule that failed - so the filter refuses here (`the format definition` §5.2.1).
         None if filter == FILTER_TEXT => {
             return Err(Error::Corrupt(
                 "text filter payload with no declared transformed length",
@@ -4666,8 +4765,13 @@ pub fn decode_with_dict(
             Some(d) => lz::decode_block_with_dicts(payload, out, transposed_len, &|_id| Some(d)),
             None => lz::decode_block(payload, out, transposed_len),
         },
-        CODEC_CM => cm::decode_block_with_dicts(payload, out, transposed_len, &cm::CmParams::wide(),
-            &|_| dict),
+        CODEC_CM => cm::decode_block_with_dicts(
+            payload,
+            out,
+            transposed_len,
+            &cm::CmParams::wide(),
+            &|_| dict,
+        ),
         // A history block hands the predecessor's raw bytes in; the payload's own method
         // byte says whether it was primed with them.
         CODEC_PQ => pq::decode_block_primed(payload, out, transposed_len, dict),
@@ -4746,8 +4850,9 @@ pub fn decode_with_dict(
             // the block's own varint), so the inverse has to land the block's own length:
             // `install_decoded` is what checks that it did, and it refuses a stream whose
             // dictionary does not reproduce the block exactly.
-            let decoded = crate::textdict::decode(&out[start..])
-                .ok_or(Error::Corrupt("text transform payload is not a text stream"))?;
+            let decoded = crate::textdict::decode(&out[start..]).ok_or(Error::Corrupt(
+                "text transform payload is not a text stream",
+            ))?;
             install_decoded(out, start, expected_len, decoded)?;
         }
         FILTER_REPLAY => {
@@ -4761,7 +4866,7 @@ pub fn decode_with_dict(
             install_decoded(out, start, expected_len, decoded)?;
         }
         other => {
-            // `the format specification` §5.2: a filter that cannot be reproduced is corruption. An
+            // `the format definition` §5.2: a filter that cannot be reproduced is corruption. An
             // unknown id used to fall through to the BCJ-inverse helper and decode as
             // raw bytes, i.e. silent garbage with a valid block checksum.
             out.truncate(start);
@@ -5076,7 +5181,11 @@ fn mid_cm_only() -> bool {
             // preset's pack time. `CAT_MID_SPEED=off` restores the previous ordering exactly
             // (byte-identical archives, verified); `gate`/`s2` are the other arms.
             let v = std::env::var("CAT_MID_SPEED").unwrap_or_else(|_| "cm".to_string());
-            let bits = if v.trim() == "off" { 0 } else { mid_speed_bits(&v) };
+            let bits = if v.trim() == "off" {
+                0
+            } else {
+                mid_speed_bits(&v)
+            };
             V.store(bits, std::sync::atomic::Ordering::Relaxed);
             bits & 4 != 0
         }
@@ -5115,7 +5224,9 @@ fn mid_s2() -> bool {
 
 fn lz_ratio_parse(profile: Profile, filtered: &[u8]) -> Vec<u8> {
     if profile == Profile::Mid
-        && std::env::var("CAT_MID_LZ").map(|v| v == "greedy").unwrap_or(false)
+        && std::env::var("CAT_MID_LZ")
+            .map(|v| v == "greedy")
+            .unwrap_or(false)
     {
         lz::encode_block(filtered, &lz::LzParams::greedy())
     } else {
@@ -5202,7 +5313,6 @@ mod tests {
         );
     }
 
-
     /// The pool plan is the promise: whatever it admits must fit the budget it was given,
     /// and it must never ask for less than one block and one candidate (a budget too small
     /// for even that degrades to serial, it does not refuse).
@@ -5245,9 +5355,8 @@ mod tests {
                         // pricing this at a narrow pass would call a budget adequate
                         // that cannot hold even one wide table, and the plan would then
                         // 'not fit' a budget it is right to serialise against.
-                        let one_block_alone = BLOCK_FIXED_BYTES
-                            + 3 * block as u64
-                            + wave_cost(profile, block, 1);
+                        let one_block_alone =
+                            BLOCK_FIXED_BYTES + 3 * block as u64 + wave_cost(profile, block, 1);
                         assert!(
                             fits || budget < one_block_alone,
                             "{profile:?} block {block} threads {threads} budget {budget}:                              window {} x {} does not fit",
@@ -5335,11 +5444,11 @@ mod tests {
         // three wide ones and the plan loses one more pass: **three where four fit before
         // 100 existed**. Same reasoning, same place: the third 1 GiB table is paid in the
         // plan and not in a byte, and no archive moves because of it.
-        assert_eq!(ul.cm_tables, 3, "4 GiB holds three ultra passes at a 64 MiB block");
         assert_eq!(
-            ul.per_block,
-            BLOCK_FIXED_BYTES + (192 << 20) + 3 * ul_wide
+            ul.cm_tables, 3,
+            "4 GiB holds three ultra passes at a 64 MiB block"
         );
+        assert_eq!(ul.per_block, BLOCK_FIXED_BYTES + (192 << 20) + 3 * ul_wide);
         assert_eq!(
             ul.per_block - (BLOCK_FIXED_BYTES + (192 << 20) + 3 * ul_pair),
             3 * (ul_wide - ul_pair),
@@ -5458,7 +5567,11 @@ mod tests {
         let pair = cm::candidate_bytes(bits, false, true);
         let single = cm::candidate_bytes(bits, false, false);
         let wide = cm::candidate_bytes(bits + 1, false, true);
-        assert_eq!(cm_candidate_count(Profile::Ultra), 29, "ultra's candidate set");
+        assert_eq!(
+            cm_candidate_count(Profile::Ultra),
+            29,
+            "ultra's candidate set"
+        );
         // Twenty-three narrow pair lanes (97 among them: it holds the pair slot and shares
         // `t_long` with 91/92/94, which is why that table is charged once at 16 MiB; 101
         // is a twenty-third, with no table of its own), plus the three 2^28 lanes as their
@@ -5469,7 +5582,8 @@ mod tests {
             "twenty-three pair lanes, the three 2^28 lanes, three plain ones, and the long table once at 16 MiB"
         );
         assert_eq!(
-            cm_wave_bytes(Profile::Ultra, block) - (22 * pair + 3 * wide + 3 * single + cm::LONG_TABLE_BYTES_FINE),
+            cm_wave_bytes(Profile::Ultra, block)
+                - (22 * pair + 3 * wide + 3 * single + cm::LONG_TABLE_BYTES_FINE),
             pair,
             "101 costs exactly one narrow pair lane and no table"
         );
@@ -5534,10 +5648,15 @@ mod tests {
         assert_eq!(pq_block_memory(Profile::Max, &below), 0);
 
         // Not prose, but `ultra` runs the lane on every block this big.
-        let binary: Vec<u8> = (0..(8usize << 20)).map(|i| (i.wrapping_mul(37) % 251) as u8).collect();
+        let binary: Vec<u8> = (0..(8usize << 20))
+            .map(|i| (i.wrapping_mul(37) % 251) as u8)
+            .collect();
         assert!(!prose_like(&binary));
         let charged = pq_block_memory(Profile::Ultra, &binary);
-        assert_eq!(charged, crate::pq::declared_bytes(PQ_MEM_BITS, binary.len() as u64));
+        assert_eq!(
+            charged,
+            crate::pq::declared_bytes(PQ_MEM_BITS, binary.len() as u64)
+        );
         // The same figure the *reader* divides its budget by for such a payload, which is
         // what ties the writer's charge to the decoder's promise: both call
         // `pq::declared_bytes`, the writer with this block's length and the reader with
@@ -5546,10 +5665,14 @@ mod tests {
         crate::varint::write_varint(&mut payload, binary.len() as u64);
         assert_eq!(charged, crate::pq::declared_memory(&payload));
         // 1 GiB of counters plus the tag and match arrays: a gigabyte is not optional.
-        assert!(charged >= (1 << 30) && charged <= (1100u64 << 20), "charged {charged}");
+        assert!(
+            charged >= (1 << 30) && charged <= (1100u64 << 20),
+            "charged {charged}"
+        );
 
         let mut prose = b"the quick brown fox jumps over the lazy dog
-".repeat(200_000);
+"
+        .repeat(200_000);
         prose.truncate(8 << 20);
         assert!(line_dense_sample(&prose));
         // `max`'s trial carries two sample encodes on the *filtered* block, which the
@@ -5668,12 +5791,16 @@ mod tests {
         assert_eq!(out, data, "filter 9's inverse must reproduce the block");
 
         // An id above FILTER_MAX is corruption and leaves nothing behind - the rule
-        // `a regression test` pins end to end at the index. `FILTER_MAX` is filter 12
+        // a regression test pins end to end at the index. `FILTER_MAX` is filter 12
         // since 1.13, so the smallest id the gate must refuse is 13.
         let mut out = Vec::new();
         let err = decode(CODEC_FAST, FILTER_MAX + 1, &payload, &mut out, data.len());
         assert!(err.is_err(), "filter {} must not decode", FILTER_MAX + 1);
-        assert!(out.is_empty(), "filter {} left bytes behind", FILTER_MAX + 1);
+        assert!(
+            out.is_empty(),
+            "filter {} left bytes behind",
+            FILTER_MAX + 1
+        );
 
         // And `apply_filter` refuses a block whose inverse does not reproduce it: that is
         // what keeps a bad transform from ever reaching an archive.
@@ -5707,7 +5834,11 @@ mod tests {
         // What the reader does: strip the declaration, hand its value to the codec.
         let mut skip = 0usize;
         let declared = crate::varint::read_varint(&framed, &mut skip).unwrap() as usize;
-        assert_eq!(declared, transformed.len(), "the prefix is the transformed length");
+        assert_eq!(
+            declared,
+            transformed.len(),
+            "the prefix is the transformed length"
+        );
         let mut out = Vec::new();
         decode_with_dict(
             CODEC_FAST,
@@ -5733,7 +5864,10 @@ mod tests {
             None,
             None,
         );
-        assert!(err.is_err(), "a text payload with no declared length must be refused");
+        assert!(
+            err.is_err(),
+            "a text payload with no declared length must be refused"
+        );
 
         // A payload whose declared transformed length is longer than the block is damage, and
         // it must be refused before the codec is entered - never decoded into a longer block.
@@ -5747,7 +5881,10 @@ mod tests {
             Some(data.len() + 1),
             None,
         );
-        assert!(err.is_err(), "a transform longer than the block must be refused");
+        assert!(
+            err.is_err(),
+            "a transform longer than the block must be refused"
+        );
         assert!(out.is_empty(), "a refused transform left bytes behind");
 
         // A truncated dictionary is corruption, not a panic and not a short block.
@@ -5806,8 +5943,14 @@ mod tests {
             WordMode::Auto,
             knobs,
             vec![
-                VotedForm { filter: FILTER_NONE, bytes: noise.clone() },
-                VotedForm { filter: FILTER_NONE, bytes: prose.clone() },
+                VotedForm {
+                    filter: FILTER_NONE,
+                    bytes: noise.clone(),
+                },
+                VotedForm {
+                    filter: FILTER_NONE,
+                    bytes: prose.clone(),
+                },
             ],
         );
         let prose_only = encode_form(
@@ -5816,7 +5959,10 @@ mod tests {
             None,
             WordMode::Auto,
             knobs,
-            Some(VotedForm { filter: FILTER_NONE, bytes: prose.clone() }),
+            Some(VotedForm {
+                filter: FILTER_NONE,
+                bytes: prose.clone(),
+            }),
         );
         assert_eq!(
             best.payload.len(),
@@ -5837,20 +5983,30 @@ mod tests {
             WordMode::Auto,
             knobs,
             vec![
-                VotedForm { filter: FILTER_NONE, bytes: prose.clone() },
-                VotedForm { filter: FILTER_NONE, bytes: prose.clone() },
+                VotedForm {
+                    filter: FILTER_NONE,
+                    bytes: prose.clone(),
+                },
+                VotedForm {
+                    filter: FILTER_NONE,
+                    bytes: prose.clone(),
+                },
             ],
         );
-        assert_eq!(tied.payload, prose_only.payload, "a tie must not move a byte");
+        assert_eq!(
+            tied.payload, prose_only.payload,
+            "a tie must not move a byte"
+        );
     }
 
-    /// `the format specification` §5.2: a filter the reader cannot invert is corruption, never "no
+    /// `the format definition` §5.2: a filter the reader cannot invert is corruption, never "no
     /// filter". Before this the id fell through to the BCJ-inverse helper and the
     /// block decoded as raw bytes with a valid checksum.
     #[test]
     fn unknown_filter_is_corruption() {
         let data = b"the quick brown fox jumps over the lazy dog
-".repeat(200);
+"
+        .repeat(200);
         let payload = fast::encode_block(&data, &fast::FastParams::fast());
         // Nothing shipped writes ids 3, 4 or 5: the delta pair lost its measurement
         // and `UP` needs a stride the block header has no field for. A reader must
@@ -5890,7 +6046,14 @@ mod tests {
                 "table block was not transposed at {profile:?}"
             );
             let mut out = Vec::new();
-            decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len()).unwrap();
+            decode(
+                enc.codec,
+                enc.filter,
+                enc.stored_bytes(&data),
+                &mut out,
+                data.len(),
+            )
+            .unwrap();
             assert_eq!(out, data, "column inverse must reproduce the block");
         }
         // A table is not prose: no stable comma count, so the sniff never offers the
@@ -5937,7 +6100,11 @@ mod tests {
     #[test]
     fn column_delta_is_chosen_over_the_plain_transpose_when_it_pays() {
         let table = counter_table(2000);
-        assert_eq!(column_delta_mask(&table), 1, "only the monotone counter column");
+        assert_eq!(
+            column_delta_mask(&table),
+            1,
+            "only the monotone counter column"
+        );
         assert!(
             filters::column_delta_encode(&table, column_delta_mask(&table)).is_some(),
             "the counter column is one width"
@@ -5955,9 +6122,18 @@ mod tests {
             let enc = encode(&table, profile);
             assert_eq!(enc.filter, FILTER_COLUMN_DELTA, "at {profile:?}");
             let mut out = Vec::new();
-            decode(enc.codec, enc.filter, enc.stored_bytes(&table), &mut out, table.len())
-                .unwrap();
-            assert_eq!(out, table, "the delta inverse must reproduce the block at {profile:?}");
+            decode(
+                enc.codec,
+                enc.filter,
+                enc.stored_bytes(&table),
+                &mut out,
+                table.len(),
+            )
+            .unwrap();
+            assert_eq!(
+                out, table,
+                "the delta inverse must reproduce the block at {profile:?}"
+            );
         }
     }
 
@@ -5976,7 +6152,14 @@ mod tests {
         let enc = encode(&table, Profile::Fast);
         assert_eq!(enc.filter, FILTER_COLUMN);
         let mut out = Vec::new();
-        decode(enc.codec, enc.filter, enc.stored_bytes(&table), &mut out, table.len()).unwrap();
+        decode(
+            enc.codec,
+            enc.filter,
+            enc.stored_bytes(&table),
+            &mut out,
+            table.len(),
+        )
+        .unwrap();
         assert_eq!(out, table);
     }
 
@@ -6019,7 +6202,10 @@ mod tests {
         let fp = fast::FastParams::fast();
         let plain = filters::column_encode(&data).expect("a table");
         let mask = column_delta_mask(&data);
-        assert_eq!(mask, 1, "the tick column is monotone digits, the `x` column is not digits");
+        assert_eq!(
+            mask, 1,
+            "the tick column is monotone digits, the `x` column is not digits"
+        );
         let raw_n = fast::encode_block(&data, &fp).len();
         let plain_n = fast::encode_block(&plain, &fp).len();
         assert!(
@@ -6042,8 +6228,18 @@ mod tests {
                 data.len()
             );
             let mut out = Vec::new();
-            decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len()).unwrap();
-            assert_eq!(out, data, "the delta inverse must reproduce the block at {profile:?}");
+            decode(
+                enc.codec,
+                enc.filter,
+                enc.stored_bytes(&data),
+                &mut out,
+                data.len(),
+            )
+            .unwrap();
+            assert_eq!(
+                out, data,
+                "the delta inverse must reproduce the block at {profile:?}"
+            );
         }
     }
 
@@ -6054,8 +6250,10 @@ mod tests {
         // Uniform commas, so the sniff fires, but the fields are high-entropy in every
         // column: transposing cannot help, and the delta has no column to work on.
         let mut x = 0x9e3779b97f4a7c15u64;
-        let mut s = String::from("a,b,c
-");
+        let mut s = String::from(
+            "a,b,c
+",
+        );
         for _ in 0..4000 {
             for k in 0..3 {
                 x ^= x << 13;
@@ -6084,7 +6282,14 @@ mod tests {
         assert_eq!(enc.codec, CODEC_STORE, "an incompressible table is stored");
         assert_eq!(enc.filter, FILTER_NONE);
         let mut out = Vec::new();
-        decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len()).unwrap();
+        decode(
+            enc.codec,
+            enc.filter,
+            enc.stored_bytes(&data),
+            &mut out,
+            data.len(),
+        )
+        .unwrap();
         assert_eq!(out, data);
     }
 
@@ -6111,7 +6316,11 @@ mod tests {
             "the block must read as code"
         );
         assert!(looks_executable(&data));
-        assert_eq!(choose_filter(&data), FILTER_BCJ, "the chooser still asks for BCJ");
+        assert_eq!(
+            choose_filter(&data),
+            FILTER_BCJ,
+            "the chooser still asks for BCJ"
+        );
         assert!(
             apply_filter(FILTER_BCJ, &data).is_none(),
             "and the gain gate must refuse it, or this test proves nothing"
@@ -6146,17 +6355,31 @@ mod tests {
     }
 
     #[test]
-    fn tmp_col_lens() {        let nl = '\n';
+    fn tmp_col_lens() {
+        let nl = '\n';
         let mut text = String::from("id,name,value,flag");
         text.push(nl);
         for i in 0..4000u32 {
-            text.push_str(&format!("{},{},{}.{:02},{}", i, ["alpha","beta","gamma","delta"][(i % 4) as usize], i % 97, (i*7919) % 100, if i % 3 == 0 { "yes" } else { "no" }));
+            text.push_str(&format!(
+                "{},{},{}.{:02},{}",
+                i,
+                ["alpha", "beta", "gamma", "delta"][(i % 4) as usize],
+                i % 97,
+                (i * 7919) % 100,
+                if i % 3 == 0 { "yes" } else { "no" }
+            ));
             text.push(nl);
         }
         let data = text.into_bytes();
         let enc = filters::column_encode(&data).unwrap();
         let back = filters::column_decode(&enc).unwrap();
-        println!("raw {} enc {} back {} eq {}", data.len(), enc.len(), back.len(), back == data);
+        println!(
+            "raw {} enc {} back {} eq {}",
+            data.len(),
+            enc.len(),
+            back.len(),
+            back == data
+        );
     }
 
     /// One incompressible chunk repeated `n` times: a block with a perfectly uniform byte
@@ -6191,12 +6414,19 @@ mod tests {
             strided_entropy(&data) < (7.95 * 256.0) as u32,
             "measured 7.946: the store probe already declines this fixture"
         );
-        assert_eq!(duplicate_probe_pm(&data), 937, "60 of 64 probes are repeats");
+        assert_eq!(
+            duplicate_probe_pm(&data),
+            937,
+            "60 of 64 probes are repeats"
+        );
 
         for profile in [Profile::Fast, Profile::Balanced, Profile::Max] {
             let enc = encode(&data, profile);
             let payload = enc.stored_bytes(&data);
-            assert_ne!(enc.codec, CODEC_STORE, "profile {profile:?} stored a 16:1 block");
+            assert_ne!(
+                enc.codec, CODEC_STORE,
+                "profile {profile:?} stored a 16:1 block"
+            );
             assert!(
                 payload.len() * 4 < data.len(),
                 "profile {profile:?} got only {} of {} bytes",
@@ -6221,7 +6451,10 @@ mod tests {
                 "chunk {chunk} x {n}: the entropy half alone says store"
             );
             assert!(duplicate_probe_pm(&data) >= REPEAT_PM);
-            assert!(!looks_incompressible(&data), "the veto must refuse the store");
+            assert!(
+                !looks_incompressible(&data),
+                "the veto must refuse the store"
+            );
             let enc = encode(&data, Profile::Balanced);
             assert_ne!(enc.codec, CODEC_STORE, "chunk {chunk} x {n}");
             let payload = enc.stored_bytes(&data);
@@ -6282,22 +6515,28 @@ mod tests {
         let enc = encode(&noise, Profile::Balanced);
         assert_eq!(enc.codec, CODEC_STORE);
         assert!(enc.payload.is_empty());
-        assert_eq!(enc.stored_bytes(&noise).as_ptr(), noise.as_ptr(),
-                   "the block must be borrowed, not copied");
+        assert_eq!(
+            enc.stored_bytes(&noise).as_ptr(),
+            noise.as_ptr(),
+            "the block must be borrowed, not copied"
+        );
         assert_eq!(enc.stored_bytes(&noise).len(), noise.len());
-        assert_eq!(stored_digest(enc.stored_bytes(&noise)), stored_digest(&noise));
+        assert_eq!(
+            stored_digest(enc.stored_bytes(&noise)),
+            stored_digest(&noise)
+        );
 
         // A coded block still reports its own payload, and the container's length and
         // digest come from there - not from the raw block.
         let text = b"the quick brown fox jumps over the lazy dog, and again.
-".repeat(4096);
+"
+        .repeat(4096);
         let enc = encode(&text, Profile::Balanced);
         assert_ne!(enc.codec, CODEC_STORE);
         assert!(!enc.payload.is_empty());
         assert_eq!(enc.stored_bytes(&text).as_ptr(), enc.payload.as_ptr());
         assert!(enc.stored_bytes(&text).len() < text.len());
     }
-
 
     /// A deterministic 256 KiB of prose-shaped text, built here rather than borrowed.
     ///
@@ -6308,8 +6547,21 @@ mod tests {
     /// every time somebody rewrote a comment in `codec/mod.rs`.
     fn price_fixture() -> Vec<u8> {
         const WORDS: [&str; 16] = [
-            "compress", "archive", "block", "dictionary", "literal", "match", "distance",
-            "length", "price", "parse", "encoder", "table", "window", "offset", "stream",
+            "compress",
+            "archive",
+            "block",
+            "dictionary",
+            "literal",
+            "match",
+            "distance",
+            "length",
+            "price",
+            "parse",
+            "encoder",
+            "table",
+            "window",
+            "offset",
+            "stream",
             "symbol",
         ];
         let mut data = Vec::with_capacity(256 * 1024 + 64);
@@ -6347,7 +6599,7 @@ mod tests {
     /// distinguishable on this fixture - in the same order the corpora put them in: the
     /// pair lands smallest, the shipped-but-one in the middle, and the honest literal
     /// with the over-charge kept is the largest, which is why half the change is a
-    /// regression. At an earlier sweep's `long_depth` 64 the three read **26,319 / 26,639 /
+    /// regression. At an earlier sweep `long_depth` 64 the three read **26,319 / 26,639 /
     /// 27,016 B**; an earlier sweep moved the finder to 32, which moved all three (a different
     /// parse) and re-measured them as **26,428 / 26,741 / 27,120 B**. The gaps are
     /// unchanged (-313/-692 B against -320/-697) and so is the ordering, so the pin still
@@ -6405,15 +6657,17 @@ mod tests {
                 };
                 (
                     fast::encode_block(&data, &fp).len(),
-                    nonzero(fast::encode_tokenised_block_1b(&tok1, data.len(), &fp))
-                        .min(nonzero(fast::encode_tokenised_block(&tok2, data.len(), &fp))),
+                    nonzero(fast::encode_tokenised_block_1b(&tok1, data.len(), &fp)).min(nonzero(
+                        fast::encode_tokenised_block(&tok2, data.len(), &fp),
+                    )),
                 )
             } else {
                 let p = lz_balanced();
                 (
                     lz::encode_block(&data, &p).len(),
-                    nonzero(lz::encode_tokenised_words_block_1b(&tok1, data.len(), &p))
-                        .min(nonzero(lz::encode_tokenised_words_block(&tok2, data.len(), &p))),
+                    nonzero(lz::encode_tokenised_words_block_1b(&tok1, data.len(), &p)).min(
+                        nonzero(lz::encode_tokenised_words_block(&tok2, data.len(), &p)),
+                    ),
                 )
             };
             if word < plain {
@@ -6471,7 +6725,14 @@ mod tests {
         for profile in [Profile::Fast, Profile::Balanced, Profile::Max] {
             let enc = encode(&text, profile);
             let mut out = Vec::new();
-            decode(enc.codec, enc.filter, enc.stored_bytes(&text), &mut out, text.len()).unwrap();
+            decode(
+                enc.codec,
+                enc.filter,
+                enc.stored_bytes(&text),
+                &mut out,
+                text.len(),
+            )
+            .unwrap();
             assert_eq!(out, text, "profile {:?} codec {}", profile, enc.codec);
         }
     }
@@ -6481,7 +6742,13 @@ mod tests {
         let data = b"abc".repeat(100);
         let enc = encode(&data, Profile::Balanced);
         let mut out = Vec::new();
-        let err = decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len() + 1);
+        let err = decode(
+            enc.codec,
+            enc.filter,
+            enc.stored_bytes(&data),
+            &mut out,
+            data.len() + 1,
+        );
         assert!(err.is_err());
         assert!(out.is_empty());
     }
@@ -6508,20 +6775,28 @@ mod tests {
             let enc = encode(&data, profile);
             assert_ne!(enc.filter, FILTER_BCJ, "profile {:?}", profile);
             let mut out = Vec::new();
-            decode(enc.codec, enc.filter, enc.stored_bytes(&data), &mut out, data.len()).unwrap();
+            decode(
+                enc.codec,
+                enc.filter,
+                enc.stored_bytes(&data),
+                &mut out,
+                data.len(),
+            )
+            .unwrap();
             assert_eq!(out, data, "profile {:?} codec {}", profile, enc.codec);
         }
     }
 
     #[test]
-    fn cm_candidate_is_conservative() {        let text: Vec<u8> = b"SELECT alpha, beta FROM t WHERE gamma = 12;\n".repeat(300);
+    fn cm_candidate_is_conservative() {
+        let text: Vec<u8> = b"SELECT alpha, beta FROM t WHERE gamma = 12;\n".repeat(300);
         assert!(cm_candidate(&text));
         let mut bin = vec![0u8; 6000];
         bin[..2].copy_from_slice(b"MZ");
         bin[100..104].copy_from_slice(&[0xff, 0x15, 0x00, 0x00]);
         assert!(!cm_candidate(&bin));
     }
-    /// the format specification §5.2: filter ids 3, 4 and 5 are reserved and *not implemented* - no writer
+    /// the format definition §5.2: filter ids 3, 4 and 5 are reserved and *not implemented* - no writer
     /// emits one, and a reader must refuse a block that names one rather than hand back the
     /// bytes untransformed. This is the test that keeps that paragraph honest: if a future
     /// change wires up a delta filter, this is where it has to be registered (and then the
@@ -6542,7 +6817,7 @@ mod tests {
             // 3/4/5, and an archive that declares itself readable and carries one is
             // damaged. Forward compatibility is the header's job (minor version, feature
             // bit), which is where `Unsupported` lives - see `check_filter` and
-            // `the format specification` §5.2. The refusal must still name the filter, so a user with a
+            // `the format definition` §5.2. The refusal must still name the filter, so a user with a
             // file in front of them learns which transform the archive claims.
             match err {
                 Error::Corrupt(why) => assert!(
@@ -6586,8 +6861,16 @@ mod tests {
             enc.payload.first()
         );
         let mut out = Vec::new();
-        decode_with_dict(enc.codec, enc.filter, &enc.payload, &mut out, text.len(), None, None)
-            .unwrap_or_else(|e| panic!("fastest payload must decode: {e:?}"));
+        decode_with_dict(
+            enc.codec,
+            enc.filter,
+            &enc.payload,
+            &mut out,
+            text.len(),
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("fastest payload must decode: {e:?}"));
         assert_eq!(out, text, "fastest round-trip changed the bytes");
 
         // The parse is one probe per position and no stage: the two facts the method byte
@@ -6613,7 +6896,7 @@ mod tests {
         assert!(enc.payload.is_empty(), "a stored block owns no payload");
     }
 
-    /// the format specification §5.1.1 method 0: the lanes' own stored form. No archive written by this
+    /// the format definition §5.1.1 method 0: the lanes' own stored form. No archive written by this
     /// version carries one at block level (the chooser turns it into codec 0), but a reader
     /// must accept it, and all three lanes that have one must agree on the byte.
     #[test]
@@ -6623,8 +6906,16 @@ mod tests {
             let mut payload = vec![0u8];
             payload.extend_from_slice(&data);
             let mut out = Vec::new();
-            decode_with_dict(codec, FILTER_NONE, &payload, &mut out, data.len(), None, None)
-                .unwrap_or_else(|e| panic!("codec {codec} method 0 must decode: {e:?}"));
+            decode_with_dict(
+                codec,
+                FILTER_NONE,
+                &payload,
+                &mut out,
+                data.len(),
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("codec {codec} method 0 must decode: {e:?}"));
             assert_eq!(out, data, "codec {codec} method 0 changed the bytes");
         }
     }

@@ -64,7 +64,11 @@ mod tests {
         for _ in 0..4 {
             fill(&mut v, 1 << 16, u32::MAX);
         }
-        assert_eq!(allocs(), after_first, "a same-size refill must not allocate");
+        assert_eq!(
+            allocs(),
+            after_first,
+            "a same-size refill must not allocate"
+        );
         // A larger block may grow once and then also settles.
         fill(&mut v, 1 << 17, u32::MAX);
         let after_grow = allocs();

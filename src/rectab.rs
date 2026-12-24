@@ -13,7 +13,7 @@
 //!
 //! # Why that is worth a candidate
 //!
-//! Every number is `the measurement log` §128's. On the 2 MiB slice of `an earlier benchmark`
+//! Every number is measurement log §128's. On the 2 MiB slice of an earlier benchmark
 //! the three forms code as: the block untouched, its shipped lane (method 87) **212,692 B**;
 //! the block transposed, its best lane (78) 213,359 B - the transpose alone *loses* 667 B,
 //! which is what method 71 measures on this corpus; the block transposed **with** the date
@@ -34,7 +34,7 @@
 //! [ncol: u8][nrows: u32 LE][prefix: u32 LE]
 //! prefix                       the leading fragment, verbatim (a cut row, or the header)
 //! for c in 0..ncol:            one column at a time
-//!   for i in 0..nrows:  field(c, i) '\n'
+//!   for i in 0..nrows: field(c, i) '\n'
 //! tail                         everything after the uniform run, verbatim
 //! ```
 //!
@@ -135,7 +135,11 @@ pub fn layout(block: &[u8]) -> Option<Layout> {
     let mut rows: Vec<&[u8]> = Vec::with_capacity(1024);
     let mut at = first_nl;
     while at < block.len() {
-        let Some(end) = block[at..].iter().position(|&b| b == b'\n').map(|p| at + p + 1) else {
+        let Some(end) = block[at..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| at + p + 1)
+        else {
             break;
         };
         let line = &block[at..end - 1];
@@ -352,12 +356,12 @@ pub fn decode(body: &[u8], ts_col: usize, first: u64, raw_len: usize) -> Option<
             // test is on the digits and not on the length alone. `layout` is what refuses a
             // literal field of nine digits, because *that* one the inverse could not tell
             // apart from a delta.
-            let delta = if c == ts_col && f.len() == SECS_LEN && f.iter().all(|b| b.is_ascii_digit())
-            {
-                Some(field_delta(f)?)
-            } else {
-                None
-            };
+            let delta =
+                if c == ts_col && f.len() == SECS_LEN && f.iter().all(|b| b.is_ascii_digit()) {
+                    Some(field_delta(f)?)
+                } else {
+                    None
+                };
             match delta {
                 Some(d) => {
                     ts = ts.checked_add(d)?;
@@ -383,7 +387,7 @@ pub fn decode(body: &[u8], ts_col: usize, first: u64, raw_len: usize) -> Option<
 mod tests {
     use super::*;
 
-    /// A dated table of the shape `an earlier benchmark` has: a header, then one row per
+    /// A dated table of the shape an earlier benchmark has: a header, then one row per
     /// line with the date in column 1, monotone, and a literal second header in the middle.
     fn table(rows: usize) -> Vec<u8> {
         let mut out = b"id,timestamp,name\n".to_vec();
@@ -438,7 +442,10 @@ mod tests {
             }
         }
         // And the whole thing, for the shape the sweep uses.
-        assert_eq!(decode(&full.0, full.1.ts_col, full.1.first, data.len()).expect("decode"), data);
+        assert_eq!(
+            decode(&full.0, full.1.ts_col, full.1.first, data.len()).expect("decode"),
+            data
+        );
     }
 
     #[test]
@@ -481,14 +488,21 @@ mod tests {
             out.extend_from_slice(format!("{},{date},alpha\n", 100_000 + i).as_bytes());
             secs += 60;
         }
-        assert!(layout(&out).is_none(), "the inverse could not tell it from a delta");
+        assert!(
+            layout(&out).is_none(),
+            "the inverse could not tell it from a delta"
+        );
     }
 
     /// Bytes of `data` after the run of `l`: what the body carries verbatim.
     fn tail_len(data: &[u8], l: Layout) -> usize {
         let mut at = l.prefix;
         for _ in 0..l.nrows {
-            at += data[at..].iter().position(|&b| b == b'\n').expect("a newline") + 1;
+            at += data[at..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .expect("a newline")
+                + 1;
         }
         data.len() - at
     }
@@ -529,7 +543,10 @@ mod tests {
         }
         let (body, l) = encode(&out).expect("the run in front of the quoted row is a table");
         assert_eq!(l.nrows, 20, "the header and the first twenty rows");
-        assert_eq!(decode(&body, l.ts_col, l.first, out.len()).expect("decode"), out);
+        assert_eq!(
+            decode(&body, l.ts_col, l.first, out.len()).expect("decode"),
+            out
+        );
         // A *quoted* date is not a canonical date field - it is two bytes longer and carries
         // the quotes - so a table that quotes its dates declines as well. The rule is the same
         // one that makes the inverse exact, and the decline costs the caller nothing: the
@@ -547,7 +564,10 @@ mod tests {
             );
             secs += 60;
         }
-        assert!(layout(&quoted).is_none(), "a quoted date field is not a date field");
+        assert!(
+            layout(&quoted).is_none(),
+            "a quoted date field is not a date field"
+        );
     }
 
     #[test]
@@ -555,7 +575,11 @@ mod tests {
         // CRLF: the `\r` is the last byte of the row, so the row still has the same field
         // count and the date field is still a whole field - the transform takes it.
         let mut crlf = Vec::new();
-        for line in "id,timestamp,name\n".to_string().into_bytes().split(|&b| b == b'\n') {
+        for line in "id,timestamp,name\n"
+            .to_string()
+            .into_bytes()
+            .split(|&b| b == b'\n')
+        {
             if !line.is_empty() {
                 crlf.extend_from_slice(line);
                 crlf.extend_from_slice(b"\r\n");
@@ -574,12 +598,18 @@ mod tests {
             secs += 60;
         }
         let (body, l) = encode(&crlf).expect("a CRLF table is still a table");
-        assert_eq!(decode(&body, l.ts_col, l.first, crlf.len()).expect("decode"), crlf);
+        assert_eq!(
+            decode(&body, l.ts_col, l.first, crlf.len()).expect("decode"),
+            crlf
+        );
         // A block that starts mid-row: the fragment is the prefix and travels verbatim.
         let data = table(200);
         let cut = &data[13..];
         let (body, l) = encode(cut).expect("encode from a cut");
-        assert_eq!(decode(&body, l.ts_col, l.first, cut.len()).expect("decode"), cut);
+        assert_eq!(
+            decode(&body, l.ts_col, l.first, cut.len()).expect("decode"),
+            cut
+        );
     }
 
     #[test]
@@ -598,7 +628,10 @@ mod tests {
             secs += 60;
         }
         let (body, l) = encode(&out).expect("encode");
-        assert_eq!(decode(&body, l.ts_col, l.first, out.len()).expect("decode"), out);
+        assert_eq!(
+            decode(&body, l.ts_col, l.first, out.len()).expect("decode"),
+            out
+        );
     }
 
     #[test]

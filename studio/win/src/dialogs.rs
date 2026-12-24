@@ -166,17 +166,18 @@ pub fn paint_client(dlg: HWND) {
                 if name == "Edit" || name == "ComboBox" {
                     let mut r = RECT::default();
                     if GetWindowRect(child, &mut r) != 0 {
-                        let mut tl = POINT { x: r.left, y: r.top };
-                        let mut br = POINT { x: r.right, y: r.bottom };
+                        let mut tl = POINT {
+                            x: r.left,
+                            y: r.top,
+                        };
+                        let mut br = POINT {
+                            x: r.right,
+                            y: r.bottom,
+                        };
                         ScreenToClient(dlg, &mut tl);
                         ScreenToClient(dlg, &mut br);
                         let inset = d(3);
-                        let frame = rect(
-                            tl.x - inset,
-                            tl.y - inset,
-                            br.x + inset,
-                            br.y + inset,
-                        );
+                        let frame = rect(tl.x - inset, tl.y - inset, br.x + inset, br.y + inset);
                         s.fill(frame, pal.surface);
                         s.stroke_rounded(frame, pal.border, d(3));
                     }
@@ -362,9 +363,30 @@ pub fn show_progress_dialog(title: &str) -> ProgressUi {
     let w = d(446);
     let h = d(178);
     let dlg = create_dialog_window(title, w, h);
-    let phase = create_window("STATIC", title, WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP, 0, dlg, 0);
-    let detail = create_window("STATIC", "", WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP, 0, dlg, 0);
-    let bar = create_window(controls::PROGRESS_CLASS, "", WS_CHILD | WS_VISIBLE, 0, dlg, 0);
+    let phase = create_window(
+        "STATIC",
+        title,
+        WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
+        0,
+        dlg,
+        0,
+    );
+    let detail = create_window(
+        "STATIC",
+        "",
+        WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
+        0,
+        dlg,
+        0,
+    );
+    let bar = create_window(
+        controls::PROGRESS_CLASS,
+        "",
+        WS_CHILD | WS_VISIBLE,
+        0,
+        dlg,
+        0,
+    );
     let cancel = create_window(
         "BUTTON",
         "&Cancel",
@@ -417,7 +439,14 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
         dlg,
         0,
     );
-    let browse = create_window("BUTTON", "&Browse...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, dlg, 0);
+    let browse = create_window(
+        "BUTTON",
+        "&Browse...",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        0,
+        dlg,
+        0,
+    );
     let l1 = create_window("STATIC", "&Archive:", WS_CHILD | WS_VISIBLE, 0, dlg, 0);
     let l2 = create_window("STATIC", "&Profile:", WS_CHILD | WS_VISIBLE, 0, dlg, 0);
     let combo = create_window(
@@ -472,7 +501,14 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
     };
 
     if advanced {
-        let group = create_window("BUTTON", "Advanced", WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 0, dlg, 0);
+        let group = create_window(
+            "BUTTON",
+            "Advanced",
+            WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+            0,
+            dlg,
+            0,
+        );
         ui::flatten_group_box(group);
         let l3 = create_window("STATIC", "&Size:", WS_CHILD | WS_VISIBLE, 0, dlg, 0);
         ui.size = create_window(
@@ -483,7 +519,16 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
             dlg,
             0,
         );
-        for s in ["Automatic", "1 MiB", "2 MiB", "4 MiB", "8 MiB", "16 MiB", "32 MiB", "64 MiB"] {
+        for s in [
+            "Automatic",
+            "1 MiB",
+            "2 MiB",
+            "4 MiB",
+            "8 MiB",
+            "16 MiB",
+            "32 MiB",
+            "64 MiB",
+        ] {
             let t = wide(s);
             // SAFETY: live combo box.
             unsafe { SendMessageW(ui.size, CB_ADDSTRING, 0, t.as_ptr() as LPARAM) };
@@ -491,7 +536,12 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
         let size_index = a
             .settings
             .block_mib
-            .and_then(|m| [1u32, 2, 4, 8, 16, 32, 64].iter().position(|v| *v == m).map(|i| i + 1))
+            .and_then(|m| {
+                [1u32, 2, 4, 8, 16, 32, 64]
+                    .iter()
+                    .position(|v| *v == m)
+                    .map(|i| i + 1)
+            })
             .unwrap_or(0);
         // SAFETY: live combo box.
         unsafe { SendMessageW(ui.size, CB_SETCURSEL, size_index, 0) };
@@ -522,7 +572,14 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
             dlg,
             0,
         );
-        ui.dedupe = create_window(controls::CHECK_CLASS, "&Dedupe", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, dlg, 0);
+        ui.dedupe = create_window(
+            controls::CHECK_CLASS,
+            "&Dedupe",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0,
+            dlg,
+            0,
+        );
         ui.words = create_window(
             "BUTTON",
             "&Word transform",
@@ -547,7 +604,14 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
             dlg,
             0,
         );
-        let l6 = create_window("STATIC", "blocks per group", WS_CHILD | WS_VISIBLE, 0, dlg, 0);
+        let l6 = create_window(
+            "STATIC",
+            "blocks per group",
+            WS_CHILD | WS_VISIBLE,
+            0,
+            dlg,
+            0,
+        );
         ui.log = create_window(
             "BUTTON",
             "Write a &log beside the archive",
@@ -612,7 +676,14 @@ pub fn show_add_dialog(sources: Vec<PathBuf>) {
         dlg,
         IDOK,
     );
-    let cancel = create_window("BUTTON", "&Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, dlg, IDCANCEL);
+    let cancel = create_window(
+        "BUTTON",
+        "&Cancel",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        0,
+        dlg,
+        IDCANCEL,
+    );
     let y_ok = height - d(38);
     // SAFETY: layout of this dialog's children.
     unsafe {
@@ -761,7 +832,11 @@ pub fn pick_folder(owner: HWND, start: Option<&Path>) -> Option<PathBuf> {
 pub fn show_extract_dialog() {
     let a = app();
     let Some(path) = a.path.clone() else {
-        message_box("Extract to", "No archive is open.", MB_OK | MB_ICONINFORMATION);
+        message_box(
+            "Extract to",
+            "No archive is open.",
+            MB_OK | MB_ICONINFORMATION,
+        );
         return;
     };
     let default = a
@@ -782,7 +857,10 @@ pub fn show_extract_dialog() {
     };
     let mut overwrite = Overwrite::Overwrite;
     if !plan.conflicts.is_empty() {
-        trace(&format!("overwrite-prompt {} conflict(s)", plan.conflicts.len()));
+        trace(&format!(
+            "overwrite-prompt {} conflict(s)",
+            plan.conflicts.len()
+        ));
         let text = format!(
             "{} of the {} file(s) to extract already exist in\n{}\n\n\
              Yes: replace them\nNo: keep them and extract the rest\nCancel: extract nothing",
@@ -867,8 +945,15 @@ pub fn show_view(p: &PreviewText) {
     let edit = create_window(
         "EDIT",
         "",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE
-            | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY,
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_VSCROLL
+            | WS_HSCROLL
+            | ES_MULTILINE
+            | ES_AUTOVSCROLL
+            | ES_AUTOHSCROLL
+            | ES_READONLY,
         WS_EX_CLIENTEDGE,
         dlg,
         0,
@@ -923,7 +1008,14 @@ pub fn show_find_dialog() {
     let w = d(410);
     let h = d(154);
     let dlg = create_dialog_window("Find", w, h);
-    let label = create_window("STATIC", "&Name contains:", WS_CHILD | WS_VISIBLE, 0, dlg, 0);
+    let label = create_window(
+        "STATIC",
+        "&Name contains:",
+        WS_CHILD | WS_VISIBLE,
+        0,
+        dlg,
+        0,
+    );
     let edit = create_window(
         "EDIT",
         "",
@@ -940,7 +1032,14 @@ pub fn show_find_dialog() {
         dlg,
         IDOK,
     );
-    let cancel = create_window("BUTTON", "&Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, dlg, IDCANCEL);
+    let cancel = create_window(
+        "BUTTON",
+        "&Cancel",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        0,
+        dlg,
+        IDCANCEL,
+    );
     // SAFETY: layout of live child windows.
     unsafe {
         MoveWindow(label, d(12), d(14), d(160), d(18), 1);
@@ -1001,7 +1100,11 @@ pub fn job_running() -> bool {
 
 /// The name of the archive the window is showing, for the transcript.
 pub fn open_archive_name() -> String {
-    app().path.as_ref().map(|p| file_name(p)).unwrap_or_default()
+    app()
+        .path
+        .as_ref()
+        .map(|p| file_name(p))
+        .unwrap_or_default()
 }
 
 /// One job's phase, as the status bar shows it.

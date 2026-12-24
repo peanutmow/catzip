@@ -12,7 +12,7 @@
 //! # What the numbers said before it was written
 //!
 //! The premise was wrong in an interesting way, and the numbers are worth stating because they
-//! are what the lane is priced against (`an earlier benchmark`, `the measurement log` §133):
+//! are what the lane is priced against (an earlier benchmark, measurement log §133):
 //!
 //! * **The name text costs almost nothing.** Deleting every name from the block entirely
 //!   *shrinks* the coded body by 100 B on a 1 MiB slice (91,825 -> 91,914 at lane 78 is
@@ -36,7 +36,7 @@
 //! # The body
 //!
 //! ```text
-//! [uvar nkeys]  nkeys times: [uvar klen][klen bytes of the name, quotes included]
+//! [uvar nkeys] nkeys times: [uvar klen][klen bytes of the name, quotes included]
 //! stream        the block with every name replaced by 0x80 + its index
 //! ```
 //!
@@ -199,7 +199,7 @@ impl<'a> Iterator for Lexer<'a> {
 /// A block that passes here and is not JSON pays one pass and one `Vec`; the candidate is
 /// compared by size and a body it does not win is discarded, so a false positive cannot make
 /// an archive larger. Measured over every file of the thirteen corpora plus `big9`, `bigrand`,
-/// `manymem` and `fixtures` (`a measurement probe`): it fires on `json` and on nothing else.
+/// `manymem` and `fixtures` (a measurement probe): it fires on `json` and on nothing else.
 pub fn worth_it(block: &[u8]) -> bool {
     let head = &block[..block.len().min(HEAD)];
     let mut names = 0usize;
@@ -342,7 +342,11 @@ pub fn decode(body: &[u8], raw_len: usize) -> Option<Vec<u8>> {
             if stack.pop().is_none() {
                 return None;
             }
-            want = if stack.is_empty() { Want::Value } else { Want::After };
+            want = if stack.is_empty() {
+                Want::Value
+            } else {
+                Want::After
+            };
             fresh = false;
         }};
     }
@@ -463,7 +467,11 @@ pub fn decode(body: &[u8], raw_len: usize) -> Option<Vec<u8>> {
                         si += 1;
                         fresh = false;
                         ws!();
-                        want = if last == b'o' { Want::Name } else { Want::Value };
+                        want = if last == b'o' {
+                            Want::Name
+                        } else {
+                            Want::Value
+                        };
                     }
                     b'}' | b']' => {
                         out.push(src[si]);
@@ -495,7 +503,7 @@ mod tests {
         Some(body)
     }
 
-    /// A block of the shape `an earlier benchmark` has: fifteen names in a fixed order,
+    /// A block of the shape an earlier benchmark has: fifteen names in a fixed order,
     /// one record a line, CRLF between them.
     fn records(n: usize) -> Vec<u8> {
         let mut out = Vec::new();
@@ -519,7 +527,12 @@ mod tests {
         let body = round(&block).expect("a JSON block");
         assert!(body.len() < block.len(), "the body is a contraction");
         // fifteen names, each of which loses more than one byte
-        assert_eq!(Lexer::new(&block).filter(|t| matches!(t, Tok::Name(_))).count(), 15 * 64);
+        assert_eq!(
+            Lexer::new(&block)
+                .filter(|t| matches!(t, Tok::Name(_)))
+                .count(),
+            15 * 64
+        );
     }
 
     /// `one` repeated `n` times.
@@ -553,7 +566,10 @@ mod tests {
         let one = b"{\"b\":1,\"a\":2,\"b\":3}
 
 ";
-        assert!(encode(one).is_none(), "one record cannot pay for a two-name table");
+        assert!(
+            encode(one).is_none(),
+            "one record cannot pay for a two-name table"
+        );
         let two = repeated(one, 2);
         let body = encode(&two).expect("two records can");
         assert_eq!(body.len(), 39);
@@ -663,7 +679,11 @@ mod tests {
                 block.extend_from_slice(format!("{{\"k{i}\":{i}}}").as_bytes());
             }
         }
-        assert!(encode(&block).is_none(), "the {}th name must decline", MAX_KEYS + 1);
+        assert!(
+            encode(&block).is_none(),
+            "the {}th name must decline",
+            MAX_KEYS + 1
+        );
         // one name fewer is a body, and it inverts
         let mut ok = Vec::new();
         for _ in 0..8 {
@@ -701,7 +721,13 @@ mod tests {
         let mut c = body.clone();
         let at = c.iter().position(|&b| b >= ID_BASE).expect("an id");
         // the first byte past the table the body actually holds
-        let past = c.iter().filter(|&&b| b >= ID_BASE).max().copied().expect("an id") + 1;
+        let past = c
+            .iter()
+            .filter(|&&b| b >= ID_BASE)
+            .max()
+            .copied()
+            .expect("an id")
+            + 1;
         c[at] = past;
         assert!(decode(&c, block.len()).is_none());
         // and the very last id the space allows, which no table here holds
@@ -756,7 +782,13 @@ mod tests {
             }
         }
         body.push(b'}');
-        assert!(decode(&body, 64).is_none(), "the walk must not expand past the block");
-        assert!(decode(&body, 4096).is_none(), "nor past a larger declared length");
+        assert!(
+            decode(&body, 64).is_none(),
+            "the walk must not expand past the block"
+        );
+        assert!(
+            decode(&body, 4096).is_none(),
+            "nor past a larger declared length"
+        );
     }
 }

@@ -4,12 +4,12 @@
 //!
 //! `logs` is a sequence of a small number of line *templates* with variable fields in
 //! fixed positions, and the two timestamp lanes ([`crate::logts`], methods 79 and 90)
-//! model the clock and nothing else.  This module models the rest of the line.
+//! model the clock and nothing else. This module models the rest of the line.
 //!
 //! On the quick-tier `logs` corpus (5,083,864 B, 51,200 lines) masking a digit run of two
 //! or more, a hex run of four or more and a quoted string leaves **295 distinct line
 //! templates**, of which the **top 48 cover 86.9 %** of the lines and the **top 128 cover
-//! 99.3 %**.  The template-id stream's order-1 entropy is **3.941 bits a line**, against the
+//! 99.3 %**. The template-id stream's order-1 entropy is **3.941 bits a line**, against the
 //! 9.887 bits a line the delta series owns, so the structure is worth about a quarter of
 //! what the clock is worth - which is why this is a second transform on the same gate and
 //! not a replacement for either lane.
@@ -537,7 +537,12 @@ mod tests {
     fn round_trip(body: &[u8]) {
         let g = encode_body(body).expect("this is the shape");
         let back = decode_body(&g, body.len(), pieces(body)).expect("inverse");
-        assert_eq!(back, body, "the inverse is not exact on {} bytes", body.len());
+        assert_eq!(
+            back,
+            body,
+            "the inverse is not exact on {} bytes",
+            body.len()
+        );
     }
 
     fn log_bodies() -> Vec<Vec<u8>> {
@@ -611,7 +616,9 @@ mod tests {
     fn the_gate_declines_what_it_should() {
         assert!(!worth_it(b""));
         assert!(!worth_it(b"one line\n"));
-        assert!(!worth_it(&b"the quick brown fox jumps over it\n".repeat(200)));
+        assert!(!worth_it(
+            &b"the quick brown fox jumps over it\n".repeat(200)
+        ));
         let mut blocked = b" x=12\n".repeat(200);
         blocked.extend_from_slice(&MARKERS);
         assert!(!worth_it(&blocked));
@@ -668,7 +675,10 @@ mod tests {
             .collect();
         let body = body_of(&stamped(&bodies));
         let g = encode_body(&body).expect("shape");
-        assert_ne!(g[0], 1, "0x01 occurs in the body, so it cannot be the marker");
+        assert_ne!(
+            g[0], 1,
+            "0x01 occurs in the body, so it cannot be the marker"
+        );
         assert_eq!(
             decode_body(&g, body.len(), pieces(&body)).as_deref(),
             Some(body.as_slice())

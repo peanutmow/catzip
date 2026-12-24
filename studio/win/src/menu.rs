@@ -46,7 +46,10 @@ impl Check {
             Check::Never => false,
             Check::Advanced => a.settings.advanced,
             Check::Shell => a.settings.shell_menu,
-            Check::ThemeSystem => a.settings.theme_word().eq_ignore_ascii_case("system") || a.settings.theme_word().is_empty(),
+            Check::ThemeSystem => {
+                a.settings.theme_word().eq_ignore_ascii_case("system")
+                    || a.settings.theme_word().is_empty()
+            }
             Check::ThemeLight => a.settings.theme_word().eq_ignore_ascii_case("light"),
             Check::ThemeDark => a.settings.theme_word().eq_ignore_ascii_case("dark"),
         }
@@ -83,19 +86,39 @@ pub struct Item {
 }
 
 const fn entry(label: &'static str, cmd: usize) -> Item {
-    Item { label, cmd, kind: Kind::Command, check: Check::Never }
+    Item {
+        label,
+        cmd,
+        kind: Kind::Command,
+        check: Check::Never,
+    }
 }
 
 const fn checked(label: &'static str, cmd: usize, check: Check) -> Item {
-    Item { label, cmd, kind: Kind::Command, check }
+    Item {
+        label,
+        cmd,
+        kind: Kind::Command,
+        check,
+    }
 }
 
 const fn separator() -> Item {
-    Item { label: "", cmd: 0, kind: Kind::Separator, check: Check::Never }
+    Item {
+        label: "",
+        cmd: 0,
+        kind: Kind::Separator,
+        check: Check::Never,
+    }
 }
 
 const fn submenu(label: &'static str, items: &'static [Item]) -> Item {
-    Item { label, cmd: 0, kind: Kind::Submenu(items), check: Check::Never }
+    Item {
+        label,
+        cmd: 0,
+        kind: Kind::Submenu(items),
+        check: Check::Never,
+    }
 }
 
 pub const THEME: &[Item] = &[
@@ -126,7 +149,11 @@ pub const ARCHIVE: &[Item] = &[
 
 pub const TOOLS: &[Item] = &[
     checked("&Advanced", CMD_ADVANCED, Check::Advanced),
-    checked("Add this user's &context-menu entries", CMD_SHELL, Check::Shell),
+    checked(
+        "Add this user's &context-menu entries",
+        CMD_SHELL,
+        Check::Shell,
+    ),
     submenu("&Theme", THEME),
 ];
 
@@ -304,11 +331,20 @@ pub fn paint_popup(s: &Surface, pal: &Palette, popup: &Popup) {
 
     for (index, item) in popup.items.iter().enumerate() {
         let r = item_rect(popup, index);
-        let local = rect(r.left - popup.rect.left, r.top - popup.rect.top, r.right - popup.rect.left, r.bottom - popup.rect.top);
+        let local = rect(
+            r.left - popup.rect.left,
+            r.top - popup.rect.top,
+            r.right - popup.rect.left,
+            r.bottom - popup.rect.top,
+        );
         match item.kind {
             Kind::Separator => {
-                s.hairline(local.left + d(8), local.top + local.bottom / 2 - local.top,
-                    local.right - d(8), pal.border);
+                s.hairline(
+                    local.left + d(8),
+                    local.top + local.bottom / 2 - local.top,
+                    local.right - d(8),
+                    pal.border,
+                );
                 continue;
             }
             _ => {}
@@ -316,8 +352,16 @@ pub fn paint_popup(s: &Surface, pal: &Palette, popup: &Popup) {
         if popup.hot == Some(index) {
             s.fill_rounded(local, pal.selection, d(BUTTON_RADIUS));
         }
-        let ink = if popup.hot == Some(index) { pal.selection_text } else { pal.text };
-        let dim = if popup.hot == Some(index) { pal.selection_text } else { pal.dim };
+        let ink = if popup.hot == Some(index) {
+            pal.selection_text
+        } else {
+            pal.text
+        };
+        let dim = if popup.hot == Some(index) {
+            pal.selection_text
+        } else {
+            pal.dim
+        };
 
         // The check mark, in the icon's own tint.
         if item.check.is_on() {
@@ -346,7 +390,12 @@ pub fn paint_popup(s: &Surface, pal: &Palette, popup: &Popup) {
         );
         if let Some(s_text) = shortcut {
             s.text(
-                rect(local.right - d(PAD) - label_width(s_text), local.top, local.right - d(PAD), local.bottom),
+                rect(
+                    local.right - d(PAD) - label_width(s_text),
+                    local.top,
+                    local.right - d(PAD),
+                    local.bottom,
+                ),
                 s_text,
                 dim,
                 DT_RIGHT,
@@ -361,10 +410,7 @@ pub fn paint_popup(s: &Surface, pal: &Palette, popup: &Popup) {
 /// A small right-pointing triangle, drawn because the icon set has no `right`.
 fn arrow(s: &Surface, x: i32, y: i32, colour: crate::look::Rgb) {
     for i in 0..4 {
-        s.fill(
-            rect(x + i, y - 3 + i, x + i + 1, y + 3 - i),
-            colour,
-        );
+        s.fill(rect(x + i, y - 3 + i, x + i + 1, y + 3 - i), colour);
     }
 }
 
@@ -506,13 +552,7 @@ fn popup_ref(hwnd: HWND) -> Option<&'static Popup> {
     let at = popup_index(hwnd)?;
     // SAFETY: the popup lives in this thread's own state, and the reference is
     // dropped before anything mutates the stack.
-    unsafe {
-        app()
-            .menus
-            .stack
-            .get(at)
-            .map(|p| &*(p as *const Popup))
-    }
+    unsafe { app().menus.stack.get(at).map(|p| &*(p as *const Popup)) }
 }
 
 /// The popup's window procedure. Every popup this program creates comes here.
@@ -840,7 +880,10 @@ mod tests {
 
     #[test]
     fn the_labels_and_shortcuts_split_at_the_tab() {
-        assert_eq!(label_parts("&Open archive...\tCtrl+O"), ("&Open archive...", Some("Ctrl+O")));
+        assert_eq!(
+            label_parts("&Open archive...\tCtrl+O"),
+            ("&Open archive...", Some("Ctrl+O"))
+        );
         assert_eq!(label_parts("&Close archive"), ("&Close archive", None));
         assert_eq!(plain("&Open"), "Open");
         assert_eq!(plain("E&xit"), "Exit");

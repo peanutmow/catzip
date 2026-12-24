@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Alice
 //! The icons: twenty-one drawings, one file per icon per size, embedded.
 //!
-//! The files are written by `a regression test` from Lucide and Papirus,
+//! The files are written by a regression test from Lucide and Papirus,
 //! baked white and premultiplied so one file serves the light and the dark
 //! palette - the window's paint code multiplies in the colour it wants. Each file
 //! is 32-bit BGRA, premultiplied, top-down, with no header, which is exactly what
@@ -90,8 +90,26 @@ macro_rules! icon_arms {
 }
 
 icon_arms!(
-    "add", "check", "close", "down", "drop", "extract_here", "extract_to", "file", "find",
-    "folder", "info", "logo", "max", "min", "open", "repair", "restore", "test", "up", "verify",
+    "add",
+    "check",
+    "close",
+    "down",
+    "drop",
+    "extract_here",
+    "extract_to",
+    "file",
+    "find",
+    "folder",
+    "info",
+    "logo",
+    "max",
+    "min",
+    "open",
+    "repair",
+    "restore",
+    "test",
+    "up",
+    "verify",
     "view",
 );
 

@@ -8,6 +8,7 @@
 [![Rust 1.82+](https://img.shields.io/badge/Rust-1.82%2B-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-4c1?style=flat-square)
 [![Latest release](https://img.shields.io/github/v/release/peanutmow/catzip?style=flat-square)](https://github.com/peanutmow/catzip/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/peanutmow/catzip/ci.yml?style=flat-square&label=CI)](https://github.com/peanutmow/catzip/actions/workflows/ci.yml)
 [![Release workflow](https://img.shields.io/github/actions/workflow/status/peanutmow/catzip/release.yml?style=flat-square&label=release)](https://github.com/peanutmow/catzip/actions/workflows/release.yml)
 [![Website](https://img.shields.io/badge/website-cat.alicemow.org-blueviolet?style=flat-square)](https://cat.alicemow.org)
 
@@ -78,7 +79,8 @@ every [GitHub release](https://github.com/peanutmow/catzip/releases/latest):
 | Linux x64 | [catzip-linux-x64.tar.gz](https://github.com/peanutmow/catzip/releases/latest/download/catzip-linux-x64.tar.gz) |
 
 Each release also includes a [SHA256SUMS](https://github.com/peanutmow/catzip/releases/latest/download/SHA256SUMS)
-file. The same binaries are offered at [cat.alicemow.org](https://cat.alicemow.org).
+file. The website also hosts the original 0.1.0 archives; GitHub Releases is
+the canonical download location for new versions.
 
 ## Build from source
 
@@ -102,13 +104,19 @@ cd studio/linux && cargo build --release    # Linux x64, needs GTK 3 development
 Tag a commit and push the tag:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin v0.1.1
 ```
 
 The `release` workflow runs the tests on Windows and Linux, builds `catzip` for
 both platforms, creates the archives and `SHA256SUMS`, and publishes them on
 [GitHub Releases](https://github.com/peanutmow/catzip/releases).
+
+## Contributing
+
+Issues and pull requests are welcome. See the notes for
+build, test, and compatibility notes. Report security problems privately as
+described in the notes.
 
 ## License
 

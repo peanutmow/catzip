@@ -93,7 +93,11 @@ unsafe extern "system" fn wndproc_group(hwnd: HWND, msg: UINT, w: WPARAM, l: LPA
         // SAFETY: a RECT by pointer and a live window.
         unsafe {
             if GetClientRect(hwnd, &mut rc) != 0 {
-                FillRect(w as HDC, &rc, crate::theme::brush(crate::theme::palette().face));
+                FillRect(
+                    w as HDC,
+                    &rc,
+                    crate::theme::brush(crate::theme::palette().face),
+                );
             }
         }
         return 1;
@@ -133,27 +137,74 @@ unsafe fn paint_group(hwnd: HWND) {
     let len = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
     SelectObject(hdc, crate::app::app().font);
     SetBkMode(hdc, BK_TRANSPARENT);
-    let mut cap = RECT { left: d(9), top: 0, right: rc.right - d(9), bottom: 0 };
-    DrawTextW(hdc, text.as_ptr(), len as i32, &mut cap, DT_SINGLELINE | DT_CALCRECT);
+    let mut cap = RECT {
+        left: d(9),
+        top: 0,
+        right: rc.right - d(9),
+        bottom: 0,
+    };
+    DrawTextW(
+        hdc,
+        text.as_ptr(),
+        len as i32,
+        &mut cap,
+        DT_SINGLELINE | DT_CALCRECT,
+    );
     let top = ((cap.bottom - cap.top) / 2).max(1);
 
     // The frame: four one pixel strips, so nothing is drawn twice.
     let edge = crate::theme::brush(p.edge);
     let lines = [
-        RECT { left: 0, top, right: rc.right, bottom: top + 1 },
-        RECT { left: 0, top: rc.bottom - 1, right: rc.right, bottom: rc.bottom },
-        RECT { left: 0, top, right: 1, bottom: rc.bottom },
-        RECT { left: rc.right - 1, top, right: rc.right, bottom: rc.bottom },
+        RECT {
+            left: 0,
+            top,
+            right: rc.right,
+            bottom: top + 1,
+        },
+        RECT {
+            left: 0,
+            top: rc.bottom - 1,
+            right: rc.right,
+            bottom: rc.bottom,
+        },
+        RECT {
+            left: 0,
+            top,
+            right: 1,
+            bottom: rc.bottom,
+        },
+        RECT {
+            left: rc.right - 1,
+            top,
+            right: rc.right,
+            bottom: rc.bottom,
+        },
     ];
     for line in lines {
         FillRect(hdc, &line, edge);
     }
     // The caption sits in the frame's gap, so the line does not cross the text.
-    let gap = RECT { left: d(6), top: 0, right: cap.right + d(9), bottom: top * 2 };
+    let gap = RECT {
+        left: d(6),
+        top: 0,
+        right: cap.right + d(9),
+        bottom: top * 2,
+    };
     FillRect(hdc, &gap, crate::theme::brush(p.face));
-    let mut cap = RECT { left: d(9), top: 1, right: rc.right - d(9), bottom: top * 2 };
+    let mut cap = RECT {
+        left: d(9),
+        top: 1,
+        right: rc.right - d(9),
+        bottom: top * 2,
+    };
     SetTextColor(hdc, p.text);
-    DrawTextW(hdc, text.as_ptr(), len as i32, &mut cap, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+    DrawTextW(
+        hdc,
+        text.as_ptr(),
+        len as i32,
+        &mut cap,
+        DT_SINGLELINE | DT_LEFT | DT_VCENTER,
+    );
     EndPaint(hwnd, &ps);
 }
 
@@ -165,7 +216,11 @@ pub fn flatten_group_box(group: HWND) {
         // WS_CLIPCHILDREN: this frame is drawn on the group box's own device
         // context, which must not paint over the fields sitting inside it.
         let style = GetWindowLongPtrW(group, GWL_STYLE) as usize;
-        SetWindowLongPtrW(group, GWL_STYLE, (style | WS_CLIPCHILDREN as usize) as isize);
+        SetWindowLongPtrW(
+            group,
+            GWL_STYLE,
+            (style | WS_CLIPCHILDREN as usize) as isize,
+        );
         GROUP_PREV = SetWindowLongPtrW(group, -4, wndproc_group as *const () as usize as isize);
     }
 }
@@ -458,7 +513,11 @@ pub fn build_menu() -> HMENU {
 
         // Themes: three radio items under one word, which is the whole choice.
         let theme_menu = CreatePopupMenu();
-        for t in [crate::theme::Theme::System, crate::theme::Theme::Light, crate::theme::Theme::Dark] {
+        for t in [
+            crate::theme::Theme::System,
+            crate::theme::Theme::Light,
+            crate::theme::Theme::Dark,
+        ] {
             let label = wide(t.label());
             let flags = MF_STRING
                 | if crate::theme::Theme::from_setting(a.settings.theme_word()) == t {

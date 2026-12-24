@@ -91,43 +91,58 @@ pub fn describe(doing: Doing, err: &catformat::Error) -> JobError {
             kind: IoKind::PermissionDenied,
         } => JobError::new(
             title,
-            format!("{} cannot be read or written by this account.", path_in(what)),
+            format!(
+                "{} cannot be read or written by this account.",
+                path_in(what)
+            ),
         )
         .with_hint("Close the program that holds it, or choose a folder you can write."),
-        E::Io { what, .. } => JobError::new(title, format!("{} failed: {}", operation(what), os_text(what)))
-            .with_hint("The disk may be full or the file may have been moved."),
+        E::Io { what, .. } => JobError::new(
+            title,
+            format!("{} failed: {}", operation(what), os_text(what)),
+        )
+        .with_hint("The disk may be full or the file may have been moved."),
         E::Truncated => JobError::new(title, "The archive ends in the middle of a member.")
-            .with_hint("It was copied incompletely or cut short. Repair can rebuild blocks that carry parity."),
+            .with_hint(
+            "It was copied incompletely or cut short. Repair can rebuild blocks that carry parity.",
+        ),
         E::Block { index, what } => JobError::new(
             title,
             format!("Block {} does not match its digest ({}).", index, what),
         )
-        .with_hint("The archive is damaged at that block. Repair can rebuild blocks that carry parity."),
+        .with_hint(
+            "The archive is damaged at that block. Repair can rebuild blocks that carry parity.",
+        ),
         E::Corrupt(why) => JobError::new(title, format!("The archive is corrupt: {why}."))
-            .with_hint("Repair can rebuild blocks that carry parity; the rest of the archive is unreadable."),
+            .with_hint(
+            "Repair can rebuild blocks that carry parity; the rest of the archive is unreadable.",
+        ),
         E::LengthMismatch { expected, actual } => JobError::new(
             title,
-            format!("A block decoded to {} bytes where the archive declares {}.", actual, expected),
+            format!(
+                "A block decoded to {} bytes where the archive declares {}.",
+                actual, expected
+            ),
         )
         .with_hint("The archive is damaged. Repair can rebuild blocks that carry parity."),
         E::OutputOverrun { expected, actual } => JobError::new(
             title,
-            format!("A block would have written {} bytes where the archive declares {}.", actual, expected),
+            format!(
+                "A block would have written {} bytes where the archive declares {}.",
+                actual, expected
+            ),
         )
         .with_hint("The archive is damaged. Repair can rebuild blocks that carry parity."),
-        E::Unsupported(what) => JobError::new(
-            title,
-            format!("This build cannot do that: {what}."),
-        )
-        .with_hint("The archive needs a newer program, or less memory than this machine has."),
-        E::InvalidInput(why) => {
-            JobError::new(title, format!("The request was refused: {why}."))
-        }
+        E::Unsupported(what) => JobError::new(title, format!("This build cannot do that: {what}."))
+            .with_hint("The archive needs a newer program, or less memory than this machine has."),
+        E::InvalidInput(why) => JobError::new(title, format!("The request was refused: {why}.")),
         E::Path(what) => JobError::new(
             title,
             format!("The member name {what} cannot be written on this system."),
         )
-        .with_hint("Extract on a filesystem that accepts the name, or use the command line to rename it."),
+        .with_hint(
+            "Extract on a filesystem that accepts the name, or use the command line to rename it.",
+        ),
     }
 }
 
@@ -183,7 +198,8 @@ mod tests {
     #[test]
     fn a_missing_file_says_which_one() {
         let e = Error::Io {
-            what: "open C:\\w\\a.catzip: The system cannot find the file specified. (os error 2)".into(),
+            what: "open C:\\w\\a.catzip: The system cannot find the file specified. (os error 2)"
+                .into(),
             kind: catformat::IoKind::NotFound,
         };
         let m = describe(Doing::Open, &e);
@@ -199,7 +215,10 @@ mod tests {
             kind: catformat::IoKind::PermissionDenied,
         };
         let m = describe(Doing::Add, &e);
-        assert_eq!(m.message, "D:\\out\\a.catzip cannot be read or written by this account.");
+        assert_eq!(
+            m.message,
+            "D:\\out\\a.catzip cannot be read or written by this account."
+        );
     }
 
     #[test]
@@ -224,23 +243,38 @@ mod tests {
     #[test]
     fn other_io_errors_keep_the_os_sentence() {
         let e = Error::Io {
-            what: "write C:\\a.catzip: There is not enough space on the disk. (os error 112)".into(),
+            what: "write C:\\a.catzip: There is not enough space on the disk. (os error 112)"
+                .into(),
             kind: catformat::IoKind::Other,
         };
         let m = describe(Doing::Add, &e);
-        assert_eq!(m.message, "write failed: There is not enough space on the disk. (os error 112)");
+        assert_eq!(
+            m.message,
+            "write failed: There is not enough space on the disk. (os error 112)"
+        );
         assert!(m.hint.contains("disk"));
     }
 
     #[test]
     fn unsupported_names_the_reason() {
-        let m = describe(Doing::Open, &Error::Unsupported("archive needs 64 MiB blocks"));
+        let m = describe(
+            Doing::Open,
+            &Error::Unsupported("archive needs 64 MiB blocks"),
+        );
         assert!(m.message.contains("archive needs 64 MiB blocks"));
     }
 
     #[test]
     fn every_doing_has_a_title() {
-        for d in [Doing::Open, Doing::Add, Doing::Extract, Doing::Verify, Doing::Repair, Doing::Preview, Doing::Find] {
+        for d in [
+            Doing::Open,
+            Doing::Add,
+            Doing::Extract,
+            Doing::Verify,
+            Doing::Repair,
+            Doing::Preview,
+            Doing::Find,
+        ] {
             let m = describe(d, &Error::Truncated);
             assert!(!m.title.is_empty());
         }

@@ -22,7 +22,7 @@
 //! block boundary declines on its first. Both halves are `Option`: `None` is "not this
 //! shape" on the way in and corruption on the way out, never a guess.
 //!
-//! Measured at `ultra` on `an earlier benchmark` (5,083,864 B, 51,200 lines, one
+//! Measured at `ultra` on an earlier benchmark (5,083,864 B, 51,200 lines, one
 //! block): the block's payload is 306,801 B without the transform, 298,803 B with it
 //! under method 78's model on both sides - the win is the transform's and not the
 //! model's - and **298,813 B** as the delivered method 79, whose header costs the
@@ -230,7 +230,7 @@ pub fn decode(stream: &[u8], first_ms: u64, raw_len: usize) -> Option<Vec<u8>> {
 /// 9.803), and bearing twelve bytes at the head of every line - information or not - is
 /// another 1,409 B that the body lane does not pay at all.
 ///
-/// Measured on `an earlier benchmark` (5,083,864 B, 51,200 lines, one block) at
+/// Measured on an earlier benchmark (5,083,864 B, 51,200 lines, one block) at
 /// method 79's model: 298,803 B for the shipped payload, **295,325 B** for this lane.
 pub struct Lanes {
     /// The transformed body: the body lane, then `width` planes.
@@ -592,7 +592,10 @@ mod tests {
         let (stream, first) = encode(&block).expect("a stamped log");
         assert_eq!(first, 1_730_000_000_206);
         assert_eq!(stream.len(), block.len() - 40 * (TS_LEN - DELTA_WIDTH));
-        assert_eq!(decode(&stream, first, block.len()).expect("the inverse"), block);
+        assert_eq!(
+            decode(&stream, first, block.len()).expect("the inverse"),
+            block
+        );
     }
 
     #[test]
@@ -602,7 +605,9 @@ mod tests {
         let at = mixed.iter().position(|&b| b == b'\n').unwrap() + 1;
         mixed.splice(
             at..at,
-            b"INFO the date is 2024-10-27 and that is all\n".iter().copied(),
+            b"INFO the date is 2024-10-27 and that is all\n"
+                .iter()
+                .copied(),
         );
         assert!(!worth_it(&mixed));
 
@@ -852,9 +857,21 @@ mod tests {
         mixed.splice(at..at, b"no date here\n".iter().copied());
         let mut back = log(40);
         back[TS_LEN..TS_LEN + 19].copy_from_slice(b"2024-10-26T03:33:20");
-        let cases = vec![log(40), log_gapped(40, 1_000), b"".to_vec(), log(8), mixed, back];
+        let cases = vec![
+            log(40),
+            log_gapped(40, 1_000),
+            b"".to_vec(),
+            log(8),
+            mixed,
+            back,
+        ];
         for c in cases {
-            assert_eq!(worth_it(&c), encode_lanes(&c).is_some(), "{} bytes", c.len());
+            assert_eq!(
+                worth_it(&c),
+                encode_lanes(&c).is_some(),
+                "{} bytes",
+                c.len()
+            );
             if let Some(l) = encode_lanes(&c) {
                 assert_eq!(
                     decode_lanes(&l.stream, l.first_ms, l.width, l.lines, c.len()),
@@ -881,9 +898,8 @@ mod tests {
         let block = log(40);
         let l = encode_lanes(&block).unwrap();
         let (s, first, w, n) = (&l.stream, l.first_ms, l.width, l.lines);
-        let ok = |x: &[u8], f: u64, ww: usize, nn: usize, raw: usize| {
-            decode_lanes(x, f, ww, nn, raw)
-        };
+        let ok =
+            |x: &[u8], f: u64, ww: usize, nn: usize, raw: usize| decode_lanes(x, f, ww, nn, raw);
         assert_eq!(ok(s, first, w, n, block.len()), Some(block.clone()));
         let body_len = s.len() - w * n;
 

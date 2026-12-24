@@ -241,7 +241,10 @@ impl ArchiveView {
 
         let files = entries.iter().filter(|e| e.kind == EntryKind::File).count();
         let dirs = entries.iter().filter(|e| e.kind == EntryKind::Dir).count();
-        let links = entries.iter().filter(|e| e.kind == EntryKind::Symlink).count();
+        let links = entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::Symlink)
+            .count();
         let size_bytes = entries
             .iter()
             .filter(|e| e.kind == EntryKind::File && !e.dedup)
@@ -327,7 +330,11 @@ fn key(row: &Row, col: Column) -> (u8, String) {
             format!(
                 "{:08}",
                 row.packed
-                    .and_then(|p| row.size.map(|s| if s == 0 { 0 } else { (p * 10_000 / s) as u32 }))
+                    .and_then(|p| row.size.map(|s| if s == 0 {
+                        0
+                    } else {
+                        (p * 10_000 / s) as u32
+                    }))
                     .unwrap_or(0)
             ),
         ),
@@ -351,7 +358,11 @@ mod tests {
         Row {
             index: 0,
             name: name.into(),
-            kind: if is_dir { EntryKind::Dir } else { EntryKind::File },
+            kind: if is_dir {
+                EntryKind::Dir
+            } else {
+                EntryKind::File
+            },
             size: if is_dir { None } else { Some(size) },
             packed: if is_dir { None } else { Some(packed) },
             packed_is_estimate: false,

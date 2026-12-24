@@ -33,7 +33,11 @@ struct BitWriter {
 
 impl BitWriter {
     fn new() -> Self {
-        Self { out: Vec::new(), acc: 0, bits: 0 }
+        Self {
+            out: Vec::new(),
+            acc: 0,
+            bits: 0,
+        }
     }
 
     fn put(&mut self, code: u32, len: u32) {
@@ -67,7 +71,13 @@ struct BitReader<'a> {
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, at: 0, acc: 0, bits: 0, avail: data.len() as u64 * 8 }
+        Self {
+            data,
+            at: 0,
+            acc: 0,
+            bits: 0,
+            avail: data.len() as u64 * 8,
+        }
     }
 
     /// Top up to at least `LIMIT` bits, then hand back the top `LIMIT` bits.
@@ -330,7 +340,11 @@ mod tests {
         if let Some(coded) = encode(data) {
             let mut back = Vec::new();
             decode(&coded, &mut back, data.len()).expect("decode");
-            assert_eq!(back.len(), data.len(), "huffman round-trip changed the length");
+            assert_eq!(
+                back.len(),
+                data.len(),
+                "huffman round-trip changed the length"
+            );
             if let Some(i) = back.iter().zip(data.iter()).position(|(a, b)| a != b) {
                 panic!("huffman differs at byte {i}");
             }
@@ -379,7 +393,11 @@ mod tests {
             data.push(if i % 5 == 0 { b'b' } else { b'a' });
         }
         let coded = encode(&data).expect("should code");
-        assert!(coded.len() * 4 < data.len(), "expected 4x shrink, got {}", coded.len());
+        assert!(
+            coded.len() * 4 < data.len(),
+            "expected 4x shrink, got {}",
+            coded.len()
+        );
     }
 
     #[test]
@@ -411,7 +429,10 @@ mod tests {
             skew.push(b as u8);
         }
         cases.push(("one dominant, 255 singletons", skew));
-        cases.push(("two symbols", (0..40_000u32).map(|i| (i % 2) as u8).collect()));
+        cases.push((
+            "two symbols",
+            (0..40_000u32).map(|i| (i % 2) as u8).collect(),
+        ));
         let mut x = 0x9e37_79b9u32;
         cases.push((
             "hash-shaped",
@@ -470,7 +491,9 @@ mod hostile_tests {
     /// The same table with one symbol is legal, so the check must not refuse it.
     #[test]
     fn a_complete_length_table_still_decodes() {
-        let data: Vec<u8> = (0..40000u32).map(|i| if i % 3 == 0 { 1u8 } else { 0 }).collect();
+        let data: Vec<u8> = (0..40000u32)
+            .map(|i| if i % 3 == 0 { 1u8 } else { 0 })
+            .collect();
         let coded = encode(&data).expect("should code");
         let mut out = Vec::new();
         decode(&coded, &mut out, data.len()).unwrap();
@@ -484,6 +507,9 @@ mod hostile_tests {
         let coded = encode(&data).expect("should code");
         let short = &coded[..coded.len() - 64];
         let mut out = Vec::new();
-        assert!(decode(short, &mut out, data.len()).is_err(), "a short body must be refused");
+        assert!(
+            decode(short, &mut out, data.len()).is_err(),
+            "a short body must be refused"
+        );
     }
 }

@@ -9,7 +9,7 @@
 //! `logts::worth_it` parses `line[0..24]` and a CSV's line 0 is `id,timestamp,...`.
 //!
 //! The series is identical in kind, and so is the reason it compresses badly. A CSV's
-//! `timestamp` column on `an earlier benchmark` is 20 bytes of text per line
+//! `timestamp` column on an earlier benchmark is 20 bytes of text per line
 //! (`2024-10-27T03:37:41Z`) holding a strictly monotone series of 23,750 events whose
 //! first-order deltas take 900 distinct values in 1..=900 s: **9.784 bits per line**, i.e.
 //! 1.22 bytes. The other 18.8 bytes of the column are the cost of spelling a *series* as
@@ -37,7 +37,7 @@
 //! duplicating it would offer a log block two candidates where one already wins.
 //!
 //! A line with no date is not a reason to decline, because a corpus is not a file: `ultra`
-//! packs all 5,036,036 bytes of `an earlier benchmark` into one solid block, and that
+//! packs all 5,036,036 bytes of an earlier benchmark into one solid block, and that
 //! block has the second export's header row in the middle of it. Such a line is carried
 //! behind the [`VERBATIM`] sentinel instead, at ten bytes, and the gate admits at most one
 //! of them per eight dated lines so that a block of prose is still refused. The first
@@ -46,7 +46,7 @@
 //!
 //! # What it is worth, and the two numbers that are not the same number
 //!
-//! Measured on `an earlier benchmark` (5,036,036 B, 47,502 lines) through a single
+//! Measured on an earlier benchmark (5,036,036 B, 47,502 lines) through a single
 //! method-82 lane at 2^27 counters, which is the lane this id is: the untransformed corpus
 //! codes to 517,540 B and the transformed bytes - the same records with every 20-byte date
 //! replaced by a 9-digit delta - to **508,298 B, -9,242 B (-1.79 %)**.
@@ -450,7 +450,7 @@ mod tests {
     }
 
     /// The same table starting at `start` seconds, so a test can put two of them in one
-    /// block the way `an earlier benchmark` actually is: `export_0.csv` ends at
+    /// block the way an earlier benchmark actually is: `export_0.csv` ends at
     /// 2025-02-28T17:19:44Z and `export_1.csv` starts at 17:34:11Z - one series across
     /// both files, and `ultra` packs them into one solid block.
     fn table_from(lines: usize, start: u64) -> Vec<u8> {
@@ -553,7 +553,11 @@ mod tests {
         assert_eq!(&stream[..SECS_LEN], &VERBATIM, "the header is verbatim");
         // And the deltas are the series, not the text: the field spells the delta.
         let at = SECS_LEN + 18;
-        assert_eq!(&stream[at..at + SECS_LEN], b"000000000", "the first is zero");
+        assert_eq!(
+            &stream[at..at + SECS_LEN],
+            b"000000000",
+            "the first is zero"
+        );
     }
 
     #[test]
@@ -585,7 +589,7 @@ mod tests {
 
     #[test]
     fn a_dated_table_with_headers_in_the_middle_still_transforms() {
-        // This is the shape `an earlier benchmark` actually is once `ultra` puts both
+        // This is the shape an earlier benchmark actually is once `ultra` puts both
         // exports in one solid block: a table, a second header row, the table again - and
         // the second table's dates continue the first one's.
         let first = table(40);
@@ -614,8 +618,11 @@ mod tests {
         let mut mixed = Vec::new();
         for i in 0..40u32 {
             mixed.extend_from_slice(
-                format!("line {i} of prose, dated {}, says\n", spell(1_730_000_020 + i as u64))
-                    .as_bytes(),
+                format!(
+                    "line {i} of prose, dated {}, says\n",
+                    spell(1_730_000_020 + i as u64)
+                )
+                .as_bytes(),
             );
             if i % 9 == 8 {
                 mixed.extend_from_slice(b"a dated line at the usual offset, but only this one\n");
@@ -656,7 +663,11 @@ mod tests {
         for i in 0..40usize {
             let pad = "x".repeat(i % 5);
             block.extend_from_slice(
-                format!("{{\"id\":{i},\"p\":\"{pad}\",\"at\":\"{}\"}}\n", spell(secs)).as_bytes(),
+                format!(
+                    "{{\"id\":{i},\"p\":\"{pad}\",\"at\":\"{}\"}}\n",
+                    spell(secs)
+                )
+                .as_bytes(),
             );
             secs += 60;
         }

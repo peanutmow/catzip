@@ -1,0 +1,49 @@
+# Contributing
+
+Thanks for taking a look at CAT. Bug reports, compatibility findings, and focused
+pull requests are welcome.
+
+## Before you start
+
+- Search existing issues first. For a large change, open an issue before writing
+  a lot of code.
+- For security problems, follow the notes instead of opening a
+  public issue.
+- Keep the root `catformat` crate dependency-free and `std`-only. It is the
+  archive library and `catzip` CLI; CAT Studio lives in its own workspaces.
+
+## Build and test
+
+Requires Rust 1.82 or newer.
+
+```sh
+cargo fmt --check
+cargo test --release --locked
+cargo clippy --release --all-targets
+cargo build --release --locked --bin catzip
+```
+
+CAT Studio has one workspace per platform:
+
+```sh
+cd studio/win   && cargo build --release
+cd studio/linux && cargo build --release    # needs GTK 3 development libraries
+```
+
+CI runs the root test suite on Windows and Linux, checks formatting, and builds
+CAT Studio on both platforms.
+
+## Pull requests
+
+- Keep a pull request focused, and describe what changed and how you tested it.
+- New behavior should come with a test or a reproducible before/after example.
+- Do not silently change the archive format. A reader that predates a new feature
+  must refuse an archive it cannot decode, not misread it. Say so in the PR when
+  a change affects compatibility.
+- Update `README.md` or `CHANGELOG.md` when user-visible behavior changes.
+
+## License
+
+By contributing, you agree that your contribution is licensed under the GNU
+Affero General Public License, version 3 only (`AGPL-3.0-only`), the same license
+as the project.

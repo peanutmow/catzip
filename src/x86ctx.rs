@@ -141,8 +141,15 @@ const fn i_(n: u8) -> Info {
 fn one_byte(op: u8) -> Info {
     match op {
         // ALU r/m forms, `mov`, `lea`, `pop r/m`.
-        0x00..=0x03 | 0x08..=0x0B | 0x10..=0x13 | 0x18..=0x1B | 0x20..=0x23 | 0x28..=0x2B
-        | 0x30..=0x33 | 0x38..=0x3B | 0x84..=0x8F => MODRM,
+        0x00..=0x03
+        | 0x08..=0x0B
+        | 0x10..=0x13
+        | 0x18..=0x1B
+        | 0x20..=0x23
+        | 0x28..=0x2B
+        | 0x30..=0x33
+        | 0x38..=0x3B
+        | 0x84..=0x8F => MODRM,
         // The AL/eAX, imm forms.
         0x04 | 0x0C | 0x14 | 0x1C | 0x24 | 0x2C | 0x34 | 0x3C => i_(1),
         0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D => i_(4),
@@ -589,10 +596,7 @@ impl State {
     /// constant" is the thing to decide.
     #[inline]
     pub fn in_operand_field(&self) -> bool {
-        matches!(
-            self.role(),
-            ROLE_MODRM | ROLE_SIB | ROLE_DISP | ROLE_IMM
-        )
+        matches!(self.role(), ROLE_MODRM | ROLE_SIB | ROLE_DISP | ROLE_IMM)
     }
 
     /// Advance with the byte that was just coded.
@@ -706,7 +710,11 @@ impl State {
             // 0-4, `EVEX` keeps `mmm` in bits 0-2. The 2-byte `VEX` has no map bits and is
             // always the `0F` map.
             if self.vex_map == 0 {
-                let m = if b & 0x04 != 0 && b & 0x08 == 0 { b & 0x07 } else { b & 0x1F };
+                let m = if b & 0x04 != 0 && b & 0x08 == 0 {
+                    b & 0x07
+                } else {
+                    b & 0x1F
+                };
                 self.vex_map = match m {
                     1 => 1,
                     2 => 2,
@@ -783,7 +791,11 @@ impl State {
             // immediate: the `0F 3A` map always has an `imm8`.
             self.op2 = b;
             self.has_modrm = true;
-            self.imm = if self.vex_map == 3 { 1 } else { two_byte(b).imm };
+            self.imm = if self.vex_map == 3 {
+                1
+            } else {
+                two_byte(b).imm
+            };
             self.group = 0;
             self.stage = Stage::ModRm;
             return;
@@ -1000,7 +1012,7 @@ mod tests {
         assert_eq!(
             s,
             vec![
-                ROLE_START, // 48 - the REX is read as a prefix-or-opcode, then accepted
+                ROLE_START,  // 48 - the REX is read as a prefix-or-opcode, then accepted
                 ROLE_PREFIX, // 8B - the opcode follows a prefix
                 ROLE_MODRM,
                 ROLE_SIB,
@@ -1020,14 +1032,9 @@ mod tests {
         assert_eq!(
             s,
             vec![
-                ROLE_START,
-                ROLE_OP2,
-                ROLE_MODRM,
-                ROLE_START,
-                ROLE_OP2,
+                ROLE_START, ROLE_OP2, ROLE_MODRM, ROLE_START, ROLE_OP2,
                 ROLE_OP2, // the third opcode byte of the `0F 38` escape
-                ROLE_MODRM,
-                ROLE_START,
+                ROLE_MODRM, ROLE_START,
             ]
         );
     }
@@ -1067,7 +1074,10 @@ mod tests {
         let rows = sweep(&data);
         let worst = rows.iter().map(|r| r.ins_pos).max().unwrap_or(0);
         assert!(worst <= MAX_LEN, "ins_pos reached {worst}");
-        assert!(worst == MAX_LEN, "a monotone byte ramp has to reach the limit");
+        assert!(
+            worst == MAX_LEN,
+            "a monotone byte ramp has to reach the limit"
+        );
         // And the restart is real: the ramp desynchronises, so the sweep reports faults.
         let mut st = State::new();
         let mut faults = 0usize;
@@ -1137,7 +1147,9 @@ mod tests {
             rows.len()
         );
         // `0x06 0x07 0x0E 0x16 0x17 0x1E 0x60 0x61` are invalid in 64-bit mode.
-        let data: Vec<u8> = (0..4096).map(|i| [0x06u8, 0x07, 0x0E, 0x16][i % 4]).collect();
+        let data: Vec<u8> = (0..4096)
+            .map(|i| [0x06u8, 0x07, 0x0E, 0x16][i % 4])
+            .collect();
         let rows = sweep(&data);
         let top = rows.iter().filter(|r| r.region >= 2).count();
         assert!(top * 10 > rows.len() * 8, "invalid opcodes should lift it");

@@ -3,7 +3,7 @@
 // ---------------------------------------------------------------------------
 // Measurement only, NEVER a shipped build (`feature = "rans-ablate"`).
 //
-// The pair decoder is 59-63 % of a `fast` block (`a measurement probe`'s stage table,
+// The pair decoder is 59-63 % of a `fast` block (a measurement probe's stage table,
 // the earlier notes §1), and its inner loop has three
 // components a reader cannot price by looking: the per-symbol `Vec::push`, the
 // `while state < RANS_L` renormalisation branch, and everything else. This module
@@ -383,32 +383,32 @@ fn decode_pair_nb<C: PairCtx, const SLICE: bool>(
         }
         std::hint::black_box(dp);
     } else {
-    while split - i >= ILV {
-        let sym = step!(s[0], pos[0], body[0], (prev >> 5) as usize);
-        prev = sym;
-        a.push(sym);
-        let sym = step!(s[1], pos[1], body[1], (prev >> 5) as usize);
-        prev = sym;
-        a.push(sym);
-        let sym = step!(s[2], pos[2], body[2], (prev >> 5) as usize);
-        prev = sym;
-        a.push(sym);
-        let sym = step!(s[3], pos[3], body[3], (prev >> 5) as usize);
-        prev = sym;
-        a.push(sym);
-        i += ILV;
-    }
-    while i < split {
-        let sym = match i % ILV {
-            0 => step!(s[0], pos[0], body[0], (prev >> 5) as usize),
-            1 => step!(s[1], pos[1], body[1], (prev >> 5) as usize),
-            2 => step!(s[2], pos[2], body[2], (prev >> 5) as usize),
-            _ => step!(s[3], pos[3], body[3], (prev >> 5) as usize),
-        };
-        prev = sym;
-        a.push(sym);
-        i += 1;
-    }
+        while split - i >= ILV {
+            let sym = step!(s[0], pos[0], body[0], (prev >> 5) as usize);
+            prev = sym;
+            a.push(sym);
+            let sym = step!(s[1], pos[1], body[1], (prev >> 5) as usize);
+            prev = sym;
+            a.push(sym);
+            let sym = step!(s[2], pos[2], body[2], (prev >> 5) as usize);
+            prev = sym;
+            a.push(sym);
+            let sym = step!(s[3], pos[3], body[3], (prev >> 5) as usize);
+            prev = sym;
+            a.push(sym);
+            i += ILV;
+        }
+        while i < split {
+            let sym = match i % ILV {
+                0 => step!(s[0], pos[0], body[0], (prev >> 5) as usize),
+                1 => step!(s[1], pos[1], body[1], (prev >> 5) as usize),
+                2 => step!(s[2], pos[2], body[2], (prev >> 5) as usize),
+                _ => step!(s[3], pos[3], body[3], (prev >> 5) as usize),
+            };
+            prev = sym;
+            a.push(sym);
+            i += 1;
+        }
     }
     if pos.iter().enumerate().any(|(k, &p)| p > body[k].len()) {
         return Err(Error::Corrupt("rans pair: body underrun"));
@@ -478,27 +478,27 @@ fn decode_pair_nb<C: PairCtx, const SLICE: bool>(
         }
         std::hint::black_box(dq);
     } else {
-    while n - split - m >= ILV {
-        let sym = lit_step!(0);
-        b.push(sym);
-        let sym = lit_step!(1);
-        b.push(sym);
-        let sym = lit_step!(2);
-        b.push(sym);
-        let sym = lit_step!(3);
-        b.push(sym);
-        m += ILV;
-    }
-    while m < n - split {
-        let sym = match m % ILV {
-            0 => lit_step!(0),
-            1 => lit_step!(1),
-            2 => lit_step!(2),
-            _ => lit_step!(3),
-        };
-        b.push(sym);
-        m += 1;
-    }
+        while n - split - m >= ILV {
+            let sym = lit_step!(0);
+            b.push(sym);
+            let sym = lit_step!(1);
+            b.push(sym);
+            let sym = lit_step!(2);
+            b.push(sym);
+            let sym = lit_step!(3);
+            b.push(sym);
+            m += ILV;
+        }
+        while m < n - split {
+            let sym = match m % ILV {
+                0 => lit_step!(0),
+                1 => lit_step!(1),
+                2 => lit_step!(2),
+                _ => lit_step!(3),
+            };
+            b.push(sym);
+            m += 1;
+        }
     }
     if pos.iter().enumerate().any(|(k, &p)| p > body[k].len()) {
         return Err(Error::Corrupt("rans pair: body underrun"));

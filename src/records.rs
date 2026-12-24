@@ -207,7 +207,8 @@ pub fn decode(buf: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     // the count. Without that, `fields = 2^20, records = 64` (two varints) passed both
     // of the checks here at a 16 MiB `expected_len` and then reserved 512 MiB before the
     // first length varint failed.
-    if total > 1 << 26 || total > expected_len.saturating_mul(4).max(4096) || total > buf.len() - p {
+    if total > 1 << 26 || total > expected_len.saturating_mul(4).max(4096) || total > buf.len() - p
+    {
         return Err(Error::Corrupt("record filter cell count"));
     }
     let mut lens = vec![0usize; total];

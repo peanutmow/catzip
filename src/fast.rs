@@ -98,7 +98,6 @@ pub const METHOD_TOKENS_SPLIT_RANS4_CODED: u8 = 13;
 /// method 13.
 pub const METHOD_TOKENS_SPLIT_RANS4_O2: u8 = 14;
 
-
 /// Longest match distance the wide escape names: just under 1 MiB, so the chain
 /// ring that has to hold it stays a power of two (the escape itself could address
 /// 16 MiB, but the ring is memory every worker pays for).
@@ -161,8 +160,7 @@ pub struct FastParams {
     /// tuning corpora at 24 threads a 1 MiB window is worth +0.3 % of ratio on top
     /// of the Huffman stage (3.450 -> 3.461) and -0.6 % without it, against the
     /// +7.3 % the `fast` target still needs. The ratio that is missing there is
-    /// entropy coding of literals and distances, not reach. Numbers and the full
-    /// sweep are in the work log, attempt 10.
+    /// entropy coding of literals and distances, not reach.
     pub wide: bool,
     /// Separate the token stream's two alphabets and pack the pair with one model
     /// (`METHOD_TOKENS_SPLIT_RANS4`). Encoder-side choice: a reader follows the id.
@@ -340,9 +338,13 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
         // Measurement hook: `CAT_PLAN=0|1|2|3|4` forces one plan so the speed 2x2 can
         // isolate each arm. Unset (the shipped path) prices every rule and takes the
         // cheapest, exactly as before.
-        let forced = std::env::var("CAT_PLAN").ok().and_then(|v| v.parse::<u8>().ok());
+        let forced = std::env::var("CAT_PLAN")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok());
         // `CAT_PRICE=lean` prices 57 contexts instead of 97; measurement switch only.
-        let lean = std::env::var("CAT_PRICE").map(|v| v == "lean").unwrap_or(false);
+        let lean = std::env::var("CAT_PRICE")
+            .map(|v| v == "lean")
+            .unwrap_or(false);
         // Derived unconditionally: the price needs it, and so does the body for any
         // grammar plan - including a forced one, where pricing is skipped entirely.
         // The automatic path gets the *reduced* class map (one byte per structure byte,
@@ -375,7 +377,10 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
             // any of the nine pool corpora, so its third of the counting walk bought
             // nothing at all - and the walk is the fast lane's per-block pricing cost.
             // `CAT_PRICE=all` restores the three-candidate walk for measurement.
-            if std::env::var("CAT_PRICE").map(|v| v == "all").unwrap_or(false) {
+            if std::env::var("CAT_PRICE")
+                .map(|v| v == "all")
+                .unwrap_or(false)
+            {
                 let prices = crate::rans::pair_costs3_cls(&st, &lit, state, &mut cls);
                 let mut b = (prices[0], 0u8);
                 for (cost, plan) in [(prices[1], 1u8), (prices[2], 2u8)] {
@@ -412,8 +417,8 @@ fn wrap_rans_split(inner: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
             best.1
         } else {
             match best.1 {
-                2 => 5u8,   // Order2Ctx's 32 literal contexts -> Gram9Ctx
-                1 => 7u8,   // StateCtx's  16 literal contexts -> Gram9StateCtx
+                2 => 5u8, // Order2Ctx's 32 literal contexts -> Gram9Ctx
+                1 => 7u8, // StateCtx's  16 literal contexts -> Gram9StateCtx
                 p => p,
             }
         };
@@ -637,7 +642,7 @@ fn merge_token_stream(st: &[u8], lit: &[u8]) -> Option<Vec<u8>> {
 /// Returns `false` when the halves do not describe the same stream, in which case `out`
 /// holds an unspecified prefix of one and the caller is expected to fail.
 ///
-/// `#[doc(hidden)]` seam for `a measurement probe`: the round-8 note prices this walk as a
+/// `#[doc(hidden)]` seam for a measurement probe: the round-8 note prices this walk as a
 /// stage of its own (15 % of a method-14 block), and a probe that timed its own copy of
 /// the grammar would price the copy. Every caller inside the crate is unchanged, and
 /// nothing about the stream this writes depends on the seam.
@@ -777,7 +782,11 @@ fn wrap_stage_best(inner: Vec<u8>, p: &FastParams) -> Vec<u8> {
             // The split payload is final: it is not an entropy stage over the whole
             // stream, so nothing below may wrap it again.
             let huff = wrap_huff(inner);
-            return if split.len() <= huff.len() { split } else { huff };
+            return if split.len() <= huff.len() {
+                split
+            } else {
+                huff
+            };
         }
     }
     if !p.huff || !p.rans {
@@ -876,12 +885,7 @@ pub fn encode_tokenised_block_1b(tokenised: &[u8], raw_len: usize, p: &FastParam
     encode_tokenised_with(METHOD_TOKENS_WORDS_1B, tokenised, raw_len, p)
 }
 
-fn encode_tokenised_with(
-    method: u8,
-    tokenised: &[u8],
-    raw_len: usize,
-    p: &FastParams,
-) -> Vec<u8> {
+fn encode_tokenised_with(method: u8, tokenised: &[u8], raw_len: usize, p: &FastParams) -> Vec<u8> {
     if lz4_experiment_on() {
         return encode_lz4_tokenised(
             tokenised,
@@ -930,7 +934,11 @@ fn encode_tokens(data: &[u8], p: &FastParams, out: &mut Vec<u8>) {
     // output is byte-identical (`fast_ring_matches_full_table` pins that).
     // A wide configuration needs a ring for the whole window; both sizes are
     // powers of two, so `pos & mask` still addresses the right slot.
-    let ring = if p.wide { WIDE_MAX_OFFSET + 1 } else { MAX_OFFSET + 1 };
+    let ring = if p.wide {
+        WIDE_MAX_OFFSET + 1
+    } else {
+        MAX_OFFSET + 1
+    };
     let mask = ring - 1;
     let window = p.window();
     crate::scratch::fill(&mut head, 1 << bits, u32::MAX);
@@ -1184,7 +1192,11 @@ pub fn decode_block(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> R
 /// are the same on both routes.
 pub fn decode_block_in_place(payload: &[u8], out: &mut [u8], expected_len: usize) -> Result<()> {
     if fills_in_place(payload) {
-        return m15_decode_tokens_at::<M15_LZ4, true, M15_LOOP_SHIPPED>(&payload[2..], out, expected_len);
+        return m15_decode_tokens_at::<M15_LZ4, true, M15_LOOP_SHIPPED>(
+            &payload[2..],
+            out,
+            expected_len,
+        );
     }
     let mut tmp = Vec::with_capacity(expected_len);
     decode_at(payload, &mut tmp, expected_len, 0)?;
@@ -1338,7 +1350,6 @@ fn decode_tokens<const WIDE: bool, const SHAPE: u8>(
         ip += 1;
         let mut lit_len = (token >> 4) as usize;
         if lit_len == 15 {
-
             loop {
                 let b = *body.get(ip).ok_or(Error::Truncated)?;
                 ip += 1;
@@ -1372,9 +1383,8 @@ fn decode_tokens<const WIDE: bool, const SHAPE: u8>(
         if WIDE && offset == 0 {
             // The escape the encoder writes for a distance past 64 KiB.
             let b = body.get(ip..ip + 3).ok_or(Error::Truncated)?;
-            offset = MAX_OFFSET
-                + 1
-                + (b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16);
+            offset =
+                MAX_OFFSET + 1 + (b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16);
             ip += 3;
         }
         // `g0 + lit_len` is the block's produced length here, whichever path filled `g0`:
@@ -1453,7 +1463,7 @@ fn decode_tokens<const WIDE: bool, const SHAPE: u8>(
     Ok(())
 }
 
-/// `#[doc(hidden)]` seam for `a measurement probe`: the token loop is 22-31 % of a method-9/13/14
+/// `#[doc(hidden)]` seam for a measurement probe: the token loop is 22-31 % of a method-9/13/14
 /// block, and an earlier sweep showed the merge walk had to be given a name the probe can call
 /// before its price could be trusted - a probe that times its own copy of a stage prices
 /// the copy (the earlier notes §1.1). This is that name for the loop.
@@ -1489,7 +1499,7 @@ pub fn decode_token_stream_into(
 /// `feature = "token-ablate"` only, and never a shipped build: it exists so that two
 /// shapes of [`decode_tokens`] can be timed against each other on the same input, in the
 /// same process, alternating - which is the only way this box resolves a 2 % difference
-/// (`a measurement probe` does the same for the CM bit loop, and an earlier sweep for the prefetch).
+/// (a measurement probe does the same for the CM bit loop, and an earlier sweep for the prefetch).
 /// The shape is chosen outside the loop, so the row is the loop and not a selector.
 #[cfg(feature = "token-ablate")]
 #[doc(hidden)]
@@ -1543,12 +1553,7 @@ fn decode_inner(payload: &[u8], out: &mut Vec<u8>, expected_len: usize) -> Resul
 /// stack, which aborts the process instead of returning an error. The encoder ever
 /// writes one wrapper, so one is the limit (`lz::decode_inner` bounds its own
 /// word-wrapper the same way).
-fn decode_at(
-    payload: &[u8],
-    out: &mut Vec<u8>,
-    expected_len: usize,
-    depth: u32,
-) -> Result<()> {
+fn decode_at(payload: &[u8], out: &mut Vec<u8>, expected_len: usize, depth: u32) -> Result<()> {
     let start = out.len();
     let method = *payload.first().ok_or(Error::Truncated)?;
     if depth >= 1
@@ -1591,11 +1596,21 @@ fn decode_at(
             // The count is self-describing, so a build that does not know 57 refuses the
             // payload here (`unsupported context count`) instead of misreading it.
             _ => match body.first() {
-                Some(&24) => crate::rans::decode4_pair_state(body, &mut st, &mut lit, expected_len)?,
-                Some(&33) => crate::rans::decode4_pair_gram8(body, &mut st, &mut lit, expected_len)?,
-                Some(&25) => crate::rans::decode4_pair_gram9_state(body, &mut st, &mut lit, expected_len)?,
-                Some(&41) => crate::rans::decode4_pair_gram9(body, &mut st, &mut lit, expected_len)?,
-                Some(&48) => crate::rans::decode4_pair_gram16(body, &mut st, &mut lit, expected_len)?,
+                Some(&24) => {
+                    crate::rans::decode4_pair_state(body, &mut st, &mut lit, expected_len)?
+                }
+                Some(&33) => {
+                    crate::rans::decode4_pair_gram8(body, &mut st, &mut lit, expected_len)?
+                }
+                Some(&25) => {
+                    crate::rans::decode4_pair_gram9_state(body, &mut st, &mut lit, expected_len)?
+                }
+                Some(&41) => {
+                    crate::rans::decode4_pair_gram9(body, &mut st, &mut lit, expected_len)?
+                }
+                Some(&48) => {
+                    crate::rans::decode4_pair_gram16(body, &mut st, &mut lit, expected_len)?
+                }
                 Some(&57) => crate::rans::decode4_pair_gram(body, &mut st, &mut lit, expected_len)?,
                 _ => crate::rans::decode4_pair_o2(body, &mut st, &mut lit, expected_len)?,
             },
@@ -1749,7 +1764,7 @@ fn decode_at(
 pub const METHOD_TOKENS_LZ4: u8 = 15;
 
 /// Grammar instantiations. Only [`M15_LZ4`] is reachable through the method byte; the
-/// other two exist so `a measurement probe` can put a number on the grammar the
+/// other two exist so a measurement probe can put a number on the grammar the
 /// id could have had, and no shipped payload can carry them.
 pub const M15_LZ4: u8 = 0;
 pub const M15_LIT5: u8 = 1;
@@ -1866,9 +1881,9 @@ fn m15_hash(v: u32, bits: u32) -> usize {
 /// cannot use and its single test resolves a length the data rarely has. Asked as plain
 /// eight-byte rounds - one load a side, one xor, one `tzcnt`, one test - the same exact
 /// answer costs the block 2.9 % (`csv`) to 8.4 % (`json`) less to reach
-/// (`a measurement probe`, per-block minima paired against a frozen copy of the previous
+/// (a measurement probe, per-block minima paired against a frozen copy of the previous
 /// encoder over 21 reps), and the component probe prices one extension call at 15-16 % of
-/// `json`'s whole encode (`a measurement probe`, the `dupext` arm).
+/// `json`'s whole encode (a measurement probe, the `dupext` arm).
 ///
 /// Unrolling it *wider* is worse, not better: sixteen bytes a round is 4-8 points behind
 /// this one on `json` and `csv` (level on `binaries`), because the branch it saves is the
@@ -1941,7 +1956,7 @@ fn m15_put_len(out: &mut Vec<u8>, mut rem: usize) {
 /// `canterbury` but four points slower on `json`" - and left 2^16 with the archives
 /// byte-identical, recording that `codec::fastest_params`' `hash_bits` reached nothing.
 /// An earlier sweep measured it again on eight corpora, arms rotating, per-block minima
-/// (`a measurement probe`): 2^15 is **+2.3 to +12.7 % of pack on six of the eight**
+/// (a measurement probe): 2^15 is **+2.3 to +12.7 % of pack on six of the eight**
 /// for **+0.08 to +0.31 % of payload**, and `json`'s regression is not there (+2.3 %
 /// against a ±3 % floor). The width is not a flip; the wiring that had never existed is
 /// what `fastest` now uses, and the earlier notes has both tables.
@@ -2081,7 +2096,7 @@ fn m15_encode_tokens<const G: u8>(data: &[u8], p: &Lz4Params, out: &mut Vec<u8>)
         // payload **to the byte**.
         //
         // Three things keep it byte-identical, and each of them is a bug the probe found
-        // when it was missing (`a measurement probe`, the `simd4eq` arm, whose payload
+        // when it was missing (a measurement probe, the `simd4eq` arm, whose payload
         // hash is compared against the shipped encoder's on every block):
         //
         //  * the slots are stored in position order and **only up to and including the
@@ -2206,7 +2221,9 @@ fn m15_encode_tokens<const G: u8>(data: &[u8], p: &Lz4Params, out: &mut Vec<u8>)
             if p.lazy && start == ip && len < 64 && start + 1 + M15_MFLIMIT <= n {
                 let v2 = m15_u32(data, start + 1);
                 let c2 = table[m15_hash(v2, bits)] as usize;
-                if c2 != u32::MAX as usize && c2 < start + 1 && start + 1 - c2 <= window
+                if c2 != u32::MAX as usize
+                    && c2 < start + 1
+                    && start + 1 - c2 <= window
                     && m15_u32(data, c2) == v2
                 {
                     let l2 = M15_MIN_MATCH + m15_extend(data, start + 1, c2, matchlimit);
@@ -2341,9 +2358,7 @@ fn m15_decode_tokens<const G: u8, const TIER: bool, const V: u32>(
     token_len: usize,
 ) -> Result<()> {
     let base = out.len();
-    let cap = token_len
-        .checked_add(M15_SLACK)
-        .ok_or(Error::Truncated)?;
+    let cap = token_len.checked_add(M15_SLACK).ok_or(Error::Truncated)?;
     out.try_reserve(cap).map_err(|_| Error::Truncated)?;
     out.resize(base + cap, 0);
     // One slicing test for the whole block instead of one per write: `dst` is the block
@@ -2399,7 +2414,7 @@ fn m15_chunk<const CH: usize>(dst: &mut [u8], op: usize, off: usize) {
 /// destination always has a whole [`M15_SLACK`] of room - and only the first `lit` bytes are
 /// the run: the rest is slack the next token overwrites, exactly as with every other chunk.
 ///
-/// Measured (`a measurement probe`'s `curil`/`curi` arms - identical loops, this one expression
+/// Measured (a measurement probe's `curil`/`curi` arms - identical loops, this one expression
 /// the difference) at **-0.4…+2.4 %, median +1.0 %**, 14 of 15 paired medians non-negative.
 /// That is at the edge of what this box resolves, so it banks a fraction of a percent and no
 /// more.
@@ -2421,7 +2436,7 @@ fn m15_lit32(dst: &mut [u8], op: usize, ts: &[u8], ip: usize) {
 /// The chunk width is chosen by the match *length* first and the distance second, because
 /// on this lane a match is usually short and usually far: on `binaries` 45 % of a block's
 /// matches are exactly four bytes and a further 18 % are five, while 91 % of its offsets
-/// are at least 32 (`a measurement probe`'s `stats` mode, and the same shape on `csv` and
+/// are at least 32 (a measurement probe's `stats` mode, and the same shape on `csv` and
 /// `canterbury`). Choosing by distance alone therefore stores 32 bytes to produce four, and
 /// the loop's cost is the store-forwarding of the *next* token's load against exactly those
 /// stores: a match of `n <= 8` now moves as one 8-byte store, `n <= 16` as a 16-byte one,
@@ -2429,7 +2444,7 @@ fn m15_lit32(dst: &mut [u8], op: usize, ts: &[u8], ip: usize) {
 /// loop (a chunk is never longer than the distance it travels from, so no chunk can overlap
 /// itself) or the doubling rule below a distance of four.
 ///
-/// Measured with `a measurement probe`'s `n:1` arm - the same loop with this width choice and
+/// Measured with a measurement probe's `n:1` arm - the same loop with this width choice and
 /// nothing else changed - against the shipped loop's own copy: **+15.1 % `binaries`,
 /// +9.8 % `canterbury`, +7.3 % `json`, +3.4 % `csv`** (21 reps, the sum of the per-block
 /// minima, both arms byte-checked against the library decoder first). Two further arms
@@ -2448,7 +2463,7 @@ fn m15_lit32(dst: &mut [u8], op: usize, ts: &[u8], ip: usize) {
 /// match paid a call, a return and four arguments to move four to thirty-two bytes. Nothing
 /// about the copy changes, and no byte of any stream does: the same chunks move from the same
 /// offsets to the same place, the loop just stops paying for the trip.
-/// `a measurement probe`'s `curi`/`cur` arms are the control measurement - identical source, this one
+/// a measurement probe's `curi`/`cur` arms are the control measurement - identical source, this one
 /// attribute - and §2 of the earlier notes has the numbers.
 #[inline(always)]
 fn m15_copy_match(dst: &mut [u8], op: usize, off: usize, len: usize) {
@@ -2601,7 +2616,7 @@ fn m15_token_loop<const G: u8, const TIER: bool, const V: u32>(
                 // made. So the sign of the `or` of the three wrapped differences is the
                 // conjunction, on 32- and 64-bit targets alike: one `sub` chain, one
                 // `or` chain and one branch where the shipped loop had three compares and
-                // up to three branches. `a measurement probe`'s `t:one` arm prices it.
+                // up to three branches. a measurement probe's `t:one` arm prices it.
                 let room = if V & M15_LOOP_ONE_TEST != 0 {
                     (offset.wrapping_sub(M15_SLACK)
                         | op.wrapping_sub(offset)
@@ -2704,7 +2719,8 @@ fn m15_token_loop<const G: u8, const TIER: bool, const V: u32>(
         };
         if wide && offset == 0 {
             let b = ts.get(ip..ip + 3).ok_or(Error::Truncated)?;
-            offset = MAX_OFFSET + 1 + (b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16);
+            offset =
+                MAX_OFFSET + 1 + (b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16);
             ip += 3;
         }
         let mut mcode = token & mlen_esc;
@@ -2754,7 +2770,7 @@ fn m15_token_loop<const G: u8, const TIER: bool, const V: u32>(
 /// binary can time the shipped loop against the loop before it, on the same block,
 /// alternating, with no second build in the comparison. It changes no byte of any stream -
 /// every mask decodes the same block to the same bytes, which is what
-/// `a measurement probe`'s `lib:` arms check before they time anything.
+/// a measurement probe's `lib:` arms check before they time anything.
 #[doc(hidden)]
 pub fn decode_lz4_block_in_place_bits(
     payload: &[u8],
@@ -2779,7 +2795,7 @@ pub fn decode_lz4_block_in_place_bits(
 }
 
 /// `#[doc(hidden)]` seam for the probe: the same encoder over every grammar
-/// instantiation, so `a measurement probe` can size and time the three candidate
+/// instantiation, so a measurement probe can size and time the three candidate
 /// layouts in one process. Nothing in the shipped decoder reaches anything but
 /// [`M15_LZ4`].
 #[doc(hidden)]
@@ -2910,7 +2926,8 @@ mod tests {
                 continue; // the encoder stored this block: there is no token stream to walk
             }
             let want = data.len();
-            let mut outs: Vec<Vec<u8>> = masks.iter().map(|_| vec![0u8; want + M15_SLACK]).collect();
+            let mut outs: Vec<Vec<u8>> =
+                masks.iter().map(|_| vec![0u8; want + M15_SLACK]).collect();
             // every prefix, so every truncation offset of this stream
             for n in 0..=enc.len() {
                 let mut first: Option<String> = None;
@@ -2922,11 +2939,13 @@ mod tests {
                     };
                     match &first {
                         None => first = Some(seen),
-                        Some(f) => assert_eq!(
+                        Some(f) => {
+                            assert_eq!(
                             f, &seen,
                             "mask {m} disagrees with mask {} on prefix {n} of a {} byte payload",
                             masks[0], enc.len()
-                        ),
+                        )
+                        }
                     }
                 }
             }
@@ -3002,7 +3021,10 @@ mod tests {
     #[test]
     fn wide_roundtrips_and_earns_its_bytes() {
         let data = wide_probe();
-        let wide = FastParams { wide: true, ..FastParams::fast() };
+        let wide = FastParams {
+            wide: true,
+            ..FastParams::fast()
+        };
         let enc = encode_block(&data, &wide);
         // Wrapped in the Huffman stage the method byte hides behind it, so read the
         // stream the encoder built before any wrapper.
@@ -3018,7 +3040,12 @@ mod tests {
         // The narrow stream cannot see the far repeat, so it must be the larger of
         // the two: that is the whole point of the escape.
         let narrow = encode_block(&data, &FastParams::fast());
-        assert!(enc.len() < narrow.len(), "{} vs {}", enc.len(), narrow.len());
+        assert!(
+            enc.len() < narrow.len(),
+            "{} vs {}",
+            enc.len(),
+            narrow.len()
+        );
     }
 
     #[test]
@@ -3096,7 +3123,10 @@ mod tests {
         );
         let flags = lit_run_flags(&st, lit.len()).expect("flags");
         assert_eq!(flags.len(), lit.len(), "one flag per literal byte");
-        assert_eq!(flags.iter().filter(|&&f| f == 1).count(), st_literal_runs(&st));
+        assert_eq!(
+            flags.iter().filter(|&&f| f == 1).count(),
+            st_literal_runs(&st)
+        );
         let coded = crate::rans::encode4_pair_o2(&st, &lit, &flags).expect("o2 should code");
         let mut ga = Vec::new();
         let mut gb = Vec::new();
@@ -3385,7 +3415,10 @@ mod mem_tests {
         let fragment: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
         let data: Vec<u8> = fragment.iter().copied().cycle().take(1 << 20).collect();
         let enc = encode_block(&data, &p);
-        assert!(enc.len() * 20 < data.len(), "the fragment repeats, so 20:1 is reachable");
+        assert!(
+            enc.len() * 20 < data.len(),
+            "the fragment repeats, so 20:1 is reachable"
+        );
         let mut out = Vec::new();
         decode_block(&enc, &mut out, data.len()).unwrap();
         assert_eq!(out, data);
@@ -3519,7 +3552,6 @@ mod adversarial_round9 {
         }
     }
 
-
     // ---------------------------------------------------------------------------------
     // The block that ends in exactly three bytes, and the one that is too short to be a
     // token stream at all: the two shapes `encode_block_raw` answers with `METHOD_STORED`.
@@ -3537,7 +3569,8 @@ mod adversarial_round9 {
         ] {
             let enc = encode_block(body, &FastParams::fast());
             assert_eq!(
-                enc[0], METHOD_STORED,
+                enc[0],
+                METHOD_STORED,
                 "a {}-byte block is under the token minimum",
                 body.len()
             );
@@ -3583,7 +3616,6 @@ mod adversarial_round9 {
         assert!(!merge_token_stream_into(&st, &[], &mut out));
     }
 
-
     // ---------------------------------------------------------------------------------
     // 10,000 mutants of a payload the writer really chose the split coder for: the
     // grammar walk, the rANS pair decoder and `decode_tokens` are what the merge span
@@ -3594,7 +3626,7 @@ mod adversarial_round9 {
     fn ten_thousand_mutated_split_payloads_answer_without_a_panic() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // Prose, which is the shape the split coder wins on: this fixture is 200 KiB of
-        // English-frequency words and the encoder chose method 13 for it (`the format specification` and a
+        // English-frequency words and the encoder chose method 13 for it (`the format definition` and a
         // generated csv corpus do the same; a synthetic `word hex word` stream does not,
         // which is why the assertion below is a fixture check and not a formality).
         let words = [
@@ -3659,7 +3691,10 @@ mod adversarial_round9 {
             if case % 6 == 5 {
                 let mut out = Vec::new();
                 decode_block(&p, &mut out, text.len()).expect("the untouched payload decodes");
-                assert_eq!(out, text, "the untouched payload must come back byte for byte");
+                assert_eq!(
+                    out, text,
+                    "the untouched payload must come back byte for byte"
+                );
                 control += 1;
                 continue;
             }
@@ -3713,7 +3748,11 @@ mod adversarial_round9 {
             match r {
                 Ok(Ok(out)) => {
                     ok += 1;
-                    assert_eq!(out.len(), len, "case {case}: a success has to be the length it was asked for");
+                    assert_eq!(
+                        out.len(),
+                        len,
+                        "case {case}: a success has to be the length it was asked for"
+                    );
                 }
                 Ok(Err(_)) => err += 1,
                 Err(_) => {
@@ -3735,8 +3774,14 @@ mod adversarial_round9 {
         );
         assert_eq!(ok + err + control, 10_000);
         assert_eq!(control, 1_666, "the control arm has to be exercised");
-        assert!(err > 5_000, "the sweep has to refuse most of what it builds");
-        assert!(ok > 20, "the sweep has to reach the decoder's success arm too");
+        assert!(
+            err > 5_000,
+            "the sweep has to refuse most of what it builds"
+        );
+        assert!(
+            ok > 20,
+            "the sweep has to reach the decoder's success arm too"
+        );
     }
 
     #[test]
@@ -3878,7 +3923,7 @@ mod lz4_tests {
     }
 
     /// A deliberately naive decoder: byte by byte, every bound its own check, written
-    /// from the grammar in the format specification §5.1.1.3 rather than from the shipped loop. The two
+    /// from the grammar in the format definition §5.1.1.3 rather than from the shipped loop. The two
     /// can only agree if they read the same grammar.
     fn reference_decode(body: &[u8], token_len: usize, wide: bool, lit5: bool) -> Option<Vec<u8>> {
         if *body.first()? != 0 {
@@ -4017,14 +4062,22 @@ mod lz4_tests {
         for (g, wide, lit5, name) in grammars() {
             for (tag, data) in shapes() {
                 let payload = plain_payload(&data, &p, g);
-                let Some(body) = payload.get(1..) else { continue };
+                let Some(body) = payload.get(1..) else {
+                    continue;
+                };
                 let want = reference_decode(body, data.len(), wide, lit5).unwrap_or_else(|| {
                     panic!("{name} {tag}: the reference grammar refused a stream the encoder wrote")
                 });
-                assert_eq!(want, data, "{name} {tag}: the reference grammar decoded something else");
+                assert_eq!(
+                    want, data,
+                    "{name} {tag}: the reference grammar decoded something else"
+                );
                 let mut got = Vec::new();
                 decode_lz4_block_grammar(&payload, &mut got, data.len(), g).unwrap();
-                assert_eq!(got, want, "{name} {tag}: shipped and reference decode disagree");
+                assert_eq!(
+                    got, want,
+                    "{name} {tag}: shipped and reference decode disagree"
+                );
                 checked += 1;
             }
         }
@@ -4084,8 +4137,14 @@ mod lz4_tests {
                     }
                 }
                 let len = mcode + 4;
-                assert!(off >= 1 && off <= produced, "{tag}: offset {off} at {produced}");
-                assert!(off <= MAX_OFFSET, "{tag}: offset {off} past the 16-bit field");
+                assert!(
+                    off >= 1 && off <= produced,
+                    "{tag}: offset {off} at {produced}"
+                );
+                assert!(
+                    off <= MAX_OFFSET,
+                    "{tag}: offset {off} past the 16-bit field"
+                );
                 assert!(len >= 4, "{tag}: match of {len}");
                 produced += len;
                 assert!(
@@ -4118,7 +4177,10 @@ mod lz4_tests {
     #[test]
     fn hostile_and_truncated_streams_are_refused_without_a_partial_block() {
         let mut r = Rng::new(4);
-        let data: Vec<u8> = (0..4096).map(|i| (i % 97) as u8).map(|b| b ^ (r.byte() & 1)).collect();
+        let data: Vec<u8> = (0..4096)
+            .map(|i| (i % 97) as u8)
+            .map(|b| b ^ (r.byte() & 1))
+            .collect();
         let payload = plain_payload(&data, &Lz4Params::lz4(), M15_LZ4);
         let mut padded = payload.clone();
         padded.extend_from_slice(&[0u8; 40]);
@@ -4129,17 +4191,28 @@ mod lz4_tests {
                 let mut out = Vec::new();
                 match decode_lz4_block_grammar(&padded[..n], &mut out, data.len(), g) {
                     Ok(()) => {
-                        assert_eq!(out.len(), data.len(), "{name} n={n}: accepted a short stream");
+                        assert_eq!(
+                            out.len(),
+                            data.len(),
+                            "{name} n={n}: accepted a short stream"
+                        );
                         accepted += 1;
                     }
                     Err(_) => {
-                        assert!(out.is_empty(), "{name} n={n}: refused but left {} bytes", out.len());
+                        assert!(
+                            out.is_empty(),
+                            "{name} n={n}: refused but left {} bytes",
+                            out.len()
+                        );
                         refused += 1;
                     }
                 }
             }
         }
-        assert!(refused > 100, "the truncation sweep must refuse most prefixes");
+        assert!(
+            refused > 100,
+            "the truncation sweep must refuse most prefixes"
+        );
         let mut r = Rng::new(99);
         for _ in 0..4000 {
             let mut m = payload.clone();
@@ -4194,7 +4267,11 @@ mod lz4_tests {
                     continue;
                 }
                 let body = &payload[1..];
-                let step = if body.len() > 4096 { body.len() / 200 } else { 1 };
+                let step = if body.len() > 4096 {
+                    body.len() / 200
+                } else {
+                    1
+                };
                 let mut n = 0usize;
                 while n <= body.len() {
                     let mut a = Vec::new();
@@ -4403,15 +4480,27 @@ mod lz4_tests {
             .unwrap();
         let mut configs = Vec::new();
         for accel in [1u32, 4, 16] {
-            configs.push(Lz4Params { accel, ..Lz4Params::lz4() });
+            configs.push(Lz4Params {
+                accel,
+                ..Lz4Params::lz4()
+            });
         }
         for insert_step in [0u32, 1, 4] {
-            configs.push(Lz4Params { insert_step, ..Lz4Params::lz4() });
+            configs.push(Lz4Params {
+                insert_step,
+                ..Lz4Params::lz4()
+            });
         }
         for hash_bits in [12u32, 16, 20] {
-            configs.push(Lz4Params { hash_bits, ..Lz4Params::lz4() });
+            configs.push(Lz4Params {
+                hash_bits,
+                ..Lz4Params::lz4()
+            });
         }
-        configs.push(Lz4Params { lazy: true, ..Lz4Params::lz4() });
+        configs.push(Lz4Params {
+            lazy: true,
+            ..Lz4Params::lz4()
+        });
         let baseline = plain_payload(&data, &Lz4Params::lz4(), M15_LZ4).len();
         for c in configs {
             let payload = plain_payload(&data, &c, M15_LZ4);
@@ -4566,14 +4655,19 @@ mod lz4_tests {
     fn the_profiles_table_width_reaches_the_parser() {
         let mut text = Vec::new();
         for i in 0..24_000u32 {
-            text.extend_from_slice(format!("record {i}: the same words again and again\n").as_bytes());
+            text.extend_from_slice(
+                format!("record {i}: the same words again and again\n").as_bytes(),
+            );
         }
         let wide = FastParams {
             hash_bits: 16,
             lz4: true,
             ..FastParams::fast()
         };
-        let narrow = FastParams { hash_bits: 15, ..wide };
+        let narrow = FastParams {
+            hash_bits: 15,
+            ..wide
+        };
         let a = encode_block(&text, &wide);
         let b = encode_block(&text, &narrow);
         assert_eq!(a.first(), Some(&METHOD_TOKENS_LZ4), "method byte moved");
@@ -4589,7 +4683,10 @@ mod lz4_tests {
         }
         // the deep check that the width is read: a profile that asks for a width the
         // constant would never give must produce a different stream again
-        let odd = FastParams { hash_bits: 18, ..wide };
+        let odd = FastParams {
+            hash_bits: 18,
+            ..wide
+        };
         let c = encode_block(&text, &odd);
         assert!(c != a, "2^18 and 2^16 produced one stream");
         let mut out = Vec::new();
@@ -4597,7 +4694,6 @@ mod lz4_tests {
         assert_eq!(out, text);
     }
 }
-
 
 /// The four-probe batch in [`m15_encode_tokens`] is a rewrite of the *walk*, not of the
 /// parse, and the one property that makes it shippable is that it writes the same bytes as
@@ -4728,7 +4824,9 @@ mod m15_batch_tests {
         for n in 0..40usize {
             v.push(noise(n as u64 + 7, n, 4));
         }
-        for n in [63usize, 64, 65, 127, 128, 129, 1023, 1024, 1025, 4096, 65_536] {
+        for n in [
+            63usize, 64, 65, 127, 128, 129, 1023, 1024, 1025, 4096, 65_536,
+        ] {
             v.push(noise(0x5EED ^ n as u64, n, 256));
             v.push(noise(0x5EED ^ n as u64, n, 8));
             v.push(noise(0x5EED ^ n as u64, n, 2));
@@ -4759,9 +4857,12 @@ mod m15_batch_tests {
     fn params() -> Vec<Lz4Params> {
         let mut v = Vec::new();
         for hash_bits in [12u32, 15, 16, 18] {
-            for (accel, insert_step, lazy) in
-                [(1u32, 0u32, false), (1, 1, false), (2, 0, false), (1, 0, true)]
-            {
+            for (accel, insert_step, lazy) in [
+                (1u32, 0u32, false),
+                (1, 1, false),
+                (2, 0, false),
+                (1, 0, true),
+            ] {
                 v.push(Lz4Params {
                     hash_bits,
                     accel,

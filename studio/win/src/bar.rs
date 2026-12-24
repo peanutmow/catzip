@@ -34,19 +34,59 @@ pub struct Item {
 /// separator positions are the group breaks: open/add, extract, then the
 /// verification tools.
 pub const BASIC: [Item; 5] = [
-    Item { cmd: CMD_OPEN, icon: "open", label: "Open" },
-    Item { cmd: CMD_ADD, icon: "add", label: "Add" },
-    Item { cmd: CMD_EXTRACT_TO, icon: "extract_to", label: "Extract to" },
-    Item { cmd: CMD_EXTRACT_HERE, icon: "extract_here", label: "Extract here" },
-    Item { cmd: CMD_VIEW, icon: "view", label: "View" },
+    Item {
+        cmd: CMD_OPEN,
+        icon: "open",
+        label: "Open",
+    },
+    Item {
+        cmd: CMD_ADD,
+        icon: "add",
+        label: "Add",
+    },
+    Item {
+        cmd: CMD_EXTRACT_TO,
+        icon: "extract_to",
+        label: "Extract to",
+    },
+    Item {
+        cmd: CMD_EXTRACT_HERE,
+        icon: "extract_here",
+        label: "Extract here",
+    },
+    Item {
+        cmd: CMD_VIEW,
+        icon: "view",
+        label: "View",
+    },
 ];
 
 pub const ADVANCED: [Item; 5] = [
-    Item { cmd: CMD_TEST, icon: "test", label: "Test" },
-    Item { cmd: CMD_VERIFY, icon: "verify", label: "Verify" },
-    Item { cmd: CMD_INFO, icon: "info", label: "Info" },
-    Item { cmd: CMD_REPAIR, icon: "repair", label: "Repair" },
-    Item { cmd: CMD_FIND, icon: "find", label: "Find" },
+    Item {
+        cmd: CMD_TEST,
+        icon: "test",
+        label: "Test",
+    },
+    Item {
+        cmd: CMD_VERIFY,
+        icon: "verify",
+        label: "Verify",
+    },
+    Item {
+        cmd: CMD_INFO,
+        icon: "info",
+        label: "Info",
+    },
+    Item {
+        cmd: CMD_REPAIR,
+        icon: "repair",
+        label: "Repair",
+    },
+    Item {
+        cmd: CMD_FIND,
+        icon: "find",
+        label: "Find",
+    },
 ];
 
 /// Every button in force, in order.
@@ -171,7 +211,12 @@ impl Bar {
             self.ticking = true;
             // SAFETY: this window's one timer, at a frame of a 60 Hz display.
             unsafe {
-                SetTimer(app().hwnd, FADE_TIMER, FADE_STEP_MS as UINT, std::ptr::null_mut());
+                SetTimer(
+                    app().hwnd,
+                    FADE_TIMER,
+                    FADE_STEP_MS as UINT,
+                    std::ptr::null_mut(),
+                );
             }
         }
     }
@@ -249,7 +294,12 @@ pub fn paint(s: &Surface, pal: &Palette) {
     // The separators first, so a cell's fill cannot cover one.
     for i in 1..all.len() {
         if separated(i, advanced) {
-            s.vline(separator(i, advanced), top + d(10), bottom - d(10), pal.border);
+            s.vline(
+                separator(i, advanced),
+                top + d(10),
+                bottom - d(10),
+                pal.border,
+            );
         }
     }
 
@@ -330,6 +380,10 @@ mod tests {
     #[test]
     fn a_point_above_the_bar_is_not_a_button() {
         assert_eq!(hit(10, 2), None, "the title bar is not the toolbar");
-        assert_eq!(hit(10, strip().bottom + 2), None, "the path bar is not either");
+        assert_eq!(
+            hit(10, strip().bottom + 2),
+            None,
+            "the path bar is not either"
+        );
     }
 }

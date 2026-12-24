@@ -276,7 +276,12 @@ impl Default for PAINTSTRUCT {
         PAINTSTRUCT {
             hdc: std::ptr::null_mut(),
             fErase: 0,
-            rcPaint: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            rcPaint: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
             fRestore: 0,
             fIncUpdate: 0,
             rgbReserved: [0; 32],
@@ -751,7 +756,15 @@ extern "system" {
     pub fn GetDC(hwnd: HWND) -> HDC;
     pub fn GetWindowDC(hwnd: HWND) -> HDC;
     pub fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
-    pub fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: UINT) -> BOOL;
+    pub fn SetWindowPos(
+        hwnd: HWND,
+        after: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: UINT,
+    ) -> BOOL;
     pub fn SetActiveWindow(hwnd: HWND) -> HWND;
     pub fn BringWindowToTop(hwnd: HWND) -> BOOL;
     pub fn GetParent(hwnd: HWND) -> HWND;
@@ -880,7 +893,12 @@ extern "system" {
 
 #[link(name = "dwmapi")]
 extern "system" {
-    pub fn DwmSetWindowAttribute(hwnd: HWND, attribute: DWORD, value: *const std::ffi::c_void, bytes: DWORD) -> i32;
+    pub fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        attribute: DWORD,
+        value: *const std::ffi::c_void,
+        bytes: DWORD,
+    ) -> i32;
 }
 
 #[link(name = "ole32")]
@@ -1150,7 +1168,12 @@ extern "system" {
 /// A `RECT` from four edges, which reads better than a struct literal in the
 /// painting code.
 pub const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-    RECT { left, top, right, bottom }
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
 }
 
 pub fn rect_w(r: &RECT) -> i32 {
@@ -1227,18 +1250,57 @@ mod accel_tests {
     #[test]
     fn a_table_of_nine_entries_is_built_and_released() {
         let entries = [
-            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'O' as u16, cmd: 200 },
-            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'N' as u16, cmd: 210 },
-            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'E' as u16, cmd: 211 },
-            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'H' as u16, cmd: 212 },
-            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'T' as u16, cmd: 214 },
-            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'I' as u16, cmd: 216 },
-            ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'F' as u16, cmd: 218 },
-            ACCEL { fVirt: FVIRTKEY, key: VK_F3 as u16, cmd: 218 },
-            ACCEL { fVirt: FVIRTKEY, key: VK_F5 as u16, cmd: 216 },
+            ACCEL {
+                fVirt: FCONTROL | FVIRTKEY,
+                key: b'O' as u16,
+                cmd: 200,
+            },
+            ACCEL {
+                fVirt: FCONTROL | FVIRTKEY,
+                key: b'N' as u16,
+                cmd: 210,
+            },
+            ACCEL {
+                fVirt: FCONTROL | FVIRTKEY,
+                key: b'E' as u16,
+                cmd: 211,
+            },
+            ACCEL {
+                fVirt: FCONTROL | FVIRTKEY,
+                key: b'H' as u16,
+                cmd: 212,
+            },
+            ACCEL {
+                fVirt: FCONTROL | FVIRTKEY,
+                key: b'T' as u16,
+                cmd: 214,
+            },
+            ACCEL {
+                fVirt: FCONTROL | FVIRTKEY,
+                key: b'I' as u16,
+                cmd: 216,
+            },
+            ACCEL {
+                fVirt: FCONTROL | FVIRTKEY,
+                key: b'F' as u16,
+                cmd: 218,
+            },
+            ACCEL {
+                fVirt: FVIRTKEY,
+                key: VK_F3 as u16,
+                cmd: 218,
+            },
+            ACCEL {
+                fVirt: FVIRTKEY,
+                key: VK_F5 as u16,
+                cmd: 216,
+            },
         ];
         let table = create_accels(&entries);
-        assert!(!table.is_null(), "the table is the one thing the keyboard has");
+        assert!(
+            !table.is_null(),
+            "the table is the one thing the keyboard has"
+        );
         // SAFETY: the table was created just above and is released once.
         unsafe {
             DestroyAcceleratorTable(table);

@@ -52,7 +52,7 @@ pub enum Error {
     Corrupt(&'static str),
     /// The same, about one block of the data region, which is named.
     ///
-    /// A 1.9 archive proves its content per *block* (`the format specification` §5.5, §9), so a damaged
+    /// A 1.9 archive proves its content per *block* (`the format definition` §5.5, §9), so a damaged
     /// block is the failure a reader reports most often - and "block content digest
     /// mismatch" on an archive of four hundred blocks names nothing. Every error raised
     /// while reading one block's header or payload is wrapped in this, so the message

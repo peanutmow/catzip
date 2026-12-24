@@ -109,7 +109,10 @@ impl WriterProgress {
         self.callback.call(Progress {
             bytes_done: done,
             bytes_total: Some(self.total_bytes),
-            blocks_done: self.blocks_done.load(Ordering::Relaxed).min(self.total_blocks),
+            blocks_done: self
+                .blocks_done
+                .load(Ordering::Relaxed)
+                .min(self.total_blocks),
             blocks_total: Some(self.total_blocks),
         });
     }
@@ -146,7 +149,8 @@ pub(crate) struct BlockMeter {
 impl BlockMeter {
     /// Announce a pass of `units` work (for a CM or PAQ pass, the bytes it will code).
     pub(crate) fn plan(&self, units: u64) {
-        self.planned_units.fetch_add(units.max(1), Ordering::Relaxed);
+        self.planned_units
+            .fetch_add(units.max(1), Ordering::Relaxed);
         self.refresh();
     }
 
@@ -164,8 +168,7 @@ impl BlockMeter {
             return;
         }
         let done = self.done_units.load(Ordering::Relaxed).min(planned);
-        let mut target =
-            ((self.weight_milli as u128 * done as u128) / planned as u128) as u64;
+        let mut target = ((self.weight_milli as u128 * done as u128) / planned as u128) as u64;
         // Never credit the last percent before the block actually returns: a later pass
         // may be announced after this one (dictionary priming, for instance), and the
         // completion call is what takes the block to its full weight.
@@ -180,7 +183,9 @@ impl BlockMeter {
                 .compare_exchange_weak(old, target, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
-                self.hub.credited_milli.fetch_add(target - old, Ordering::Relaxed);
+                self.hub
+                    .credited_milli
+                    .fetch_add(target - old, Ordering::Relaxed);
                 self.hub.emit();
                 break;
             }
@@ -189,9 +194,13 @@ impl BlockMeter {
 
     /// The block has returned from its encoder: credit the rest of its byte share.
     pub(crate) fn finish(&self) {
-        let old = self.credited_milli.swap(self.weight_milli, Ordering::Relaxed);
+        let old = self
+            .credited_milli
+            .swap(self.weight_milli, Ordering::Relaxed);
         if self.weight_milli > old {
-            self.hub.credited_milli.fetch_add(self.weight_milli - old, Ordering::Relaxed);
+            self.hub
+                .credited_milli
+                .fetch_add(self.weight_milli - old, Ordering::Relaxed);
         }
         self.hub.emit();
     }

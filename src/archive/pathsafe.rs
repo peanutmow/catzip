@@ -150,7 +150,9 @@ pub fn validate_for_extract_with(stored: &str, allow_device_names: bool) -> Resu
     }
     for part in stored.split('/') {
         if part.is_empty() || part == "." || part == ".." {
-            return Err(Error::Corrupt("member path has an empty or relative component"));
+            return Err(Error::Corrupt(
+                "member path has an empty or relative component",
+            ));
         }
         validate_component(part)?;
         if !allow_device_names && is_device_component(part) {
@@ -291,9 +293,7 @@ impl Parents {
     /// answers *whose fault is it*, which is what the exit status tells a caller.
     fn reparse_refusal(&self, parts: &[&str], out: &Path) -> Error {
         if self.linked.contains(out) {
-            return Error::Corrupt(
-                "a member path traverses the symlink this archive placed",
-            );
+            return Error::Corrupt("a member path traverses the symlink this archive placed");
         }
         Error::Path(format!(
             "{}: the destination holds a symlink or junction at {}; refusing to write through it",
@@ -344,7 +344,7 @@ impl Parents {
     /// the *second* metadata call about a name the very next call created, and on a box
     /// with an on-access scanner in that path it cost 115 us against the create's 370.
     /// The rule is unchanged and the window between the question and the create is gone;
-    /// `a regression test` and `pathsafe::tests` pin both ends.
+    /// a regression test and `pathsafe::tests` pin both ends.
     pub fn destination(&mut self, stored: &str) -> Result<PathBuf> {
         check_member_name(stored)?;
         let parts: Vec<&str> = stored.split('/').collect();
@@ -397,7 +397,7 @@ pub fn default_case_insensitive() -> bool {
 /// Refuse two member paths that a case-insensitive filesystem would collapse into
 /// one.
 ///
-/// the format specification §4 invariant I5 forbids two entries with the same `path`; this is the
+/// the format definition §4 invariant I5 forbids two entries with the same `path`; this is the
 /// platform half of it, next to the Windows device-name rule, and it is decided at
 /// extraction for the same reason: the archive is sound, this *filesystem* cannot
 /// hold both members. `list`, `test` and `info` are unaffected.
@@ -490,7 +490,7 @@ mod tests {
     /// Make `link` a directory link to `target`, and say whether it worked.
     ///
     /// Windows needs `SeCreateSymbolicLinkPrivilege` for a symlink and this host refuses
-    /// it with 1314 (`a regression test` documents the same), so the link is a
+    /// it with 1314 (a regression test documents the same), so the link is a
     /// junction there. A junction is a reparse point, which is what the check is about
     /// and what `is_symlink` reports on this platform, so the branch under test is the
     /// same one.
@@ -636,7 +636,7 @@ mod tests {
 
     /// The ordinary case the create still has to do: a member name that is an ordinary
     /// file, already there, is replaced - an extraction overwrites its destinations
-    /// (the format specification §9) - and one that is not there yet is created.
+    /// (the format definition §9) - and one that is not there yet is created.
     #[test]
     fn a_member_name_is_created_and_an_existing_one_is_replaced() {
         let root = scratch("create-member");

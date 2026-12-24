@@ -7,7 +7,7 @@
 //! both `O(total_input)`:
 //!
 //! * [`sample_dictionary`] — evenly spaced segments. The naive baseline, and what
-//!   `a measurement probe` used before this existed.
+//!   a measurement probe used before this existed.
 //! * [`train_dictionary`] — a COVER-style greedy selector. Count `k`-mer
 //!   frequencies over the training samples, score every candidate segment by how
 //!   many *repeated* `k`-mers it contains, then repeatedly take the best segment
@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 
 /// Tunables for [`train_dictionary`]. The defaults are the measured ones from
-/// `a measurement probe` (see `the measurement log`).
+/// a measurement probe (see measurement log).
 #[derive(Debug, Clone, Copy)]
 pub struct TrainParams {
     /// Target dictionary size in bytes (an upper bound: the trainer stops early
